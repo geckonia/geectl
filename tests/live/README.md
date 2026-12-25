@@ -20,10 +20,21 @@ There is no published prebuilt frontend server image; the frontend
 is built from source. The build worker is omitted: no
 test builds a package, and the worker needs a privileged container.
 
-The instance tracks OBS master (`obs/server/unstable`): the live job
-catches drift as OBS changes, so it tracks the newest OBS, not a
-stable release. The job is independent and non-gating: a master
-breakage blocks nothing.
+The instance tracks OBS master (`obs/server/unstable`), not a stable
+release, on purpose. Production api.opensuse.org deploys master
+(its `/about` revision is `2.11~alpha.<date>.<master commit>`), so
+master is the server geectl actually talks to, and the fixture needs
+master-only features the 2.10.x release does not carry: the scmsync
+frontend (the e2e-flow bridge tests and the scmsync harness) and
+`bs_dodup`'s apk download-on-demand (the apk baseline buildcrab
+provisions through this script). Tracking master is the drift check.
+The `live` job is a required status check, so a master breakage
+blocks merges until fixed — that is the point, not an accident. The
+one pinned piece is obs-build: even master pins its
+`src/backend/build` submodule to a commit without the apk backend,
+so `provision.sh` installs the pinned obs-build release tarball
+there instead (version + sha256, bumped by the generic pin-bump
+workflow when a newer dated release appears).
 
 In CI the frontend build reuses a BuildKit GitHub Actions cache
 (`docker-compose.cache.yml`, loaded only when `LIVE_CACHE` is

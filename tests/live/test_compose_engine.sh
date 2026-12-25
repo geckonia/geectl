@@ -405,13 +405,17 @@ EOF
 }
 
 # Stub curl: PUTs consume stdin and succeed; a buildinfo read returns
-# a resolved <bdep> body; a buildconfig read succeeds; -w prints 200.
+# a resolved <bdep> body; a buildconfig read succeeds; -w prints 200;
+# a file:// download copies the local fixture directly, so no real
+# curl runs and the suite depends neither on where curl lives on
+# PATH nor on the fixture file's name.
 cat > "$STUBS/curl" <<'EOF'
 #!/usr/bin/env bash
 # Stub curl for test_compose_engine.sh; see the test header.
 set -uo pipefail
 body=""
 outfile=""
+file_url=""
 want_code=0
 prev=""
 for arg in "$@"; do
@@ -420,10 +424,18 @@ for arg in "$@"; do
         -w) want_code=1; prev="" ;;
         *) case "$arg" in
             -o|-w) prev="$arg" ;;
+            file://*) file_url="$arg" ;;
             *_buildinfo*) body='<buildinfo><bdep name="x"/></buildinfo>' ;;
         esac ;;
     esac
 done
+if [ -n "$file_url" ]; then
+    if [ -z "$outfile" ] || ! cp "${file_url#file://}" "$outfile"; then
+        echo "stub curl: cannot copy $file_url to ${outfile:-<no -o target>}" >&2
+        exit 22
+    fi
+    exit 0
+fi
 case "$*" in
     *"@-"*) [ -t 0 ] || cat >/dev/null ;;
 esac
@@ -803,9 +815,27 @@ mkdir -p "$TEMP_ROOT/usrbin"
 cp "$STUBS/podman" "$TEMP_ROOT/usrbin/podman"
 chmod +x "$TEMP_ROOT/usrbin/podman"
 
+# The obs-build release tarball provision.sh installs, as a
+# fixture: same shape (top-level dir, Build modules, alpine
+# config), served over file:// with its real sha256 through the
+# URL/sha256 overrides provision.sh accepts.
+mkdir -p "$TEMP_ROOT/pinned-tree-fixture/Build" "$TEMP_ROOT/pinned-tree-fixture/configs"
+printf 'fixture\n' > "$TEMP_ROOT/pinned-tree-fixture/Build.pm"
+printf 'fixture\n' > "$TEMP_ROOT/pinned-tree-fixture/Build/Apk.pm"
+printf 'fixture\n' > "$TEMP_ROOT/pinned-tree-fixture/Build/Apkrepo.pm"
+printf 'fixture\n' > "$TEMP_ROOT/pinned-tree-fixture/configs/alpine.conf"
+tar -czf "$TEMP_ROOT/pinned-tree-fixture.tar.gz" -C "$TEMP_ROOT" pinned-tree-fixture
+if command -v sha256sum >/dev/null 2>&1; then
+    FIXTURE_OBS_BUILD_SHA256="$(sha256sum "$TEMP_ROOT/pinned-tree-fixture.tar.gz" | awk '{print $1}')"
+else
+    FIXTURE_OBS_BUILD_SHA256="$(shasum -a 256 "$TEMP_ROOT/pinned-tree-fixture.tar.gz" | awk '{print $1}')"
+fi
+
 run_provision() {
     # $1 = project name; env COMPOSE (optional) and STUB_* already set.
     env OBS_SOURCE_DIR="$SCENARIO_DIR/checkout" \
+        OBS_BUILD_TARBALL_URL="file://$TEMP_ROOT/pinned-tree-fixture.tar.gz" \
+        OBS_BUILD_TARBALL_SHA256="$FIXTURE_OBS_BUILD_SHA256" \
         COMPOSE_PROJECT_NAME="$1" \
         ${COMPOSE+COMPOSE="$COMPOSE"} \
         bash "$PROVISION_SH" >"$SCENARIO_DIR/prov.out" 2>"$SCENARIO_DIR/prov.err"

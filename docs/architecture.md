@@ -644,12 +644,20 @@ worker is omitted from the container set. The images are the published OBS maste
 `registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/<name>`;
 the frontend is built from the OBS source (`src/api`); the published
 images cover the rest. `provision.sh` clones the
-OBS source (depth 1, plus its `src/backend/build` submodule), builds
+OBS source (depth 1, plus the pinned obs-build release tarball
+installed into `src/backend/build` because the OBS submodule pin
+predates the apk backend; the generic pin-bump workflow opens a
+bump PR when a newer dated obs-build release appears). Master, not
+a release, on purpose: production api.opensuse.org deploys master
+(`/about` reports `2.11~alpha.<date>.<master commit>`), and the
+fixture needs master-only features the 2.10.x release lacks — the
+scmsync frontend and `bs_dodup`'s apk download-on-demand. The
+obs-build tarball is the one pinned piece, because even master's
+submodule pin lags the apk backend. It builds
 the frontend, runs `rake dev:bootstrap` (which creates the database
 and seeds the Admin user), polls the public `/about` endpoint until
 the API answers, and probes the backend source server until it
-answers. `teardown.sh` removes the containers and volumes. The
-instance tracks OBS master.
+answers. `teardown.sh` removes the containers and volumes.
 
 **Schedule.** The `live` workflow runs on every pull request, on every push to main,
 weekly (Mondays 06:00 UTC) and on demand

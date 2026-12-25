@@ -408,7 +408,36 @@ STUB_EOF
 #!/usr/bin/env bash
 # Stub curl: the readiness probe always sees a 200. STUB_CURL_DELAY
 # widens the readiness window (seconds) so a scenario can prove the
-# start lock is still held while the probes run.
+# start lock is still held while the probes run. A file://
+# download (the fixture tarball, see run_provision) is logged and
+# copied directly from the local path: no real curl runs, so the
+# suite depends neither on where curl lives on PATH nor on the
+# fixture file's name. Arm curl.obsbuild-fail in the scenario
+# dir to fail the download.
+outfile=""
+file_url=""
+prev=""
+for arg in "$@"; do
+    case "$prev" in
+        -o) outfile="$arg"; prev="" ;;
+        *) case "$arg" in
+            -o) prev="-o" ;;
+            file://*) file_url="$arg" ;;
+        esac ;;
+    esac
+done
+if [ -n "$file_url" ]; then
+    printf 'curl %s\n' "$*" >> "$CALL_LOG"
+    if [ -f "$SCENARIO_DIR/curl.obsbuild-fail" ]; then
+        echo "stub curl: simulated obs-build download failure" >&2
+        exit 22
+    fi
+    if [ -z "$outfile" ] || ! cp "${file_url#file://}" "$outfile"; then
+        echo "stub curl: cannot copy $file_url to ${outfile:-<no -o target>}" >&2
+        exit 22
+    fi
+    exit 0
+fi
 sleep "${STUB_CURL_DELAY:-0}" 2>/dev/null || true
 printf '200'
 STUB_EOF
@@ -451,7 +480,12 @@ exec /usr/bin/git "$@"
 STUB_EOF
     cat > "$STUBS/mv" <<'STUB_EOF'
 #!/usr/bin/env bash
-# Stub mv: delegates to /bin/mv, except that the first rename of a
+# Stub mv: delegates to /bin/mv, except that the first obs-build
+# install rename (destination src/backend/build) fails when the
+# scenario arms it ($SCENARIO_DIR/mv.fail-obsbuild-install): the
+# restore rename of the old tree to the same destination must
+# still go through, so the failure fires once per scenario
+# (mv.fail-count records it). Also, the first rename of a
 # stale lock file pauses when the scenario arms it
 # ($SCENARIO_DIR/mv.pause-on-stale-rename): the rename waits until
 # $SCENARIO_DIR/mv.resume appears (bounded, so a test that never
@@ -460,15 +494,186 @@ STUB_EOF
 # acquires the live lock while the first waiter's rename is held.
 # The pause fires once per scenario (mv.pause-count records it).
 set -uo pipefail
-# The last non-option argument is the rename destination: the
-# stale-lock rename is recognised by its `.stale.<pid>` suffix.
+# The first non-option argument is the rename source and the
+# last is the destination: the stale-lock rename is recognised
+# by its `.stale.<pid>` suffix.
+first_arg=""
 last_arg=""
 for arg in "$@"; do
     case "$arg" in
         -*) ;;
-        *) last_arg="$arg" ;;
+        *)
+            [ -n "$first_arg" ] || first_arg="$arg"
+            last_arg="$arg"
+            ;;
     esac
 done
+# Directory-conflict variants: a directory reappears at
+# src/backend/build after the old tree moved aside
+# ($SCENARIO_DIR/mv.recreate-dir-after-move-aside, created by
+# the move-aside rename itself), or during the install rename
+# ($SCENARIO_DIR/mv.recreate-dir-on-install, created just
+# before the real mv runs, so mv nests the new tree inside
+# it). Both plant a conflict-marker so scenarios can prove
+# the conflicting directory was left alone.
+if [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.recreate-dir-after-move-aside" ]; then
+    case "$first_arg" in
+        */src/backend/build)
+            case "$last_arg" in
+                */previous|*/previous.*|*/.obs-build-previous.*)
+                    /bin/mv "$@" || exit $?
+                    mkdir -p "$first_arg"
+                    printf 'conflict\n' > "$first_arg/conflict-marker"
+                    exit 0
+                    ;;
+            esac
+            ;;
+    esac
+fi
+if [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.recreate-dir-on-install" ]; then
+    case "$first_arg" in
+        */.obs-build-install.*/tree|*/.obs-build-install.*/tree.*)
+            case "$last_arg" in
+                */src/backend/build)
+                    mkdir -p "$last_arg"
+                    printf 'conflict\n' > "$last_arg/conflict-marker"
+                    exec /bin/mv "$@"
+                    ;;
+            esac
+            ;;
+    esac
+fi
+# Populated variant of the install-rename conflict: the
+# directory recreated during the install rename already
+# holds the four required apk-backend files (a concurrent
+# manual extraction of some other release), so a layout
+# check alone passes against the unpinned tree while the
+# verified tree nests inside it.
+if [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.recreate-populated-dir-on-install" ]; then
+    case "$first_arg" in
+        */.obs-build-install.*/tree|*/.obs-build-install.*/tree.*)
+            case "$last_arg" in
+                */src/backend/build)
+                    mkdir -p "$last_arg/Build" "$last_arg/configs"
+                    printf 'conflict\n' > "$last_arg/conflict-marker"
+                    printf 'unpinned\n' > "$last_arg/Build.pm"
+                    printf 'unpinned\n' > "$last_arg/Build/Apk.pm"
+                    printf 'unpinned\n' > "$last_arg/Build/Apkrepo.pm"
+                    printf 'unpinned\n' > "$last_arg/configs/alpine.conf"
+                    exec /bin/mv "$@"
+                    ;;
+            esac
+            ;;
+    esac
+fi
+# Restore-nesting variant: a directory reappears at the
+# destination during the restore rename itself
+# ($SCENARIO_DIR/mv.recreate-dir-on-restore), so the real mv
+# nests the previous tree inside it and returns 0.
+if [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.recreate-dir-on-restore" ]; then
+    case "$first_arg" in
+        */previous|*/previous.*|*/.obs-build-previous.*)
+            case "$last_arg" in
+                */src/backend/build)
+                    mkdir -p "$last_arg"
+                    printf 'conflict\n' > "$last_arg/conflict-marker"
+                    exec /bin/mv "$@"
+                    ;;
+            esac
+            ;;
+    esac
+fi
+# Restore-failure variant: the rename of the moved-aside old
+# tree back to src/backend/build fails when the scenario arms
+# it ($SCENARIO_DIR/mv.fail-obsbuild-restore).
+if [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.fail-obsbuild-restore" ]; then
+    case "$first_arg" in
+        */previous|*/previous.*|*/.obs-build-previous.*)
+            case "$last_arg" in
+                */src/backend/build)
+                    echo "stub mv: simulated obs-build restore rename failure" >&2
+                    exit 1
+                    ;;
+            esac
+            ;;
+    esac
+fi
+# Exit-between-renames variant: after the old tree has been
+# moved aside, the provision process is terminated before the
+# install rename ($SCENARIO_DIR/mv.kill-after-move-aside), so
+# only the EXIT trap can restore the old tree. The sleep after
+# the signal lets the parent register it while it still waits
+# on this stub.
+if [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.kill-after-move-aside" ]; then
+    case "$first_arg" in
+        */src/backend/build)
+            case "$last_arg" in
+                */previous|*/previous.*|*/.obs-build-previous.*)
+                    /bin/mv "$@" || exit $?
+                    # Combined variant: a directory also
+                    # reappears at the destination before the
+                    # termination, so the EXIT trap must not
+                    # restore into the occupied directory.
+                    if [ -f "$SCENARIO_DIR/mv.recreate-dir-on-kill-after-move-aside" ]; then
+                        mkdir -p "$first_arg"
+                        printf 'conflict\n' > "$first_arg/conflict-marker"
+                    fi
+                    kill -TERM "$PPID"
+                    sleep 0.2
+                    exit 0
+                    ;;
+            esac
+            ;;
+    esac
+fi
+# Kill-after-install variant: the install rename succeeds and
+# the provision process is terminated before it records the
+# install ($SCENARIO_DIR/mv.kill-after-install-rename), so the
+# EXIT trap sees a destination in place and the previous tree
+# still in staging.
+if [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.kill-after-install-rename" ]; then
+    case "$first_arg" in
+        */.obs-build-install.*/tree|*/.obs-build-install.*/tree.*)
+            case "$last_arg" in
+                */src/backend/build)
+                    /bin/mv "$@" || exit $?
+                    kill -TERM "$PPID"
+                    sleep 0.2
+                    exit 0
+                    ;;
+            esac
+            ;;
+    esac
+fi
+if [ -n "$last_arg" ] && [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.fail-obsbuild-install" ]; then
+    case "$last_arg" in
+        */src/backend/build)
+            count_file="$SCENARIO_DIR/mv.fail-count"
+            count=0
+            if [ -f "$count_file" ]; then
+                count="$(cat "$count_file" 2>/dev/null || echo 0)"
+            fi
+            if [ "$count" -eq 0 ]; then
+                printf '1\n' > "$count_file"
+                # Conflicting-destination variant: a regular file
+                # reappears at the destination after the old tree
+                # moved aside, so the restore rename fails too.
+                if [ -f "$SCENARIO_DIR/mv.conflict-obsbuild-install" ]; then
+                    printf 'conflict\n' > "$last_arg"
+                fi
+                # Directory variant: a directory reappears at
+                # the destination, so a restore rename would
+                # nest the old tree inside it and succeed.
+                if [ -f "$SCENARIO_DIR/mv.conflict-dir-obsbuild-install" ]; then
+                    mkdir -p "$last_arg"
+                    printf 'conflict\n' > "$last_arg/conflict-marker"
+                fi
+                echo "stub mv: simulated obs-build install rename failure" >&2
+                exit 1
+            fi
+            ;;
+    esac
+fi
 if [ -n "$last_arg" ] && [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.pause-on-stale-rename" ]; then
     case "$last_arg" in
         *.stale.*)
@@ -491,7 +696,28 @@ if [ -n "$last_arg" ] && [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.pa
 fi
 exec /bin/mv "$@"
 STUB_EOF
-    chmod +x "$STUBS/podman" "$STUBS/docker" "$STUBS/curl" "$STUBS/git" "$STUBS/mv"
+    cat > "$STUBS/rmdir" <<'STUB_EOF'
+#!/usr/bin/env bash
+# Stub rmdir: delegates to the real rmdir, except that removing
+# an obs-build previous-tree reservation fails when the
+# scenario arms it ($SCENARIO_DIR/rmdir.fail-obsbuild-previous).
+set -uo pipefail
+for arg in "$@"; do
+    case "$arg" in
+        */.obs-build-previous.*)
+            if [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/rmdir.fail-obsbuild-previous" ]; then
+                echo "stub rmdir: simulated obs-build reservation rmdir failure" >&2
+                exit 1
+            fi
+            ;;
+    esac
+done
+if [ -x /bin/rmdir ]; then
+    exec /bin/rmdir "$@"
+fi
+exec /usr/bin/rmdir "$@"
+STUB_EOF
+    chmod +x "$STUBS/podman" "$STUBS/docker" "$STUBS/curl" "$STUBS/git" "$STUBS/mv" "$STUBS/rmdir"
 }
 
 # --- scenario setup ------------------------------------------------
@@ -520,6 +746,21 @@ setup_scenario() {
     # would point failure messages at the previous scenario's file.
     PROVISION_OUT=""
     write_stubs
+    # The obs-build release tarball provision.sh installs, as a
+    # fixture: same shape (top-level dir, Build modules, alpine
+    # config), served over file:// with its real sha256 through
+    # the URL/sha256 overrides provision.sh accepts.
+    mkdir -p "$WORK/pinned-tree-fixture/Build" "$WORK/pinned-tree-fixture/configs"
+    printf 'fixture\n' > "$WORK/pinned-tree-fixture/Build.pm"
+    printf 'fixture\n' > "$WORK/pinned-tree-fixture/Build/Apk.pm"
+    printf 'fixture\n' > "$WORK/pinned-tree-fixture/Build/Apkrepo.pm"
+    printf 'fixture\n' > "$WORK/pinned-tree-fixture/configs/alpine.conf"
+    tar -czf "$WORK/pinned-tree-fixture.tar.gz" -C "$WORK" pinned-tree-fixture
+    if command -v sha256sum >/dev/null 2>&1; then
+        FIXTURE_OBS_BUILD_SHA256="$(sha256sum "$WORK/pinned-tree-fixture.tar.gz" | awk '{print $1}')"
+    else
+        FIXTURE_OBS_BUILD_SHA256="$(shasum -a 256 "$WORK/pinned-tree-fixture.tar.gz" | awk '{print $1}')"
+    fi
     # Fake OBS checkout: just enough that provision.sh treats it as
     # a reusable checkout (src/api present, a git repo).
     mkdir -p "$CHECKOUT/src/api/log" "$CHECKOUT/src/api/db/sphinx/development" \
@@ -535,6 +776,23 @@ setup_scenario() {
     git -C "$CHECKOUT" config user.name "Fixture"
     git -C "$CHECKOUT" add README
     git -C "$CHECKOUT" commit -qm "init"
+}
+
+# A real (local) src/backend/build submodule in the fake OBS
+# checkout, at a commit without the apk backend: the shape OBS
+# master pins. provision.sh must replace it with the obs-build
+# release tarball.
+make_obs_build_submodule() {
+    local src="$WORK/obs-build-src"
+    mkdir -p "$src/Build"
+    printf 'fixture\n' > "$src/Build/Build.pm"
+    git init -q "$src"
+    git -C "$src" config user.email "fixture@example.invalid"
+    git -C "$src" config user.name "Fixture"
+    git -C "$src" add Build/Build.pm
+    git -C "$src" commit -qm "obs-build without apk"
+    git -C "$CHECKOUT" -c protocol.file.allow=always submodule add -q "$src" src/backend/build
+    git -C "$CHECKOUT" commit -qm "pin obs-build submodule"
 }
 
 # The daemon state a reused checkout carries.
@@ -700,6 +958,8 @@ run_provision() {
         CALL_LOG="$CALL_LOG" UNSHARE_MODE="$UNSHARE_MODE" \
         STUB_UP_DELAY="${STUB_UP_DELAY:-0}" \
         STUB_CURL_DELAY="${STUB_CURL_DELAY:-0}" \
+        OBS_BUILD_TARBALL_URL="file://$WORK/pinned-tree-fixture.tar.gz" \
+        OBS_BUILD_TARBALL_SHA256="$FIXTURE_OBS_BUILD_SHA256" \
         "$@" "$timeout_bin" 120 bash "$PROVISION_SH" > "$PROVISION_OUT" 2>&1 || PROVISION_RC=$?
 }
 # run_provision invokes the timeout binary verified by the
@@ -781,6 +1041,53 @@ expect_out_lacks() {
     return 0
 }
 
+# No obs-build install staging or moved-aside old tree may be
+# left beside src/backend/build (or in TMPDIR) after a provision,
+# successful or not, and the checkout lock (plus its reclaim
+# mutex) must be released: a leaked lock is invisible to a
+# re-run, which reclaims a dead PID lock and erases the evidence.
+expect_no_obs_build_leftovers() {
+    local leftover
+    for leftover in "$CHECKOUT/src/backend"/.obs-build-install.* \
+            "$CHECKOUT/src/backend"/.obs-build-previous.* "$WORK/tmp"/* \
+            "/tmp/$(lock_name)" "/tmp/$(lock_name).reclaim"; do
+        if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+            fail "$SCENARIO_NAME: leftover $leftover after provision"
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Every path in "$@" must be traversable by other (the backend
+# non-root user) after a provision under a restrictive umask:
+# file readability alone does not prove the tree is reachable.
+expect_other_traversable() {
+    local path mode
+    for path in "$@"; do
+        mode="$(stat -c %a "$path" 2>/dev/null || stat -f %Lp "$path" 2>/dev/null)"
+        case "$mode" in
+            *[1357]) ;;
+            *) fail "$SCENARIO_NAME: $path mode $mode is not world-traversable under umask 077"; return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# Every path in "$@" must be readable by other after a provision
+# under a restrictive umask.
+expect_other_readable() {
+    local path mode
+    for path in "$@"; do
+        mode="$(stat -c %a "$path" 2>/dev/null || stat -f %Lp "$path" 2>/dev/null)"
+        case "$mode" in
+            *[4567]) ;;
+            *) fail "$SCENARIO_NAME: $path mode $mode is not world-readable under umask 077"; return 1 ;;
+        esac
+    done
+    return 0
+}
+
 pass() {
     echo "PASS: $SCENARIO_NAME"
 }
@@ -797,6 +1104,445 @@ scenario_reused_clean() {
     expect_all_present "$(unrelated_files)" || return
     expect_log_contains "up -d backend frontend" || return
     expect_out_contains "Removing stale sphinx daemon state" || return
+    pass
+}
+
+scenario_obs_build_tarball() {
+    setup_scenario obs-build-tarball
+    make_obs_build_submodule
+    # An existing src/backend keeps its mode: only a backend
+    # directory provision creates is made traversable.
+    chmod 0750 "$CHECKOUT/src/backend"
+    # A restrictive umask must not leave the installed tree
+    # unreadable by the backend's non-root user.
+    saved_umask="$(umask)"
+    umask 077
+    run_provision
+    umask "$saved_umask"
+    mode="$(stat -c %a "$CHECKOUT/src/backend" 2>/dev/null || stat -f %Lp "$CHECKOUT/src/backend")"
+    [ "$mode" = "750" ] || { fail "$SCENARIO_NAME: existing src/backend mode $mode, expected 750 unchanged"; return; }
+    # The download carries a bounded retry budget for transient
+    # 429/5xx responses (curl --retry covers exactly those).
+    expect_log_contains "--retry" || return
+    expect_no_obs_build_leftovers || return
+    expect_rc 0 || return
+    expect_other_readable "$CHECKOUT/src/backend/build/Build/Apk.pm" \
+        "$CHECKOUT/src/backend/build/configs/alpine.conf" || return
+    expect_other_traversable "$CHECKOUT/src/backend/build" \
+        "$CHECKOUT/src/backend/build/Build" \
+        "$CHECKOUT/src/backend/build/configs" || return
+    expect_log_contains "pinned-tree-fixture.tar.gz" || return
+    expect_present "$CHECKOUT/src/backend/build/Build/Apk.pm" || return
+    expect_present "$CHECKOUT/src/backend/build/Build/Apkrepo.pm" || return
+    expect_present "$CHECKOUT/src/backend/build/configs/alpine.conf" || return
+    # The submodule checkout is replaced, not patched over.
+    expect_gone "$CHECKOUT/src/backend/build/.git" || return
+    expect_out_contains "installed (sha256 $FIXTURE_OBS_BUILD_SHA256)" || return
+    # Re-provision re-installs exactly the pinned release: a stale
+    # file planted in the Build tree does not survive.
+    printf 'stale\n' > "$CHECKOUT/src/backend/build/Build/Stale.pm"
+    run_provision
+    expect_rc 0 || return
+    expect_gone "$CHECKOUT/src/backend/build/Build/Stale.pm" || return
+    downloads="$(grep -c "pinned-tree-fixture.tar.gz" "$CALL_LOG")"
+    [ "$downloads" -eq 2 ] || { fail "$SCENARIO_NAME: tarball downloaded $downloads times over two provisions, expected 2"; return; }
+    pass
+}
+
+scenario_obs_build_symlink_refused() {
+    setup_scenario obs-build-symlink-refused
+    mkdir -p "$WORK/elsewhere"
+    ln -s "$WORK/elsewhere" "$CHECKOUT/src/backend/build"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "is a symlink; refusing to replace a redirected Build tree" || return
+    expect_log_lacks "up -d backend frontend" || return
+    # The symlink target is untouched.
+    [ -z "$(ls -A "$WORK/elsewhere")" ] || { fail "$SCENARIO_NAME: symlink target was written through"; return; }
+    pass
+}
+
+scenario_obs_build_tarball_download_fails() {
+    setup_scenario obs-build-tarball-download-fails
+    make_obs_build_submodule
+    : > "$SCENARIO_DIR/curl.obsbuild-fail"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "cannot download obs-build" || return
+    expect_log_lacks "up -d backend frontend" || return
+    # Staging began before the download: a cleanup regression on
+    # this exit leaves staging behind, and the old tree must be
+    # intact.
+    expect_present "$CHECKOUT/src/backend/build/.git" || return
+    expect_no_obs_build_leftovers || return
+    pass
+}
+
+scenario_obs_build_tarball_checksum_mismatch() {
+    setup_scenario obs-build-tarball-checksum-mismatch
+    make_obs_build_submodule
+    run_provision OBS_BUILD_TARBALL_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+    expect_rc 1 || return
+    expect_out_contains "tarball sha256 is $FIXTURE_OBS_BUILD_SHA256" || return
+    expect_log_lacks "up -d backend frontend" || return
+    # Verification happens before the swap: the old tree is intact.
+    expect_present "$CHECKOUT/src/backend/build/.git" || return
+    expect_no_obs_build_leftovers || return
+    pass
+}
+
+scenario_obs_build_tarball_missing_apk() {
+    setup_scenario obs-build-tarball-missing-apk
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # A correctly checksummed archive without Build/Apk.pm: the
+    # checksum passes, so only the required-files check can refuse
+    # it, before the swap.
+    mkdir -p "$WORK/noapk-tree-fixture/Build" "$WORK/noapk-tree-fixture/configs"
+    printf 'fixture\n' > "$WORK/noapk-tree-fixture/Build.pm"
+    printf 'fixture\n' > "$WORK/noapk-tree-fixture/Build/Apkrepo.pm"
+    printf 'fixture\n' > "$WORK/noapk-tree-fixture/configs/alpine.conf"
+    tar -czf "$WORK/noapk-tree-fixture.tar.gz" -C "$WORK" noapk-tree-fixture
+    if command -v sha256sum >/dev/null 2>&1; then
+        noapk_sha256="$(sha256sum "$WORK/noapk-tree-fixture.tar.gz" | awk '{print $1}')"
+    else
+        noapk_sha256="$(shasum -a 256 "$WORK/noapk-tree-fixture.tar.gz" | awk '{print $1}')"
+    fi
+    run_provision OBS_BUILD_TARBALL_URL="file://$WORK/noapk-tree-fixture.tar.gz" \
+        OBS_BUILD_TARBALL_SHA256="$noapk_sha256"
+    expect_rc 1 || return
+    expect_out_contains "tarball has no Build/Apk.pm" || return
+    expect_log_lacks "up -d backend frontend" || return
+    # The old tree is preserved, sentinel and all.
+    expect_present "$CHECKOUT/src/backend/build/.git" || return
+    expect_present "$CHECKOUT/src/backend/build/sentinel" || return
+    expect_no_obs_build_leftovers || return
+    pass
+}
+
+scenario_obs_build_backend_symlink_refused() {
+    setup_scenario obs-build-backend-symlink-refused
+    # A redirected src/backend parent: the Build tree provision
+    # would replace lives outside the checkout, sentinel included.
+    mkdir -p "$WORK/elsewhere/build"
+    printf 'sentinel\n' > "$WORK/elsewhere/build/sentinel"
+    rm -rf "$CHECKOUT/src/backend"
+    ln -s "$WORK/elsewhere" "$CHECKOUT/src/backend"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "is a symlink; refusing to replace a redirected Build tree" || return
+    expect_log_lacks "up -d backend frontend" || return
+    # Refusal happens before any replacement: the target tree is
+    # exactly as it was.
+    expect_present "$WORK/elsewhere/build/sentinel" || return
+    expect_gone "$WORK/elsewhere/build/Build" || return
+    [ "$(ls -A "$WORK/elsewhere")" = "build" ] || { fail "$SCENARIO_NAME: symlink target gained entries"; return; }
+    pass
+}
+
+scenario_obs_build_install_rename_fails() {
+    setup_scenario obs-build-install-rename-fails
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # The final rename of the verified tree into place fails: the
+    # old tree, moved aside beside the destination, is restored.
+    : > "$SCENARIO_DIR/mv.fail-obsbuild-install"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "cannot install the obs-build" || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_present "$CHECKOUT/src/backend/build/.git" || return
+    expect_present "$CHECKOUT/src/backend/build/sentinel" || return
+    expect_no_obs_build_leftovers || return
+    pass
+}
+
+scenario_obs_build_install_rename_conflict() {
+    setup_scenario obs-build-install-rename-conflict
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # The install rename fails AND a regular file reappears at
+    # the destination, so restoring the old tree fails too. The
+    # moved-aside old tree is then the only copy: the EXIT trap
+    # must not discard it merely because the destination exists.
+    : > "$SCENARIO_DIR/mv.fail-obsbuild-install"
+    : > "$SCENARIO_DIR/mv.conflict-obsbuild-install"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "cannot install the obs-build" || return
+    expect_out_contains "cannot restore the previous Build tree; it is left at " || return
+    expect_log_lacks "up -d backend frontend" || return
+    # The surviving backup is reported exactly once (the inline
+    # restore failure and the EXIT trap must not both name it),
+    # as a child of the private staging directory retained only
+    # because restoration failed, holding nothing but the
+    # previous tree; no separate reservation directory exists.
+    expect_retained_backup "cannot restore the previous Build tree; it is left at " || return
+    [ -f "$CHECKOUT/src/backend/build" ] || { fail "$SCENARIO_NAME: conflicting destination file was displaced"; return; }
+    for leftover in "$CHECKOUT/src/backend"/.obs-build-previous.*; do
+        if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+            fail "$SCENARIO_NAME: reservation leftover $leftover after provision"
+            return
+        fi
+    done
+    pass
+}
+
+# The retained-backup assertions shared by the conflict
+# scenarios: $1 is the message prefix naming the
+# backup path in the provision output.
+expect_retained_backup() {
+    backup="$(sed -n "s/.*$1//p" "$PROVISION_OUT" | head -n 1)"
+    [ -n "$backup" ] || { fail "$SCENARIO_NAME: no backup path reported"; return 1; }
+    [ "$(grep -c 'left at ' "$PROVISION_OUT")" -eq 1 ] || { fail "$SCENARIO_NAME: backup path reported $(grep -c 'left at ' "$PROVISION_OUT") times, expected once"; return 1; }
+    expect_present "$backup/sentinel" || return 1
+    expect_present "$backup/.git" || return 1
+    case "$backup" in
+        */.obs-build-install.*/previous*) ;;
+        *) fail "$SCENARIO_NAME: backup $backup is not the previous child of the staging directory"; return 1 ;;
+    esac
+    staging="${backup%/*}"
+    [ "$(ls -A "$staging")" = "${backup##*/}" ] || { fail "$SCENARIO_NAME: retained staging $staging holds more than the previous tree: $(ls -A "$staging")"; return 1; }
+}
+
+scenario_obs_build_install_dir_recreated_after_move_aside() {
+    setup_scenario obs-build-install-dir-recreated-after-move-aside
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # A directory reappears at src/backend/build after the old
+    # tree moved aside, before the install rename: mv would
+    # nest the new tree inside it (build/tree/Build.pm) and
+    # report success, discarding the previous tree. Provision
+    # must refuse the occupied destination, exit non-zero, and
+    # retain the reported backup with its sentinel.
+    : > "$SCENARIO_DIR/mv.recreate-dir-after-move-aside"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "cannot install the obs-build" || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_retained_backup "the previous Build tree is left at " || return
+    expect_present "$CHECKOUT/src/backend/build/conflict-marker" || return
+    [ "$(ls -A "$CHECKOUT/src/backend/build")" = "conflict-marker" ] || { fail "$SCENARIO_NAME: conflicting directory gained entries: $(ls -A "$CHECKOUT/src/backend/build")"; return; }
+    pass
+}
+
+scenario_obs_build_install_dir_recreated_on_install() {
+    setup_scenario obs-build-install-dir-recreated-on-install
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # The directory reappears during the install rename itself,
+    # after any occupied-destination check: mv succeeds by
+    # nesting the new tree inside it, so only verifying the
+    # installed layout (build/Build.pm, not build/tree/Build.pm)
+    # before recording the install catches it. The nested tree
+    # is provision's own staging tree and is removed; the
+    # conflicting directory and the retained backup survive.
+    : > "$SCENARIO_DIR/mv.recreate-dir-on-install"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "cannot install the obs-build" || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_retained_backup "the previous Build tree is left at " || return
+    expect_present "$CHECKOUT/src/backend/build/conflict-marker" || return
+    [ "$(ls -A "$CHECKOUT/src/backend/build")" = "conflict-marker" ] || { fail "$SCENARIO_NAME: conflicting directory gained entries: $(ls -A "$CHECKOUT/src/backend/build")"; return; }
+    pass
+}
+
+scenario_obs_build_install_populated_dir_recreated_on_install() {
+    setup_scenario obs-build-install-populated-dir-recreated-on-install
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # The directory recreated during the install rename is
+    # populated with the four required files, so verifying
+    # the installed layout alone passes against the unpinned
+    # tree while the verified tree nests inside it and the
+    # previous tree is deleted as superseded. The nested
+    # staging tree's unique name must be checked
+    # unconditionally, like the restore and clone-publication
+    # renames check theirs.
+    : > "$SCENARIO_DIR/mv.recreate-populated-dir-on-install"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "cannot install the obs-build" || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_retained_backup "the previous Build tree is left at " || return
+    expect_present "$CHECKOUT/src/backend/build/conflict-marker" || return
+    [ "$(ls -A "$CHECKOUT/src/backend/build")" = "$(printf 'Build\nBuild.pm\nconfigs\nconflict-marker')" ] || { fail "$SCENARIO_NAME: conflicting directory gained or lost entries: $(ls -A "$CHECKOUT/src/backend/build")"; return; }
+    pass
+}
+
+scenario_obs_build_restore_dir_conflict() {
+    setup_scenario obs-build-restore-dir-conflict
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # The install rename fails AND a directory reappears at the
+    # destination: restoring the old tree must not mv it into
+    # the occupied directory (build/previous/sentinel, reported
+    # as restored). The backup stays in staging, reported once
+    # with its sentinel.
+    : > "$SCENARIO_DIR/mv.fail-obsbuild-install"
+    : > "$SCENARIO_DIR/mv.conflict-dir-obsbuild-install"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "cannot install the obs-build" || return
+    expect_out_contains "cannot restore the previous Build tree; it is left at " || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_retained_backup "cannot restore the previous Build tree; it is left at " || return
+    expect_present "$CHECKOUT/src/backend/build/conflict-marker" || return
+    [ "$(ls -A "$CHECKOUT/src/backend/build")" = "conflict-marker" ] || { fail "$SCENARIO_NAME: conflicting directory gained entries: $(ls -A "$CHECKOUT/src/backend/build")"; return; }
+    pass
+}
+
+scenario_obs_build_restore_dir_recreated_on_restore() {
+    setup_scenario obs-build-restore-dir-recreated-on-restore
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # The install rename fails and a directory reappears at
+    # the destination during the restore rename itself: mv
+    # nests the previous tree inside it and returns 0. The
+    # restore must detect the nesting, move the previous tree
+    # back into staging, and report it there with its
+    # sentinel instead of claiming a restore.
+    : > "$SCENARIO_DIR/mv.fail-obsbuild-install"
+    : > "$SCENARIO_DIR/mv.recreate-dir-on-restore"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "cannot install the obs-build" || return
+    expect_out_contains "cannot restore the previous Build tree; it is left at " || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_retained_backup "cannot restore the previous Build tree; it is left at " || return
+    expect_present "$CHECKOUT/src/backend/build/conflict-marker" || return
+    [ "$(ls -A "$CHECKOUT/src/backend/build")" = "conflict-marker" ] || { fail "$SCENARIO_NAME: conflicting directory gained entries: $(ls -A "$CHECKOUT/src/backend/build")"; return; }
+    pass
+}
+
+scenario_obs_build_exit_dir_recreated_after_move_aside() {
+    setup_scenario obs-build-exit-dir-recreated-after-move-aside
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # Terminated after the old tree moved aside, with a
+    # directory recreated at the destination: the EXIT trap
+    # must not restore into the occupied directory; it
+    # retains and reports the backup with its sentinel and
+    # keeps a non-zero exit status.
+    : > "$SCENARIO_DIR/mv.kill-after-move-aside"
+    : > "$SCENARIO_DIR/mv.recreate-dir-on-kill-after-move-aside"
+    run_provision
+    [ "$PROVISION_RC" -ne 0 ] || { fail "$SCENARIO_NAME: exit 0, expected non-zero"; return; }
+    expect_out_contains "the previous Build tree is left at " || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_retained_backup "the previous Build tree is left at " || return
+    expect_present "$CHECKOUT/src/backend/build/conflict-marker" || return
+    [ "$(ls -A "$CHECKOUT/src/backend/build")" = "conflict-marker" ] || { fail "$SCENARIO_NAME: conflicting directory gained entries: $(ls -A "$CHECKOUT/src/backend/build")"; return; }
+    pass
+}
+
+scenario_obs_build_move_aside_no_reservation() {
+    setup_scenario obs-build-move-aside-no-reservation
+    make_obs_build_submodule
+    # The old tree moves to a child of the private staging
+    # directory, never into an empty reservation directory
+    # beside the destination, so an rmdir failure cannot strand
+    # a .obs-build-previous.* reservation under set -e.
+    : > "$SCENARIO_DIR/rmdir.fail-obsbuild-previous"
+    run_provision
+    expect_rc 0 || return
+    expect_present "$CHECKOUT/src/backend/build/Build/Apk.pm" || return
+    expect_gone "$CHECKOUT/src/backend/build/.git" || return
+    expect_no_obs_build_leftovers || return
+    pass
+}
+
+scenario_obs_build_exit_between_renames_restore_fails() {
+    setup_scenario obs-build-exit-between-renames-restore-fails
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # Terminated after the old tree moved aside, before the
+    # install rename: the EXIT trap is the only restore attempt,
+    # and that restore fails too. The trap must report the
+    # surviving backup path (not swallow the failure), retain
+    # the staging directory holding only the previous tree, and
+    # keep a non-zero exit status.
+    : > "$SCENARIO_DIR/mv.kill-after-move-aside"
+    : > "$SCENARIO_DIR/mv.fail-obsbuild-restore"
+    run_provision
+    [ "$PROVISION_RC" -ne 0 ] || { fail "$SCENARIO_NAME: exit 0, expected non-zero"; return; }
+    expect_out_contains "cannot restore the previous Build tree; it is left at " || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_retained_backup "cannot restore the previous Build tree; it is left at " || return
+    expect_gone "$CHECKOUT/src/backend/build" || return
+    for leftover in "$CHECKOUT/src/backend"/.obs-build-previous.*; do
+        if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+            fail "$SCENARIO_NAME: reservation leftover $leftover after provision"
+            return
+        fi
+    done
+    pass
+}
+
+scenario_obs_build_kill_after_install_rename() {
+    setup_scenario obs-build-kill-after-install-rename
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # Terminated after the install rename succeeds, before the
+    # install is recorded: the new tree is in place and the
+    # previous tree survives in staging. The EXIT trap retains
+    # it (never recursively deletes an unconfirmed backup) and
+    # must report the surviving path instead of leaving it
+    # behind silently, keeping a non-zero exit status.
+    : > "$SCENARIO_DIR/mv.kill-after-install-rename"
+    run_provision
+    [ "$PROVISION_RC" -ne 0 ] || { fail "$SCENARIO_NAME: exit 0, expected non-zero"; return; }
+    expect_out_contains "the previous Build tree is left at " || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_present "$CHECKOUT/src/backend/build/Build/Apk.pm" || return
+    expect_retained_backup "the previous Build tree is left at " || return
+    pass
+}
+
+scenario_obs_build_hash_command_fails() {
+    setup_scenario obs-build-hash-command-fails
+    make_obs_build_submodule
+    printf 'sentinel\n' > "$CHECKOUT/src/backend/build/sentinel"
+    # The hash command itself fails (set -e, no selected-error
+    # path): the install staging is still cleaned up, the old
+    # tree preserved, and the provision lock released — the
+    # re-run below would otherwise wait out the lock timeout.
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$STUBS/sha256sum"
+    chmod +x "$STUBS/sha256sum"
+    run_provision
+    expect_rc 1 || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_present "$CHECKOUT/src/backend/build/.git" || return
+    expect_present "$CHECKOUT/src/backend/build/sentinel" || return
+    expect_no_obs_build_leftovers || return
+    rm -f "$STUBS/sha256sum"
+    run_provision
+    expect_rc 0 || return
+    expect_present "$CHECKOUT/src/backend/build/Build/Apk.pm" || return
+    expect_no_obs_build_leftovers || return
+    pass
+}
+
+scenario_obs_build_missing_backend() {
+    setup_scenario obs-build-missing-backend
+    # src/api present, src/backend absent, restrictive umask: the
+    # backend directory provision creates must be traversable by
+    # the backend's non-root user, not 0700.
+    rm -rf "$CHECKOUT/src/backend"
+    saved_umask="$(umask)"
+    umask 077
+    run_provision
+    umask "$saved_umask"
+    expect_rc 0 || return
+    expect_other_traversable "$CHECKOUT/src/backend" \
+        "$CHECKOUT/src/backend/build" \
+        "$CHECKOUT/src/backend/build/Build" \
+        "$CHECKOUT/src/backend/build/configs" || return
+    expect_other_readable "$CHECKOUT/src/backend/build/Build/Apk.pm" \
+        "$CHECKOUT/src/backend/build/configs/alpine.conf" || return
+    expect_present "$CHECKOUT/src/backend/build/Build/Apk.pm" || return
+    expect_no_obs_build_leftovers || return
     pass
 }
 
@@ -2527,6 +3273,25 @@ scenario_config_index_names() {
 # is not counted twice.
 for scenario in \
     scenario_reused_clean \
+    scenario_obs_build_tarball \
+    scenario_obs_build_symlink_refused \
+    scenario_obs_build_tarball_download_fails \
+    scenario_obs_build_tarball_checksum_mismatch \
+    scenario_obs_build_tarball_missing_apk \
+    scenario_obs_build_backend_symlink_refused \
+    scenario_obs_build_install_rename_fails \
+    scenario_obs_build_install_rename_conflict \
+    scenario_obs_build_install_dir_recreated_after_move_aside \
+    scenario_obs_build_install_dir_recreated_on_install \
+    scenario_obs_build_install_populated_dir_recreated_on_install \
+    scenario_obs_build_restore_dir_conflict \
+    scenario_obs_build_restore_dir_recreated_on_restore \
+    scenario_obs_build_exit_dir_recreated_after_move_aside \
+    scenario_obs_build_move_aside_no_reservation \
+    scenario_obs_build_exit_between_renames_restore_fails \
+    scenario_obs_build_kill_after_install_rename \
+    scenario_obs_build_hash_command_fails \
+    scenario_obs_build_missing_backend \
     scenario_flushed_chunks \
     scenario_active_same_project \
     scenario_active_other_project \

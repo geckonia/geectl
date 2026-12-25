@@ -10,8 +10,11 @@
 # `docker-compose.yml` and `.circleci/conditional_config.yml`):
 # - db, cache, backend: published images at
 #   registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/<name>
-#   (OBS master; the live job exists to catch drift as OBS changes,
-#   so it tracks master, not a stable release).
+#   (OBS master, not a stable release: production api.opensuse.org
+#   deploys master, the fixture needs master-only features — the
+#   scmsync frontend and bs_dodup's apk download-on-demand — that
+#   the 2.10.x release does not carry, and the live job exists to
+#   catch drift as OBS changes underneath geectl).
 # - frontend: BUILT from the OBS source (`src/api` Dockerfile) on top of
 #   the published `frontend-features` image. There is no published
 #   prebuilt frontend server image — the OBS project builds it from

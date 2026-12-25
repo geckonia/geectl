@@ -2,9 +2,20 @@
 # Provision a live OBS instance for geectl's scheduled live tests.
 #
 # What it does:
-#   1. Clones the OBS source (depth 1) if it is not already present,
-#      and initialises its `src/backend/build` submodule (the Build
-#      Perl modules the backend daemons need).
+#   1. Clones the OBS source (depth 1) if it is not already present
+#      and installs the pinned obs-build release tarball into
+#      `src/backend/build` (the Build Perl modules the backend
+#      daemons need; the OBS submodule pin predates the apk
+#      backend, the release carries it). The clone tracks OBS
+#      master, not a release, on purpose: production
+#      api.opensuse.org deploys master (its /about revision is
+#      2.11~alpha.<date>.<master commit>), and the fixture needs
+#      master-only features a release (2.10.x) does not carry —
+#      the scmsync frontend (the e2e-flow bridge and the scmsync
+#      harness) and bs_dodup's apk download-on-demand (the apk
+#      baseline). Tracking master is also the drift check: the
+#      live job is a required status check against the server
+#      geectl actually talks to.
 #      The source is needed twice: the backend runs its development
 #      start script from the mounted checkout, and the frontend image
 #      is built from `src/api`. There is no published prebuilt frontend
@@ -84,6 +95,20 @@ if [ -n "$obs_parent" ]; then
     OBS_SOURCE_DIR="$obs_parent/$(basename "$OBS_SOURCE_DIR")"
 fi
 OBS_REPO="https://github.com/openSUSE/open-build-service.git"
+# The obs-build (suse-build) release installed into
+# src/backend/build. OBS master pins that submodule to a commit
+# without the apk backend (no Build/Apk.pm), so bs_dodup rejects
+# apk repositories; the dated release tarball carries it. The pin
+# is a release, not a git clone, and it does not rot silently:
+# the generic pin-bump workflow (.github/workflows/pin-bump.yml,
+# shared pin-bump action) checks weekly for a newer dated tag and
+# opens a bump PR rewriting the version + sha256 below as a pair.
+# The URL and sha256 are overridable as a pair for offline
+# mirrors and for the fixture tests; a mismatched pair fails the
+# checksum check.
+OBS_BUILD_VERSION="20261221"
+OBS_BUILD_TARBALL_URL="${OBS_BUILD_TARBALL_URL:-https://github.com/openSUSE/obs-build/archive/refs/tags/${OBS_BUILD_VERSION}.tar.gz}"
+OBS_BUILD_TARBALL_SHA256="${OBS_BUILD_TARBALL_SHA256:-ab9ec380efc94e68a3d9c4931e45ac18caa0cc55440853a1c6c90a94c90c2214}"
 # Compose command resolution (see tests/live/compose-engine.sh):
 # an explicit COMPOSE wins; otherwise the probe is engine-backed
 # (`compose ps` lists the project stack through the engine API), preferring
@@ -156,13 +181,19 @@ PROVISION_LOCK_TIMEOUT_SECONDS="${PROVISION_LOCK_TIMEOUT_SECONDS:-1800}"
 
 # Fail fast on missing prerequisites: without git the clone fails
 # late, and without curl the readiness loop spins until the
-# timeout (set -e does not fire inside `until` conditions).
-for cmd in git curl; do
+# timeout (set -e does not fire inside `until` conditions). The
+# obs-build tarball install below also needs awk and a sha256
+# tool; check them here, before anything is downloaded.
+for cmd in git curl tar awk; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "required command not found: $cmd" >&2
         exit 1
     fi
 done
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    echo "required command not found: sha256sum (or shasum -a 256)" >&2
+    exit 1
+fi
 # The compose command is a word list (e.g. `docker compose`), so
 # check the first word.
 compose_bin="${COMPOSE%% *}"
@@ -1331,7 +1362,8 @@ else
     # A reused checkout is trusted on src/api alone once it proves
     # it is the OBS repo and a complete checkout (see below). A
     # foreign tree with src/api would otherwise get its sphinx state
-    # deleted, BSConfig.pm appended, and submodule update run. A
+    # deleted, BSConfig.pm appended, and the obs-build tarball
+    # installed into src/backend/build. A
     # non-git directory (an extracted tarball) is still accepted. A
     # .git entry that is not a readable checkout is refused, not
     # treated as a tarball.
@@ -1394,16 +1426,287 @@ else
     fi
     echo "Using existing OBS source at $OBS_SOURCE_DIR"
 fi
-# The backend runs its Perl daemons from the checkout, and they need
-# the Build modules, which live in the `src/backend/build` submodule
-# (openSUSE/obs-build): a plain clone leaves that directory empty
-# and every backend daemon dies at startup with "Can't locate
-# Build.pm". Initialise it whenever the source is a git checkout —
-# a fresh clone or a reused one from before this step existed.
-if git -C "$OBS_SOURCE_DIR" rev-parse --git-dir >/dev/null 2>&1; then
-    echo "Initialising OBS submodules ..."
-    git -C "$OBS_SOURCE_DIR" submodule update --init --depth 1
+# The backend runs its Perl daemons from the checkout, and they
+# need the Build modules in src/backend/build (openSUSE/obs-build):
+# a plain clone leaves that submodule directory empty and every
+# backend daemon dies at startup with "Can't locate Build.pm", and
+# the submodule commit OBS pins has no apk backend, so bs_dodup
+# rejects apk repositories ("unknown type 'apk'"). Install the
+# pinned obs-build release tarball there instead of initialising
+# the submodule: download, verify the pinned sha256, extract to a
+# staging directory beside the destination (same filesystem, so
+# the final rename cannot degrade into a recursive copy), verify
+# the apk backend files, then swap it in: the old tree is moved
+# aside first and restored if the final rename fails, so no
+# failure leaves a partial tree or loses the previous install.
+# Every provision re-installs, so a reused checkout (fresh clone,
+# old submodule checkout, or a previous tarball install) always
+# ends up with exactly the pinned release, and any failure
+# refuses the provision rather than starting a fixture whose apk
+# baseline cannot build.
+obs_build_dir="$OBS_SOURCE_DIR/src/backend/build"
+obs_build_parent="$OBS_SOURCE_DIR/src/backend"
+if [ -L "$OBS_SOURCE_DIR/src" ] || [ -L "$obs_build_parent" ] || [ -L "$obs_build_dir" ]; then
+    echo "$obs_build_dir (or a parent of it) is a symlink; refusing to replace a redirected Build tree" >&2
+    exit 1
 fi
+echo "Installing obs-build $OBS_BUILD_VERSION release tarball into $obs_build_dir ..."
+# Cleanup for the installation step only, on any exit — selected
+# error, a set -e failure (hash command, mkdir, chmod), or an
+# interruption between moving the old tree aside and renaming
+# the new one in (the old tree is restored then). The trap
+# chains the provision lock's EXIT trap instead of replacing
+# it: release_provision_lock still runs, and the exit status is
+# preserved. On success the lock trap is restored below.
+obs_build_tmp=""
+obs_build_tree=""
+obs_build_previous=""
+obs_build_installed=0
+obs_build_backup_reported=0
+# Print the first required apk-backend file missing under $1,
+# or nothing when the layout is complete. The same check
+# verifies the extracted staging tree and, after the install
+# rename, the installed tree: mv onto a directory that
+# reappeared at the destination succeeds by nesting the new
+# tree inside it (build/tree.XXXXXX/Build.pm), so a rename
+# exit code alone never proves the layout landed.
+obs_build_missing_file() {
+    local apk_file
+    for apk_file in Build.pm Build/Apk.pm Build/Apkrepo.pm configs/alpine.conf; do
+        if [ ! -f "$1/$apk_file" ]; then
+            printf '%s\n' "$apk_file"
+            return 0
+        fi
+    done
+    return 1
+}
+# Restore the moved-aside previous tree to the destination.
+# Refuses an occupied destination: mv into a recreated
+# directory succeeds by nesting the previous tree inside it,
+# which reads as restored while the layout is wrong. The
+# previous tree's staging name is unique, so a directory
+# recreated in the check-to-rename window is still detected
+# (the nested copy is moved back into staging) instead of
+# being mistaken for a restored tree. Returns non-zero when
+# the previous tree was not restored; it then remains at
+# $obs_build_previous for the caller to report and retain.
+restore_obs_build_previous() {
+    if [ -z "$obs_build_previous" ] \
+            || { [ ! -e "$obs_build_previous" ] && [ ! -L "$obs_build_previous" ]; }; then
+        return 1
+    fi
+    if [ -e "$obs_build_dir" ] || [ -L "$obs_build_dir" ]; then
+        return 1
+    fi
+    if ! mv "$obs_build_previous" "$obs_build_dir"; then
+        return 1
+    fi
+    if [ -e "$obs_build_dir/${obs_build_previous##*/}" ] \
+            || [ -L "$obs_build_dir/${obs_build_previous##*/}" ]; then
+        # Nested into a directory recreated during the rename:
+        # move the previous tree back into staging. If even
+        # that fails, it survives nested and its path is
+        # updated so the caller reports where it actually is.
+        if ! mv "$obs_build_dir/${obs_build_previous##*/}" "$obs_build_previous"; then
+            obs_build_previous="$obs_build_dir/${obs_build_previous##*/}"
+        fi
+        return 1
+    fi
+    obs_build_previous=""
+    return 0
+}
+cleanup_obs_build_install() {
+    local rc=$?
+    trap - EXIT
+    # The previous tree lives at $obs_build_tmp/previous.*, a
+    # child of the private staging directory: there is no
+    # separate reservation directory to empty (an rmdir
+    # failure there stranded it under set -e), and the staging
+    # directory is retained only when restoration fails. An
+    # occupied destination is never restored into.
+    if [ -n "$obs_build_previous" ] && [ ! -e "$obs_build_dir" ] && [ ! -L "$obs_build_dir" ] \
+            && { [ -e "$obs_build_previous" ] || [ -L "$obs_build_previous" ]; }; then
+        if ! restore_obs_build_previous; then
+            if [ "$obs_build_backup_reported" -eq 0 ]; then
+                echo "cannot restore the previous Build tree; it is left at $obs_build_previous" >&2
+                obs_build_backup_reported=1
+            fi
+            if [ "$rc" -eq 0 ]; then
+                rc=1
+            fi
+        fi
+    fi
+    if [ -n "$obs_build_tmp" ]; then
+        if [ "$obs_build_installed" -eq 1 ] || [ -z "$obs_build_previous" ] \
+                || { [ ! -e "$obs_build_previous" ] && [ ! -L "$obs_build_previous" ]; }; then
+            rm -rf -- "$obs_build_tmp" || true
+        else
+            # Restoration failed (or a conflicting destination
+            # blocks it): the backup is the only copy and is
+            # never recursively deleted. Prune the tarball and
+            # extracted tree so the retained staging directory
+            # holds only the previous tree. When restoration was
+            # skipped because a destination already exists (a
+            # conflicting file, or the new tree renamed in just
+            # before an interruption), the retained backup is
+            # reported here too: no surviving previous tree is
+            # left behind silently.
+            if [ "$obs_build_backup_reported" -eq 0 ]; then
+                echo "the previous Build tree is left at $obs_build_previous" >&2
+                if [ "$rc" -eq 0 ]; then
+                    rc=1
+                fi
+            fi
+            rm -rf -- "$obs_build_tree" "$obs_build_tmp/obs-build.tar.gz" || true
+        fi
+    fi
+    release_provision_lock
+    exit "$rc"
+}
+trap cleanup_obs_build_install EXIT
+# A checkout with src/api may still lack src/backend. Create it
+# (and src, if that is missing too); a directory created here
+# under a restrictive umask would be 0700 and the backend's
+# non-root user could not traverse the bind mount, so a newly
+# created directory gets world execute. An existing directory's
+# mode is the operator's and is never changed.
+obs_build_src_existed=1
+[ -d "$OBS_SOURCE_DIR/src" ] || obs_build_src_existed=0
+obs_build_backend_existed=1
+[ -d "$obs_build_parent" ] || obs_build_backend_existed=0
+if ! mkdir -p "$obs_build_parent"; then
+    echo "cannot create $obs_build_parent; refusing to provision without the apk backend" >&2
+    exit 1
+fi
+if [ "$obs_build_src_existed" -eq 0 ]; then
+    chmod a+x "$OBS_SOURCE_DIR/src"
+fi
+if [ "$obs_build_backend_existed" -eq 0 ]; then
+    chmod a+x "$obs_build_parent"
+fi
+if [ -L "$OBS_SOURCE_DIR/src" ] || [ -L "$obs_build_parent" ] || [ -L "$obs_build_dir" ]; then
+    echo "$obs_build_dir (or a parent of it) is a symlink; refusing to replace a redirected Build tree" >&2
+    exit 1
+fi
+if ! obs_build_tmp="$(mktemp -d "$obs_build_parent/.obs-build-install.XXXXXX")"; then
+    echo "cannot stage the obs-build $OBS_BUILD_VERSION tree beside $obs_build_dir; refusing to provision without the apk backend" >&2
+    exit 1
+fi
+# This download runs on every provision: a small bounded retry
+# budget (curl --retry covers transient 408/429/5xx and timeouts)
+# so one GitHub hiccup does not fail the required live job.
+if ! curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 10 --max-time 300 \
+        -o "$obs_build_tmp/obs-build.tar.gz" "$OBS_BUILD_TARBALL_URL"; then
+    echo "cannot download obs-build $OBS_BUILD_VERSION tarball from $OBS_BUILD_TARBALL_URL; refusing to provision without the apk backend" >&2
+    exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    obs_build_sha256="$(sha256sum "$obs_build_tmp/obs-build.tar.gz" | awk '{print $1}')"
+else
+    obs_build_sha256="$(shasum -a 256 "$obs_build_tmp/obs-build.tar.gz" | awk '{print $1}')"
+fi
+if [ "$obs_build_sha256" != "$OBS_BUILD_TARBALL_SHA256" ]; then
+    echo "obs-build $OBS_BUILD_VERSION tarball sha256 is $obs_build_sha256, expected $OBS_BUILD_TARBALL_SHA256; refusing to provision with an unverified Build tree" >&2
+    exit 1
+fi
+# The extracted tree gets a unique staging name: if a
+# directory reappears at the destination during the install
+# rename, mv nests the tree inside it under this name, which
+# is then provably provision's own copy to remove (the same
+# nested-staging detection the clone publication above uses).
+if ! obs_build_tree="$(mktemp -d "$obs_build_tmp/tree.XXXXXX")"; then
+    echo "cannot stage the obs-build $OBS_BUILD_VERSION tree beside $obs_build_dir; refusing to provision without the apk backend" >&2
+    exit 1
+fi
+if ! tar -xzf "$obs_build_tmp/obs-build.tar.gz" -C "$obs_build_tree" --strip-components=1; then
+    echo "cannot extract obs-build $OBS_BUILD_VERSION tarball; refusing to provision without the apk backend" >&2
+    exit 1
+fi
+if obs_build_missing="$(obs_build_missing_file "$obs_build_tree")"; then
+    echo "obs-build $OBS_BUILD_VERSION tarball has no $obs_build_missing; refusing to provision without the apk backend" >&2
+    exit 1
+fi
+# mktemp makes the staging directory 0700 and a restrictive umask
+# narrows the extracted modes the same way; the backend reads the
+# bind-mounted checkout as obsrun (non-root), so the whole tree
+# gets world read (and execute where the tarball carries it).
+chmod -R a+rX "$obs_build_tree"
+# The download took time: re-verify no symlink redirected the
+# destination meanwhile, then move the old tree aside (a rename
+# beside the destination, never a delete) and rename the
+# verified tree in, restoring the old tree if that fails.
+if [ -L "$OBS_SOURCE_DIR/src" ] || [ -L "$obs_build_parent" ] || [ -L "$obs_build_dir" ]; then
+    echo "$obs_build_dir (or a parent of it) is a symlink; refusing to replace a redirected Build tree" >&2
+    exit 1
+fi
+if [ -e "$obs_build_dir" ]; then
+    # Move the old tree to a uniquely named child of the
+    # private (mktemp 0700) staging directory: no reservation
+    # directory to empty, so no rmdir failure can strand one
+    # beside the destination, and the name cannot be
+    # pre-planted inside the private dir. The unique name is
+    # what lets a restore detect nesting into a recreated
+    # destination directory (see restore_obs_build_previous).
+    obs_build_previous="$obs_build_tmp/previous.$$.${RANDOM}"
+    if ! mv "$obs_build_dir" "$obs_build_previous"; then
+        obs_build_previous=""
+        echo "cannot move the existing Build tree at $obs_build_dir aside; refusing to provision without the apk backend" >&2
+        exit 1
+    fi
+fi
+# Refuse an occupied destination: a directory recreated at
+# $obs_build_dir after the move-aside would make mv nest the
+# new tree inside it and still return 0, and the success path
+# would then delete the previous tree. The previous tree is
+# not restored into the occupied destination either; the
+# EXIT trap retains and reports it.
+if [ -e "$obs_build_dir" ] || [ -L "$obs_build_dir" ]; then
+    echo "cannot install the obs-build $OBS_BUILD_VERSION tree at $obs_build_dir: the destination reappeared after the previous tree moved aside; refusing to provision without the apk backend" >&2
+    exit 1
+fi
+if ! mv "$obs_build_tree" "$obs_build_dir"; then
+    echo "cannot install the obs-build $OBS_BUILD_VERSION tree at $obs_build_dir; refusing to provision without the apk backend" >&2
+    if [ -n "$obs_build_previous" ] && ! restore_obs_build_previous; then
+        echo "cannot restore the previous Build tree; it is left at $obs_build_previous" >&2
+        obs_build_backup_reported=1
+    fi
+    exit 1
+fi
+# Verify the install before recording it: a directory
+# recreated during the rename makes mv nest the tree inside
+# it (build/tree.XXXXXX/Build.pm) and return 0. The nested
+# copy carries the unique staging name, so it is detected
+# unconditionally — a recreated directory already holding
+# the four required files (a concurrent extraction of some
+# other release) would pass a layout check against the
+# unpinned tree — removed as provision's own copy, and the
+# conflicting directory left alone. The installed layout is
+# verified too. Either failure retains and reports the
+# previous tree via the EXIT trap, never deletes it as
+# superseded.
+if [ -e "$obs_build_dir/${obs_build_tree##*/}" ] \
+        || [ -L "$obs_build_dir/${obs_build_tree##*/}" ]; then
+    rm -rf -- "${obs_build_dir:?}/${obs_build_tree##*/}" || true
+    echo "cannot install the obs-build $OBS_BUILD_VERSION tree at $obs_build_dir: the destination reappeared during the install rename; refusing to provision without the apk backend" >&2
+    exit 1
+fi
+if obs_build_missing="$(obs_build_missing_file "$obs_build_dir")"; then
+    echo "cannot install the obs-build $OBS_BUILD_VERSION tree at $obs_build_dir: installed tree has no $obs_build_missing; refusing to provision without the apk backend" >&2
+    exit 1
+fi
+obs_build_installed=1
+# The new tree is confirmed installed, so the previous tree is
+# superseded: remove the whole staging directory holding it.
+if rm -rf -- "$obs_build_tmp"; then
+    obs_build_previous=""
+    obs_build_tmp=""
+else
+    echo "warning: cannot remove the obs-build staging directory $obs_build_tmp" >&2
+    obs_build_previous=""
+    obs_build_tmp=""
+fi
+trap release_provision_lock EXIT
+echo "obs-build $OBS_BUILD_VERSION installed (sha256 $obs_build_sha256)"
 # Log the exact OBS commit so a scheduled failure is actionable: the
 # instance tracks OBS master, and the HEAD SHA says which master. A
 # valid reuse need not be a git checkout (e.g. an extracted tarball),

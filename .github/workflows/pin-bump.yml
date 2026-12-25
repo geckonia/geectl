@@ -1,0 +1,129 @@
+# Bump pinned upstream tags Dependabot cannot see.
+#
+# Dependabot covers Cargo and GitHub Actions in this repo, but not
+# version pins written into scripts (a pinned release tarball and
+# its sha256). Those pins live here as matrix entries and the
+# shared pin-bump action does the work generically: weekly it
+# finds the newest matching upstream tag, and when the pin is
+# behind it runs the entry's update-command (LATEST, CURRENT, SHA
+# and UPSTREAM in the environment), stages only the entry's paths,
+# and opens or updates the bump PR. Adding a pin is adding a
+# matrix entry; there is no per-pin workflow or script.
+#
+# The branch push and PR use secrets.LOCKFILE_REFRESH_PAT, the
+# repo automation PAT (contents:write and pull-requests:write on
+# geckonia/geectl, same as lockfile-refresh.yml): a PR opened with
+# GITHUB_TOKEN starts no workflows, so CI would never run on it.
+# Bump PRs are not auto-merged; they go through the same CI +
+# review gate as a Dependabot PR. A re-run reuses the branch and
+# PR a previous run left behind.
+name: Bump pins
+
+on:
+  schedule:
+    # Weekly, Mondays 05:30 UTC — between the lockfile refresh
+    # (05:00) and freshness (06:00).
+    - cron: "30 5 * * 1"
+  workflow_dispatch:
+
+# Least privilege: every write authenticates with the PAT, so
+# GITHUB_TOKEN needs read only (same as lockfile-refresh.yml).
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    name: Bump ${{ matrix.name }} pin
+    runs-on: ubuntu-latest
+    # The update download alone can take 1,215s (four
+    # 300s-max attempts plus three 5s retry delays); the job
+    # limit must leave room for checkout, the update and the
+    # bump PR on top of that, or curl is killed mid-retry and
+    # cannot report the failure.
+    timeout-minutes: 30
+    # One bump per pin at a time; different pins run in parallel
+    # and a scheduled run is never cancelled.
+    concurrency:
+      group: ${{ github.workflow }}-${{ matrix.name }}
+      cancel-in-progress: false
+    strategy:
+      # One pin failing must not cancel the others.
+      fail-fast: false
+      matrix:
+        include:
+          # obs-build release tarball installed by
+          # tests/live/provision.sh into src/backend/build (the
+          # OBS submodule pin predates the apk backend). Upstream
+          # releases are dated tags; the legacy obs_* tags are
+          # not releases the live fixture can use. The update
+          # downloads the new tarball, verifies the apk backend,
+          # and rewrites the version + sha256 pin as a pair.
+          - name: obs-build
+            upstream: openSUSE/obs-build
+            tag-pattern: "^[0-9]{8}$"
+            current-command: >-
+              sed -n 's/^OBS_BUILD_VERSION="\([0-9]\{8\}\)"$/\1/p'
+              tests/live/provision.sh
+            update-command: |
+              set -euo pipefail
+              tmp="$(mktemp -d)"
+              trap 'rm -rf -- "$tmp"' EXIT
+              url="https://github.com/$UPSTREAM/archive/refs/tags/$LATEST.tar.gz"
+              curl -fsSL --retry 3 --retry-delay 5 \
+                  --connect-timeout 10 --max-time 300 \
+                  -o "$tmp/pin.tar.gz" "$url"
+              # The same extraction and required-files check as
+              # provision.sh: strip one component, then all four
+              # files at exactly the paths the install verifies.
+              # A listing suffix match would pass an archive
+              # whose apk modules sit at the wrong depth.
+              mkdir -p "$tmp/tree"
+              tar -xzf "$tmp/pin.tar.gz" -C "$tmp/tree" --strip-components=1
+              for apk_file in Build.pm Build/Apk.pm Build/Apkrepo.pm configs/alpine.conf; do
+                  if [ ! -f "$tmp/tree/$apk_file" ]; then
+                      echo "obs-build $LATEST tarball has no $apk_file; not bumping the pin" >&2
+                      exit 1
+                  fi
+              done
+              sha256="$(sha256sum "$tmp/pin.tar.gz" | awk '{print $1}')"
+              sed -i \
+                  -e "s/^OBS_BUILD_VERSION=\"$CURRENT\"$/OBS_BUILD_VERSION=\"$LATEST\"/" \
+                  -e "s|\(OBS_BUILD_TARBALL_SHA256:-\)[0-9a-f]\{64\}|\1$sha256|" \
+                  tests/live/provision.sh
+              grep -q "^OBS_BUILD_VERSION=\"$LATEST\"$" tests/live/provision.sh
+              grep -q "OBS_BUILD_TARBALL_SHA256:-$sha256" tests/live/provision.sh
+              echo "obs-build pin bumped $CURRENT -> $LATEST (sha256 $sha256)"
+            paths: tests/live/provision.sh
+            branch: pin-bump-obs-build
+            title: "chore(live): bump obs-build pin to {latest}"
+            body: >-
+              Weekly pin bump: upstream released obs-build
+              {latest}, newer than the {current} pin in
+              tests/live/provision.sh. The tarball was downloaded,
+              checked for the apk backend (Build.pm, Build/Apk.pm,
+              Build/Apkrepo.pm, configs/alpine.conf), and its
+              sha256 pinned alongside the version. Not
+              auto-merged: same CI + review gate as a Dependabot
+              PR.
+    steps:
+      # Pinned to the default branch, full history, no stored
+      # credentials: pin-bump diffs against origin/<default>,
+      # forks the bump branch from it, and authenticates its
+      # push through the PAT.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: geckonia/shared-ci-actions/pin-bump@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+        with:
+          token: ${{ secrets.LOCKFILE_REFRESH_PAT }}
+          token-name: LOCKFILE_REFRESH_PAT
+          upstream: ${{ matrix.upstream }}
+          tag-pattern: ${{ matrix.tag-pattern }}
+          current-command: ${{ matrix.current-command }}
+          update-command: ${{ matrix.update-command }}
+          paths: ${{ matrix.paths }}
+          branch: ${{ matrix.branch }}
+          title: ${{ matrix.title }}
+          body: ${{ matrix.body }}

@@ -1,6 +1,8 @@
-# Merge gate for the lockfile-refresh workflow: the weekly refresh opens
-# its PR with secrets.LOCKFILE_REFRESH_PAT, so the secret must exist
-# before the workflow that relies on it lands. This check fails while
+# Merge gate for the workflows that open PRs with
+# secrets.LOCKFILE_REFRESH_PAT (the weekly lockfile refresh, the
+# generic pin bump, and release.yml's post-release-bump): the
+# secret must exist before a workflow that relies on it lands.
+# This check fails while
 # the secret is missing and passes once it exists. It never runs the
 # refresh logic and never touches the scheduled run.
 #
@@ -12,15 +14,17 @@
 # secret. The paths filter still gates the trigger.
 #
 # Advisory only, never a required check: this workflow runs solely on
-# pull_request_target events whose paths touch the two workflow files,
+# pull_request_target events whose paths touch the workflow files,
 # so on any other PR it never reports at all.
-name: Check lockfile-refresh token configured
+name: Check automation token configured
 
 on:
   pull_request_target:
     paths:
       - .github/workflows/lockfile-refresh.yml
       - .github/workflows/lockfile-refresh-token.yml
+      - .github/workflows/pin-bump.yml
+      - .github/workflows/release.yml
 
 permissions:
   contents: read
