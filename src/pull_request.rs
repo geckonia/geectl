@@ -17,7 +17,9 @@ use crate::gitea::{
     parse_gitea_repo, parse_scmsync_url, scmsync_ref, scmsync_subdir, validate_gitea_base,
     validate_gitea_name, validate_head_sha, validate_scmsync_base, validated_review_commit_id,
 };
+use crate::gitea_name::{valid_gitea_name, valid_scmsync_owner_name};
 use crate::gitea_tree::GiteaTreeView;
+use crate::obs::payload::MAX_GITEA_FORWARD_NAME_CHARS;
 use crate::obs::request::{
     AcceptCleanup, AcceptCleanupOutcome, ForwardActionResult, ForwardResult, Request,
     RequestAction, RequestSearch, RequestState, ReviewState, ReviewTarget,
@@ -3803,6 +3805,40 @@ impl<'a> PullRequestClient<'a> {
         // and the pull request's text. An explicit `-m` override
         // replaces the `.changes` entry only: the description still
         // carries the pull request's text.
+        for (label, value, valid, rule) in [
+            (
+                "owner",
+                base_owner.as_str(),
+                valid_scmsync_owner_name(&base_owner),
+                // The owner check is the scmsync owner rule, which
+                // permits ':' unlike the strict Gitea name rule —
+                // name it, as `forward_prefix_problem` does, so a
+                // caller diagnosing an invalid owner knows
+                // `devel:foo` is permitted.
+                "a valid owner name (ASCII alphanumerics plus -_. and scmsync ':', so devel:foo is permitted",
+            ),
+            (
+                "repo",
+                base_repo_name.as_str(),
+                valid_gitea_name(&base_repo_name),
+                "a valid Gitea name (ASCII alphanumerics plus -_.",
+            ),
+            (
+                "creator",
+                pr.user.login.as_str(),
+                valid_gitea_name(&pr.user.login),
+                "a valid Gitea name (ASCII alphanumerics plus -_.",
+            ),
+        ] {
+            if !valid || value.chars().count() > MAX_GITEA_FORWARD_NAME_CHARS {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the server returned merged pull request {reference} with {label} {value:?}, not {rule}, at most {MAX_GITEA_FORWARD_NAME_CHARS} characters) to forward"
+                    ),
+                ));
+            }
+        }
         let forward_line = ForwardLine::for_gitea_pull_request(
             &base_owner,
             &base_repo_name,
@@ -15562,6 +15598,62 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             "more than one OBS package is synced from https://src.opensuse.org/openSUSE/geectl#main"
         ));
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn gitea_forward_malformed_server_creator_is_server_error() {
+        let pr_json = PR_JSON.replace("scarabeusiv", &"x".repeat(101));
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl",
+                REPO_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .gitea_forward_inputs("openSUSE", "geectl", 122, None)
+            .err()
+            .expect("malformed server creator must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("creator"), "{}", err.context);
+        assert!(
+            err.context
+                .contains("ASCII alphanumerics plus -_., at most 100 characters"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn gitea_forward_malformed_server_owner_names_the_owner_rule() {
+        // The owner check is the scmsync owner rule, which permits
+        // ':' unlike the strict Gitea name rule: the refusal must
+        // say so, so `devel:foo` reads as permitted, not refused.
+        let pr_json = PR_JSON.replace(
+            "\"full_name\": \"openSUSE/geectl\"",
+            "\"full_name\": \"bad@owner/geectl\"",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl",
+                REPO_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .gitea_forward_inputs("openSUSE", "geectl", 122, None)
+            .err()
+            .expect("malformed server owner must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("owner"), "{}", err.context);
+        assert!(err.context.contains("scmsync ':'"), "{}", err.context);
+        assert!(err.context.contains("devel:foo"), "{}", err.context);
     }
 
     #[test]

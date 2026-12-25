@@ -154,6 +154,7 @@ pub mod download;
 pub(crate) mod env;
 pub mod error;
 pub mod gitea;
+pub(crate) mod gitea_name;
 pub mod http;
 pub(crate) mod http_recording;
 pub mod import_srcpkg;

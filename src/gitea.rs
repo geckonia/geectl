@@ -46,6 +46,7 @@ use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::{Debug, flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::gitea_name::{valid_gitea_name, valid_scmsync_owner_name};
 use crate::http::HttpClient;
 use crate::http::is_loopback_url;
 use crate::maintainership::{Maintainership, parse_maintainership};
@@ -8272,21 +8273,6 @@ fn default_branch_target_project(
     Ok(target)
 }
 
-/// A Gitea owner, repo, organization, or fork name: non-empty,
-/// ASCII alphanumerics plus `-_.`, never `.` or `..`. The server
-/// validates the rest; this refuses only what is never a name.
-/// The scmsync read path has its own owner rule
-/// (`valid_scmsync_owner_name`) — an OBS project name carries `:`
-/// — so this refuses a colon everywhere else.
-fn valid_gitea_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
 pub(crate) fn validate_gitea_name(name: &str, label: &str) -> Result<(), GeectlError> {
     if !valid_gitea_name(name) {
         return Err(GeectlError::new(
@@ -8295,24 +8281,6 @@ pub(crate) fn validate_gitea_name(name: &str, label: &str) -> Result<(), GeectlE
         ));
     }
     Ok(())
-}
-
-/// A Gitea owner name on the scmsync path: like `valid_gitea_name`,
-/// plus `:` — an OBS project name (`devel:foo`) is the Gitea
-/// organization of a project-scmsync repo on src.opensuse.org, so
-/// the colon is a name here. It is legitimate only in the owner
-/// position on the scmsync read path (`repo_get`, `branch_get`,
-/// `maintainership`, `raw_file`, `repo_tree`, and the owner segment
-/// of `parse_scmsync_url`); Gitea usernames, repo names, and every
-/// other call site keep the strict rule, and the server validates
-/// the rest.
-fn valid_scmsync_owner_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
 }
 
 fn validate_scmsync_owner_name(name: &str) -> Result<(), GeectlError> {
@@ -9209,48 +9177,6 @@ mod tests {
         format!(
             "<status code=\"ok\"><summary>Ok</summary><data name=\"targetproject\">{target_project}</data><data name=\"targetpackage\">{target_package}</data><data name=\"sourceproject\">{source_project}</data><data name=\"sourcepackage\">{source_package}</data></status>"
         )
-    }
-
-    #[test]
-    fn gitea_name_validation() {
-        for valid in [
-            "foo",
-            "foo-bar",
-            "foo_bar",
-            "foo.bar",
-            "a1",
-            "UPSTREAM-1_x.y",
-        ] {
-            assert!(valid_gitea_name(valid), "{valid} should be valid");
-        }
-        for invalid in [
-            "", ".", "..", "foo/bar", "foo bar", "foo@bar", "foo:bar", "foo?bar",
-        ] {
-            assert!(!valid_gitea_name(invalid), "{invalid} should be invalid");
-        }
-    }
-
-    #[test]
-    fn scmsync_owner_name_validation() {
-        // An OBS project name is the Gitea organization of a
-        // project-scmsync repo, so the colon is a name here — and
-        // nowhere else: the strict rule still refuses it.
-        for valid in [
-            "devel:foo",
-            "devel:languages:perl",
-            "openSUSE:Factory",
-            "pool",
-            "foo:bar",
-        ] {
-            assert!(valid_scmsync_owner_name(valid), "{valid} should be valid");
-        }
-        assert!(!valid_gitea_name("devel:foo"));
-        for invalid in ["", ".", "..", "foo/bar", "foo bar", "foo@bar", "foo?bar"] {
-            assert!(
-                !valid_scmsync_owner_name(invalid),
-                "{invalid} should be invalid"
-            );
-        }
     }
 
     #[test]
