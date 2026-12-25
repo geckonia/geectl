@@ -1332,7 +1332,6 @@ fn shell_commands(line: &str) -> (Vec<ShellCommand<'_>>, bool) {
     }
 
     let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let plain: Vec<char> = chars.iter().map(|(_, c)| *c).collect();
     let mut commands = Vec::new();
     let mut ctxs: Vec<Ctx<'_>> = vec![Ctx::default()];
     // Shell-stack depth after each command frame this
@@ -1377,7 +1376,11 @@ fn shell_commands(line: &str) -> (Vec<ShellCommand<'_>>, bool) {
         // or an expansion closer is token text.
         scanner.at_word_start =
             ctxs.last().expect("outer context").token_start.is_none() && scanner.at_word_start;
-        match scanner.step(c, &plain[i + 1..], chars.get(i + 1).map(|(_, next)| *next)) {
+        match scanner.step(
+            c,
+            &line[at + c.len_utf8()..],
+            chars.get(i + 1).map(|(_, next)| *next),
+        ) {
             ScanStep::Comment => break,
             ScanStep::MacroOpen => {
                 let ctx = ctxs.last_mut().expect("outer context");
@@ -1625,6 +1628,7 @@ fn arithmetic_patch_construct(line: &str) -> bool {
 /// expansions and a comment tail carry no quote state.
 fn ends_in_quote(line: &str) -> bool {
     let chars: Vec<char> = line.chars().collect();
+    let offsets: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
     // The shared scanner-state model, as in the
     // macro-body scan: a balanced quote inside the macro
     // span opens no continuation, a straddling or
@@ -1633,7 +1637,11 @@ fn ends_in_quote(line: &str) -> bool {
     let mut scanner = ScannerState::span();
     let mut i = 0;
     while i < chars.len() {
-        match scanner.step(chars[i], &chars[i + 1..], chars.get(i + 1).copied()) {
+        match scanner.step(
+            chars[i],
+            &line[offsets[i] + chars[i].len_utf8()..],
+            chars.get(i + 1).copied(),
+        ) {
             ScanStep::Comment => break,
             ScanStep::MacroOpen
             | ScanStep::PlainMacroOpen
@@ -2232,7 +2240,6 @@ fn conditional_patch_expansion(token: &str) -> bool {
             let mut scanner = ScannerState::macro_only();
             scanner.open_macro_frame('{');
             let chars: Vec<(usize, char)> = token.char_indices().collect();
-            let plain: Vec<char> = chars.iter().map(|(_, c)| *c).collect();
             let mut i = chars
                 .iter()
                 .position(|(byte, _)| *byte >= at + opener.len())
@@ -2240,7 +2247,11 @@ fn conditional_patch_expansion(token: &str) -> bool {
             let mut end = token.len();
             while i < chars.len() {
                 let (byte, c) = chars[i];
-                match scanner.step(c, &plain[i + 1..], chars.get(i + 1).map(|(_, next)| *next)) {
+                match scanner.step(
+                    c,
+                    &token[byte + c.len_utf8()..],
+                    chars.get(i + 1).map(|(_, next)| *next),
+                ) {
                     ScanStep::MacroOpen
                     | ScanStep::PlainMacroOpen
                     | ScanStep::ShellOpen(_)
@@ -2602,6 +2613,7 @@ fn record_commented_line(scan: &mut PatchScan, line: &str) {
 /// cannot disagree about where a macro body ends.
 fn macro_stack_update(stack: &mut MacroClosers, line: &str) {
     let chars: Vec<char> = line.chars().collect();
+    let offsets: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
     // The shared scanner-state model in body mode: shell
     // openers and plain openers open shell frames/depth,
     // the span-scoped quote decision and the escape rule
@@ -2610,7 +2622,11 @@ fn macro_stack_update(stack: &mut MacroClosers, line: &str) {
     let mut scanner = ScannerState::body(std::mem::take(stack));
     let mut i = 0;
     while i < chars.len() {
-        match scanner.step(chars[i], &chars[i + 1..], chars.get(i + 1).copied()) {
+        match scanner.step(
+            chars[i],
+            &line[offsets[i] + chars[i].len_utf8()..],
+            chars.get(i + 1).copied(),
+        ) {
             ScanStep::Comment => break,
             ScanStep::MacroOpen
             | ScanStep::PlainMacroOpen
@@ -3079,6 +3095,7 @@ fn heredoc_macro_segment(chars: &[char], at: usize) -> (Option<String>, usize, b
 /// operator. The body lines are text, not commands.
 fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
     let chars: Vec<char> = line.chars().collect();
+    let offsets: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
     // The shared scanner-state model: a `<<` inside
     // quotes, a comment, or a macro span is not an
     // operator — a macro expansion that expands to a
@@ -3150,7 +3167,11 @@ fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
                 continue;
             }
         }
-        match scanner.step(c, &chars[i + 1..], chars.get(i + 1).copied()) {
+        match scanner.step(
+            c,
+            &line[offsets[i] + c.len_utf8()..],
+            chars.get(i + 1).copied(),
+        ) {
             ScanStep::Comment => break,
             ScanStep::MacroOpen
             | ScanStep::PlainMacroOpen
@@ -3469,12 +3490,17 @@ fn brace_delta(line: &str) -> i32 {
     let mut scanner = ScannerState::span();
     let mut delta = 0i32;
     let chars: Vec<char> = line.chars().collect();
+    let offsets: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         let was_in_macro = scanner.in_macro() && !scanner.in_plain_nested();
         let was_in_shell = scanner.in_shell_expansion();
-        match scanner.step(c, &chars[i + 1..], chars.get(i + 1).copied()) {
+        match scanner.step(
+            c,
+            &line[offsets[i] + c.len_utf8()..],
+            chars.get(i + 1).copied(),
+        ) {
             ScanStep::Comment => break,
             ScanStep::MacroOpen
             | ScanStep::PlainMacroOpen

@@ -211,6 +211,7 @@ pub fn extract_spec_version(spec_text: &str) -> Option<String> {
 /// tags the same way, so the two agree.
 pub fn parse_spec(text: &str) -> SpecInfo {
     let mut info = SpecInfo::default();
+    let mut seen_subpackages: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_name = false;
     let mut seen_version = false;
     let mut seen_license = false;
@@ -240,7 +241,7 @@ pub fn parse_spec(text: &str) -> SpecInfo {
                     let args: Vec<&str> = section.args.split_whitespace().collect();
                     let main = info.name.clone().unwrap_or_default();
                     if let Some(sub) = subpackage_name(&main, &args)
-                        && !info.subpackages.contains(&sub)
+                        && seen_subpackages.insert(sub.clone())
                     {
                         info.subpackages.push(sub);
                     }
@@ -415,8 +416,10 @@ impl SpecInfo {
         }
         self.has_changelog |= other.has_changelog;
         self.has_check |= other.has_check;
+        let mut seen: std::collections::HashSet<String> =
+            self.subpackages.iter().cloned().collect();
         for sub in other.subpackages {
-            if !self.subpackages.contains(&sub) {
+            if seen.insert(sub.clone()) {
                 self.subpackages.push(sub);
             }
         }
@@ -845,6 +848,22 @@ impl ShellKind {
 #[doc(hidden)]
 pub struct MacroClosers {
     frames: Vec<MacroFrame>,
+    /// Frame indices by closer (`}` then `)`), all frames
+    /// and macro frames separately, so ancestor lookup is
+    /// O(1) instead of a reverse scan per delimiter under
+    /// deep nesting.
+    frame_positions: [Vec<usize>; 2],
+    macro_positions: [Vec<usize>; 2],
+    /// Indices of frames carrying plain/shell depth, by
+    /// closer: the ancestor a closer decrements.
+    depth_positions: [std::collections::BTreeSet<usize>; 2],
+    /// Line generation: frames opened before the current
+    /// generation are carried from an earlier line.
+    generation: u64,
+}
+
+fn closer_index(closer: char) -> usize {
+    usize::from(closer == ')')
 }
 
 /// One open frame: a macro (`%{`/`%(`) or, in the macro-body
@@ -856,7 +875,7 @@ struct MacroFrame {
     /// Opened on an earlier line of a macro body: shell
     /// quotes inside it are body shell state, unlike a
     /// same-line straddle.
-    carried: bool,
+    generation: u64,
     /// Shell openers (`${`, `$(`) matching this frame,
     /// innermost last, each with its kind: a quote
     /// inside one is a shell quote, unlike one after a
@@ -884,7 +903,51 @@ impl MacroClosers {
     /// Open macro frames, shell frames excluded: a span
     /// reader closing spans by frame pops counts these.
     pub(crate) fn macro_frame_count(&self) -> usize {
-        self.frames.iter().filter(|frame| !frame.shell).count()
+        self.macro_positions[0].len() + self.macro_positions[1].len()
+    }
+
+    fn push_frame(&mut self, frame: MacroFrame) {
+        let at = self.frames.len();
+        let index = closer_index(frame.closer);
+        self.frame_positions[index].push(at);
+        if !frame.shell {
+            self.macro_positions[index].push(at);
+        }
+        self.frames.push(frame);
+    }
+
+    fn pop_frame(&mut self) -> Option<MacroFrame> {
+        let frame = self.frames.pop()?;
+        let at = self.frames.len();
+        let index = closer_index(frame.closer);
+        debug_assert_eq!(self.frame_positions[index].last(), Some(&at));
+        self.frame_positions[index].pop();
+        if !frame.shell {
+            debug_assert_eq!(self.macro_positions[index].last(), Some(&at));
+            self.macro_positions[index].pop();
+        }
+        self.depth_positions[index].remove(&at);
+        Some(frame)
+    }
+
+    fn truncate_frames(&mut self, at: usize) {
+        while self.frames.len() > at {
+            self.pop_frame();
+        }
+    }
+
+    fn refresh_depth(&mut self, at: usize) {
+        let frame = &self.frames[at];
+        let index = closer_index(frame.closer);
+        if frame.plain_depth + frame.shell_kinds.len() > 0 {
+            self.depth_positions[index].insert(at);
+        } else {
+            self.depth_positions[index].remove(&at);
+        }
+    }
+
+    fn nearest_macro(&self, closer: char) -> Option<usize> {
+        self.macro_positions[closer_index(closer)].last().copied()
     }
 
     /// The innermost open frame's closer, when one is open.
@@ -895,10 +958,10 @@ impl MacroClosers {
     /// Open a macro frame for a `%{` or `%(` opener.
     #[doc(hidden)]
     pub fn open_macro(&mut self, open: char) {
-        self.frames.push(MacroFrame {
+        self.push_frame(MacroFrame {
             closer: if open == '{' { '}' } else { ')' },
             plain_depth: 0,
-            carried: false,
+            generation: self.generation,
             shell_kinds: Vec::new(),
             shell: false,
             shell_kind: None,
@@ -925,18 +988,14 @@ impl MacroClosers {
     /// Open a shell frame of the given kind.
     pub(crate) fn open_shell_kind(&mut self, open: char, kind: ShellKind) {
         let closer = if open == '{' { '}' } else { ')' };
-        if let Some(frame) = self
-            .frames
-            .iter_mut()
-            .rev()
-            .find(|frame| !frame.shell && frame.closer == closer)
-        {
-            frame.shell_kinds.push(kind);
+        if let Some(at) = self.nearest_macro(closer) {
+            self.frames[at].shell_kinds.push(kind);
+            self.refresh_depth(at);
         } else {
-            self.frames.push(MacroFrame {
+            self.push_frame(MacroFrame {
                 closer,
                 plain_depth: 0,
-                carried: false,
+                generation: self.generation,
                 shell_kinds: Vec::new(),
                 shell: true,
                 shell_kind: Some(kind),
@@ -963,9 +1022,7 @@ impl MacroClosers {
     /// Mark every open frame as carried from an earlier
     /// line (the macro-body scan at a line boundary).
     pub(crate) fn mark_carried(&mut self) {
-        for frame in &mut self.frames {
-            frame.carried = true;
-        }
+        self.generation += 1;
     }
 
     /// Total shell nesting: shell frames plus shell depth
@@ -984,7 +1041,11 @@ impl MacroClosers {
     /// unlike a same-line define straddle where no frame
     /// is carried.
     fn shell_context_carried(&self) -> bool {
-        self.in_shell_context() && self.frames.iter().any(|frame| frame.carried)
+        self.in_shell_context()
+            && self
+                .frames
+                .first()
+                .is_some_and(|frame| frame.generation < self.generation)
     }
 
     /// Whether the innermost open frame is shell context
@@ -1023,23 +1084,19 @@ impl MacroClosers {
             _ => return,
         };
         if matches!(c, '{' | '(') {
-            if let Some(frame) = self
-                .frames
-                .iter_mut()
-                .rev()
-                .find(|frame| !frame.shell && frame.closer == closer)
-            {
-                frame.plain_depth += 1;
+            if let Some(at) = self.nearest_macro(closer) {
+                self.frames[at].plain_depth += 1;
+                self.refresh_depth(at);
             } else if shell {
                 // A plain group inherits the enclosing
                 // kind: a subshell or brace group is a
                 // command list, a group inside word text
                 // or an array stays word/element text.
                 let kind = self.innermost_shell_kind().unwrap_or(ShellKind::Command);
-                self.frames.push(MacroFrame {
+                self.push_frame(MacroFrame {
                     closer,
                     plain_depth: 0,
-                    carried: false,
+                    generation: self.generation,
                     shell_kinds: Vec::new(),
                     shell: true,
                     shell_kind: Some(kind),
@@ -1056,21 +1113,21 @@ impl MacroClosers {
                 } else {
                     frame.plain_depth -= 1;
                 }
+                let at = self.frames.len() - 1;
+                self.refresh_depth(at);
             } else {
-                self.frames.pop();
+                self.pop_frame();
             }
             return;
         }
-        if let Some(frame) =
-            self.frames.iter_mut().rev().find(|frame| {
-                frame.closer == closer && frame.plain_depth + frame.shell_kinds.len() > 0
-            })
-        {
+        if let Some(&at) = self.depth_positions[closer_index(closer)].last() {
+            let frame = &mut self.frames[at];
             if !frame.shell_kinds.is_empty() {
                 frame.shell_kinds.pop();
             } else {
                 frame.plain_depth -= 1;
             }
+            self.refresh_depth(at);
             return;
         }
         // A closer whose matching frame is buried under shell
@@ -1080,10 +1137,13 @@ impl MacroClosers {
         // closes nothing here — that shape is rpm-invalid
         // where it expands, and the longer span only reports
         // conservative, never a false pass.
-        if let Some(at) = self.frames.iter().rposition(|frame| frame.closer == closer)
-            && self.frames[at + 1..].iter().all(|frame| frame.shell)
+        if let Some(&at) = self.frame_positions[closer_index(closer)].last()
+            && self
+                .macro_positions
+                .iter()
+                .all(|positions| positions.last().is_none_or(|&last| last <= at))
         {
-            self.frames.truncate(at);
+            self.truncate_frames(at);
         }
     }
 }
@@ -1217,13 +1277,7 @@ impl QuoteState {
     /// shell frames). Returns true when the character is
     /// quote syntax or quoted text and carries no
     /// delimiter, separator, or comment state.
-    pub(crate) fn feed(
-        &mut self,
-        c: char,
-        rest: &[char],
-        closers: &MacroClosers,
-        body: bool,
-    ) -> bool {
+    pub(crate) fn feed(&mut self, c: char, rest: &str, closers: &MacroClosers, body: bool) -> bool {
         if self.escaped {
             self.escaped = false;
             return true;
@@ -1275,7 +1329,7 @@ impl QuoteState {
 /// plain reading ends the span otherwise, the quote pair
 /// straddles the closer and the quote is plain macro
 /// text.
-fn quote_is_inert(quote: char, rest: &[char], closers: &MacroClosers, body: bool) -> bool {
+fn quote_is_inert(quote: char, rest: &str, closers: &MacroClosers, body: bool) -> bool {
     let Some(close_at) = quote_closes_at(quote, rest) else {
         return false;
     };
@@ -1286,18 +1340,22 @@ fn quote_is_inert(quote: char, rest: &[char], closers: &MacroClosers, body: bool
     // nested macro keeps the span open on the line
     // under the plain reading.
     let segment = &rest[..close_at];
+    let bytes = segment.as_bytes();
     let mut i = 0;
-    while i < segment.len() {
-        if segment[i] == '%' && segment.get(i + 1) == Some(&'%') {
+    while i < bytes.len() {
+        if bytes[i] == b'%' && bytes.get(i + 1) == Some(&b'%') {
             i += 2;
             continue;
         }
-        if segment[i] == '%' && matches!(segment.get(i + 1), Some('{' | '(')) {
+        if bytes[i] == b'%' && matches!(bytes.get(i + 1), Some(b'{' | b'(')) {
             return false;
         }
         i += 1;
     }
-    let inert_after = simulate_span(closers, &rest[close_at + 1..], body);
+    // Early exit once the span ends: simulating the whole
+    // suffix per quote is quadratic in adjacent quoted
+    // macros.
+    let inert_after = simulate_span(closers, &rest[close_at + quote.len_utf8()..], body, true);
     if inert_after.is_empty() {
         return true;
     }
@@ -1307,42 +1365,48 @@ fn quote_is_inert(quote: char, rest: &[char], closers: &MacroClosers, body: bool
     {
         return true;
     }
-    !simulate_span(closers, rest, body).is_empty()
+    !simulate_span(closers, rest, body, false).is_empty()
 }
 
 /// The closer stack after feeding `chars` as macro-span
 /// text: macro and (in the body scan) shell openers open
 /// frames, plain delimiters follow the shared model, and
 /// a backslash escapes the next character, as in rpm.
-fn simulate_span(closers: &MacroClosers, chars: &[char], body: bool) -> MacroClosers {
+fn simulate_span(
+    closers: &MacroClosers,
+    text: &str,
+    body: bool,
+    stop_when_empty: bool,
+) -> MacroClosers {
     let mut closers = closers.clone();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
-            '\\' => i += 1,
-            '%' if matches!(chars.get(i + 1), Some('{' | '(')) => {
-                closers.open_macro(chars[i + 1]);
-                i += 1;
+            '\\' => {
+                chars.next();
             }
-            '$' if body && matches!(chars.get(i + 1), Some('{' | '(')) => {
-                closers.open_shell(chars[i + 1]);
-                i += 1;
+            '%' if matches!(chars.peek(), Some('{' | '(')) => {
+                closers.open_macro(chars.next().expect("peeked opener"));
+            }
+            '$' if body && matches!(chars.peek(), Some('{' | '(')) => {
+                closers.open_shell(chars.next().expect("peeked opener"));
             }
             '{' | '(' | '}' | ')' if body => closers.plain_or_shell(c),
             '{' | '(' | '}' | ')' => closers.plain_or_close(c),
             _ => {}
         }
-        i += 1;
+        if stop_when_empty && closers.is_empty() {
+            break;
+        }
     }
     closers
 }
 
 /// Where `quote` closes in `rest`, honouring backslash
 /// escapes inside double quotes.
-fn quote_closes_at(quote: char, rest: &[char]) -> Option<usize> {
+fn quote_closes_at(quote: char, rest: &str) -> Option<usize> {
     let mut escaped = false;
-    for (at, &c) in rest.iter().enumerate() {
+    for (at, c) in rest.char_indices() {
         if escaped {
             escaped = false;
         } else if c == '\\' && quote == '"' {
@@ -1668,13 +1732,13 @@ impl ScannerState {
     /// it (for the span-scoped quote decision) and the
     /// next character (for opener recognition).
     #[doc(hidden)]
-    pub fn step(&mut self, c: char, rest: &[char], next: Option<char>) -> ScanStep {
+    pub fn step(&mut self, c: char, rest: &str, next: Option<char>) -> ScanStep {
         let step = self.step_inner(c, rest, next);
         self.prev_char = Some(c);
         step
     }
 
-    fn step_inner(&mut self, c: char, rest: &[char], next: Option<char>) -> ScanStep {
+    fn step_inner(&mut self, c: char, rest: &str, next: Option<char>) -> ScanStep {
         if self.comment {
             return ScanStep::Inert;
         }
@@ -2154,23 +2218,24 @@ pub(crate) fn consume_macro_number(mut rest: &str) -> Option<&str> {
         }
         let mut scanner = ScannerState::macro_only();
         let mut end = None;
-        let chars: Vec<(usize, char)> = rest.char_indices().collect();
-        let plain: Vec<char> = chars.iter().map(|(_, c)| *c).collect();
-        let mut i = 0;
-        while i < chars.len() {
-            let (at, c) = chars[i];
-            match scanner.step(c, &plain[i + 1..], chars.get(i + 1).map(|(_, next)| *next)) {
+        // Lazy walk: materializing the remaining suffix
+        // per adjacent macro is quadratic.
+        let mut chars = rest.char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
+            let next = chars.peek().map(|(_, next)| *next);
+            match scanner.step(c, &rest[at + c.len_utf8()..], next) {
                 ScanStep::MacroOpen
                 | ScanStep::PlainMacroOpen
                 | ScanStep::ShellOpen(_)
-                | ScanStep::EscapedPercent => i += 1,
+                | ScanStep::EscapedPercent => {
+                    chars.next();
+                }
                 ScanStep::Delimiter if !scanner.in_macro() => {
                     end = Some(at + c.len_utf8());
                     break;
                 }
                 _ => {}
             }
-            i += 1;
         }
         rest = &rest[end?..];
     }

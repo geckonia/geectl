@@ -154,19 +154,18 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
     for line in text.split_inclusive('\n') {
         let content = line.strip_suffix('\n').unwrap_or(line);
         let content = content.strip_suffix('\r').unwrap_or(content);
-        let chars: Vec<(usize, char)> = content
-            .char_indices()
-            .map(|(at, c)| (line_start + at, c))
-            .collect();
-        let plain: Vec<char> = chars.iter().map(|(_, c)| *c).collect();
+        // Lazy walk: materializing the line per call makes
+        // a first-span walk over adjacent macros quadratic
+        // in the remaining suffix.
         let mut scanner = ScannerState::document(std::mem::take(&mut closers));
-        let mut i = 0;
-        while i < chars.len() {
-            let (at, c) = chars[i];
+        let mut chars = content.char_indices().peekable();
+        while let Some((offset, c)) = chars.next() {
+            let at = line_start + offset;
+            let next = chars.peek().map(|(_, next)| *next);
             let before = scanner.macro_frame_count();
-            match scanner.step(c, &plain[i + 1..], plain.get(i + 1).copied()) {
+            match scanner.step(c, &content[offset + c.len_utf8()..], next) {
                 ScanStep::MacroOpen | ScanStep::PlainMacroOpen => {
-                    let opener = plain[i + 1];
+                    let opener = next.expect("macro opener");
                     open.push(MacroSpan {
                         span: at..at,
                         kind: if opener == '{' {
@@ -177,9 +176,11 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
                         depth: open.len(),
                         closed: false,
                     });
-                    i += 1;
+                    chars.next();
                 }
-                ScanStep::ShellOpen(_) | ScanStep::EscapedPercent => i += 1,
+                ScanStep::ShellOpen(_) | ScanStep::EscapedPercent => {
+                    chars.next();
+                }
                 _ => {}
             }
             // A delimiter that popped macro frames closes
@@ -206,7 +207,6 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
                 spans.truncate(1);
                 return spans;
             }
-            i += 1;
         }
         closers = scanner.into_closers();
         line_start += line.len();
@@ -575,6 +575,16 @@ impl<'a> ConditionalContext<'a> {
         self.head.as_ref().map(|head| &head.frame)
     }
 
+    /// The innermost frame, when a block guards the line.
+    pub fn last(&self) -> Option<&ConditionalFrame<'a>> {
+        self.innermost()
+    }
+
+    /// The outermost frame, when a block guards the line.
+    pub fn first(&self) -> Option<&ConditionalFrame<'a>> {
+        self.get(0)
+    }
+
     /// How many conditional blocks guard the line.
     pub fn len(&self) -> usize {
         self.head.as_ref().map_or(0, |head| head.depth)
@@ -586,7 +596,9 @@ impl<'a> ConditionalContext<'a> {
     }
 
     /// The frame at `index`, outermost first, when it
-    /// stands in the context.
+    /// stands in the context. Walks the chain, so an
+    /// index loop over a deep context is quadratic; read
+    /// [`ConditionalContext::iter`] for every frame.
     pub fn get(&self, index: usize) -> Option<&ConditionalFrame<'a>> {
         let mut node = self.head.as_deref()?;
         if index >= node.depth {
@@ -619,7 +631,27 @@ impl std::fmt::Debug for ConditionalContext<'_> {
 
 impl PartialEq for ConditionalContext<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().eq(other.iter())
+        // Walk both chains innermost-first: no allocation,
+        // and document equality stays linear in frames.
+        if self.len() != other.len() {
+            return false;
+        }
+        let mut left = self.head.as_ref();
+        let mut right = other.head.as_ref();
+        while let (Some(a), Some(b)) = (left, right) {
+            // A shared chain tail is equal by identity:
+            // comparing every line snapshot of one document
+            // stays linear, not depth-squared.
+            if Arc::ptr_eq(a, b) {
+                return true;
+            }
+            if a.frame != b.frame {
+                return false;
+            }
+            left = a.parent.as_ref();
+            right = b.parent.as_ref();
+        }
+        true
     }
 }
 
