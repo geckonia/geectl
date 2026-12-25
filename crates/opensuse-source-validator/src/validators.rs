@@ -10,7 +10,9 @@
 //! copyright-holder warning, the changelog validation over the new
 //! and base `.changes` files, the source-files cross-check (the
 //! `check source-files` both-directions check, plus the invalid
-//! filename rule), the patches-applied check (every defined patch
+//! filename rule), the byte-content check (empty/non-validating
+//! patch, encrypted zip, signature/keyring shape over the bytes
+//! the view carries), the patches-applied check (every defined patch
 //! applied, every applied patch defined), the spec-shape check
 //! (`Name:`/`Version:` shape and the deprecated `rust-packaging`
 //! build requirement), the version-downgrade guard (a filed EVR
@@ -338,6 +340,7 @@ impl ValidatorRegistry {
                 &CopyrightHolderValidator,
                 &ChangelogValidator,
                 &SourceFilesValidator,
+                &ByteContentValidator,
                 &PatchesAppliedValidator,
                 &SpecShapeValidator,
                 &VersionDowngradeValidator,
@@ -453,10 +456,13 @@ pub fn partition_findings(findings: Vec<Finding>) -> (Vec<Finding>, Vec<Finding>
 /// Files are `(name, content)` pairs, sorted by name; content
 /// rides only for `.spec` and `.changes` files, matched
 /// case-insensitively, and every other file is present by name
-/// only with empty content.
+/// only with empty content. Raw bytes for the byte-judged
+/// files ride beside the pairs when the caller supplies them
+/// ([`EffectivePackage::with_file_bytes`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffectivePackage {
     files: Vec<(String, String)>,
+    bytes: Vec<(String, Vec<u8>)>,
 }
 
 impl EffectivePackage {
@@ -464,7 +470,41 @@ impl EffectivePackage {
     /// deterministic regardless of the listing order.
     pub fn new(mut files: Vec<(String, String)>) -> Self {
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        EffectivePackage { files }
+        EffectivePackage {
+            files,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// Carry raw file bytes beside the name-and-content view:
+    /// the byte-judging rules (patch, zip, signature shape) read
+    /// these, and a byte-judged file without bytes here reports
+    /// itself skipped instead of passing silently. Sorted by
+    /// name like the files; a repeated name keeps its last
+    /// bytes. Additive: a view built without bytes judges
+    /// exactly as before, with the byte rules reported skipped.
+    pub fn with_file_bytes(mut self, bytes: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
+        self.bytes = bytes.into_iter().collect();
+        self.bytes.sort_by(|a, b| a.0.cmp(&b.0));
+        self.bytes.dedup_by(|later, earlier| {
+            if later.0 == earlier.0 {
+                earlier.1 = std::mem::take(&mut later.1);
+                true
+            } else {
+                false
+            }
+        });
+        self
+    }
+
+    /// The raw bytes carried for `name`, or `None` when the
+    /// view carries none — the distinction between an empty
+    /// file and an unread one the byte rules judge on.
+    pub fn file_bytes(&self, name: &str) -> Option<&[u8]> {
+        self.bytes
+            .binary_search_by(|(carried, _)| carried.as_str().cmp(name))
+            .ok()
+            .map(|at| self.bytes[at].1.as_slice())
     }
 
     /// The files of the view, sorted by name.
@@ -1028,6 +1068,655 @@ fn dedupe_findings(findings: Vec<Finding>) -> Vec<Finding> {
         .into_iter()
         .filter(|finding| seen.insert((finding.severity, finding.rule, finding.message.clone())))
         .collect()
+}
+
+/// Whether a file's bytes are judged by [`ByteContentValidator`]:
+/// patches (`.patch`/`.diff`/`.dif`), zip archives, and signature
+/// and keyring files. One predicate for the validator and the
+/// directory loader that supplies the bytes, so the set read from
+/// disk is the set judged — a suffix added to one side alone
+/// would read bytes nobody judges, or judge bytes nobody read.
+/// Suffixes match case-insensitively, like the rest of the view.
+pub(crate) fn is_byte_judged_file(name: &str) -> bool {
+    [
+        ".patch", ".diff", ".dif", ".zip", ".sig", ".sign", ".asc", ".minisig", ".keyring",
+    ]
+    .iter()
+    .any(|suffix| has_suffix_ci(name, suffix))
+}
+
+/// The byte-content check: the upstream source validator's
+/// byte-judging rules (`20-files-present-and-referenced` empty /
+/// non-validating patch and encrypted zip, `25-keyring-validate`
+/// signature shape) as typed checks over the bytes the view
+/// carries. Every finding is an error, matching upstream
+/// severity. The bound is shape, not verification: a patch must
+/// carry a plausible diff (unified, context, normal, or git
+/// binary/mode/rename form), a zip's central directory must show
+/// no encrypted entry, a signature or keyring must be non-empty
+/// and, when armored, carry complete known armor blocks in
+/// order: a partial or unmatched armor prefix refuses, and a
+/// complete block of a type this check does not classify
+/// reports skipped. Full signature verification against the
+/// keyring is not judged here. A byte-judged file whose bytes the view does not carry,
+/// a zip whose central directory cannot be read, and a signature
+/// shape this check cannot classify report through
+/// [`SourceValidator::skipped`], never as a silent pass.
+pub struct ByteContentValidator;
+
+/// One byte-judged file's outcome: findings, or the reason the
+/// file could not be judged.
+enum ByteOutcome {
+    Findings(Vec<Finding>),
+    Unjudged(String),
+}
+
+/// Judge every byte-judged file of the view once, in file order:
+/// the shared walk behind `validate` and `skipped`, so a file
+/// cannot be both judged and reported unjudged.
+fn byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutcome)> {
+    let mut outcomes = Vec::new();
+    for name in new_files.names() {
+        if !is_byte_judged_file(name) {
+            continue;
+        }
+        let outcome = match new_files.file_bytes(name) {
+            None => ByteOutcome::Unjudged("the view carries no bytes for this file".to_string()),
+            Some(bytes) => judge_byte_file(name, bytes),
+        };
+        outcomes.push((name.to_string(), outcome));
+    }
+    outcomes
+}
+
+/// Judge one byte-judged file's bytes by its suffix.
+fn judge_byte_file(name: &str, bytes: &[u8]) -> ByteOutcome {
+    if has_suffix_ci(name, ".patch") || has_suffix_ci(name, ".diff") || has_suffix_ci(name, ".dif")
+    {
+        judge_patch(name, bytes)
+    } else if has_suffix_ci(name, ".zip") {
+        judge_zip(name, bytes)
+    } else {
+        judge_signature(name, bytes)
+    }
+}
+
+/// Whether the bytes hold nothing but ASCII whitespace.
+fn bytes_blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|byte| byte.is_ascii_whitespace())
+}
+
+/// The patch rules: an empty (zero-byte or whitespace-only)
+/// patch refuses, and a patch carrying no plausible diff
+/// refuses — upstream runs `patch --dry-run` and refuses its
+/// failure, the commit-header-only file being the named case;
+/// the typed bound is the diff shapes a real patch carries.
+fn judge_patch(name: &str, bytes: &[u8]) -> ByteOutcome {
+    if bytes_blank(bytes) {
+        return ByteOutcome::Findings(vec![Finding::error(
+            "patch-empty",
+            format!("patch file {name} is empty"),
+        )]);
+    }
+    if patch_carries_diff(bytes) {
+        ByteOutcome::Findings(Vec::new())
+    } else {
+        ByteOutcome::Findings(vec![Finding::error(
+            "patch-non-validating",
+            format!("patch file {name} carries no diff"),
+        )])
+    }
+}
+
+/// Whether the patch bytes carry a plausible diff: a unified
+/// hunk under a `---`/`+++` file header pair, a context-diff
+/// hunk, a normal-diff command with its `<`/`>` lines, or a git
+/// binary patch or mode/rename-only change. Lines are read
+/// lossily; a diff header is ASCII in every plausible shape.
+fn patch_carries_diff(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut old_header = false;
+    let mut new_header = false;
+    let mut git_header = false;
+    let mut normal_command = false;
+    for line in text.lines() {
+        if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
+            git_header = true;
+        } else if git_header
+            && (line.starts_with("old mode ")
+                || line.starts_with("new mode ")
+                || line.starts_with("new file mode ")
+                || line.starts_with("deleted file mode ")
+                || line.starts_with("rename from ")
+                || line.starts_with("rename to ")
+                || line.starts_with("copy from ")
+                || line.starts_with("copy to "))
+        {
+            return true;
+        } else if line == "GIT binary patch" {
+            // The literal/delta block follows; the header alone
+            // is the shape `git apply` validates.
+            return true;
+        } else if line.starts_with("--- ") || line.starts_with("---\t") {
+            old_header = true;
+        } else if line.starts_with("+++ ") || line.starts_with("+++\t") {
+            new_header = true;
+        } else if old_header && new_header && unified_hunk_header(line) {
+            return true;
+        } else if line.starts_with("***************") {
+            // Context diff: the star banner opens a hunk whose
+            // `*** N,M ****` / `--- N,M ----` ranges follow.
+            return true;
+        } else if normal_diff_command(line) {
+            normal_command = true;
+        } else if normal_command && (line.starts_with("< ") || line.starts_with("> ")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A unified-diff hunk header: `@@ -a[,b] +c[,d] @@`, the
+/// combined-diff `@@@` form included.
+fn unified_hunk_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("@@") else {
+        return false;
+    };
+    let rest = rest.strip_prefix('@').unwrap_or(rest);
+    rest.starts_with(" -") && rest.contains(" +") && rest.contains(" @@")
+}
+
+/// A normal-diff command line: `1,3c1,3`, `2a3`, `4d3` — digits
+/// and ranges around one `a`/`c`/`d` verb, nothing else.
+fn normal_diff_command(line: &str) -> bool {
+    let Some(verb) = line.find(['a', 'c', 'd']) else {
+        return false;
+    };
+    let (left, right) = line.split_at(verb);
+    let right = &right[1..];
+    let range = |text: &str| {
+        !text.is_empty()
+            && text
+                .split(',')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    range(left) && range(right)
+}
+
+/// The zip rules: an encrypted entry refuses (upstream refuses
+/// a zip `unzip -t` cannot extract, encrypted or corrupt; the
+/// typed bound reads the central directory, so encryption is
+/// judged exactly and an unreadable central directory reports
+/// unjudged instead of guessing corrupt), and an archive with
+/// no entries refuses, as `unzip -t` refuses it.
+fn judge_zip(name: &str, bytes: &[u8]) -> ByteOutcome {
+    match zip_central_directory(bytes) {
+        ZipDirectory::Encrypted => ByteOutcome::Findings(vec![Finding::error(
+            "zip-encrypted",
+            format!("zip file {name} carries an encrypted entry"),
+        )]),
+        ZipDirectory::Empty => ByteOutcome::Findings(vec![Finding::error(
+            "zip-empty",
+            format!("zip file {name} carries no entries"),
+        )]),
+        ZipDirectory::Plain => ByteOutcome::Findings(Vec::new()),
+        ZipDirectory::Unreadable(reason) => ByteOutcome::Unjudged(reason.to_string()),
+    }
+}
+
+/// What a zip's central directory shows.
+enum ZipDirectory {
+    Plain,
+    Encrypted,
+    Empty,
+    Unreadable(&'static str),
+}
+
+/// Read a little-endian `u16`/`u32`/`u64` at `offset`, `None`
+/// past the end.
+fn zip_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    bytes
+        .get(offset..offset + 2)
+        .map(|raw| u16::from_le_bytes([raw[0], raw[1]]))
+}
+
+fn zip_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    bytes
+        .get(offset..offset + 4)
+        .map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+}
+
+fn zip_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    bytes.get(offset..offset + 8).map(|raw| {
+        u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ])
+    })
+}
+
+/// Walk the central directory: locate the end-of-central-
+/// directory record in the trailing comment window, take the
+/// entry count and directory offset from it (the ZIP64 record
+/// when the plain fields saturate), then read each central
+/// header's general-purpose flag — bit 0 (encrypted) or bit 6
+/// (strong encryption) on any entry is the refusal. Any shape
+/// that does not parse exactly — no end record, a multi-disk
+/// archive, a directory running past the record, a bad header
+/// signature — is unreadable, never a pass.
+fn zip_central_directory(bytes: &[u8]) -> ZipDirectory {
+    // The end record is 22 bytes plus a comment of at most
+    // 64 KiB - 1; scan that window from the end so a signature
+    // inside the comment cannot shadow the real record — the
+    // comment length must land exactly on the file end.
+    let window = bytes.len().min(22 + 0xffff);
+    let start = bytes.len() - window;
+    let mut eocd = None;
+    let mut at = bytes.len().saturating_sub(22);
+    loop {
+        if bytes.get(at..at + 4) == Some(b"PK\x05\x06".as_slice())
+            && zip_u16(bytes, at + 20)
+                .is_some_and(|comment| at + 22 + comment as usize == bytes.len())
+        {
+            eocd = Some(at);
+            break;
+        }
+        if at == start {
+            break;
+        }
+        at -= 1;
+    }
+    let Some(eocd) = eocd else {
+        return ZipDirectory::Unreadable("no end-of-central-directory record");
+    };
+    let (Some(disk), Some(cd_disk), Some(entries), Some(cd_offset)) = (
+        zip_u16(bytes, eocd + 4),
+        zip_u16(bytes, eocd + 6),
+        zip_u16(bytes, eocd + 10),
+        zip_u32(bytes, eocd + 16),
+    ) else {
+        return ZipDirectory::Unreadable("truncated end-of-central-directory record");
+    };
+    if disk != 0 || cd_disk != 0 {
+        return ZipDirectory::Unreadable("multi-disk archive");
+    }
+    // Saturated plain fields defer to the ZIP64 record, named
+    // by the locator immediately before the end record.
+    let (entries, cd_offset) = if entries == 0xffff || cd_offset == 0xffff_ffff {
+        match zip64_directory(bytes, eocd) {
+            Some(pair) => pair,
+            None => return ZipDirectory::Unreadable("unreadable ZIP64 directory record"),
+        }
+    } else {
+        (u64::from(entries), u64::from(cd_offset))
+    };
+    if entries == 0 {
+        return ZipDirectory::Empty;
+    }
+    let Ok(mut at) = usize::try_from(cd_offset) else {
+        return ZipDirectory::Unreadable("central directory offset out of range");
+    };
+    for _ in 0..entries {
+        if bytes.get(at..at + 4) != Some(b"PK\x01\x02".as_slice()) {
+            return ZipDirectory::Unreadable("central directory header does not parse");
+        }
+        let (Some(flags), Some(name_len), Some(extra_len), Some(comment_len)) = (
+            zip_u16(bytes, at + 8),
+            zip_u16(bytes, at + 28),
+            zip_u16(bytes, at + 30),
+            zip_u16(bytes, at + 32),
+        ) else {
+            return ZipDirectory::Unreadable("truncated central directory header");
+        };
+        if flags & 0x41 != 0 {
+            return ZipDirectory::Encrypted;
+        }
+        at += 46 + name_len as usize + extra_len as usize + comment_len as usize;
+        if at > eocd {
+            return ZipDirectory::Unreadable("central directory runs past its end record");
+        }
+    }
+    ZipDirectory::Plain
+}
+
+/// The ZIP64 entry count and central-directory offset, from the
+/// locator before the plain end record and the record it names.
+fn zip64_directory(bytes: &[u8], eocd: usize) -> Option<(u64, u64)> {
+    let locator = eocd.checked_sub(20)?;
+    if bytes.get(locator..locator + 4) != Some(b"PK\x06\x07".as_slice()) {
+        return None;
+    }
+    if zip_u32(bytes, locator + 4)? != 0 || zip_u32(bytes, locator + 16)? != 1 {
+        return None;
+    }
+    let record = usize::try_from(zip_u64(bytes, locator + 8)?).ok()?;
+    if bytes.get(record..record + 4) != Some(b"PK\x06\x06".as_slice()) {
+        return None;
+    }
+    // Disk fields saturate-check like the plain record: a
+    // multi-disk ZIP64 archive is unreadable here.
+    if zip_u32(bytes, record + 16)? != 0 || zip_u32(bytes, record + 20)? != 0 {
+        return None;
+    }
+    Some((zip_u64(bytes, record + 32)?, zip_u64(bytes, record + 48)?))
+}
+
+/// The signature/keyring shape rules: empty refuses; every
+/// armored block must close, in order, and any armor prefix
+/// that is not a complete known block closing in order
+/// refuses; a complete block of a type this check does not
+/// classify (a `PGP MESSAGE`, a `PGP PRIVATE KEY BLOCK`) and
+/// a `.asc` carrying no armor at all are unjudged (a binary
+/// signature under an armor name is not a shape this check
+/// classifies). Binary signatures and keyrings pass on
+/// non-emptiness — verification against the keyring is the
+/// unjudged remainder, stated in the PR that added this
+/// check, never claimed here.
+fn judge_signature(name: &str, bytes: &[u8]) -> ByteOutcome {
+    let keyring = has_suffix_ci(name, ".keyring");
+    if bytes_blank(bytes) {
+        let (rule, kind) = if keyring {
+            ("keyring-empty", "keyring")
+        } else {
+            ("signature-empty", "signature")
+        };
+        return ByteOutcome::Findings(vec![Finding::error(
+            rule,
+            format!("{kind} file {name} is empty"),
+        )]);
+    }
+    let text = String::from_utf8_lossy(bytes);
+    match scan_armor_blocks(&text) {
+        ArmorScan::Truncated(block) => ByteOutcome::Findings(vec![Finding::error(
+            "signature-truncated",
+            format!("{name} carries a truncated or unmatched {block} armor block"),
+        )]),
+        ArmorScan::Unjudged(reason) => ByteOutcome::Unjudged(reason),
+        ArmorScan::Clean { saw_known_begin } => {
+            if has_suffix_ci(name, ".asc") && !saw_known_begin {
+                ByteOutcome::Unjudged("no PGP armor block in an .asc file".to_string())
+            } else {
+                ByteOutcome::Findings(Vec::new())
+            }
+        }
+    }
+}
+
+/// One armor scan outcome: every block a complete known block
+/// closing in order (and whether a known BEGIN was seen, the
+/// `.asc` no-armor bound), the block left truncated or
+/// unmatched, or why a complete block cannot be classified.
+enum ArmorScan {
+    Clean { saw_known_begin: bool },
+    Truncated(String),
+    Unjudged(String),
+}
+
+/// The block one armor header names: a classified type, the
+/// clearsigned-message header (which no END closes — its
+/// signature block follows), or a complete header of a type
+/// this check does not classify, by its label.
+enum ArmorBlock {
+    Known(&'static str),
+    SignedMessage,
+    Unknown(String),
+}
+
+impl ArmorBlock {
+    fn label(&self) -> &str {
+        match self {
+            ArmorBlock::Known(label) => label,
+            ArmorBlock::SignedMessage => "PGP SIGNED MESSAGE",
+            ArmorBlock::Unknown(label) => label,
+        }
+    }
+}
+
+/// One complete armor header: BEGIN or END, the block it
+/// names, and the offset just past the header line's dashes
+/// and trailing whitespace.
+struct ArmorHeader {
+    is_begin: bool,
+    block: ArmorBlock,
+    end: usize,
+}
+
+/// Parse the armor header candidate at a dash run, `None`
+/// when the run opens no armor prefix. A candidate is four
+/// or more dashes before `BEGIN PGP` / `END PGP` (or before
+/// an end-of-file truncation of that keyword): the plausible
+/// partial-header shape. A complete header carries exactly
+/// five dashes on both sides of a clean type phrase and
+/// nothing but whitespace after the closing dashes; anything
+/// else — four dashes, a type cut short, a missing closing
+/// run — is `Err` with the block label when the phrase names
+/// one, plain `PGP` when it does not. The type phrase scan
+/// is capped, so a candidate costs bounded work.
+fn parse_armor_header(
+    text: &str,
+    dash_start: usize,
+    dash_end: usize,
+) -> Option<Result<ArmorHeader, String>> {
+    let bytes = text.as_bytes();
+    let rest = &text[dash_end..];
+    let (is_begin, keyword_len) = if rest.starts_with("BEGIN PGP") {
+        (true, "BEGIN PGP".len())
+    } else if rest.starts_with("END PGP") {
+        (false, "END PGP".len())
+    } else if !rest.is_empty() && ("BEGIN PGP".starts_with(rest) || "END PGP".starts_with(rest)) {
+        // The file ends inside the keyword itself.
+        return Some(Err("PGP".to_string()));
+    } else {
+        return None;
+    };
+    let type_start = dash_end + keyword_len;
+    if bytes.get(type_start) != Some(&b' ') {
+        return Some(Err("PGP".to_string()));
+    }
+    let phrase_start = type_start + 1;
+    let mut at = phrase_start;
+    while at < bytes.len()
+        && at - phrase_start < 64
+        && matches!(bytes[at], b'A'..=b'Z' | b'0'..=b'9' | b' ' | b',' | b'/')
+    {
+        at += 1;
+    }
+    let phrase = &text[phrase_start..at];
+    let clean = phrase
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_uppercase())
+        && phrase
+            .bytes()
+            .last()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && !phrase.contains("  ");
+    let label = if clean {
+        format!("PGP {phrase}")
+    } else {
+        "PGP".to_string()
+    };
+    if dash_end - dash_start != 5 || !clean || bytes.get(at) != Some(&b'-') {
+        return Some(Err(label));
+    }
+    let mut end = at;
+    while bytes.get(end) == Some(&b'-') {
+        end += 1;
+    }
+    if end - at != 5 {
+        return Some(Err(label));
+    }
+    while matches!(bytes.get(end), Some(b' ' | b'\t' | b'\r')) {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end] != b'\n' {
+        return Some(Err(label));
+    }
+    let block = match phrase {
+        "SIGNATURE" => ArmorBlock::Known("PGP SIGNATURE"),
+        "PUBLIC KEY BLOCK" => ArmorBlock::Known("PGP PUBLIC KEY BLOCK"),
+        "SIGNED MESSAGE" => ArmorBlock::SignedMessage,
+        _ => ArmorBlock::Unknown(label),
+    };
+    Some(Ok(ArmorHeader {
+        is_begin,
+        block,
+        end,
+    }))
+}
+
+/// Scan the armor blocks in one pass. A keyring may carry
+/// several blocks back to back, so presence of one END
+/// proves nothing about the last block: the scan walks the
+/// headers in textual order, and any `BEGIN PGP` / `END PGP`
+/// prefix that is not a complete known block closing in
+/// order refuses — a partial header, a BEGIN while a block
+/// is open (nested or interleaved armor, or a truncated
+/// block ahead of a complete one), an END that does not
+/// close the open block (a stray END, or another type's
+/// END), a clearsigned header no signature block follows,
+/// and a block still open at the end of the file. A complete
+/// block of an unclassified type closes in order like any
+/// other, then reports unjudged instead of passing. The
+/// named type is the block left open, or the stray header's
+/// own type when nothing is open.
+///
+/// The pass is linear: each byte is visited once, dash runs
+/// are skipped whole, and a header candidate parses in
+/// bounded work, so many-block keyrings cost their size, not
+/// its square.
+fn scan_armor_blocks(text: &str) -> ArmorScan {
+    let bytes = text.as_bytes();
+    // The open block's label and whether its type is
+    // unclassified.
+    let mut open: Option<(String, bool)> = None;
+    let mut awaiting_signature = false;
+    let mut unknown_seen: Option<String> = None;
+    let mut saw_known_begin = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'-' {
+            at += 1;
+            continue;
+        }
+        let dash_start = at;
+        while bytes.get(at) == Some(&b'-') {
+            at += 1;
+        }
+        if at - dash_start < 4 {
+            continue;
+        }
+        let Some(header) = parse_armor_header(text, dash_start, at) else {
+            continue;
+        };
+        let header = match header {
+            Ok(header) => header,
+            Err(label) => {
+                let block = match open {
+                    Some((open_label, _)) => open_label,
+                    None if awaiting_signature => "PGP SIGNED MESSAGE".to_string(),
+                    None => label,
+                };
+                return ArmorScan::Truncated(block);
+            }
+        };
+        at = header.end;
+        let label = header.block.label().to_string();
+        match header.block {
+            ArmorBlock::SignedMessage => {
+                if let Some((open_label, _)) = open {
+                    return ArmorScan::Truncated(open_label);
+                }
+                if awaiting_signature || !header.is_begin {
+                    return ArmorScan::Truncated(label);
+                }
+                awaiting_signature = true;
+                saw_known_begin = true;
+            }
+            ArmorBlock::Known(_) if header.is_begin => {
+                if let Some((open_label, _)) = open {
+                    return ArmorScan::Truncated(open_label);
+                }
+                if awaiting_signature && label != "PGP SIGNATURE" {
+                    return ArmorScan::Truncated("PGP SIGNED MESSAGE".to_string());
+                }
+                awaiting_signature = false;
+                saw_known_begin = true;
+                open = Some((label, false));
+            }
+            ArmorBlock::Unknown(_) if header.is_begin => {
+                if let Some((open_label, _)) = open {
+                    return ArmorScan::Truncated(open_label);
+                }
+                if awaiting_signature {
+                    return ArmorScan::Truncated("PGP SIGNED MESSAGE".to_string());
+                }
+                open = Some((label, true));
+            }
+            // An END of a known or unclassified type.
+            _ => match open.take() {
+                Some((open_label, unknown)) if open_label == label => {
+                    if unknown && unknown_seen.is_none() {
+                        unknown_seen = Some(label);
+                    }
+                }
+                Some((open_label, _)) => return ArmorScan::Truncated(open_label),
+                None if awaiting_signature => {
+                    return ArmorScan::Truncated("PGP SIGNED MESSAGE".to_string());
+                }
+                None => return ArmorScan::Truncated(label),
+            },
+        }
+    }
+    if let Some((open_label, _)) = open {
+        return ArmorScan::Truncated(open_label);
+    }
+    if awaiting_signature {
+        return ArmorScan::Truncated("PGP SIGNED MESSAGE".to_string());
+    }
+    if let Some(label) = unknown_seen {
+        return ArmorScan::Unjudged(format!(
+            "complete {label} armor block is not a signature or keyring shape this check classifies"
+        ));
+    }
+    ArmorScan::Clean { saw_known_begin }
+}
+
+impl SourceValidator for ByteContentValidator {
+    fn name(&self) -> &'static str {
+        "byte-content"
+    }
+
+    fn validate(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<Finding> {
+        byte_outcomes(new_files)
+            .into_iter()
+            .flat_map(|(_, outcome)| match outcome {
+                ByteOutcome::Findings(findings) => findings,
+                ByteOutcome::Unjudged(_) => Vec::new(),
+            })
+            .collect()
+    }
+
+    fn skipped(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<String> {
+        byte_outcomes(new_files)
+            .into_iter()
+            .filter_map(|(name, outcome)| match outcome {
+                ByteOutcome::Unjudged(reason) => {
+                    Some(format!("skipped: byte-content: {name}: {reason}"))
+                }
+                ByteOutcome::Findings(_) => None,
+            })
+            .collect()
+    }
 }
 
 /// One defined patch of a spec: its number, the file it names,
@@ -11735,6 +12424,452 @@ mod tests {
                     .iter()
                     .any(|line| line.contains("patches-applied")),
             "Patch%n: references its file and reports skipped: {rules:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod byte_content_tests {
+    use super::*;
+
+    fn view(files: &[(&str, &[u8])]) -> EffectivePackage {
+        EffectivePackage::new(
+            files
+                .iter()
+                .map(|(name, _)| (name.to_string(), String::new()))
+                .collect(),
+        )
+        .with_file_bytes(
+            files
+                .iter()
+                .map(|(name, bytes)| (name.to_string(), bytes.to_vec())),
+        )
+    }
+
+    fn rules(files: &[(&str, &[u8])]) -> Vec<&'static str> {
+        ByteContentValidator
+            .validate(&view(files), None, ValidationCtx::default())
+            .iter()
+            .map(|finding| {
+                assert_eq!(finding.severity, Severity::Error);
+                finding.rule
+            })
+            .collect()
+    }
+
+    fn skipped(files: &[(&str, &[u8])]) -> Vec<String> {
+        ByteContentValidator.skipped(&view(files), None, ValidationCtx::default())
+    }
+
+    const UNIFIED: &[u8] = b"--- a/foo.c\n+++ b/foo.c\n@@ -1,3 +1,3 @@\n-old\n+new\n";
+
+    #[test]
+    fn empty_and_whitespace_patches_refuse() {
+        assert_eq!(rules(&[("fix.patch", b"")]), ["patch-empty"]);
+        assert_eq!(rules(&[("fix.patch", b"  \n\t\n")]), ["patch-empty"]);
+        assert_eq!(rules(&[("fix.diff", b"")]), ["patch-empty"]);
+        assert_eq!(rules(&[("fix.dif", b"")]), ["patch-empty"]);
+    }
+
+    #[test]
+    fn commit_header_only_patch_refuses() {
+        // The upstream named case: a failed quilt run leaving a
+        // commit header that modifies nothing.
+        let header =
+            b"From abc123 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] fix\n\n---\n file | 2 +-\n";
+        assert_eq!(rules(&[("fix.patch", header)]), ["patch-non-validating"]);
+        assert_eq!(
+            rules(&[(
+                "fix.patch",
+                b"diff --git a/foo b/foo\nindex 123..456 100644\n"
+            )]),
+            ["patch-non-validating"]
+        );
+        assert_eq!(
+            rules(&[("fix.patch", b"--- a/foo\n+++ b/foo\nno hunk here\n")]),
+            ["patch-non-validating"]
+        );
+    }
+
+    #[test]
+    fn plausible_diff_shapes_pass() {
+        assert!(rules(&[("fix.patch", UNIFIED)]).is_empty());
+        let git = b"diff --git a/foo b/foo\n--- a/foo\n+++ b/foo\n@@ -1 +1 @@\n-a\n+b\n";
+        assert!(rules(&[("fix.patch", git)]).is_empty());
+        let mode = b"diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
+        assert!(rules(&[("fix.patch", mode)]).is_empty());
+        let binary = b"diff --git a/x.bin b/x.bin\nGIT binary patch\nliteral 3\nabc\n";
+        assert!(rules(&[("fix.patch", binary)]).is_empty());
+        let context = b"*** a/foo\n--- b/foo\n***************\n*** 1,3 ****\n";
+        assert!(rules(&[("fix.patch", context)]).is_empty());
+        let normal = b"1,3c1,3\n< old\n---\n> new\n";
+        assert!(rules(&[("fix.patch", normal)]).is_empty());
+    }
+
+    /// One central-directory entry plus its end record: the
+    /// smallest zip shape the directory walk reads.
+    fn zip_with_flags(flags: u16) -> Vec<u8> {
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&[0u8; 4]); // versions + disk fields to the flag
+        zip.extend_from_slice(&flags.to_le_bytes());
+        zip.extend_from_slice(&[0u8; 18]); // method..sizes
+        zip.extend_from_slice(&1u16.to_le_bytes()); // name length
+        zip.extend_from_slice(&[0u8; 16]); // extra/comment lengths, disk, attrs, offset
+        zip.extend_from_slice(b"a");
+        let cd_size = zip.len() as u32;
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&[0u8; 4]); // disks
+        zip.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+        zip.extend_from_slice(&1u16.to_le_bytes()); // entries total
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // directory offset
+        zip.extend_from_slice(&0u16.to_le_bytes()); // comment length
+        zip
+    }
+
+    #[test]
+    fn plain_zip_passes_encrypted_zip_refuses() {
+        assert!(rules(&[("src.zip", &zip_with_flags(0))]).is_empty());
+        assert_eq!(rules(&[("src.zip", &zip_with_flags(1))]), ["zip-encrypted"]);
+        assert_eq!(
+            rules(&[("src.zip", &zip_with_flags(0x41))]),
+            ["zip-encrypted"]
+        );
+    }
+
+    #[test]
+    fn empty_zip_refuses_malformed_zip_is_unjudged() {
+        let mut empty = Vec::new();
+        empty.extend_from_slice(b"PK\x05\x06");
+        empty.extend_from_slice(&[0u8; 18]);
+        assert_eq!(rules(&[("src.zip", &empty)]), ["zip-empty"]);
+        assert!(rules(&[("src.zip", b"not a zip at all")]).is_empty());
+        let lines = skipped(&[("src.zip", b"not a zip at all")]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("src.zip"), "{lines:?}");
+        // A truncated central directory is unjudged, not a pass.
+        let mut truncated = zip_with_flags(0);
+        truncated.truncate(10);
+        assert_eq!(skipped(&[("src.zip", &truncated)]).len(), 1);
+    }
+
+    #[test]
+    fn signature_and_keyring_shapes() {
+        assert_eq!(rules(&[("src.tar.gz.sig", b"")]), ["signature-empty"]);
+        assert_eq!(rules(&[("foo.keyring", b" \n")]), ["keyring-empty"]);
+        let truncated = b"-----BEGIN PGP SIGNATURE-----\nabc\n";
+        assert_eq!(
+            rules(&[("src.tar.gz.asc", truncated)]),
+            ["signature-truncated"]
+        );
+        let armored = b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
+        assert!(rules(&[("src.tar.gz.asc", armored)]).is_empty());
+        assert!(rules(&[("src.tar.gz.sig", b"\x89\x01\x02binary")]).is_empty());
+        assert!(rules(&[("foo.keyring", b"\x99\x01\x02binary")]).is_empty());
+        // A binary .asc is unjudged, never a silent pass.
+        assert_eq!(skipped(&[("src.tar.gz.asc", b"\x89\x01\x02")]).len(), 1);
+    }
+
+    #[test]
+    fn multi_block_armor_must_close_every_block_in_order() {
+        // A keyring or signature file may carry several armor
+        // blocks back to back; every block must close, in order.
+        // A contains-check for one END passes a truncated last
+        // block behind a complete first one.
+        let key: &[u8] =
+            b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        let sig: &[u8] = b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
+        let mut keyring = key.to_vec();
+        keyring.extend_from_slice(key);
+        assert!(rules(&[("foo.keyring", &keyring)]).is_empty());
+        let mut sigs = sig.to_vec();
+        sigs.extend_from_slice(sig);
+        assert!(rules(&[("src.tar.gz.asc", &sigs)]).is_empty());
+        let mut mixed = key.to_vec();
+        mixed.extend_from_slice(sig);
+        assert!(rules(&[("foo.keyring", &mixed)]).is_empty());
+
+        let append = |complete: &[u8], tail: &[u8]| {
+            let mut bytes = complete.to_vec();
+            bytes.extend_from_slice(tail);
+            bytes
+        };
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            // Truncated last block behind complete blocks, both
+            // armor types.
+            (
+                "foo.keyring",
+                append(&keyring, b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n"),
+            ),
+            (
+                "src.tar.gz.asc",
+                append(&sigs, b"-----BEGIN PGP SIGNATURE-----\nabc\n"),
+            ),
+            // A complete block of the other type does not close a
+            // truncated one, in either textual order.
+            (
+                "foo.keyring",
+                append(b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n", sig),
+            ),
+            (
+                "foo.keyring",
+                append(key, b"-----BEGIN PGP SIGNATURE-----\nabc\n"),
+            ),
+            // Two BEGINs, one END: the first block never closes.
+            (
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP SIGNATURE-----\nabc\n-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
+            ),
+            // An END of the other type does not close the block.
+            (
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----\n".to_vec(),
+            ),
+            // Blocks are sequential, never interleaved.
+            (
+                "foo.keyring",
+                b"-----BEGIN PGP SIGNATURE-----\nabc\n-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP SIGNATURE-----\n-----END PGP PUBLIC KEY BLOCK-----\n".to_vec(),
+            ),
+            // A stray END before, and an extra END after, a
+            // complete block are unmatched armor, not a pass.
+            (
+                "src.tar.gz.asc",
+                append(b"-----END PGP SIGNATURE-----\n", sig),
+            ),
+            (
+                "src.tar.gz.asc",
+                append(sig, b"-----END PGP SIGNATURE-----\n"),
+            ),
+        ];
+        for (name, bytes) in &cases {
+            assert_eq!(
+                rules(&[(name, bytes)]),
+                ["signature-truncated"],
+                "{name}: {}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn partial_and_unknown_armor_prefixes_refuse_or_report_unjudged() {
+        // Any `-----BEGIN PGP` / `-----END PGP` prefix that is
+        // not a complete known block closing in order is
+        // truncated or unmatched armor, never a silent pass
+        // behind a complete block or under a type this check
+        // does not classify. A complete block of an unclassified
+        // type is unjudged, not a pass.
+        let sig: &[u8] = b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
+        let append = |complete: &[u8], tail: &[u8]| {
+            let mut bytes = complete.to_vec();
+            bytes.extend_from_slice(tail);
+            bytes
+        };
+        let refused: Vec<(&str, Vec<u8>)> = vec![
+            // A partial header: four dashes on either side.
+            (
+                "src.tar.gz.asc",
+                b"----BEGIN PGP SIGNATURE----\nabc\n----END PGP SIGNATURE----\n".to_vec(),
+            ),
+            (
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP SIGNATURE----\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
+            ),
+            (
+                "src.tar.gz.asc",
+                b"----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
+            ),
+            // Truncated blocks of types beyond the two classified
+            // ones, in the files that plausibly carry them.
+            (
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP MESSAGE-----\nabc\n".to_vec(),
+            ),
+            (
+                "foo.keyring",
+                b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n".to_vec(),
+            ),
+            // A partial BEGIN or END header behind a complete
+            // block, cut at the type, the dashes, or the keyword.
+            ("src.tar.gz.asc", append(sig, b"-----BEGIN PGP SIGN")),
+            (
+                "src.tar.gz.asc",
+                append(sig, b"-----BEGIN PGP SIGNATURE--\n"),
+            ),
+            ("src.tar.gz.asc", append(sig, b"-----BEGIN PG")),
+            (
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGN".to_vec(),
+            ),
+            // An unclassified block closed by the wrong END, and
+            // one truncated behind a complete block.
+            (
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
+            ),
+            (
+                "src.tar.gz.asc",
+                append(sig, b"-----BEGIN PGP MESSAGE-----\nabc\n"),
+            ),
+            // A clearsigned header with no signature block after
+            // it never closes.
+            (
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\ntext\n".to_vec(),
+            ),
+        ];
+        for (name, bytes) in &refused {
+            assert_eq!(
+                rules(&[(name, bytes)]),
+                ["signature-truncated"],
+                "{name}: {}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+
+        // Complete blocks of unclassified types report unjudged:
+        // the shape closes, but a message is not a signature and
+        // a private key block is not a public keyring shape.
+        let unjudged: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----\n".to_vec(),
+            ),
+            (
+                "foo.keyring",
+                b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----\n"
+                    .to_vec(),
+            ),
+            (
+                "foo.keyring",
+                append(
+                    b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----\n",
+                    b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----\n",
+                ),
+            ),
+        ];
+        for (name, bytes) in &unjudged {
+            assert!(
+                rules(&[(name, bytes)]).is_empty(),
+                "{name}: {}",
+                String::from_utf8_lossy(bytes)
+            );
+            assert_eq!(
+                skipped(&[(name, bytes)]).len(),
+                1,
+                "{name}: {}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+
+        // A clearsigned message carries its signature block
+        // after the signed-message header and passes.
+        let clearsigned = append(
+            b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\ntext\n",
+            sig,
+        );
+        assert!(rules(&[("src.tar.gz.asc", &clearsigned)]).is_empty());
+        assert!(skipped(&[("src.tar.gz.asc", &clearsigned)]).is_empty());
+    }
+
+    #[test]
+    fn many_armor_blocks_scan_in_one_pass() {
+        // Tens of thousands of complete blocks: a scan that
+        // re-searches the remainder for every marker is
+        // quadratic in the block count, a single pass is not.
+        // The count keeps the linear scan instant while a
+        // quadratic one would dominate the suite.
+        let sig: &[u8] = b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
+        let key: &[u8] =
+            b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        let mut bytes = Vec::with_capacity((sig.len() + key.len()) * 20_000);
+        for _ in 0..20_000 {
+            bytes.extend_from_slice(sig);
+            bytes.extend_from_slice(key);
+        }
+        assert!(rules(&[("foo.keyring", &bytes)]).is_empty());
+    }
+
+    #[test]
+    fn missing_bytes_report_skipped_never_pass() {
+        let view = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), "Name: foo\n".to_string()),
+            ("fix.patch".to_string(), String::new()),
+            ("src.zip".to_string(), String::new()),
+        ]);
+        assert!(
+            ByteContentValidator
+                .validate(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+        let lines = ByteContentValidator.skipped(&view, None, ValidationCtx::default());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        // The registry carries the check: a byte-less view
+        // surfaces the skips through the registry too.
+        let registry = ValidatorRegistry::new();
+        let lines = registry.skipped(&view, None, ValidationCtx::default());
+        assert!(
+            lines.iter().any(|line| line.contains("byte-content")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn repeated_byte_names_keep_last_and_zip64_directory_reads() {
+        let view = EffectivePackage::new(vec![("fix.patch".to_string(), String::new())])
+            .with_file_bytes([
+                ("fix.patch".to_string(), Vec::new()),
+                ("fix.patch".to_string(), UNIFIED.to_vec()),
+            ]);
+        assert_eq!(view.file_bytes("fix.patch"), Some(UNIFIED));
+        assert!(
+            ByteContentValidator
+                .validate(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+        // ZIP64: saturated plain fields, locator + record naming
+        // one plain central entry.
+        let mut zip = zip_with_flags(0);
+        let eocd_at = zip.len() - 22;
+        zip.truncate(eocd_at);
+        let record_at = zip.len();
+        zip.extend_from_slice(b"PK\x06\x06");
+        zip.extend_from_slice(&44u64.to_le_bytes()); // record size after this field
+        zip.extend_from_slice(&[0u8; 4]); // versions
+        zip.extend_from_slice(&[0u8; 8]); // disks
+        zip.extend_from_slice(&1u64.to_le_bytes()); // entries on disk
+        zip.extend_from_slice(&1u64.to_le_bytes()); // entries total
+        zip.extend_from_slice(&(eocd_at as u64).to_le_bytes()); // directory size
+        zip.extend_from_slice(&0u64.to_le_bytes()); // directory offset
+        zip.extend_from_slice(b"PK\x06\x07");
+        zip.extend_from_slice(&0u32.to_le_bytes()); // disk with record
+        zip.extend_from_slice(&(record_at as u64).to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&[0u8; 4]);
+        zip.extend_from_slice(&0xffffu16.to_le_bytes());
+        zip.extend_from_slice(&0xffffu16.to_le_bytes());
+        zip.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        zip.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        assert!(
+            rules(&[("src.zip", &zip)]).is_empty(),
+            "{:?}",
+            skipped(&[("src.zip", &zip)])
+        );
+    }
+
+    #[test]
+    fn registry_refuses_empty_patch_with_bytes() {
+        let view = view(&[
+            ("foo.spec", b"Name: foo\nVersion: 1\nPatch0: fix.patch\n"),
+            ("fix.patch", b""),
+        ]);
+        let findings = ValidatorRegistry::new().run(&view, None, ValidationCtx::default());
+        assert!(
+            findings.iter().any(|finding| finding.rule == "patch-empty"),
+            "{findings:?}"
         );
     }
 }
