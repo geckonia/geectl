@@ -392,19 +392,21 @@ struct PreambleLine<'a> {
     /// The line without its trailing whitespace (the newline
     /// included).
     line: &'a [u8],
-    /// The normalized directive: the first whitespace-delimited
-    /// token, truncated at a second `%` so `%prep%{?foo}` reads
-    /// as `%prep`, and ASCII-lowercased so every consumer
-    /// compare reads the same classification. Empty on a blank
-    /// line.
-    directive: Vec<u8>,
-    /// The first token as written, before truncation and case
-    /// normalization: a consumer that relies on the exact
-    /// directive (patch placement's `%prep` / `%autosetup`)
-    /// judges this, not the truncated form.
+    /// The directive token as written: the first
+    /// whitespace-delimited token, truncated at a second `%`
+    /// so `%prep%{?foo}` reads as `%prep`. Case is kept, and
+    /// every compare judges it as rpm and the spec model do:
+    /// section names case-insensitively, conditional and
+    /// parser directives and a relied-on `%autosetup`
+    /// exact-case. Empty on a blank line.
+    directive: &'a [u8],
+    /// The first token as written, before truncation: a
+    /// consumer that relies on the exact directive (patch
+    /// placement's `%prep` / `%autosetup`) judges this, not
+    /// the truncated form.
     raw_directive: &'a [u8],
-    /// The raw token carried a macro suffix the normalized
-    /// directive truncated away (`%autosetup%{?foo:-N}`).
+    /// The raw token carried a macro suffix the directive
+    /// truncated away (`%autosetup%{?foo:-N}`).
     truncated: bool,
     /// A comment line ending in a backslash: it does not open a
     /// continuation here, but whether rpm swallows the next
@@ -431,7 +433,9 @@ struct PreambleLine<'a> {
 /// the order the Release scan always applied: a conditional
 /// open increments before the line is judged, `%else` /
 /// `%elif*` clear a literal-`%if 0` inactive block at their own
-/// depth, and `%endif` decrements after clearing.
+/// depth, and `%endif` decrements after clearing. Conditional
+/// spellings are exact-case, like rpm: `%IF` opens nothing and
+/// `%ENDIF` closes nothing.
 struct PreambleScanner<'a> {
     rest: &'a [u8],
     offset: usize,
@@ -493,14 +497,12 @@ impl<'a> Iterator for PreambleScanner<'a> {
                 .map(|idx| &raw_directive[..idx + 1])
         });
         let truncated = truncated_token.is_some();
-        let directive = truncated_token
-            .unwrap_or(raw_directive)
-            .to_ascii_lowercase();
+        let directive = truncated_token.unwrap_or(raw_directive);
         if !skipped {
-            match directive.as_slice() {
-                _ if is_conditional_open(&directive) => {
+            match directive {
+                _ if is_conditional_open(directive) => {
                     self.conditional_depth += 1;
-                    if directive.as_slice() == b"%if"
+                    if directive == b"%if"
                         && line.trim_ascii_start()[3..].trim_ascii() == b"0"
                         && self.inactive_depth.is_none()
                     {
@@ -511,7 +513,7 @@ impl<'a> Iterator for PreambleScanner<'a> {
                     if self.inactive_depth == Some(self.conditional_depth) {
                         self.inactive_depth = None;
                     }
-                    if directive.as_slice() == b"%endif" {
+                    if directive == b"%endif" {
                         self.conditional_depth = self.conditional_depth.saturating_sub(1);
                     }
                 }
@@ -555,7 +557,7 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
             continue;
         }
         let line = scanned.line;
-        if is_spec_section(&scanned.directive) {
+        if is_spec_section(scanned.directive) {
             if scanned.conditional_depth == 0 {
                 break;
             }
@@ -612,8 +614,10 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
     })
 }
 
-/// Whether a normalized directive opens a spec conditional,
-/// for the shared preamble scanner.
+/// Whether a directive token opens a spec conditional, for
+/// the shared preamble scanner. Exact-case, like rpm and
+/// `ConditionalKind::classify` in the spec model: `%IF` and
+/// `%IfArch` open nothing.
 fn is_conditional_open(directive: &[u8]) -> bool {
     matches!(
         directive,
@@ -621,6 +625,9 @@ fn is_conditional_open(directive: &[u8]) -> bool {
     )
 }
 
+/// Whether a directive token opens a spec section.
+/// Case-insensitive, like rpm and `SectionKind::classify`
+/// in the spec model: `%PREP` and `%Package` are sections.
 fn is_spec_section(directive: &[u8]) -> bool {
     const SECTIONS: &[&[u8]] = &[
         b"%package",
@@ -820,22 +827,30 @@ mod tests {
         assert_eq!(&scriptlet[release_value_range(scriptlet).unwrap()], b"1");
         let inactive = b"%if 0\nRelease: 9\n%description\n%endif\nRelease: 1\n";
         assert_eq!(&inactive[release_value_range(inactive).unwrap()], b"1");
-        // Conditional directives normalize case in the shared
-        // scanner, like every other directive compare.
-        let inactive_upper = b"%IF 0\nRelease: 9\n%DESCRIPTION\n%ENDIF\nRelease: 1\n";
-        assert_eq!(
-            &inactive_upper[release_value_range(inactive_upper).unwrap()],
-            b"1"
+        // Conditional directives are exact-case, like rpm and
+        // the spec model: %IF opens no inactive block, so both
+        // Release tags stand unconditional and the scan refuses
+        // rather than skipping the first as dead.
+        let inactive_upper = b"%IF 0\nRelease: 9\n%ENDIF\nRelease: 1\n";
+        assert!(
+            release_value_range(inactive_upper)
+                .unwrap_err()
+                .to_string()
+                .contains("several Release: tags"),
+            "{}",
+            release_value_range(inactive_upper).unwrap_err()
         );
-        // %ELSE clears the inactive block (the Release after it
-        // is judged, and refused as conditional), where an
-        // unrecognized %ELSE would leave it skipped entirely.
-        let else_upper = b"%if 0\nRelease: 9\n%ELSE\nRelease: 1\n%ENDIF\n";
+        // %ELSE is no branch either: it does not clear the
+        // literal-%if 0 inactive block, so the Release after it
+        // stays dead and no main Release is identified.
+        let else_upper = b"%if 0\nRelease: 9\n%ELSE\nRelease: 1\n%endif\n";
         assert!(
             release_value_range(else_upper)
                 .unwrap_err()
                 .to_string()
-                .contains("tag in the spec preamble")
+                .contains("no Release: tag"),
+            "{}",
+            release_value_range(else_upper).unwrap_err()
         );
     }
 

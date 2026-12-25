@@ -467,9 +467,13 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
     // a dead Patch tag reserves its number and a dead section or
     // `%autosetup` refuses, so placement never trusts a branch
     // the scanner cannot prove rpm takes. Directive case is
-    // normalized by the scanner for every compare below; the
-    // `%prep` / `%autosetup` the patch relies on must still be
-    // the exact token, with no macro suffix to expand into
+    // judged as rpm and the spec model judge it: sections
+    // (`%package`, `%prep`, `%patchlist`) case-insensitively,
+    // the parser directive `%include` and the relied-on
+    // `%autosetup` exact-case, so `%Include` refuses nothing
+    // and `%AutoSetup` applies nothing. The `%prep` /
+    // `%autosetup` the patch relies on must still be the
+    // exact token, with no macro suffix to expand into
     // arguments that skip the patch.
     for scanned in super::PreambleScanner::new(spec.as_bytes()) {
         let line = std::str::from_utf8(scanned.line).unwrap_or_default();
@@ -486,9 +490,9 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
         if scanned.skipped || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let directive = scanned.directive.as_slice();
+        let directive = scanned.directive;
         let conditional_depth = scanned.conditional_depth;
-        if matches!(directive, b"%include" | b"%patchlist") {
+        if directive == b"%include" || directive.eq_ignore_ascii_case(b"%patchlist") {
             return Err(invalid(
                 "cannot place a PTF patch in a spec with %include or %patchlist",
             ));
@@ -502,7 +506,7 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
             }
             insertion = Some(scanned.start);
         }
-        if directive == b"%prep" {
+        if directive.eq_ignore_ascii_case(b"%prep") {
             if scanned.truncated
                 || !scanned.raw_directive.eq_ignore_ascii_case(b"%prep")
                 || prep
@@ -520,11 +524,11 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
                 return Err(invalid("no unconditional %autosetup applies the PTF patch"));
             }
             prep = false;
-            in_preamble = directive == b"%package";
+            in_preamble = directive.eq_ignore_ascii_case(b"%package");
         } else if prep {
             if directive != b"%autosetup"
                 || scanned.truncated
-                || !scanned.raw_directive.eq_ignore_ascii_case(b"%autosetup")
+                || scanned.raw_directive != b"%autosetup"
                 || autosetup
                 || conditional_depth != 0
                 || line
@@ -702,17 +706,23 @@ mod tests {
     }
 
     #[test]
-    fn patch_placement_normalizes_directive_case() {
-        // One classification rules every consumer: directive
-        // case is normalized in the shared scanner, so the
-        // refusal, section, and prep/autosetup compares all
-        // read the same directive.
+    fn patch_placement_directive_case_matches_rpm() {
+        // One classification rules every consumer, the spec
+        // model's: sections are case-insensitive, conditional
+        // and parser directives and the relied-on %autosetup
+        // are exact-case.
+        // Exact %include and a %patchlist section (any case:
+        // it is a section) refuse; %Include is no include in
+        // rpm, so it does not refuse on that ground.
         for ambiguous in [
-            SPEC.replace("%description\n", "%Include other.inc\n%description\n"),
+            SPEC.replace("%description\n", "%include other.inc\n%description\n"),
             SPEC.replace("%description\n", "%PatchList\n%description\n"),
         ] {
             assert!(patch_spec(&ambiguous, "fix.patch", "1").is_err());
         }
+        let not_include = SPEC.replace("%description\n", "%Include other.inc\n%description\n");
+        let updated = patch_spec(&not_include, "fix.patch", "1").unwrap();
+        assert!(updated.contains("Patch5: fix.patch\n"), "{updated}");
         // A subpackage Patch tag reserves its number whatever
         // case %package carries: no duplicate Patch5.
         let subpackage = SPEC.replace(
@@ -721,21 +731,26 @@ mod tests {
         );
         let updated = patch_spec(&subpackage, "fix.patch", "1").unwrap();
         assert!(updated.contains("Patch6: fix.patch\n"), "{updated}");
-        // %PREP / %AutoSetup are the prep section and its
-        // autosetup, not an ambiguous shape.
-        let upper = SPEC
-            .replace("%prep\n", "%PREP\n")
-            .replace("%autosetup -p1", "%AutoSetup -p1");
-        let updated = patch_spec(&upper, "fix.patch", "1").unwrap();
+        // %PREP is the prep section (sections ignore case);
+        // %AutoSetup is an undefined macro in rpm, not the
+        // autosetup applying the patch, so it refuses.
+        let upper_prep = SPEC.replace("%prep\n", "%PREP\n");
+        let updated = patch_spec(&upper_prep, "fix.patch", "1").unwrap();
         assert!(updated.contains("Patch5: fix.patch\n"), "{updated}");
-        // Conditional directives normalize too: a dead Patch
-        // tag inside %IF 0 still reserves its number.
-        let dead = SPEC.replace(
+        for ambiguous in [
+            SPEC.replace("%autosetup -p1", "%AutoSetup -p1"),
+            SPEC.replace("%autosetup -p1", "%AUTOSETUP -p1"),
+        ] {
+            assert!(patch_spec(&ambiguous, "fix.patch", "1").is_err());
+        }
+        // %ENDIF closes nothing: the conditional stays open
+        // over the section boundary, so placement refuses
+        // rather than trusting the upper-case spelling.
+        let unclosed = SPEC.replace(
             "%description\n",
-            "%IF 0\nPatch99: dead.patch\n%ENDIF\n%description\n",
+            "%if 0\nPatch99: dead.patch\n%ENDIF\n%description\n",
         );
-        let updated = patch_spec(&dead, "fix.patch", "1").unwrap();
-        assert!(updated.contains("Patch100: fix.patch\n"), "{updated}");
+        assert!(patch_spec(&unclosed, "fix.patch", "1").is_err());
     }
 
     #[test]

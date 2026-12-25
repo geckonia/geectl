@@ -9,13 +9,18 @@
 //! Versioned in lockstep with geectl.
 //!
 //! - [`spec`]: the spec text model (`parse_spec` / `SpecInfo`),
-//!   the exact case-insensitive section / conditional / parser
-//!   directive classification, numbered-tag definitions, and
-//!   the `Source:`/`Patch:` value helpers.
+//!   the exact classification — sections case-insensitive,
+//!   conditional and parser directives exact-case, like rpm —
+//!   the canonical section name, numbered-tag definitions, the
+//!   single-line tag/directive readers (re-exported from
+//!   [`document`], one type each), and the `Source:`/`Patch:`
+//!   value helpers.
 //! - [`document`]: the line-indexed document model over
 //!   [`spec`]: every line classified with line number, byte
 //!   span, section and conditional context, comment blocks,
-//!   and the macro-span contract.
+//!   and the macro-span contract, plus the single-line
+//!   `parse_tag_line` / `parse_directive_line` readers over
+//!   the same line types.
 //! - [`version`]: the one RPM version ordering and the typed
 //!   EVR parsed fail-closed over it.
 //! - [`text`]: mixed-encoding text decoding shared with the

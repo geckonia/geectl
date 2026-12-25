@@ -29,9 +29,16 @@
 //! comment-block state, so the top-level lines after the body
 //! inherit the context from before it; a conditional frame
 //! records the guard as written, never its truth.
+//!
+//! The single-line readers [`parse_tag_line`] and
+//! [`parse_directive_line`] parse one line into the same
+//! [`TagLine`] / [`DirectiveLine`] types the document carries,
+//! for a consumer judging a line where it stands without the
+//! whole document; [`crate::spec`] re-exports both readers and
+//! both types, so the two paths name one model, never two.
 use crate::spec::{
     ConditionalKind, MacroClosers, ParserDirectiveKind, ScanStep, ScannerState, SectionKind,
-    TagNumber,
+    TagNumber, consume_macro_number,
 };
 use std::ops::Range;
 
@@ -189,37 +196,76 @@ pub fn macro_spans(text: &str) -> Vec<MacroSpan> {
 /// A tag-shaped line: `Name: value`, `Source0: file`,
 /// `Patch%{n}: file`, `Requires(post): dep`. The name is as
 /// written (tag names are case-insensitive; compare with
-/// `eq_ignore_ascii_case`), the number is the
-/// [`TagNumber`] shape after it, and the value is the trimmed
-/// remainder after the colon, macros and any trailing comment
-/// left as written — a lint reads the raw remainder here,
-/// where [`crate::spec::parse_spec`] reads its judged value.
+/// [`TagLine::name_is`]), the number is the [`TagNumber`]
+/// shape after it, and the value is the trimmed remainder
+/// after the colon, macros and any trailing comment left as
+/// written — a lint reads the raw remainder here, where
+/// [`crate::spec::parse_spec`] reads its judged value.
+///
+/// The grammar is the one every tag reader in this crate
+/// shares: an ASCII-letter name, an optional attached number
+/// (digits or a macro expansion), an optional `(qualifier)`
+/// after the number — never before it (`Requires(post)0:` is
+/// refused, like rpm) — with optional whitespace before the
+/// qualifier (`Requires (post):`) and before the colon. The
+/// qualifier is the text inside the parens as written, empty
+/// included (`Requires():` is `Some("")`): present, and for
+/// the consumer to judge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TagLine<'a> {
-    /// The tag name as written, without number or qualifier.
+    /// The tag name as written, without number or qualifier:
+    /// ASCII letters only.
     pub name: &'a str,
-    /// Byte range of the name in the document.
+    /// Byte range of the name in the document (in the line
+    /// itself for [`parse_tag_line`]).
     pub name_span: Range<usize>,
     /// The number shape after the name: bare, digits, or a
     /// macro expansion whose number cannot be judged here.
     pub number: TagNumber<'a>,
     /// The parenthesised qualifier as written inside the
-    /// parens (`Requires(post):` is `Some("post")`), when one
-    /// stands immediately after the name and number.
+    /// parens (`Requires(post,pre):` is `Some("post,pre")`,
+    /// `Summary(fr):` is `Some("fr")`), when one stands after
+    /// the name and number, whitespace before it included.
     pub qualifier: Option<&'a str>,
     /// The trimmed remainder after the tag colon.
     pub value: &'a str,
-    /// Byte range of the value in the document; empty at the
-    /// end of the trimmed line when the tag carries no value.
+    /// Byte range of the value in the document (in the line
+    /// itself for [`parse_tag_line`]); empty at the end of
+    /// the trimmed line when the tag carries no value.
     pub value_span: Range<usize>,
+    /// Bytes of leading whitespace before the tag name. A
+    /// consumer whose reference grammar anchors tags at
+    /// column zero checks this instead of re-anchoring with
+    /// a regex.
+    pub indent: usize,
+    /// Whether whitespace stands between the tag (name,
+    /// number and qualifier) and the colon (`Name : foo`).
+    /// rpm accepts the spelling; a consumer preserving a
+    /// reference grammar that does not can refuse it on
+    /// this flag.
+    pub whitespace_before_colon: bool,
+    /// Whether whitespace stands between the tag (name and
+    /// number) and its qualifier (`Requires (post): foo`).
+    /// rpm accepts the spelling, and
+    /// [`crate::spec::parse_spec`] records the `Requires`
+    /// form; a consumer preserving a reference grammar that
+    /// does not can refuse it on this flag. Always `false`
+    /// when the line carries no qualifier.
+    pub whitespace_before_qualifier: bool,
 }
 
 impl TagLine<'_> {
     /// Whether this tag is `name`, case-insensitively: the
     /// one comparison every tag reader here makes.
-    pub fn is(&self, name: &str) -> bool {
+    pub fn name_is(&self, name: &str) -> bool {
         self.name.eq_ignore_ascii_case(name)
+    }
+
+    /// Whether this tag is `name`, case-insensitively; the
+    /// short form of [`TagLine::name_is`].
+    pub fn is(&self, name: &str) -> bool {
+        self.name_is(name)
     }
 }
 
@@ -276,16 +322,74 @@ pub struct ParserLine<'a> {
 /// Any other `%name` directive line: `%setup`, `%patch0`,
 /// `%autosetup`, `%make_build`. A line opening with a macro
 /// expansion (`%{name}.patch`, a `%sourcelist` entry) is
-/// [`LineKind::Body`], not a directive.
+/// [`LineKind::Body`], not a directive. A conditional or
+/// parser spelling rpm rejects (`%IF`, `%DEFINE`, `%GLOBAL`)
+/// is a directive here, never a conditional or parser line:
+/// those classifications are exact-case (see
+/// [`crate::spec::ConditionalKind`]).
+///
+/// [`parse_directive_line`] reads the same type from one
+/// line, under the stricter bare-`%word` grammar there: the
+/// document also classifies digit- and hyphen-carrying
+/// tokens (`%patch0`, `%files-foo`, `%define2`) as
+/// directives in context, where the single-line reader
+/// refuses them. A parenthesised or dotted token
+/// (`%attr(...)`, `%if(0)`, `%files.foo`) is
+/// [`LineKind::Body`] in the document and refused by the
+/// single-line reader alike.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DirectiveLine<'a> {
-    /// The directive token as written, `%` included.
+    /// The directive name without the `%`, as written
+    /// (`package`, `ifarch`, `define`, `patch0`).
+    pub name: &'a str,
+    /// The directive token as written, `%` included: the
+    /// form [`crate::spec::is_spec_section_directive`],
+    /// [`crate::spec::is_conditional_directive`] and
+    /// [`crate::spec::is_parser_directive`] judge.
     pub token: &'a str,
-    /// Byte range of the token in the document.
+    /// Byte range of the token in the document (in the line
+    /// itself for [`parse_directive_line`]).
     pub token_span: Range<usize>,
+    /// The text after the directive token, as written:
+    /// empty, or starting with the whitespace that ended
+    /// the token (`%package -n foo` rests at ` -n foo`).
+    pub rest: &'a str,
     /// The trimmed remainder after the token.
     pub args: &'a str,
+    /// Bytes of leading whitespace before the `%`.
+    pub indent: usize,
+}
+
+impl DirectiveLine<'_> {
+    /// Whether this directive opens a spec section (see
+    /// [`crate::spec::is_spec_section_directive`]).
+    pub fn is_section(&self) -> bool {
+        crate::spec::is_spec_section_directive(self.token)
+    }
+
+    /// The canonical lowercase section this directive opens
+    /// (see [`crate::spec::spec_section_name`]), or `None`
+    /// when it opens none. The `name` field keeps the
+    /// spelling as written (`DESCRIPTION`); compare this,
+    /// not `name`, for the section identity.
+    pub fn section_name(&self) -> Option<&'static str> {
+        crate::spec::spec_section_name(self.token)
+    }
+
+    /// Whether this directive is a conditional directive
+    /// (see [`crate::spec::is_conditional_directive`]),
+    /// exact-case like rpm.
+    pub fn is_conditional(&self) -> bool {
+        crate::spec::is_conditional_directive(self.token)
+    }
+
+    /// Whether this directive is a parser directive (see
+    /// [`crate::spec::is_parser_directive`]), exact-case
+    /// like rpm.
+    pub fn is_parser(&self) -> bool {
+        crate::spec::is_parser_directive(self.token)
+    }
 }
 
 /// A comment line: optional indentation, then `#`. The text
@@ -702,9 +806,12 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
                 })
             } else if is_directive_token(token) {
                 LineKind::Directive(DirectiveLine {
+                    name: &token[1..],
                     token,
                     token_span,
+                    rest: &line_text[indent + token.len()..],
                     args,
+                    indent,
                 })
             } else {
                 LineKind::Body
@@ -835,95 +942,130 @@ fn is_directive_token(token: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Read a tag-shaped line, or `None` when the line is not
-/// one: optional indentation, a name, an optional number and
-/// attached macro suffix, an optional immediate qualifier,
-/// optional whitespace, the colon, and the value. The shapes
-/// [`crate::spec::numbered_tag_definition`] accepts for
-/// `Source:`/`Patch:` are tag shapes here too, and junk
-/// between the name and the colon (`Patch 1:`, `Patchfoo:` is
-/// its own tag name, `FOO=bar:`) is not a tag.
-fn parse_tag(line: &str, line_start: usize) -> Option<TagLine<'_>> {
-    let trimmed = line.trim_start();
-    let indent = line.len() - trimmed.len();
-    let bytes = trimmed.as_bytes();
-    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+/// Parse one line as a tag line, or `None` when it is not
+/// one, under the [`TagLine`] grammar: leading whitespace,
+/// an ASCII-letter tag name, an optional attached number
+/// (digits or a macro expansion), an optional `(qualifier)`
+/// after the number with optional whitespace before it,
+/// optional whitespace before the colon, the colon, and the
+/// value. Anything else — a comment, a directive, prose with
+/// a colon later in the line (`see https://example.com`), a
+/// suffixed name (`Patchfoo:` is the tag `Patchfoo`, never
+/// `Patch`), junk between the tag and the colon
+/// (`Patch 1:`) — is not a tag line and returns `None`,
+/// never a guessed parse. Spans are byte ranges in `line`.
+/// The value is the raw remainder trimmed at both ends,
+/// macros and any trailing comment left as written: a
+/// comment-only value stays `# comment` here and reads as
+/// present-but-empty in [`crate::spec::parse_spec`].
+/// Judging the value is the consumer's rule, not the
+/// model's. A grammatical tag is not necessarily a tag
+/// `parse_spec` records: generic number/qualifier shapes
+/// (`Name(foo):`, `Name%{n}:`, `Patch0(foo):`) parse here
+/// and record nothing there.
+pub fn parse_tag_line(line: &str) -> Option<TagLine<'_>> {
+    parse_tag(line, 0)
+}
+
+/// Parse one line as a bare `%directive` line, or `None`
+/// when it is not one: the classification counterpart of
+/// [`parse_tag_line`] for section headers, conditional
+/// directives and parser directives. The directive word is
+/// ASCII letters and underscores and ends at a word
+/// boundary: whitespace or the end of the line must follow
+/// it, so a longer macro name (`%files-foo`, `%define2`), a
+/// suffixed token (`%files.foo`), a numbered invocation
+/// (`%patch0`), a parenthesised invocation (`%attr(...)`,
+/// `%if(0)`) and a macro-expansion statement (`%{...}`,
+/// `%(...)`) are macro invocations, not directives, and
+/// return `None`. Spans are byte ranges in `line`.
+pub fn parse_directive_line(line: &str) -> Option<DirectiveLine<'_>> {
+    let indent = line.len() - line.trim_start().len();
+    let rest = line[indent..].strip_prefix('%')?;
+    let name_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic() || *b == b'_')
+        .count();
+    if name_len == 0 {
         return None;
     }
-    let name_len = bytes
-        .iter()
-        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
-        .count();
-    // Trailing digits of the name run are the number, not
-    // part of the name: `Source0` is Source number 0, while
-    // `BuildRequires` carries no number. A name that is all
-    // letters then digits splits at the first digit; a digit
-    // inside the letters (`Foo1Bar`) stays name text.
-    let name_run = &trimmed[..name_len];
-    let digit_at = name_run
-        .bytes()
-        .position(|b| b.is_ascii_digit())
-        .filter(|at| name_run[*at..].bytes().all(|b| b.is_ascii_digit()));
-    let (name, digits) = match digit_at {
-        Some(at) => (&name_run[..at], &name_run[at..]),
-        None => (name_run, ""),
+    let (name, after) = rest.split_at(name_len);
+    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let token = &line[indent..indent + 1 + name_len];
+    Some(DirectiveLine {
+        name,
+        token,
+        token_span: indent..indent + token.len(),
+        rest: after,
+        args: after.trim(),
+        indent,
+    })
+}
+
+/// Read a tag-shaped line at `line_start` in its document,
+/// or `None` when the line is not one, under the
+/// [`TagLine`] grammar. The shapes
+/// [`crate::spec::numbered_tag_definition`] accepts for
+/// `Source:`/`Patch:` are tag shapes here too — the macro
+/// number is consumed by the one shared reader — and junk
+/// between the name and the colon (`Patch 1:`, `Patchfoo:`
+/// is its own tag name, `FOO=bar:`) is not a tag.
+fn parse_tag(line: &str, line_start: usize) -> Option<TagLine<'_>> {
+    let indent = line.len() - line.trim_start().len();
+    let rest = &line[indent..];
+    let name_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if name_len == 0 {
+        return None;
+    }
+    let (name, rest) = rest.split_at(name_len);
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, mut rest) = rest.split_at(digits_len);
+    let mut number = if digits.is_empty() {
+        TagNumber::Bare
+    } else {
+        TagNumber::Numbered(digits)
     };
-    let mut rest = &trimmed[name_len..];
-    let mut macro_number = false;
-    while let Some(after) = rest.strip_prefix('%') {
-        if after.starts_with(['{', '(']) {
-            // The attached macro must close on the line; an
-            // unterminated suffix is not a tag shape.
-            let span = macro_spans(rest).into_iter().next()?;
-            if span.span.start != 0 || !span.closed {
-                return None;
-            }
-            rest = &rest[span.span.end..];
-        } else {
-            let bare_len = after
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .count();
-            if bare_len == 0 {
-                return None;
-            }
-            rest = &after[bare_len..];
-        }
-        macro_number = true;
+    if rest.starts_with('%') {
+        rest = consume_macro_number(rest)?;
+        number = TagNumber::Macro;
     }
+    // Whitespace may stand before the qualifier
+    // (`Requires (post):`, `Summary (fr):`): rpm accepts it
+    // and `parse_spec` records the `Requires` form, so the
+    // line model reads it too and records the spelling.
+    // Without a qualifier the same whitespace is the
+    // whitespace before the colon, judged below.
     let mut qualifier = None;
-    if let Some(after) = rest.strip_prefix('(') {
-        let close = after.find(')')?;
-        let inside = &after[..close];
-        if inside.is_empty()
-            || !inside
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b',' || b == b'_')
-        {
-            return None;
-        }
+    let mut whitespace_before_qualifier = false;
+    let after_whitespace = rest.trim_start();
+    if let Some(after_paren) = after_whitespace.strip_prefix('(') {
+        let (inside, after) = after_paren.split_once(')')?;
         qualifier = Some(inside);
-        rest = &after[close + 1..];
+        whitespace_before_qualifier = after_whitespace.len() != rest.len();
+        rest = after;
     }
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let value = after_colon.trim();
-    // The value is the trimmed suffix of the line, so it ends
-    // where the trimmed line ends (an empty value is an empty
-    // span there).
+    // A number attached after the qualifier
+    // (`Requires(post)0:`) is junk between the tag and the
+    // colon, refused below, like rpm.
+    let trimmed = rest.trim_start();
+    let whitespace_before_colon = trimmed.len() != rest.len();
+    let value = trimmed.strip_prefix(':')?.trim();
+    // The value is the trimmed suffix of the line, so it
+    // ends where the trimmed line ends (an empty value is
+    // an empty span there).
     let value_at = line_start + line.trim_end().len() - value.len();
     Some(TagLine {
         name,
         name_span: line_start + indent..line_start + indent + name.len(),
-        number: if macro_number {
-            TagNumber::Macro
-        } else if digits.is_empty() {
-            TagNumber::Bare
-        } else {
-            TagNumber::Numbered(digits)
-        },
+        number,
         qualifier,
         value,
         value_span: value_at..value_at + value.len(),
+        indent,
+        whitespace_before_colon,
+        whitespace_before_qualifier,
     })
 }
 
@@ -1269,10 +1411,20 @@ Prose Name: not a tag read
         assert_eq!(doc.line(1).expect("line").comment_block, Some(0));
         assert_eq!(doc.line(2).expect("line").comment_block, Some(0));
         // A %dnl between # lines is one run, not two.
-        let doc = parse_document("# one\n%DNL two\n# three\n\n%dnl four\nName: foo\n");
+        let doc = parse_document("# one\n%dnl two\n# three\n\n%dnl four\nName: foo\n");
         assert_eq!(doc.comment_blocks.len(), 2);
         assert_eq!(doc.comment_blocks[0].last_line, 3);
         assert_eq!(doc.comment_blocks[1].first_line, 5);
+        // %DNL is no comment: parser directives are
+        // exact-case, so it breaks the block like any other
+        // directive line and a span spelled in it counts.
+        let doc = parse_document("# one\n%DNL two\n# three\nName: foo\n");
+        assert_eq!(doc.comment_blocks.len(), 2);
+        assert_eq!(doc.line(2).expect("line").comment_block, None);
+        assert!(matches!(
+            doc.line(2).expect("line").kind,
+            LineKind::Directive(DirectiveLine { token: "%DNL", .. })
+        ));
     }
 
     #[test]
@@ -1324,6 +1476,212 @@ Prose Name: not a tag read
         );
         #[cfg(debug_assertions)]
         let _ = started;
+    }
+
+    #[test]
+    fn single_line_tag_reader_parses_the_tag_grammar() {
+        let tag = parse_tag_line("Name: foo").unwrap();
+        assert!(tag.name_is("name"));
+        assert!(tag.is("NAME"));
+        assert_eq!(tag.qualifier, None);
+        assert_eq!(tag.number, TagNumber::Bare);
+        assert_eq!(tag.value, "foo");
+        assert_eq!(tag.indent, 0);
+        assert!(!tag.whitespace_before_colon);
+        assert!(!tag.whitespace_before_qualifier);
+
+        // Indent and whitespace before the colon are
+        // recorded, not normalised away; spans are in the
+        // line.
+        let line = "  Name : foo bar ";
+        let tag = parse_tag_line(line).unwrap();
+        assert_eq!(tag.indent, 2);
+        assert!(tag.whitespace_before_colon);
+        assert_eq!(tag.value, "foo bar");
+        assert_eq!(&line[tag.name_span.clone()], "Name");
+        assert_eq!(&line[tag.value_span.clone()], "foo bar");
+
+        // Numbered, macro-numbered and qualified shapes.
+        let tag = parse_tag_line("Patch12: fix.patch # comment").unwrap();
+        assert_eq!(tag.number, TagNumber::Numbered("12"));
+        assert_eq!(tag.value, "fix.patch # comment");
+        let tag = parse_tag_line("Patch%{?n:1}: fix.patch").unwrap();
+        assert_eq!(tag.number, TagNumber::Macro);
+        assert_eq!(tag.value, "fix.patch");
+        let tag = parse_tag_line("Requires(post,pre): foo").unwrap();
+        assert_eq!(tag.qualifier, Some("post,pre"));
+        assert_eq!(tag.value, "foo");
+        let tag = parse_tag_line("Summary(fr): Bonjour").unwrap();
+        assert_eq!(tag.qualifier, Some("fr"));
+        // An empty qualifier and an empty value are present
+        // shapes for the consumer to judge, not parse
+        // failures.
+        let tag = parse_tag_line("Requires():").unwrap();
+        assert_eq!(tag.qualifier, Some(""));
+        assert_eq!(tag.value, "");
+        // A comment-only value stays raw here; `parse_spec`
+        // reads the same line as present-but-empty.
+        let tag = parse_tag_line("License: # none").unwrap();
+        assert_eq!(tag.value, "# none");
+        // A grammatical tag `parse_spec` records nothing
+        // for still parses.
+        assert!(parse_tag_line("Name(foo): bar").is_some());
+        assert!(parse_tag_line("Patch0(foo): a.patch").is_some());
+    }
+
+    #[test]
+    fn single_line_tag_reader_refuses_non_tag_shapes() {
+        for line in [
+            "",
+            "# Name: foo",
+            "%define name foo",
+            "see https://example.com",
+            "Patch 1: fix.patch",
+            "Patch %{n}: fix.patch",
+            "Patch%{n} junk: fix.patch",
+            "Patch%{n: fix.patch",
+            "Requires(post: foo",
+            "Requires(post)0: foo",
+            "Name foo",
+            "foo-bar: baz",
+            "Foo1Bar: baz",
+            "Foo_Bar: baz",
+            "1Name: foo",
+        ] {
+            assert_eq!(parse_tag_line(line), None, "{line:?}");
+        }
+        // A suffixed name is its own tag, never the prefix
+        // tag.
+        let tag = parse_tag_line("Patchfoo: fix.patch").unwrap();
+        assert!(tag.name_is("Patchfoo"));
+        assert!(!tag.name_is("Patch"));
+    }
+
+    #[test]
+    fn tag_line_allows_whitespace_before_the_qualifier() {
+        // rpm accepts whitespace before a tag qualifier,
+        // and `parse_spec` already records the `Requires`
+        // form: the line model reads the same grammar, in
+        // the single-line reader and in the document.
+        for line in [
+            "Requires (post): /bin/sh",
+            "Requires\t(post) : /bin/sh",
+            "Summary (fr): bonjour",
+        ] {
+            let tag = parse_tag_line(line).unwrap_or_else(|| panic!("{line:?}"));
+            assert!(tag.qualifier.is_some(), "{line:?}");
+            assert!(tag.whitespace_before_qualifier, "{line:?}");
+            let text = format!("{line}\n");
+            let doc = parse_document(&text);
+            let tag = doc.line(1).expect("line").tag().expect("tag");
+            assert!(tag.whitespace_before_qualifier, "{line:?}");
+        }
+        // The spelling is recorded, not normalised away,
+        // and whitespace before the colon records
+        // separately.
+        let tag = parse_tag_line("Requires\t(post) : /bin/sh").unwrap();
+        assert!(tag.whitespace_before_colon);
+        let tag = parse_tag_line("Requires(post): /bin/sh").unwrap();
+        assert!(!tag.whitespace_before_qualifier);
+        assert!(!tag.whitespace_before_colon);
+        let tag = parse_tag_line("Name : foo").unwrap();
+        assert!(!tag.whitespace_before_qualifier);
+        assert!(tag.whitespace_before_colon);
+        let info = crate::spec::parse_spec("Name: foo\nRequires (post): /bin/sh\n");
+        assert_eq!(info.requires, ["/bin/sh"]);
+        // A qualified `Summary(fr):` is not the main
+        // summary: `spec_tag` does not read it as
+        // `Summary`.
+        assert_eq!(
+            crate::spec::spec_tag("Summary(fr): bonjour", "Summary"),
+            None
+        );
+    }
+
+    #[test]
+    fn single_line_directive_reader_requires_a_bare_word() {
+        let directive = parse_directive_line("%package -n foo").unwrap();
+        assert_eq!(directive.name, "package");
+        assert_eq!(directive.token, "%package");
+        assert_eq!(directive.rest, " -n foo");
+        assert_eq!(directive.args, "-n foo");
+        assert_eq!(directive.indent, 0);
+        assert!(directive.is_section());
+        assert_eq!(directive.section_name(), Some("package"));
+        assert!(
+            parse_directive_line("%ifarch x86_64")
+                .unwrap()
+                .is_conditional()
+        );
+        assert!(parse_directive_line("  %define x y").unwrap().is_parser());
+        assert_eq!(parse_directive_line("  %define x y").unwrap().indent, 2);
+        // Sections are case-insensitive, conditional and
+        // parser directives exact-case: the canonical name
+        // is the comparison surface, the spelling as
+        // written stays on `name`.
+        let directive = parse_directive_line("%DESCRIPTION").unwrap();
+        assert_eq!(directive.name, "DESCRIPTION");
+        assert_eq!(directive.section_name(), Some("description"));
+        assert!(!parse_directive_line("%IF 1").unwrap().is_conditional());
+        assert!(!parse_directive_line("%DEFINE x y").unwrap().is_parser());
+        for line in [
+            "",
+            "Name: foo",
+            "%{name}",
+            "%(echo hi)",
+            "%files-foo",
+            "%define2 x y",
+            "%files.foo",
+            "%patch0 -p1",
+            "%attr(0644,root,root) /path",
+            "%if(0)",
+            "%",
+        ] {
+            assert_eq!(parse_directive_line(line), None, "{line:?}");
+        }
+        // The document still classifies the numbered
+        // invocation as a directive in context, with the
+        // same fields filled.
+        let doc = parse_document("%prep\n  %patch0 -p1\n");
+        assert!(matches!(
+            doc.line(2).expect("line").kind,
+            LineKind::Directive(DirectiveLine {
+                name: "patch0",
+                token: "%patch0",
+                rest: " -p1",
+                args: "-p1",
+                indent: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn document_conditional_and_parser_classification_is_exact_case() {
+        // %IF / %DEFINE / %GLOBAL open nothing: they are
+        // plain directive lines, the Requires: under them
+        // is unguarded, and no definition is recorded.
+        // %DESCRIPTION / %Package are sections.
+        let doc = parse_document(
+            "%IF 1\nRequires: bar\n%ENDIF\n%DEFINE x y\n%GLOBAL scope openai\n%DESCRIPTION\nprose\n%Package devel\nSummary: devel\n",
+        );
+        for number in [1, 3, 4, 5] {
+            assert!(
+                matches!(doc.line(number).expect("line").kind, LineKind::Directive(_)),
+                "line {number}"
+            );
+            assert_eq!(doc.line(number).expect("line").conditional_depth(), 0);
+        }
+        assert_eq!(doc.line(2).expect("line").conditional_depth(), 0);
+        assert!(doc.unclosed_conditionals.is_empty());
+        assert!(matches!(
+            doc.line(6).expect("line").kind,
+            LineKind::Section(SectionLine {
+                kind: SectionKind::Description,
+                ..
+            })
+        ));
+        assert!(doc.line(9).expect("line").in_preamble());
     }
 
     #[test]

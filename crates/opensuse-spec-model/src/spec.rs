@@ -7,6 +7,14 @@
 
 use crate::text::has_suffix_ci;
 
+/// The single-line tag/directive readers and their line
+/// types, defined in [`crate::document`] over the same model
+/// the document carries and re-exported here so
+/// `spec::{TagLine, DirectiveLine, parse_tag_line,
+/// parse_directive_line}` resolve: one type each, never a
+/// second line model.
+pub use crate::document::{DirectiveLine, TagLine, parse_directive_line, parse_tag_line};
+
 /// The parsed facts of one spec file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpecInfo {
@@ -118,8 +126,11 @@ fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 /// The value of a spec tag on `line` (`Summary: value`, leading
 /// whitespace and whitespace before the colon allowed, case
 /// insensitive like every tag read here), or None when the line
-/// is not that tag. A value that is only a comment reads as
-/// `Some("")`: present-but-empty, naming nothing.
+/// is not that tag. A qualified spelling (`Summary(fr):`) is
+/// not the unqualified tag and reads as None here;
+/// [`parse_tag_line`] is the reader that carries qualifiers.
+/// A value that is only a comment reads as `Some("")`:
+/// present-but-empty, naming nothing.
 pub fn spec_tag(line: &str, tag: &str) -> Option<String> {
     tag_value(line, tag).map(str::to_string)
 }
@@ -562,9 +573,29 @@ pub fn is_spec_section_directive(token: &str) -> bool {
     SectionKind::classify(token).is_some()
 }
 
+/// The canonical lowercase section name a directive token
+/// opens (`%Package` and `%PACKAGE` are both
+/// `Some("package")`), or `None` when it opens no section:
+/// the name form of [`SectionKind::classify`], over the one
+/// section table. Section names are case-insensitive in
+/// rpm, unlike the conditional and parser directives, and
+/// the match is exact: a token that merely starts with a
+/// section name (`%preparation`, `%filetriggerfoo`,
+/// `%filetrigger-foo`) opens nothing. Compare the canonical
+/// name, never the token as written.
+pub fn spec_section_name(token: &str) -> Option<&'static str> {
+    SectionKind::classify(token).map(|kind| {
+        kind.as_str()
+            .strip_prefix('%')
+            .expect("section tokens carry the %")
+    })
+}
+
 /// A conditional directive, classified exactly and
-/// case-insensitively: the `%if` family rpm supports, the
-/// mid-block `%else`/`%elif` forms, and `%endif`.
+/// exact-case, like rpm: the `%if` family rpm supports, the
+/// mid-block `%else`/`%elif` forms, and `%endif`. `%IF` is
+/// an unknown tag there, not a conditional, unlike the
+/// case-insensitive section names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ConditionalKind {
@@ -594,13 +625,12 @@ impl ConditionalKind {
         ("%endif", ConditionalKind::EndIf),
     ];
 
-    /// Classify a directive token exactly and
-    /// case-insensitively, or `None` when it is no
-    /// conditional directive.
+    /// Classify a directive token exactly and exact-case,
+    /// or `None` when it is no conditional directive.
     pub fn classify(token: &str) -> Option<ConditionalKind> {
         ConditionalKind::TABLE
             .iter()
-            .find(|(name, _)| token.eq_ignore_ascii_case(name))
+            .find(|(name, _)| token == *name)
             .map(|(_, kind)| *kind)
     }
 
@@ -648,7 +678,8 @@ impl ConditionalKind {
 
 /// Whether a directive token is a conditional directive: the
 /// boolean form of [`ConditionalKind::classify`], exact and
-/// case-insensitive. One set for every reader that must not
+/// exact-case (`%IF` is none). One set for every reader
+/// that must not
 /// mistake a conditional for content — list sections in
 /// `parse_spec` and in the patch scan alike.
 pub fn is_conditional_directive(token: &str) -> bool {
@@ -656,9 +687,10 @@ pub fn is_conditional_directive(token: &str) -> bool {
 }
 
 /// A parser directive rpm evaluates before section parsing,
-/// classified exactly and case-insensitively: a macro
+/// classified exactly and exact-case, like rpm: a macro
 /// definition or removal, a build conditional, an include,
-/// or a `%dnl` comment line.
+/// or a `%dnl` comment line. `%DEFINE` defines nothing
+/// there, unlike the case-insensitive section names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ParserDirectiveKind {
@@ -684,13 +716,12 @@ impl ParserDirectiveKind {
         ("%dnl", ParserDirectiveKind::Dnl),
     ];
 
-    /// Classify a directive token exactly and
-    /// case-insensitively, or `None` when it is no parser
-    /// directive.
+    /// Classify a directive token exactly and exact-case,
+    /// or `None` when it is no parser directive.
     pub fn classify(token: &str) -> Option<ParserDirectiveKind> {
         ParserDirectiveKind::TABLE
             .iter()
-            .find(|(name, _)| token.eq_ignore_ascii_case(name))
+            .find(|(name, _)| token == *name)
             .map(|(_, kind)| *kind)
     }
 
@@ -706,7 +737,8 @@ impl ParserDirectiveKind {
 
 /// Whether a directive token is a parser directive: the
 /// boolean form of [`ParserDirectiveKind::classify`], exact
-/// and case-insensitive. Inside a `%sourcelist` /
+/// and exact-case (`%DEFINE` is none). Inside a
+/// `%sourcelist` /
 /// `%patchlist` list such a line names no file, in
 /// `parse_spec` and in the patch scan alike; a list entry
 /// that is a macro expansion (`%{name}.patch`) is none of
@@ -2087,7 +2119,25 @@ pub fn numbered_tag_definition<'a>(line: &'a str, tag: &str) -> Option<NumberedT
     // between the macro and the colon (`Patch%{n} junk:`) is a
     // shape rpm rejects, not a definition. A colon inside the
     // macro (`Patch%{?n:1}:`) is not the tag colon.
-    let mut rest = after;
+    let rest = consume_macro_number(after)?;
+    let value = rest.trim_start().strip_prefix(':')?;
+    Some(NumberedTagDefinition {
+        number: TagNumber::Macro,
+        value: definition_value(value),
+    })
+}
+
+/// Consume one or more macro expansions attached to a tag
+/// name or its digits (`Patch%{n}`, `Patch1%n`), returning
+/// the text after them. `None` when a `%` opens nothing
+/// recognisable or a braced expansion never closes: the
+/// shape is unjudgeable, never guessed at. One reader for
+/// [`numbered_tag_definition`] and the document tag reader,
+/// so the two cannot disagree about a macro-numbered tag;
+/// plain delimiters, escapes and quotes follow the shared
+/// scanner-state model (`Patch%{?n:{2}}:` ends at the
+/// macro's own `}`, not the brace group's).
+pub(crate) fn consume_macro_number(mut rest: &str) -> Option<&str> {
     while rest.starts_with('%') {
         if !rest[1..].starts_with(['{', '(']) {
             // Bare macro number (`Patch%n:`): the macro name
@@ -2102,9 +2152,6 @@ pub fn numbered_tag_definition<'a>(line: &'a str, tag: &str) -> Option<NumberedT
             rest = &rest[1 + name_len..];
             continue;
         }
-        // `Patch%{?n:{2}}:` ends at the macro's own `}`,
-        // not the brace group's: plain delimiters and
-        // escapes follow the shared scanner-state model.
         let mut scanner = ScannerState::macro_only();
         let mut end = None;
         let chars: Vec<(usize, char)> = rest.char_indices().collect();
@@ -2127,12 +2174,9 @@ pub fn numbered_tag_definition<'a>(line: &'a str, tag: &str) -> Option<NumberedT
         }
         rest = &rest[end?..];
     }
-    let value = rest.trim_start().strip_prefix(':')?;
-    Some(NumberedTagDefinition {
-        number: TagNumber::Macro,
-        value: definition_value(value),
-    })
+    Some(rest)
 }
+
 /// `Requires:` / `BuildRequires:`, with an optional
 /// `(qualifier)`, whitespace before the colon allowed like
 /// every other tag, and a trailing comment naming no
@@ -2788,7 +2832,7 @@ mod tests {
     }
 
     #[test]
-    fn directive_classification_is_exact_and_case_insensitive() {
+    fn directive_classification_is_exact_sections_case_insensitive_rest_exact_case() {
         assert_eq!(SectionKind::classify("%PREP"), Some(SectionKind::Prep));
         assert_eq!(
             SectionKind::classify("%Package"),
@@ -2810,18 +2854,29 @@ mod tests {
         assert!(is_spec_section_directive("%CHANGELOG"));
         assert!(!is_spec_section_directive("%changelogx"));
 
+        // Sections stay case-insensitive; the canonical
+        // name is the comparison surface.
+        assert_eq!(spec_section_name("%Package"), Some("package"));
+        assert_eq!(spec_section_name("%DESCRIPTION"), Some("description"));
+        assert_eq!(spec_section_name("%filetriggerfoo"), None);
+        assert_eq!(spec_section_name("package"), None);
+
+        // Conditional and parser directives are exact-case,
+        // like rpm: %IF / %DEFINE / %GLOBAL are none.
         assert_eq!(
-            ConditionalKind::classify("%IfArch"),
+            ConditionalKind::classify("%ifarch"),
             Some(ConditionalKind::IfArch)
         );
         assert!(ConditionalKind::IfArch.is_opener());
         assert!(ConditionalKind::Else.is_branch());
         assert!(ConditionalKind::EndIf.is_closer());
         assert_eq!(ConditionalKind::classify("%ifdef"), None);
-        assert!(is_conditional_directive("%ENDIF"));
+        assert_eq!(ConditionalKind::classify("%IfArch"), None);
+        assert!(!is_conditional_directive("%IF"));
+        assert!(!is_conditional_directive("%ENDIF"));
 
         assert_eq!(
-            ParserDirectiveKind::classify("%GLOBAL"),
+            ParserDirectiveKind::classify("%global"),
             Some(ParserDirectiveKind::Global)
         );
         assert_eq!(
@@ -2829,7 +2884,9 @@ mod tests {
             Some(ParserDirectiveKind::BcondWith)
         );
         assert_eq!(ParserDirectiveKind::classify("%definex"), None);
-        assert!(is_parser_directive("%Dnl"));
+        assert_eq!(ParserDirectiveKind::classify("%GLOBAL"), None);
+        assert!(!is_parser_directive("%DEFINE"));
+        assert!(!is_parser_directive("%Dnl"));
 
         for (token, kind) in SectionKind::TABLE {
             assert_eq!(kind.as_str(), *token);
@@ -2838,18 +2895,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_spec_reads_case_insensitive_sections_and_conditionals() {
+    fn parse_spec_reads_case_insensitive_sections_and_exact_case_conditionals() {
         // One classification everywhere: an uppercase section
-        // ends the preamble, %PACKAGE reopens one, and an
-        // uppercase conditional still guards its Requires:.
+        // ends the preamble and %PACKAGE reopens one, while
+        // an uppercase conditional guards nothing — %IFARCH
+        // is no conditional in rpm, so its Requires: is
+        // unguarded. The exact-case %ifarch form guards.
         let info = parse_spec(
             "Name: foo\nVersion: 1.0\n%IFARCH x86_64\nRequires: bar\n%EndIf\n%DESCRIPTION\nRequires: prose\n%PACKAGE devel\nRequires: baz\n%CHECK\nmake test\n%CHANGELOG\n- entry\n",
         );
         assert_eq!(info.requires, ["bar", "baz"]);
-        assert_eq!(info.requires_conditional, [true, false]);
+        assert_eq!(info.requires_conditional, [false, false]);
         assert_eq!(info.subpackages, ["foo-devel"]);
         assert!(info.has_check);
         assert!(info.has_changelog);
+        let info = parse_spec("Name: foo\n%ifarch x86_64\nRequires: bar\n%endif\n");
+        assert_eq!(info.requires_conditional, [true]);
         assert_eq!(
             extract_spec_version("%DESCRIPTION\nVersion: 9.9\n%PACKAGE\nVersion: 1.0\n"),
             Some("1.0".to_string())

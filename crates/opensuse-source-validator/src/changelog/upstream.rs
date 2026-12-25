@@ -558,7 +558,8 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
 /// The spec's own `%define`/`%global` macros: first definition
 /// wins, a redefinition to a different value reads as undefined.
 /// Read through the document model, like every other reader:
-/// token-exact, case-insensitive, indent-tolerant, and a
+/// token-exact, exact-case like rpm (`%GLOBAL` defines
+/// nothing), indent-tolerant, and a
 /// define spelled in changelog prose or a macro body is not
 /// a definition and poisons nothing. The one macro scan in
 /// the tree — the validator never expands the spec's own
@@ -914,23 +915,32 @@ mod tests {
 
     #[test]
     fn collect_defs_reads_the_document_classification() {
-        // Case-insensitive, indented, token-exact defines
-        // count; %definefoo invents nothing, and a define
-        // spelled in changelog prose or a macro body does
-        // not poison the real definition.
+        // Exact-case, indented, token-exact defines count;
+        // %GLOBAL defines nothing (rpm rejects the
+        // spelling), %definefoo invents nothing, and a
+        // define spelled in changelog prose or a macro body
+        // does not poison the real definition.
         let defs = collect_defs(
-            "%GLOBAL scope openai\n  %define ver 1.2\n%definefoo bar baz\n%define body %{expand:\n%define ver 9.9\n}\n%changelog\n%define ver 8.8\n%global scope evil\n",
+            "%GLOBAL scope evil\n%global scope openai\n  %define ver 1.2\n%definefoo bar baz\n%define body %{expand:\n%define ver 9.9\n}\n%changelog\n%define ver 8.8\n%global scope evil\n",
         );
         assert_eq!(defs.get("scope"), Some(&Some("openai".to_string())));
         assert_eq!(defs.get("ver"), Some(&Some("1.2".to_string())));
         assert!(!defs.contains_key("foo"));
-        // The expansion consumer sees the same definitions.
+        // The expansion consumer sees the same definitions,
+        // and a %GLOBAL spelling expands nothing.
+        let (_, _, _, src) = spec_facts(
+            "Name: thing\n%global scope openai\nSource0: https://registry.npmjs.org/%{scope}/thing/-/thing.tgz\n",
+        );
+        assert_eq!(
+            src.as_deref(),
+            Some("https://registry.npmjs.org/openai/thing/-/thing.tgz")
+        );
         let (_, _, _, src) = spec_facts(
             "Name: thing\n%GLOBAL scope openai\nSource0: https://registry.npmjs.org/%{scope}/thing/-/thing.tgz\n",
         );
         assert_eq!(
             src.as_deref(),
-            Some("https://registry.npmjs.org/openai/thing/-/thing.tgz")
+            Some("https://registry.npmjs.org/%{scope}/thing/-/thing.tgz")
         );
     }
 
