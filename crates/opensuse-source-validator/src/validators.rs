@@ -2228,60 +2228,42 @@ fn line_applications(line: &str) -> LineApplications {
 /// an expansion after the conditional
 /// (`%{?with_x:foo}-%{P:0}`) is not inside it.
 fn conditional_patch_expansion(token: &str) -> bool {
-    for opener in ["%{?", "%{!?"] {
-        let mut search = 0;
-        while let Some(at) = token[search..].find(opener).map(|found| search + found) {
-            // The shared scanner-state model, macro-span
-            // only: the shared quote judgement inside the
-            // span and the shared escape rule, so neither a
-            // balanced quoted closer nor an escaped closer
-            // (`%{?with_x:\\}%{P:0}}`) ends the conditional
-            // early.
-            let mut scanner = ScannerState::macro_only();
-            scanner.open_macro_frame('{');
-            let chars: Vec<(usize, char)> = token.char_indices().collect();
-            let mut i = chars
-                .iter()
-                .position(|(byte, _)| *byte >= at + opener.len())
-                .unwrap_or(chars.len());
-            let mut end = token.len();
-            while i < chars.len() {
-                let (byte, c) = chars[i];
-                match scanner.step(
-                    c,
-                    &token[byte + c.len_utf8()..],
-                    chars.get(i + 1).map(|(_, next)| *next),
-                ) {
-                    ScanStep::MacroOpen
-                    | ScanStep::PlainMacroOpen
-                    | ScanStep::ShellOpen(_)
-                    | ScanStep::EscapedPercent => i += 1,
-                    ScanStep::Delimiter if !scanner.in_macro() => {
-                        end = byte + c.len_utf8();
-                        break;
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            let i = end;
-            let span = &token[at..i.min(token.len())];
-            if span.contains("%{P:")
-                || span.contains("%{PATCH")
-                || span.contains("%{Patch")
-                || span.contains("%{patches}")
-                || span.contains(":%patch")
-                || span.contains(":%autopatch")
-                || span.contains(":%autosetup")
-            {
-                return true;
-            }
-            search = at + opener.len();
+    // One document-model pass over the token: the model
+    // owns where each conditional span ends (shared quote
+    // judgement and escape rule, so a balanced quoted
+    // closer or an escaped closer
+    // (`%{?with_x:\\}%{P:0}}`) ends nothing early, and a
+    // straddling quoted closer (`%{?with_x:'}%{P:0}'`)
+    // ends the conditional exactly where the model ends
+    // the span; an unclosed conditional runs to the token
+    // end). Only outermost conditional spans are read: a
+    // patch marker inside a nested conditional is inside
+    // the outer span's text too, and the outermost spans
+    // are disjoint, so nested conditionals stay linear
+    // instead of rescanning the remaining span per opener.
+    let mut covered_until = 0;
+    for span in crate::document::macro_spans(token) {
+        if span.span.start < covered_until {
+            continue;
+        }
+        let text = span.text(token);
+        if !(text.starts_with("%{?") || text.starts_with("%{!?")) {
+            continue;
+        }
+        covered_until = span.span.end;
+        if text.contains("%{P:")
+            || text.contains("%{PATCH")
+            || text.contains("%{Patch")
+            || text.contains("%{patches}")
+            || text.contains(":%patch")
+            || text.contains(":%autopatch")
+            || text.contains(":%autosetup")
+        {
+            return true;
         }
     }
     false
 }
-
 /// The `%{P:N}` / `%{PATCHN}` expansions and `%{patches}` in
 /// one shell token, plus a macro-conditional application
 /// (`%{?with_foo:%patch0}`) whose expansion cannot be judged.
@@ -8326,6 +8308,27 @@ mod tests {
         assert!(conditional_patch_expansion(
             "%{?with_x:%{expand:'}'}%{P:0}}"
         ));
+        // A quoted closer ends the conditional where the
+        // document span model ends it: the patch expansion
+        // after it is outside the conditional, never
+        // unjudgeable as conditional.
+        assert!(!conditional_patch_expansion("%{?with_x:'}%{P:0}'"));
+        assert!(!conditional_patch_expansion("%{!?with_x:'}%{P:0}'"));
+        assert!(!conditional_patch_expansion("%{?with_x:\"}%{P:0}\""));
+        // Nested conditionals read from one model pass:
+        // rescanning the remaining span per opener is
+        // quadratic in the nesting depth.
+        let nested = format!("{}%{{P:0}}{}", "%{?a:".repeat(20_000), "}".repeat(20_000));
+        let started = std::time::Instant::now();
+        assert!(conditional_patch_expansion(&nested));
+        #[cfg(not(debug_assertions))]
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "nested conditional scan took {:?}",
+            started.elapsed()
+        );
+        #[cfg(debug_assertions)]
+        let _ = started;
     }
 
     #[test]
@@ -9346,6 +9349,14 @@ mod tests {
             "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\napply() {{ echo $(( %patch0 )); }}\n%setup -q\n"
         );
         assert_unjudgeable_spec(&spec, "arithmetic in a function body");
+
+        // Quote simulation past its work budget (repeated
+        // reactive quote pairs in a macro that does not
+        // close on the line) is exotic composition: the
+        // inert fallback reads a longer span, and the line
+        // reports unjudgeable instead of judging it.
+        let prep = format!("echo %{{expand:{}'}} <<EOF '", "'{'".repeat(100));
+        assert_unjudgeable(&prep);
 
         // A shell frame or comment inside a macro nested in
         // a plain-quote segment is exotic composition:
