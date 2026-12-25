@@ -1185,8 +1185,9 @@ fn patch_section(token: &str) -> Option<PatchSection> {
 }
 
 /// Whether a token is a macro definition directive
-/// (`%define` / `%global`), exact and case-insensitive like
-/// every directive read in the model.
+/// (`%define` / `%global`), exact and exact-case like rpm
+/// (`%DEFINE` / `%GLOBAL` define nothing) and like every
+/// parser-directive read in the model.
 fn is_define_token(token: &str) -> bool {
     matches!(
         ParserDirectiveKind::classify(token),
