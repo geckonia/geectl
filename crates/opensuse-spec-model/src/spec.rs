@@ -89,6 +89,12 @@ fn strip_tag_prefix<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 /// a valid spelling (`Name : foo`), so every tag reader trims
 /// before it through this one helper and the readers cannot
 /// disagree about the same spec.
+///
+/// Doc-hidden seam, not stable API: it reads a rest-of-line
+/// fragment for the validator's `BuildSystem:` reader, whose
+/// line shape is validator-internal. The stable tag readers
+/// are [`spec_tag`], [`numbered_tag_definition`], and the
+/// document model in [`crate::document`].
 #[doc(hidden)]
 pub fn colon_value(rest: &str) -> Option<&str> {
     rest.trim_start().strip_prefix(':').map(str::trim)
@@ -112,20 +118,10 @@ fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 /// The value of a spec tag on `line` (`Summary: value`, leading
 /// whitespace and whitespace before the colon allowed, case
 /// insensitive like every tag read here), or None when the line
-/// is not that tag. `parse_spec_meta` reads Summary/Url through
-/// it, so its tag read agrees with `parse_spec` about the same
-/// spec, indented spellings included.
-#[doc(hidden)]
+/// is not that tag. A value that is only a comment reads as
+/// `Some("")`: present-but-empty, naming nothing.
 pub fn spec_tag(line: &str, tag: &str) -> Option<String> {
     tag_value(line, tag).map(str::to_string)
-}
-
-/// Whether this (already left-trimmed) line starts the `%changelog`
-/// section: the prose after it carries no tags.
-fn is_changelog_line(trimmed: &str) -> bool {
-    trimmed == "%changelog"
-        || trimmed.starts_with("%changelog ")
-        || trimmed.starts_with("%changelog\t")
 }
 
 /// The first token of a single-token tag value, or empty when
@@ -151,12 +147,10 @@ fn version_line_value(line: &str) -> Option<&str> {
 }
 
 /// Extract the Version field from a spec file: the first token of
-/// the first `Version:` line, up to `%changelog` — the prose after
-/// it carries no tags, so a `Version:` line inside a changelog
-/// entry is not a version. The one extractor for the filing guard
-/// and the changelog checks: both read the same value from the
-/// same spec, so a spec counts as versioned (or not) the same way
-/// on both sides.
+/// the first `Version:` line in a tag preamble, up to
+/// `%changelog` — the prose after it carries no tags, so a
+/// `Version:` line inside a changelog entry is not a version,
+/// and neither is one in `%description` prose.
 ///
 /// Matches rpm tag parsing on the two points that matter here:
 /// leading whitespace before the tag is skipped, and the value is
@@ -164,26 +158,29 @@ fn version_line_value(line: &str) -> Option<&str> {
 /// single token only) and any # in the value, so the first token
 /// is the version on every spec rpm accepts, and a trailing
 /// comment never reaches the comparison.
-#[doc(hidden)]
 pub fn extract_spec_version(spec_text: &str) -> Option<String> {
     // Tags live in a preamble: a `Version:` in `%description`
-    // prose or a comment is not the version, the same section
-    // rule `parse_spec` reads tags by.
-    let mut in_preamble = true;
-    for line in spec_text.lines() {
-        let trimmed = line.trim_start();
-        if is_changelog_line(trimmed) {
+    // prose, a comment, or a macro body is not the version,
+    // the same context rule `parse_spec` reads tags by — both
+    // read the document model, so a `%changelog` or `%package`
+    // spelled inside a macro body moves neither reader.
+    for line in crate::document::parse_document(spec_text).lines {
+        if line.macro_depth > 0 {
+            continue;
+        }
+        if matches!(
+            line.kind,
+            crate::document::LineKind::Section(crate::document::SectionLine {
+                kind: SectionKind::Changelog,
+                ..
+            })
+        ) {
             break;
         }
-        let directive = trimmed.split_whitespace().next().unwrap_or_default();
-        if is_spec_section_directive(directive) {
-            in_preamble = directive == "%package";
+        if !line.in_preamble() || matches!(line.kind, crate::document::LineKind::Comment(_)) {
             continue;
         }
-        if !in_preamble || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = version_line_value(line) {
+        if let Some(rest) = version_line_value(line.text) {
             // The first `Version:` line is the version the spec
             // carries: an empty or comment-only first tag reads
             // as no version, and a later real tag does not hide
@@ -203,99 +200,92 @@ pub fn extract_spec_version(spec_text: &str) -> Option<String> {
 /// tags the same way, so the two agree.
 pub fn parse_spec(text: &str) -> SpecInfo {
     let mut info = SpecInfo::default();
-    // The `%if` / `%ifarch` / `%ifnarch` / `%ifos` / `%ifnos`
-    // nesting depth at the current line: a `Requires:` under a
-    // condition is recorded as
-    // conditional, but the condition itself is NOT evaluated — that
-    // would need RPM macro expansion (`%{defined foo}`,
-    // `0%{?suse_version}`), and there is no macro engine in this
-    // layer. Consumers check a guarded dep as if the condition
-    // held (fail-closed) and name the guard in the refusal, so the
-    // filer can tell it from a real miss and allow it.
-    let mut if_depth = 0usize;
-    // The `%sourcelist` / `%patchlist` section being read, when
-    // one is open: its lines name source/patch files one per
-    // line, the list form of the `Source:` / `Patch:` tags.
-    let mut list_section: Option<&str> = None;
-    // Tags live in a preamble — the initial one and each
-    // `%package` subpackage preamble. A tag-shaped line in
-    // `%description` prose, a script section, or a comment is
-    // not a tag: prose `Name:` satisfies no missing tag, a
-    // commented `BuildRequires:` demands nothing, and a prose
-    // `Patch0:` references no file.
-    let mut in_preamble = true;
-    // An empty first `Name:`/`Version:`/`License:` is the tag
-    // the spec carries: it reads as missing, and a later real
-    // tag does not hide it.
     let mut seen_name = false;
     let mut seen_version = false;
     let mut seen_license = false;
-    for line in text.lines() {
+    // The document model owns the context — section,
+    // conditional depth, macro-body depth, the `%changelog`
+    // stop — so a `%package`, `%if`, `%changelog`, or tag
+    // spelled inside a multiline macro body moves no state
+    // here, exactly as it moves none for a document consumer.
+    // Conditional depth is recorded, never evaluated: a
+    // `Requires:` under a condition is conditional, and a
+    // consumer checks it as if the condition held
+    // (fail-closed) and names the guard in the refusal.
+    for spec_line in crate::document::parse_document(text).lines {
+        if spec_line.macro_depth > 0 {
+            continue;
+        }
+        let line = spec_line.text;
         let trimmed = line.trim_start();
-        let directive = trimmed.split_whitespace().next().unwrap_or_default();
-        if is_changelog_line(trimmed) {
-            // The changelog prose is not spec: a `Requires:` line
-            // or a `%if` mention in an entry must not leak into
-            // the tag lists, so collection stops here.
-            info.has_changelog = true;
-            break;
-        }
-        // Conditional directives are tracked once, across
-        // preambles, lists, and section bodies alike: rpm
-        // evaluates them before section parsing, so a `%if`
-        // around a subpackage can close after its
-        // `%description` text and the `%endif` there still
-        // closes the block for the next subpackage.
-        if is_if_line(trimmed) {
-            if_depth += 1;
-        } else if is_endif_line(trimmed) {
-            if_depth = if_depth.saturating_sub(1);
-        }
-        if is_spec_section_directive(directive) {
-            list_section = match directive {
-                "%sourcelist" => Some("Source"),
-                "%patchlist" => Some("Patch"),
-                _ => None,
-            };
-            in_preamble = directive == "%package";
-            if directive == "%check" {
-                info.has_check = true;
-            }
-            if directive == "%package" {
-                let args: Vec<&str> = trimmed.split_whitespace().skip(1).collect();
-                let main = info.name.clone().unwrap_or_default();
-                let sub = subpackage_name(&main, &args);
-                if let Some(sub) = sub
-                    && !info.subpackages.contains(&sub)
-                {
-                    info.subpackages.push(sub);
+        if let crate::document::LineKind::Section(section) = &spec_line.kind {
+            match section.kind {
+                SectionKind::Changelog => {
+                    info.has_changelog = true;
+                    break;
                 }
+                SectionKind::Check => info.has_check = true,
+                SectionKind::Package => {
+                    let args: Vec<&str> = section.args.split_whitespace().collect();
+                    let main = info.name.clone().unwrap_or_default();
+                    if let Some(sub) = subpackage_name(&main, &args)
+                        && !info.subpackages.contains(&sub)
+                    {
+                        info.subpackages.push(sub);
+                    }
+                }
+                _ => {}
             }
             continue;
         }
-        if let Some(kind) = list_section
-            && !trimmed.is_empty()
-            && !trimmed.starts_with('#')
+        // `%sourcelist` / `%patchlist` entries name files one
+        // per line. Conditional and parser directives inside
+        // a list are directives, not entries: rpm evaluates
+        // them before section parsing, so the entries under a
+        // condition still count and no file named `%if` or
+        // `%dnl` is demanded. A comment names no file either.
+        if let Some(section) = spec_line.section
+            && matches!(
+                section.kind,
+                SectionKind::SourceList | SectionKind::PatchList
+            )
         {
-            // Conditional and macro directives inside a list are
-            // directives, not entries: rpm evaluates them before
-            // section parsing, so the entries under a condition
-            // still count and no file named `%if` is demanded.
-            if is_conditional_directive(directive) {
+            if trimmed.is_empty()
+                || matches!(
+                    spec_line.kind,
+                    crate::document::LineKind::Comment(_)
+                        | crate::document::LineKind::Conditional(_)
+                        | crate::document::LineKind::ParserDirective(_)
+                )
+            {
                 continue;
             }
-            if is_parser_directive(directive) {
-                continue;
-            }
-            let value = directive.to_string();
-            if kind == "Source" {
+            let value = trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            if section.kind == SectionKind::SourceList {
                 info.sources.push(value);
             } else {
                 info.patches.push(value);
             }
             continue;
         }
-        if !in_preamble || trimmed.starts_with('#') || directive == "%dnl" {
+        // Tags live in a preamble — the initial one and each
+        // `%package` subpackage preamble. A tag-shaped line
+        // in `%description` prose, a script section, a
+        // comment, or a `%dnl` line is not a tag.
+        if !spec_line.in_preamble()
+            || matches!(
+                spec_line.kind,
+                crate::document::LineKind::Comment(_)
+                    | crate::document::LineKind::ParserDirective(crate::document::ParserLine {
+                        kind: ParserDirectiveKind::Dnl,
+                        ..
+                    })
+            )
+        {
             continue;
         }
         if !seen_name && let Some(value) = tag_value(line, "Name") {
@@ -364,7 +354,8 @@ pub fn parse_spec(text: &str) -> SpecInfo {
         }
         if let Some(value) = requires_value(line, "Requires") {
             info.requires.push(value.to_string());
-            info.requires_conditional.push(if_depth > 0);
+            info.requires_conditional
+                .push(spec_line.conditional_depth() > 0);
         }
         if let Some(value) = requires_value(line, "BuildRequires") {
             info.build_requires.push(value.to_string());
@@ -443,124 +434,315 @@ impl SpecInfo {
     }
 }
 
+/// A spec section directive, classified exactly and
+/// case-insensitively: `%Package`, `%PREP`, and `%prep` are
+/// the same section, and a token that merely starts with a
+/// section name (`%preparation`, `%filetriggerjunk`) is no
+/// section at all. File-trigger scriptlets carry the trigger
+/// kind as a suffix, and each exact spelling is its own kind.
+/// One classification for every reader — `parse_spec`, the
+/// document model, the validator's patch scan, and external
+/// scanners — so they cannot disagree about where a section
+/// starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SectionKind {
+    Package,
+    Description,
+    Prep,
+    GenerateBuildRequires,
+    Conf,
+    Build,
+    Install,
+    Check,
+    Clean,
+    Pre,
+    Post,
+    PreUn,
+    PostUn,
+    PreTrans,
+    PostTrans,
+    PreUnTrans,
+    PostUnTrans,
+    VerifyScript,
+    Trigger,
+    TriggerIn,
+    TriggerUn,
+    TriggerPostUn,
+    TriggerPreIn,
+    FileTrigger,
+    FileTriggerIn,
+    FileTriggerUn,
+    FileTriggerPostUn,
+    TransFileTrigger,
+    TransFileTriggerIn,
+    TransFileTriggerUn,
+    TransFileTriggerPostUn,
+    SePolicy,
+    Files,
+    End,
+    Changelog,
+    SourceList,
+    PatchList,
+}
+
+impl SectionKind {
+    /// Every section directive token and its kind, canonical
+    /// spelling first in each pair.
+    const TABLE: &[(&str, SectionKind)] = &[
+        ("%package", SectionKind::Package),
+        ("%description", SectionKind::Description),
+        ("%prep", SectionKind::Prep),
+        (
+            "%generate_buildrequires",
+            SectionKind::GenerateBuildRequires,
+        ),
+        ("%conf", SectionKind::Conf),
+        ("%build", SectionKind::Build),
+        ("%install", SectionKind::Install),
+        ("%check", SectionKind::Check),
+        ("%clean", SectionKind::Clean),
+        ("%pre", SectionKind::Pre),
+        ("%post", SectionKind::Post),
+        ("%preun", SectionKind::PreUn),
+        ("%postun", SectionKind::PostUn),
+        ("%pretrans", SectionKind::PreTrans),
+        ("%posttrans", SectionKind::PostTrans),
+        ("%preuntrans", SectionKind::PreUnTrans),
+        ("%postuntrans", SectionKind::PostUnTrans),
+        ("%verifyscript", SectionKind::VerifyScript),
+        ("%trigger", SectionKind::Trigger),
+        ("%triggerin", SectionKind::TriggerIn),
+        ("%triggerun", SectionKind::TriggerUn),
+        ("%triggerpostun", SectionKind::TriggerPostUn),
+        ("%triggerprein", SectionKind::TriggerPreIn),
+        ("%filetrigger", SectionKind::FileTrigger),
+        ("%filetriggerin", SectionKind::FileTriggerIn),
+        ("%filetriggerun", SectionKind::FileTriggerUn),
+        ("%filetriggerpostun", SectionKind::FileTriggerPostUn),
+        ("%transfiletrigger", SectionKind::TransFileTrigger),
+        ("%transfiletriggerin", SectionKind::TransFileTriggerIn),
+        ("%transfiletriggerun", SectionKind::TransFileTriggerUn),
+        (
+            "%transfiletriggerpostun",
+            SectionKind::TransFileTriggerPostUn,
+        ),
+        ("%sepolicy", SectionKind::SePolicy),
+        ("%files", SectionKind::Files),
+        ("%end", SectionKind::End),
+        ("%changelog", SectionKind::Changelog),
+        ("%sourcelist", SectionKind::SourceList),
+        ("%patchlist", SectionKind::PatchList),
+    ];
+
+    /// Classify a directive token exactly and
+    /// case-insensitively, or `None` when it opens no
+    /// section.
+    pub fn classify(token: &str) -> Option<SectionKind> {
+        SectionKind::TABLE
+            .iter()
+            .find(|(name, _)| token.eq_ignore_ascii_case(name))
+            .map(|(_, kind)| *kind)
+    }
+
+    /// The canonical lowercase directive token.
+    pub fn as_str(self) -> &'static str {
+        SectionKind::TABLE
+            .iter()
+            .find(|(_, kind)| *kind == self)
+            .map(|(name, _)| *name)
+            .expect("every kind is in the table")
+    }
+}
+
 /// Whether a directive token opens a spec section, ending any
-/// open `%sourcelist` / `%patchlist` list. File-trigger
-/// scriptlets carry the trigger kind as a suffix.
-#[doc(hidden)]
+/// open `%sourcelist` / `%patchlist` list: the boolean form
+/// of [`SectionKind::classify`], exact and case-insensitive.
 pub fn is_spec_section_directive(token: &str) -> bool {
-    matches!(
-        token,
-        "%package"
-            | "%description"
-            | "%prep"
-            | "%generate_buildrequires"
-            | "%conf"
-            | "%build"
-            | "%install"
-            | "%check"
-            | "%clean"
-            | "%pre"
-            | "%post"
-            | "%preun"
-            | "%postun"
-            | "%pretrans"
-            | "%posttrans"
-            | "%preuntrans"
-            | "%postuntrans"
-            | "%verifyscript"
-            | "%trigger"
-            | "%triggerin"
-            | "%triggerun"
-            | "%triggerpostun"
-            | "%triggerprein"
-            | "%sepolicy"
-            | "%files"
-            | "%end"
-            | "%changelog"
-            | "%sourcelist"
-            | "%patchlist"
-    ) || token.starts_with("%filetrigger")
-        || token.starts_with("%transfiletrigger")
+    SectionKind::classify(token).is_some()
+}
+
+/// A conditional directive, classified exactly and
+/// case-insensitively: the `%if` family rpm supports, the
+/// mid-block `%else`/`%elif` forms, and `%endif`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConditionalKind {
+    If,
+    IfArch,
+    IfNArch,
+    IfOs,
+    IfNos,
+    Elif,
+    ElifArch,
+    ElifOs,
+    Else,
+    EndIf,
+}
+
+impl ConditionalKind {
+    const TABLE: &[(&str, ConditionalKind)] = &[
+        ("%if", ConditionalKind::If),
+        ("%ifarch", ConditionalKind::IfArch),
+        ("%ifnarch", ConditionalKind::IfNArch),
+        ("%ifos", ConditionalKind::IfOs),
+        ("%ifnos", ConditionalKind::IfNos),
+        ("%elif", ConditionalKind::Elif),
+        ("%elifarch", ConditionalKind::ElifArch),
+        ("%elifos", ConditionalKind::ElifOs),
+        ("%else", ConditionalKind::Else),
+        ("%endif", ConditionalKind::EndIf),
+    ];
+
+    /// Classify a directive token exactly and
+    /// case-insensitively, or `None` when it is no
+    /// conditional directive.
+    pub fn classify(token: &str) -> Option<ConditionalKind> {
+        ConditionalKind::TABLE
+            .iter()
+            .find(|(name, _)| token.eq_ignore_ascii_case(name))
+            .map(|(_, kind)| *kind)
+    }
+
+    /// The canonical lowercase directive token.
+    pub fn as_str(self) -> &'static str {
+        ConditionalKind::TABLE
+            .iter()
+            .find(|(_, kind)| *kind == self)
+            .map(|(name, _)| *name)
+            .expect("every kind is in the table")
+    }
+
+    /// Whether this directive opens a conditional block
+    /// (`%if` and kin).
+    pub fn is_opener(self) -> bool {
+        matches!(
+            self,
+            ConditionalKind::If
+                | ConditionalKind::IfArch
+                | ConditionalKind::IfNArch
+                | ConditionalKind::IfOs
+                | ConditionalKind::IfNos
+        )
+    }
+
+    /// Whether this directive switches the branch of an open
+    /// block without changing its depth (`%elif` forms and
+    /// `%else`).
+    pub fn is_branch(self) -> bool {
+        matches!(
+            self,
+            ConditionalKind::Elif
+                | ConditionalKind::ElifArch
+                | ConditionalKind::ElifOs
+                | ConditionalKind::Else
+        )
+    }
+
+    /// Whether this directive closes a conditional block
+    /// (`%endif`).
+    pub fn is_closer(self) -> bool {
+        self == ConditionalKind::EndIf
+    }
 }
 
 /// Whether a directive token is a conditional directive: the
-/// `%if` family rpm supports, the mid-block `%else`/`%elif`
-/// forms, and `%endif`. One set for every reader that must not
+/// boolean form of [`ConditionalKind::classify`], exact and
+/// case-insensitive. One set for every reader that must not
 /// mistake a conditional for content — list sections in
 /// `parse_spec` and in the patch scan alike.
-#[doc(hidden)]
 pub fn is_conditional_directive(token: &str) -> bool {
-    matches!(
-        token,
-        "%if"
-            | "%ifarch"
-            | "%ifnarch"
-            | "%ifos"
-            | "%ifnos"
-            | "%elif"
-            | "%elifarch"
-            | "%elifos"
-            | "%else"
-            | "%endif"
-    )
+    ConditionalKind::classify(token).is_some()
 }
 
-/// Whether a directive token is a parser directive rpm evaluates
-/// before section parsing — a macro definition or removal, a
-/// build conditional, an include, or a `%dnl` comment line. Inside
-/// a `%sourcelist` / `%patchlist` list such a line names no file,
-/// in `parse_spec` and in the patch scan alike; a list entry that
-/// is a macro expansion (`%{name}.patch`) is none of these and
-/// still counts.
-#[doc(hidden)]
+/// A parser directive rpm evaluates before section parsing,
+/// classified exactly and case-insensitively: a macro
+/// definition or removal, a build conditional, an include,
+/// or a `%dnl` comment line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ParserDirectiveKind {
+    Define,
+    Global,
+    Undefine,
+    Bcond,
+    BcondWith,
+    BcondWithout,
+    Include,
+    Dnl,
+}
+
+impl ParserDirectiveKind {
+    const TABLE: &[(&str, ParserDirectiveKind)] = &[
+        ("%define", ParserDirectiveKind::Define),
+        ("%global", ParserDirectiveKind::Global),
+        ("%undefine", ParserDirectiveKind::Undefine),
+        ("%bcond", ParserDirectiveKind::Bcond),
+        ("%bcond_with", ParserDirectiveKind::BcondWith),
+        ("%bcond_without", ParserDirectiveKind::BcondWithout),
+        ("%include", ParserDirectiveKind::Include),
+        ("%dnl", ParserDirectiveKind::Dnl),
+    ];
+
+    /// Classify a directive token exactly and
+    /// case-insensitively, or `None` when it is no parser
+    /// directive.
+    pub fn classify(token: &str) -> Option<ParserDirectiveKind> {
+        ParserDirectiveKind::TABLE
+            .iter()
+            .find(|(name, _)| token.eq_ignore_ascii_case(name))
+            .map(|(_, kind)| *kind)
+    }
+
+    /// The canonical lowercase directive token.
+    pub fn as_str(self) -> &'static str {
+        ParserDirectiveKind::TABLE
+            .iter()
+            .find(|(_, kind)| *kind == self)
+            .map(|(name, _)| *name)
+            .expect("every kind is in the table")
+    }
+}
+
+/// Whether a directive token is a parser directive: the
+/// boolean form of [`ParserDirectiveKind::classify`], exact
+/// and case-insensitive. Inside a `%sourcelist` /
+/// `%patchlist` list such a line names no file, in
+/// `parse_spec` and in the patch scan alike; a list entry
+/// that is a macro expansion (`%{name}.patch`) is none of
+/// these and still counts.
 pub fn is_parser_directive(token: &str) -> bool {
-    matches!(
-        token,
-        "%define"
-            | "%global"
-            | "%undefine"
-            | "%bcond"
-            | "%bcond_with"
-            | "%bcond_without"
-            | "%include"
-            | "%dnl"
-    )
+    ParserDirectiveKind::classify(token).is_some()
 }
 
-/// A conditional-opener line: `%if`, `%ifarch`, `%ifnarch`,
-/// `%ifos`, `%ifnos` — the whole set rpm supports. `%else` /
-/// `%elif` / `%elifarch` / `%elifos` are mid-block and do not
-/// change the depth.
-fn is_if_line(trimmed: &str) -> bool {
-    matches!(
-        trimmed.split_whitespace().next().unwrap_or_default(),
-        "%if" | "%ifarch" | "%ifnarch" | "%ifos" | "%ifnos"
-    )
-}
-
-/// A `%endif` line: it closes a conditional block.
-fn is_endif_line(trimmed: &str) -> bool {
-    trimmed.split_whitespace().next() == Some("%endif")
-}
-
-/// The number of a `Source:`/`Patch:` definition: absent (bare
-/// `Patch:` is Patch0), digits, or a macro expansion
-/// (`Patch%{n}:`, `Patch1%{n}:`) whose number cannot be judged
-/// here — the definition still names its file either way.
-#[doc(hidden)]
+/// The number of a numbered tag definition: absent (bare
+/// `Patch:` is Patch0), digits as written, or a macro
+/// expansion (`Patch%{n}:`, `Patch1%{n}:`) whose number
+/// cannot be judged here — the definition still names its
+/// file either way. The shape set is closed: every spelling
+/// rpm accepts is one of these three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TagNumber<'a> {
+    /// No number written: `Patch:`.
     Bare,
+    /// Digits as written: `Patch12:` is `Numbered("12")`.
+    /// Parsing them (and refusing a number out of range) is
+    /// the consumer's judge step, never a silent truncation
+    /// here.
     Numbered(&'a str),
+    /// A macro expansion in the number: `Patch%{n}:`.
     Macro,
 }
 
-/// One `Source:`/`Patch:` definition line: its number shape and
-/// the value after the tag colon.
-#[doc(hidden)]
+/// One numbered-tag definition line: its number shape and
+/// the file its value names (first token after the colon;
+/// empty when the value is empty or only a comment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NumberedTagDefinition<'a> {
-    #[doc(hidden)]
+    /// The number shape.
     pub number: TagNumber<'a>,
-    #[doc(hidden)]
+    /// The file the definition names.
     pub value: &'a str,
 }
 
@@ -621,6 +803,12 @@ impl ShellKind {
     }
 }
 
+/// Doc-hidden seam, not stable API: the closer-stack state
+/// machine the validator's scans drive character by
+/// character. The stable macro surface is
+/// [`crate::document::macro_spans`], which wraps this model;
+/// exposing the raw stack would freeze scan mechanics no
+/// consumer should reimplement.
 #[derive(Debug, Default, Clone)]
 #[doc(hidden)]
 pub struct MacroClosers {
@@ -659,6 +847,12 @@ impl MacroClosers {
     /// delimiter popped a frame it opened.
     pub(crate) fn frame_count(&self) -> usize {
         self.frames.len()
+    }
+
+    /// Open macro frames, shell frames excluded: a span
+    /// reader closing spans by frame pops counts these.
+    pub(crate) fn macro_frame_count(&self) -> usize {
+        self.frames.iter().filter(|frame| !frame.shell).count()
     }
 
     /// The innermost open frame's closer, when one is open.
@@ -940,6 +1134,15 @@ impl QuoteState {
         self.escaped
     }
 
+    /// Drop an open shell quote without touching a plain
+    /// segment: macro-text scans carry no quote state
+    /// outside a macro span.
+    pub(crate) fn clear_open(&mut self) {
+        self.open = None;
+        self.escaped = false;
+        self.ansi = false;
+    }
+
     /// End the plain segment: expanded text (a quote
     /// inside a macro nested in the segment) paired
     /// with its opening quote.
@@ -1160,8 +1363,8 @@ pub enum ScanStep {
 ///
 /// | state | body/joiner/shell/brace/heredoc | conditional/numbered |
 /// |---|---|---|
-/// | quote | span-scoped `QuoteState`, shell context included; a quote inside a word-text expansion (`${}`, extglob) opens word-quote state protecting the frame closer, and a command opener inside double quotes (word or shell) opens a command frame | blind (rpm span parsing is quote-blind; no shell state is judged there) |
-/// | plain segment | inert until the plain closing quote; span delimiters feed the closer stack and a `%{`/`%(` opener inside it opens a live macro frame whose content feeds segment/shell state as expanded text (its quote toggles the segment, its separator splits) until it closes | blind (macro text) |
+/// | quote | span-scoped `QuoteState`, shell context included; a quote inside a word-text expansion (`${}`, extglob) opens word-quote state protecting the frame closer, and a command opener inside double quotes (word or shell) opens a command frame | same span-scoped judgement inside a macro span (a balanced quote is inert, a straddling or unclosed one is plain macro text); a quote outside a span is macro text and opens nothing |
+/// | plain segment | inert until the plain closing quote; span delimiters feed the closer stack and a `%{`/`%(` opener inside it opens a live macro frame whose content feeds segment/shell state as expanded text (its quote toggles the segment, its separator splits) until it closes | same |
 /// | escape | backslash escapes the next character, in and out of a span | same, inside the span |
 /// | comment | `#` at word start outside a span runs to end of line; inside a span or a word-text expansion it is macro/expansion text | blind (macro text) |
 /// | word start | whitespace/separator/redirection and the metacharacter delimiters `(`/`)` outside a span; `{`/`}` are token text and macro or shell-expansion syntax preserves adjacency, so a `#` attached to a brace or an expansion (`${x}#`, `$(...)#`) is token text | n/a |
@@ -1251,6 +1454,14 @@ pub struct ScannerState {
     comment: bool,
     body: bool,
     shell_state: bool,
+    /// Macro-text mode (the document span reader and the
+    /// conditional/numbered span scans): quote judgement
+    /// inside a macro span is the shared one, but text
+    /// outside a span carries no shell, quote, or comment
+    /// state — a macro spelled in a comment, in changelog
+    /// prose, or inside shell quotes is still a span, as
+    /// rpm expands it there.
+    macro_text: bool,
     /// Whether the next character starts a word, for the
     /// comment rule. The shell-command scan drives this
     /// from its token state instead.
@@ -1263,7 +1474,7 @@ impl ScannerState {
     /// outside macro spans, plain delimiters inside.
     #[doc(hidden)]
     pub fn span() -> Self {
-        Self::new(MacroClosers::default(), false, true)
+        Self::new(MacroClosers::default(), false, true, false)
     }
 
     /// The macro-body scan over a closer stack carried
@@ -1272,18 +1483,31 @@ impl ScannerState {
     #[doc(hidden)]
     pub fn body(mut closers: MacroClosers) -> Self {
         closers.mark_carried();
-        Self::new(closers, true, true)
+        Self::new(closers, true, true, false)
+    }
+
+    /// The document span reader over a closer stack carried
+    /// across lines: body shell frames inside a span, the
+    /// shared quote judgement, and no shell/comment state
+    /// outside a span, so every macro span in the text is
+    /// recorded raw.
+    pub(crate) fn document(mut closers: MacroClosers) -> Self {
+        closers.mark_carried();
+        Self::new(closers, true, true, true)
     }
 
     /// A macro-span-only scan (conditional span, macro
-    /// number): quote- and comment-blind like rpm span
-    /// parsing, escape and closer state shared.
+    /// number): the shared quote judgement inside the span
+    /// — a balanced quote is inert there exactly as in the
+    /// shell scans, so the scans cannot disagree about
+    /// where the span ends — and no shell or comment state
+    /// outside it.
     #[doc(hidden)]
     pub fn macro_only() -> Self {
-        Self::new(MacroClosers::default(), false, false)
+        Self::new(MacroClosers::default(), false, true, true)
     }
 
-    fn new(closers: MacroClosers, body: bool, shell_state: bool) -> Self {
+    fn new(closers: MacroClosers, body: bool, shell_state: bool, macro_text: bool) -> Self {
         Self {
             closers,
             shell_closers: MacroClosers::default(),
@@ -1303,6 +1527,7 @@ impl ScannerState {
             comment: false,
             body,
             shell_state,
+            macro_text,
             at_word_start: true,
         }
     }
@@ -1395,6 +1620,11 @@ impl ScannerState {
     #[doc(hidden)]
     pub fn open_macro_frame(&mut self, open: char) {
         self.closers.open_macro(open);
+    }
+
+    /// Open macro frames, shell frames excluded.
+    pub(crate) fn macro_frame_count(&self) -> usize {
+        self.closers.macro_frame_count()
     }
 
     #[doc(hidden)]
@@ -1633,7 +1863,10 @@ impl ScannerState {
         // its closer without admitting other shell state:
         // `${x:-'}'}` ends at the final `}`, and the
         // separator after it judges.
-        if self.shell_state && self.shell_closers.innermost_word_text() {
+        if self.shell_state
+            && !(self.macro_text && !self.in_macro() && self.plain_nested == 0)
+            && self.shell_closers.innermost_word_text()
+        {
             // Word-quote state on the shell stack only:
             // inside a macro span the span-scoped quote
             // decision judges the quote (a straddling
@@ -1658,14 +1891,27 @@ impl ScannerState {
                 return ScanStep::Inert;
             }
         }
-        if self.shell_state && self.ansi_pending && c == '\'' && !self.in_macro() {
+        if self.shell_state
+            && !self.macro_text
+            && self.ansi_pending
+            && c == '\''
+            && !self.in_macro()
+        {
             self.ansi_pending = false;
             self.quote.open_ansi();
             self.at_word_start = false;
             return ScanStep::Inert;
         }
         self.ansi_pending = false;
+        // Macro text outside a span carries no quote state:
+        // a quote there opens nothing and protects no macro
+        // opener spelled inside it.
+        let macro_text_outside = self.macro_text && !self.in_macro() && self.plain_nested == 0;
+        if macro_text_outside && self.quote.open_quote().is_some() {
+            self.quote.clear_open();
+        }
         if self.shell_state
+            && !macro_text_outside
             && !self.in_word_text_expansion()
             && (self.quote.is_open() || matches!(c, '\'' | '"'))
             && self.quote.feed(c, rest, &self.closers, self.body)
@@ -1685,6 +1931,7 @@ impl ScannerState {
             self.exotic_construct = true;
         }
         if self.shell_state
+            && !self.macro_text
             && c == '#'
             && self.at_word_start
             && !self.in_macro()
@@ -1726,6 +1973,7 @@ impl ScannerState {
             return ScanStep::ShellOpen(kind);
         }
         if self.shell_state
+            && !self.macro_text
             && !self.in_macro()
             && let Some(kind) = self.shell_opener(c, next)
         {
@@ -1816,7 +2064,6 @@ impl ScannerState {
 /// no part of the file. A colon inside the macro (`Patch%{?n:1}:`)
 /// is not the tag colon. `None` when the line is not that tag's
 /// definition (`Patchfoo:`, `Patch 1:`).
-#[doc(hidden)]
 pub fn numbered_tag_definition<'a>(line: &'a str, tag: &str) -> Option<NumberedTagDefinition<'a>> {
     let rest = strip_tag_prefix(line, tag)?;
     let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -1861,11 +2108,15 @@ pub fn numbered_tag_definition<'a>(line: &'a str, tag: &str) -> Option<NumberedT
         let mut scanner = ScannerState::macro_only();
         let mut end = None;
         let chars: Vec<(usize, char)> = rest.char_indices().collect();
+        let plain: Vec<char> = chars.iter().map(|(_, c)| *c).collect();
         let mut i = 0;
         while i < chars.len() {
             let (at, c) = chars[i];
-            match scanner.step(c, &[], chars.get(i + 1).map(|(_, next)| *next)) {
-                ScanStep::MacroOpen | ScanStep::EscapedPercent => i += 1,
+            match scanner.step(c, &plain[i + 1..], chars.get(i + 1).map(|(_, next)| *next)) {
+                ScanStep::MacroOpen
+                | ScanStep::PlainMacroOpen
+                | ScanStep::ShellOpen(_)
+                | ScanStep::EscapedPercent => i += 1,
                 ScanStep::Delimiter if !scanner.in_macro() => {
                     end = Some(at + c.len_utf8());
                     break;
@@ -1951,7 +2202,6 @@ fn subpackage_name(main: &str, args: &[&str]) -> Option<String> {
 /// through it, and the precommit refusal matches a service's `file`
 /// parameter against an archive name through it — the service
 /// expands the value the same way, so the refusal must too.
-#[doc(hidden)]
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
@@ -2132,11 +2382,9 @@ fn url_basename(value: &str) -> &str {
 /// `%{...}` and bare `%name` alike — `%%` is a literal `%`, and only
 /// the basename is matched (values are usually bare filenames,
 /// sometimes a URL). The bare/`%%` normalization is the same one the
-/// expanded matcher uses ([`expand_known_macros`] with nothing
-/// pinned), so the two agree on the same entry/file pair and differ
+/// expanded matcher uses with nothing pinned, so the two agree on the same entry/file pair and differ
 /// only in the pinning: the expanded matcher expands `%{name}`/
 /// `%{version}` to the spec's values, this one wildcards them.
-#[doc(hidden)]
 pub fn source_value_matches(value: &str, file: &str) -> bool {
     let base = url_basename(value);
     let normalized = expand_known_macros(base, None, None);
@@ -2145,9 +2393,16 @@ pub fn source_value_matches(value: &str, file: &str) -> bool {
     while let Some(idx) = rest.find("%{") {
         pattern.push_str(&rest[..idx]);
         pattern.push('*');
-        match rest[idx + 2..].find('}') {
-            Some(end) => rest = &rest[idx + 2 + end + 1..],
-            None => {
+        // One macro span under the shared span contract:
+        // a nested macro or a balanced quoted closer does
+        // not end the wildcard early.
+        let span = crate::document::macro_spans(&rest[idx..])
+            .into_iter()
+            .next()
+            .filter(|span| span.span.start == 0);
+        match span {
+            Some(span) if span.closed => rest = &rest[idx + span.span.end..],
+            _ => {
                 rest = "";
                 break;
             }
@@ -2265,7 +2520,6 @@ fn expand_known_macros(value: &str, name: Option<&str>, version: Option<&str>) -
 /// download or display. A literal `%%` comes back as `%`. Unknown
 /// macros stay as `%{...}` (braced) or `*` (bare), so a value that
 /// still carries either after expansion cannot be downloaded as-is.
-#[doc(hidden)]
 pub fn expand_source_value(value: &str, name: Option<&str>, version: Option<&str>) -> String {
     expand_known_macros(value, name, version).replace(ESCAPED_PERCENT, "%")
 }
@@ -2274,7 +2528,6 @@ pub fn expand_source_value(value: &str, name: Option<&str>, version: Option<&str
 /// cannot resolve after expansion: an escaped `%%{...}` is a literal
 /// `%{...}`, not an unresolved macro, so the check runs on the
 /// expansion before the escaped percent is restored.
-#[doc(hidden)]
 pub fn has_unresolved_macro(value: &str, name: Option<&str>, version: Option<&str>) -> bool {
     let expanded = expand_known_macros(value, name, version);
     expanded.contains("%{") || expanded.contains('*')
@@ -2291,7 +2544,6 @@ pub fn has_unresolved_macro(value: &str, name: Option<&str>, version: Option<&st
 /// A value the spec cannot pin (no `Name:`/`Version:`, or only
 /// unknown macros) falls back to the plain glob, and is never failed
 /// over a macro the leaf cannot resolve.
-#[doc(hidden)]
 pub fn source_value_matches_expanded(
     value: &str,
     file: &str,
@@ -2307,7 +2559,6 @@ pub fn source_value_matches_expanded(
 /// The `check source-files` probe shares this list: a buildtime
 /// service generates any of these from a committed `.obscpio`, so
 /// a `Source:`/`Patch:` naming one resolves against the archive.
-#[doc(hidden)]
 pub const TARBALL_SUFFIXES: &[&str] = &[
     ".tar",
     ".tar.gz",
@@ -2339,7 +2590,6 @@ pub const TARBALL_SUFFIXES: &[&str] = &[
 /// package carries a `_service` file: without a service definition
 /// a committed `.obscpio` names no generated tarball, and a bare
 /// stem match would let a spoofed archive stand in for one.
-#[doc(hidden)]
 pub fn resolves_via_obscpio(
     value: &str,
     name: Option<&str>,
@@ -2534,6 +2784,75 @@ mod tests {
         assert_eq!(
             info.patches,
             ["fix.patch", "other.patch", "braced.patch", "ancestor.patch"]
+        );
+    }
+
+    #[test]
+    fn directive_classification_is_exact_and_case_insensitive() {
+        assert_eq!(SectionKind::classify("%PREP"), Some(SectionKind::Prep));
+        assert_eq!(
+            SectionKind::classify("%Package"),
+            Some(SectionKind::Package)
+        );
+        assert_eq!(
+            SectionKind::classify("%filetriggerin"),
+            Some(SectionKind::FileTriggerIn)
+        );
+        assert_eq!(
+            SectionKind::classify("%TransFileTriggerPostUn"),
+            Some(SectionKind::TransFileTriggerPostUn)
+        );
+        // Exact: a token merely starting with a section name
+        // opens no section.
+        assert_eq!(SectionKind::classify("%preparation"), None);
+        assert_eq!(SectionKind::classify("%filetriggerjunk"), None);
+        assert_eq!(SectionKind::classify("%checks"), None);
+        assert!(is_spec_section_directive("%CHANGELOG"));
+        assert!(!is_spec_section_directive("%changelogx"));
+
+        assert_eq!(
+            ConditionalKind::classify("%IfArch"),
+            Some(ConditionalKind::IfArch)
+        );
+        assert!(ConditionalKind::IfArch.is_opener());
+        assert!(ConditionalKind::Else.is_branch());
+        assert!(ConditionalKind::EndIf.is_closer());
+        assert_eq!(ConditionalKind::classify("%ifdef"), None);
+        assert!(is_conditional_directive("%ENDIF"));
+
+        assert_eq!(
+            ParserDirectiveKind::classify("%GLOBAL"),
+            Some(ParserDirectiveKind::Global)
+        );
+        assert_eq!(
+            ParserDirectiveKind::classify("%bcond_with"),
+            Some(ParserDirectiveKind::BcondWith)
+        );
+        assert_eq!(ParserDirectiveKind::classify("%definex"), None);
+        assert!(is_parser_directive("%Dnl"));
+
+        for (token, kind) in SectionKind::TABLE {
+            assert_eq!(kind.as_str(), *token);
+            assert_eq!(SectionKind::classify(token), Some(*kind));
+        }
+    }
+
+    #[test]
+    fn parse_spec_reads_case_insensitive_sections_and_conditionals() {
+        // One classification everywhere: an uppercase section
+        // ends the preamble, %PACKAGE reopens one, and an
+        // uppercase conditional still guards its Requires:.
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\n%IFARCH x86_64\nRequires: bar\n%EndIf\n%DESCRIPTION\nRequires: prose\n%PACKAGE devel\nRequires: baz\n%CHECK\nmake test\n%CHANGELOG\n- entry\n",
+        );
+        assert_eq!(info.requires, ["bar", "baz"]);
+        assert_eq!(info.requires_conditional, [true, false]);
+        assert_eq!(info.subpackages, ["foo-devel"]);
+        assert!(info.has_check);
+        assert!(info.has_changelog);
+        assert_eq!(
+            extract_spec_version("%DESCRIPTION\nVersion: 9.9\n%PACKAGE\nVersion: 1.0\n"),
+            Some("1.0".to_string())
         );
     }
 
@@ -2973,6 +3292,47 @@ mod tests {
         assert_eq!(definition.value, "a.patch");
         assert!(numbered_tag_definition("Patchfoo: a.patch", "Patch").is_none());
         assert!(numbered_tag_definition("Patch 1: a.patch", "Patch").is_none());
+    }
+
+    #[test]
+    fn parse_spec_and_version_ignore_macro_body_lines() {
+        let info = parse_spec(
+            "%define body %{expand:\n%changelog\n%package sub\nPatch9: inside.patch\n%if 1\n}\nName: foo\nVersion: 1.0\nPatch0: a.patch\nRequires: bar\n%endif\n",
+        );
+        assert_eq!(info.name.as_deref(), Some("foo"));
+        assert_eq!(info.version.as_deref(), Some("1.0"));
+        assert_eq!(info.patches, vec!["a.patch".to_string()]);
+        assert!(info.subpackages.is_empty());
+        assert!(!info.has_changelog);
+        assert_eq!(info.requires_conditional, vec![false]);
+        assert_eq!(
+            extract_spec_version(
+                "%define body %{expand:\n%changelog\nVersion: 9.9\n}\nVersion: 1.0\n"
+            )
+            .as_deref(),
+            Some("1.0")
+        );
+        // A quoted closer in a macro number ends nothing
+        // early, like every other span scan.
+        let definition =
+            numbered_tag_definition("Patch%{expand:'}'}: a.patch", "Patch").expect("definition");
+        assert_eq!(definition.value, "a.patch");
+        assert!(numbered_tag_definition("Patch(post): a.patch", "Patch").is_none());
+    }
+
+    #[test]
+    fn source_value_macro_spans_follow_the_shared_quote_model() {
+        // A balanced quoted closer and a nested macro are
+        // one span to wildcard, not a span ending at the
+        // first `}`.
+        assert!(source_value_matches(
+            "%{expand:'}'}foo.tar.gz",
+            "xfoo.tar.gz"
+        ));
+        assert!(source_value_matches(
+            "%{?with_x:%{name}}-1.tar.gz",
+            "foo-1.tar.gz"
+        ));
     }
 
     #[test]

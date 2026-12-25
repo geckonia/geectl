@@ -10,14 +10,17 @@
 //! - [`error`]: the crate error type the seams return.
 //! - [`validators`]: the validator registry and the
 //!   fetching seams it judges through.
-//! - [`text`], [`spec`] and [`version`]: the spec model in
-//!   `opensuse-spec-model`, re-exported here so existing paths
-//!   compile unchanged; scanner internals are doc-hidden seam
+//! - [`document`], [`text`], [`spec`] and [`version`]: the
+//!   spec model in `opensuse-spec-model`, re-exported here so
+//!   existing paths compile unchanged. The model's stable
+//!   surface is the classification, document, and value
+//!   helpers; its scanner internals stay doc-hidden seam
 //!   items for this crate, not stable API.
 
 pub mod changelog;
 #[doc(hidden)]
 pub mod check;
+pub use opensuse_spec_model::document;
 pub mod error;
 pub use opensuse_spec_model::spec;
 pub use opensuse_spec_model::text;

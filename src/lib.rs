@@ -182,14 +182,17 @@ pub(crate) mod session_cookie;
 pub(crate) mod signature_auth;
 /// The spec model lives in `opensuse-spec-model` (re-exported
 /// by the validator crate);
-/// re-exported so `geectl::spec` paths compile unchanged. The
-/// doc-hidden seam helpers stay crate-internal.
+/// re-exported so `geectl::spec` paths compile unchanged,
+/// stable classification / document / value helpers included.
+/// The scanner seam helpers stay crate-internal.
 pub mod spec {
-    pub use opensuse_source_validator::spec::{SpecInfo, parse_spec};
-    #[doc(hidden)]
-    pub(crate) use opensuse_source_validator::spec::{
-        TARBALL_SUFFIXES, extract_spec_version, glob_match, is_spec_section_directive,
-        resolves_via_obscpio, source_value_matches_expanded, spec_tag,
+    pub use opensuse_source_validator::document;
+    pub use opensuse_source_validator::spec::{
+        ConditionalKind, NumberedTagDefinition, ParserDirectiveKind, SectionKind, SpecInfo,
+        TARBALL_SUFFIXES, TagNumber, expand_source_value, extract_spec_version, glob_match,
+        has_unresolved_macro, is_conditional_directive, is_parser_directive,
+        is_spec_section_directive, numbered_tag_definition, parse_spec, resolves_via_obscpio,
+        source_value_matches, source_value_matches_expanded, spec_tag,
     };
 }
 pub mod staging;
