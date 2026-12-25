@@ -21,9 +21,12 @@ use super::validate_request_id;
 use crate::debug::{Debug, flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::gitea_name::{valid_gitea_name, valid_scmsync_owner_name};
 use crate::local_build::local_build_for_check;
 use crate::maintainership::Maintainership;
-use crate::obs_name::{is_home_project, is_plausible_devel_target, valid_obs_name};
+use crate::obs_name::{
+    is_home_project, is_plausible_devel_target, valid_obs_login, valid_obs_name,
+};
 use crate::pull_request::{
     OpenPrReader, OpenSubmission, open_obs_submissions, package_repo_scmsync,
 };
@@ -95,8 +98,8 @@ impl SourceUpdate {
 /// library validates the description lengths
 /// ([`SrPayload::validate_semantics`]): at most 160 characters of
 /// prose, `- ` lines of at most 100 characters, 1000 characters in
-/// all. A forwarded description does not count geectl's own
-/// forwarding line — see [`ForwardedDescription`].
+/// all. A forwarded description does not count the forwarding
+/// line — see [`ForwardedDescription`].
 ///
 /// Branch cleanup is the default for a home source: the payload
 /// carries `opt_sourceupdate="cleanup"`, so OBS deletes the source
@@ -127,9 +130,11 @@ pub struct SrPayload {
     /// The package in the target project.
     target_package: String,
     /// The SR description text (the human-readable summary): the
-    /// caller's own text, or a forwarded description geectl itself
-    /// built ([`ForwardedDescription`]) — the variant carries the
-    /// exemption's provenance, so a plain `&str` can never carry it.
+    /// caller's own text, or a forwarded description built through
+    /// [`ForwardLine::with_body`] ([`ForwardedDescription`]) — the
+    /// variant keeps a raw description `&str` from carrying the
+    /// length exemption; the opening line's bounded shape check
+    /// decides whether that line is exempt.
     description: RequestDescription,
     /// The one `.changes` entry for this submission.
     changes_entry: String,
@@ -162,19 +167,34 @@ const MAX_REQUEST_HEADLINE_CHARS: usize = 160;
 const MAX_REQUEST_LIST_LINE_CHARS: usize = 100;
 /// The longest an SR description may be in all, in characters.
 const MAX_REQUEST_TEXT_CHARS: usize = 1000;
+/// The longest Gitea name — owner, repo, or creator — an exempt
+/// forwarding line may carry, in characters. This caps the
+/// exempt text; it is not a Gitea server login rule —
+/// [`valid_gitea_name`] bounds the name's shape only, with no
+/// length limit. The OBS spelling's 100 is a separate bound,
+/// from the server login rule in [`valid_obs_login`].
+pub(crate) const MAX_GITEA_FORWARD_NAME_CHARS: usize = 100;
 
-/// A forwarding line geectl itself built: the one line that opens a
-/// forwarded description. Only the forward builders construct one —
-/// [`ObsClient::forward_request`] for an OBS request,
-/// `gitea_forward_inputs` for a merged Gitea pull request — so a
-/// caller-supplied `&str` can never carry the length exemption: the
-/// exemption's provenance lives in this type, not in a `bool` on the
-/// payload. The line is one of two spellings, and only these two:
+/// A forwarding line built by a forward builder: the one line that
+/// opens a forwarded description. Only the two constructors build
+/// one — [`ForwardLine::for_request`] for an OBS request (used by
+/// [`ObsClient::forward_request`] and by external forward builders
+/// that pin their own reviewed revision) and
+/// [`ForwardLine::for_gitea_pull_request`] for a merged Gitea pull
+/// request. A raw description `&str` can never carry the length
+/// exemption, because only [`ForwardLine::with_body`] builds the
+/// [`ForwardedDescription`] a forward payload takes; the creator
+/// string is different — an external caller can supply it to
+/// [`ForwardLine::for_request`], and the bounded shape check where
+/// the line is stripped, not the creator's origin, determines
+/// whether the constructed line is exempt. The line is one of two
+/// spellings, and only these two:
 /// `Forwarded request #<id> from <creator>` (OBS) or `Forwarded
 /// Gitea pull request <owner>/<repo>#<number> from <creator>`
 /// (Gitea). The parts arrive already resolved by the builder; the
 /// shape is re-checked where the line is stripped (see
-/// [`is_forward_prefix`]), so a malformed line is never exempt.
+/// [`forward_prefix_problem`]), so a malformed opening line is
+/// refused outright where the forwarded description is validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardLine {
     text: String,
@@ -183,7 +203,14 @@ pub struct ForwardLine {
 impl ForwardLine {
     /// The OBS forwarding line for accepted request `id` filed by
     /// `creator`.
-    pub(crate) fn for_request(id: u64, creator: &str) -> Self {
+    ///
+    /// The contract: `id` is a positive request ID and `creator`
+    /// a valid OBS login (2–100 characters, server login shape; a leading space is server-valid).
+    /// Construction formats the line without checking either; a
+    /// malformed line is rejected later, during
+    /// forwarded-description validation, so it never carries the
+    /// length exemption.
+    pub fn for_request(id: u64, creator: &str) -> Self {
         ForwardLine {
             text: format!("Forwarded request #{id} from {creator}"),
         }
@@ -222,10 +249,11 @@ impl ForwardLine {
     }
 }
 
-/// A forwarded description: geectl's own forwarding line plus the
-/// original text. Only [`ForwardLine::with_body`] constructs one, so
-/// only a line a forward builder built can open one — a plain `&str`
-/// can never carry the length exemption.
+/// A forwarded description: a forwarding line plus the original
+/// text. Only [`ForwardLine::with_body`] constructs one, so a raw
+/// description `&str` can never carry the length exemption; a
+/// creator an external caller supplied to the public constructor
+/// is judged by the same bounded shape check as any other.
 ///
 /// The exemption set is exactly this: the one leading line, in
 /// either spelling (see [`ForwardLine`]), and the blank lines after
@@ -234,7 +262,8 @@ impl ForwardLine {
 /// as prose (see
 /// `description_lengths_forward_of_forward_inner_wrapper_counts_as_prose`).
 /// The strip itself re-checks the line's shape (see
-/// [`is_forward_prefix`]), so a malformed line is never exempt.
+/// [`forward_prefix_problem`]), so a malformed opening line is
+/// refused outright where the forwarded description is validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardedDescription {
     text: String,
@@ -248,10 +277,11 @@ impl ForwardedDescription {
 }
 
 /// The description a submit request files: the caller's own text, or
-/// a forwarded description geectl itself built. The variant is the
-/// exemption's provenance: only [`SrPayload::new_forward`] builds the
-/// forwarded variant, and it takes a [`ForwardedDescription`], so a
-/// plain `&str` can never arrive exempt.
+/// a forwarded description built through [`ForwardLine::with_body`].
+/// Only [`SrPayload::new_forward`] builds the forwarded variant,
+/// and it takes a [`ForwardedDescription`], so a raw description
+/// `&str` can never arrive exempt; whether the opening line is
+/// exempt is the bounded shape check's call, not its origin's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RequestDescription {
     Plain(String),
@@ -272,8 +302,11 @@ impl RequestDescription {
 /// characters, or over 1000 characters in all. The text counts as
 /// given: a caller-supplied line that merely looks like a
 /// forwarding line is not exempt, so it cannot smuggle text past
-/// the caps. For a forwarded description, whose leading line geectl
-/// itself built, use [`validate_forwarded_description_lengths`].
+/// the caps. For a forwarded description built through
+/// [`ForwardLine::with_body`], use
+/// [`validate_forwarded_description_lengths`]; whether its opening
+/// line is exempt is the bounded shape check's call, not its
+/// origin's.
 /// `noun` names what is being refused — `SR description` for a
 /// submit request, `maintenance incident description` for an
 /// incident — so the error names the text it refuses.
@@ -286,23 +319,32 @@ pub(crate) fn validate_description_lengths(
 }
 
 /// Refuse a forwarded description whose lengths break the guide's
-/// message caps, not counting geectl's own forwarding line: a
-/// forwarded description opens with the line geectl itself builds
-/// (see [`ForwardLine`]), and that line — and the blank lines after
-/// it — are framing, not the request's headline. Only the line geectl
-/// built is exempt: the strip happens here, at the forward call
-/// sites, never on caller-supplied text. `noun` names what is being
-/// refused (see [`validate_description_lengths`]).
+/// message caps, not counting the forwarding line: a forwarded
+/// description opens with a line built through [`ForwardLine`],
+/// and that line — and the blank lines after it — are framing, not
+/// the request's headline. The opening line is judged as
+/// assembled, before the body is trimmed: trailing whitespace is
+/// part of the creator (`a ` is a valid OBS login, and an overlong
+/// creator cannot hide behind it), so trimming first would both
+/// refuse valid server data and exempt malformed lines. A
+/// malformed opening line is refused outright. `noun` names what
+/// is being refused (see [`validate_description_lengths`]).
 pub(crate) fn validate_forwarded_description_lengths(
     description: &str,
     noun: &str,
 ) -> Result<(), GeectlError> {
-    let mut lines: Vec<&str> = description.trim().lines().map(str::trim).collect();
-    if lines.first().is_some_and(|first| is_forward_prefix(first)) {
+    let (first, body) = description.split_once('\n').unwrap_or((description, ""));
+    if let Some(problem) = forward_prefix_problem(first) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{noun} does not open with a well-formed forwarding line: {problem}; expected 'Forwarded request #<id> from <creator>' or 'Forwarded Gitea pull request <owner>/<repo>#<number> from <creator>'"
+            ),
+        ));
+    }
+    let mut lines: Vec<&str> = body.lines().map(str::trim).collect();
+    while lines.first().is_some_and(|line| line.is_empty()) {
         lines.remove(0);
-        while lines.first().is_some_and(|line| line.is_empty()) {
-            lines.remove(0);
-        }
     }
     check_description_lengths(&lines, noun)
 }
@@ -354,48 +396,84 @@ fn check_description_lengths(lines: &[&str], noun: &str) -> Result<(), GeectlErr
     Ok(())
 }
 
-/// Whether a line is a forwarding line geectl itself builds, in
-/// either spelling: `Forwarded request #<id> from <creator>` (OBS)
+/// The refusal reason for an opening line that is not a forwarding
+/// line in either spelling, or `None` when the line is valid:
+/// `Forwarded request #<id> from <creator>` (OBS)
 /// or `Forwarded Gitea pull request <owner>/<repo>#<number> from
 /// <creator>` (Gitea). Each spelling needs its literal prefix, a
-/// numeric id or number, ` from `, and a non-empty creator; the
-/// Gitea owner and repo names carry no whitespace, `/`, or `#`
-/// beyond the one separator each. One helper covers both spellings,
-/// so a spelling cannot be recognised in one place and missed in
-/// another. The full exemption set — this line, and only this line —
+/// positive id or number with no leading zero, ` from `, and a
+/// creator in that spelling's login shape (OBS login for OBS,
+/// Gitea name bounded by [`MAX_GITEA_FORWARD_NAME_CHARS`] for
+/// Gitea); the Gitea owner is a scmsync owner name (a colon
+/// organization is a name) and the repo a Gitea name, each
+/// bounded by the same cap. One helper covers both spellings,
+/// so a spelling cannot be recognised in one place and missed
+/// in another; `Some` carries the reason the line is refused.
+/// The full exemption set — this line, and only this line —
 /// is listed on [`ForwardedDescription`].
-fn is_forward_prefix(line: &str) -> bool {
+fn forward_prefix_problem(line: &str) -> Option<String> {
+    fn valid_gitea_name_capped(name: &str) -> bool {
+        name.chars().count() <= MAX_GITEA_FORWARD_NAME_CHARS && valid_gitea_name(name)
+    }
+    fn valid_gitea_owner(owner: &str) -> bool {
+        owner.chars().count() <= MAX_GITEA_FORWARD_NAME_CHARS && valid_scmsync_owner_name(owner)
+    }
+    fn valid_id(id: &str) -> bool {
+        !id.is_empty() && !id.starts_with('0') && id.chars().all(|c| c.is_ascii_digit())
+    }
     if let Some(rest) = line.strip_prefix("Forwarded request #") {
         let Some((id, creator)) = rest.split_once(" from ") else {
-            return false;
+            return Some("missing ' from <creator>' after the request id".to_string());
         };
-        return !id.is_empty()
-            && id.chars().all(|c| c.is_ascii_digit())
-            && !creator.trim().is_empty();
+        if !valid_id(id) {
+            return Some(format!(
+                "request id {id:?} is not a positive id with no leading zero"
+            ));
+        }
+        if !valid_obs_login(creator) {
+            return Some(format!(
+                "creator {creator:?} is not a valid OBS login (2-100 characters, server login shape)"
+            ));
+        }
+        return None;
     }
     let Some(rest) = line.strip_prefix("Forwarded Gitea pull request ") else {
-        return false;
+        return Some("the opening line matches neither forwarding spelling".to_string());
     };
     let Some((repo, creator)) = rest.split_once(" from ") else {
-        return false;
+        return Some("missing ' from <creator>' after the pull request reference".to_string());
     };
     let Some((owner, name_and_number)) = repo.split_once('/') else {
-        return false;
+        return Some(format!(
+            "Gitea reference {repo:?} is not <owner>/<repo>#<number>"
+        ));
     };
     let Some((name, number)) = name_and_number.split_once('#') else {
-        return false;
+        return Some(format!(
+            "Gitea reference {repo:?} is not <owner>/<repo>#<number>"
+        ));
     };
-    !owner.is_empty()
-        && !owner
-            .chars()
-            .any(|c| c.is_whitespace() || c == '/' || c == '#')
-        && !name.is_empty()
-        && !name
-            .chars()
-            .any(|c| c.is_whitespace() || c == '/' || c == '#')
-        && !number.is_empty()
-        && number.chars().all(|c| c.is_ascii_digit())
-        && !creator.trim().is_empty()
+    if !valid_gitea_owner(owner) {
+        return Some(format!(
+            "Gitea owner {owner:?} is not a valid owner name (ASCII alphanumerics plus -_. and scmsync ':', at most {MAX_GITEA_FORWARD_NAME_CHARS} characters)"
+        ));
+    }
+    if !valid_gitea_name_capped(name) {
+        return Some(format!(
+            "Gitea repo {name:?} is not a valid repo name (ASCII alphanumerics plus -_., at most {MAX_GITEA_FORWARD_NAME_CHARS} characters)"
+        ));
+    }
+    if !valid_id(number) {
+        return Some(format!(
+            "Gitea pull request number {number:?} is not a positive number with no leading zero"
+        ));
+    }
+    if !valid_gitea_name_capped(creator) {
+        return Some(format!(
+            "Gitea creator {creator:?} is not a valid Gitea name (ASCII alphanumerics plus -_., at most {MAX_GITEA_FORWARD_NAME_CHARS} characters)"
+        ));
+    }
+    None
 }
 
 /// Validate a checked-source pin and return its normalized
@@ -535,7 +613,7 @@ impl SrPayload {
     /// bypass: the regular constructor permits the same target.
     /// [`SrFiling::file`] re-runs the same semantic checks on the
     /// filing path, so a forward payload is validated there too.
-    /// The description is the forwarded description — geectl's own
+    /// The description is the forwarded description — the
     /// forwarding line plus the original (see
     /// [`ForwardedDescription`]); that line is framing, not the
     /// headline, so it is not counted towards the length caps.
@@ -9623,6 +9701,110 @@ mod tests {
     }
 
     #[test]
+    fn description_lengths_forward_malformed_line_is_not_exempt() {
+        // `for_request` is public: a creator outside OBS login
+        // shape, an empty creator, or id 0 must not mint the
+        // length exemption — the forwarded description is refused.
+        for line in [
+            ForwardLine::for_request(42, &"x".repeat(5000)),
+            ForwardLine::for_request(42, ""),
+            ForwardLine::for_request(0, "alice"),
+            ForwardLine::for_gitea_pull_request("owner", "repo", 7, &"x".repeat(5000)),
+            ForwardLine::for_gitea_pull_request("owner", "repo", 0, "alice"),
+            ForwardLine::for_gitea_pull_request(&"x".repeat(5000), "repo", 7, "alice"),
+            ForwardLine::for_gitea_pull_request("owner", &"x".repeat(5000), 7, "alice"),
+            ForwardLine::for_gitea_pull_request("..", "repo", 7, "alice"),
+            ForwardLine::for_gitea_pull_request("owner", "@@@", 7, "alice"),
+            // Trailing whitespace is part of the creator as
+            // assembled: it cannot hide an overlong OBS login, and
+            // a Gitea creator carrying it is outside Gitea shape.
+            ForwardLine::for_request(42, &format!("{} ", "x".repeat(100))),
+            ForwardLine::for_gitea_pull_request("owner", "repo", 7, "alice "),
+        ] {
+            let err = SrPayload::new_forward(
+                "devel:languages:python",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+                &line.with_body("Update foo to 2.0"),
+                "Update foo to 2.0",
+                &[],
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{}", line.as_str());
+        }
+    }
+
+    #[test]
+    fn description_lengths_forward_leading_space_obs_login_files() {
+        // `valid_obs_login(" alice")` and `valid_obs_login("a ")`
+        // are server-valid; the opening line is judged as
+        // assembled, before the body is trimmed, so neither the
+        // login's first space nor its trailing space is lost.
+        for body in ["Update foo to 2.0", ""] {
+            assert!(
+                SrPayload::new_forward(
+                    "devel:languages:python",
+                    "foo",
+                    "openSUSE:Factory",
+                    "foo",
+                    &ForwardLine::for_request(42, " alice").with_body(body),
+                    "Update foo to 2.0",
+                    &[],
+                )
+                .is_ok()
+            );
+            assert!(
+                SrPayload::new_forward(
+                    "devel:languages:python",
+                    "foo",
+                    "openSUSE:Factory",
+                    "foo",
+                    &ForwardLine::for_request(42, "a ").with_body(body),
+                    "Update foo to 2.0",
+                    &[],
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn description_lengths_forward_gitea_single_char_creator_files() {
+        // A 1-char Gitea login is server-valid (no OBS 2-char
+        // floor): the Gitea spelling is judged by the Gitea name
+        // shape, so it files exempt like any canonical line.
+        assert!(
+            SrPayload::new_forward(
+                "devel:languages:python",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+                &ForwardLine::for_gitea_pull_request("owner", "repo", 7, "a")
+                    .with_body("Update foo to 2.0"),
+                "Update foo to 2.0",
+                &[],
+            )
+            .is_ok()
+        );
+        // A colon organization is a scmsync owner name, so a
+        // project-scmsync forward files exempt too.
+        assert!(
+            SrPayload::new_forward(
+                "devel:languages:python",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+                &ForwardLine::for_gitea_pull_request("devel:languages:python", "foo", 7, "alice")
+                    .with_body("Update foo to 2.0"),
+                "Update foo to 2.0",
+                &[],
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn description_lengths_forward_body_opening_on_blanks_measures_the_headline() {
         // A forwarded body can open with blank lines: the strip
         // after geectl's framing line must drop all of them, so
@@ -9706,19 +9888,42 @@ mod tests {
     #[test]
     fn description_lengths_malformed_gitea_owner_is_not_a_forward_line() {
         // The Gitea owner carries no `#`: a line with one in the
-        // owner is not geectl's framing, so it is not stripped — it
-        // stays the headline, and the long second line is body text
-        // under the total only. Had the line been recognised, the
-        // 161-character second line would be the headline and
-        // refused.
+        // owner is not geectl's framing, so a forwarded description
+        // opening with it is refused outright, never filed with the
+        // malformed line counted as prose.
         let headline = "x".repeat(161);
+        let err = validate_forwarded_description_lengths(
+            &format!("Forwarded Gitea pull request a#b/c#1 from mallory\n\n{headline}"),
+            "SR description",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
-            validate_forwarded_description_lengths(
-                &format!("Forwarded Gitea pull request a#b/c#1 from mallory\n\n{headline}"),
-                "SR description",
-            )
-            .is_ok()
+            err.context.contains("well-formed forwarding line"),
+            "{}",
+            err.context
         );
+        // The refusal names both expected forms, so a malformed
+        // Gitea owner/repo is tellable from a malformed OBS id.
+        assert!(
+            err.context.contains("<owner>/<repo>#<number>"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.context.contains("Forwarded request #<id>"),
+            "{}",
+            err.context
+        );
+        assert!(err.context.contains("Gitea owner"), "{}", err.context);
+        let long_repo = "x".repeat(101);
+        let err = validate_forwarded_description_lengths(
+            &format!("Forwarded Gitea pull request owner/{long_repo}#1 from mallory"),
+            "SR description",
+        )
+        .unwrap_err();
+        assert!(err.context.contains("Gitea repo"), "{}", err.context);
+        assert!(err.context.contains("100 characters"), "{}", err.context);
     }
 
     #[test]

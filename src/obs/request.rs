@@ -39,7 +39,7 @@ use crate::branch_marker::parse_branch_marker;
 use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::valid_obs_name;
+use crate::obs_name::{valid_obs_login, valid_obs_name};
 use crate::plan::truncate_plan_text;
 use crate::text::has_visible_content;
 use crate::url::build_url;
@@ -4545,6 +4545,15 @@ impl<'a> ObsClient<'a> {
     ) -> Result<ForwardResult, GeectlError> {
         let request = self.show_request(id)?;
         Self::require_accepted(&request, "forwarded")?;
+        if request.id == 0 || !valid_obs_login(&request.creator) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the server returned request {} with creator {:?}, not a positive id and valid OBS login to forward",
+                    request.id, request.creator
+                ),
+            ));
+        }
         let forward_line = ForwardLine::for_request(request.id, &request.creator);
         let forwarded_description = forward_line.with_body(&request.description);
         // An explicit override is authoritative: it is used as
@@ -4926,11 +4935,12 @@ impl<'a> ObsClient<'a> {
     /// The description is refused when it breaks the guide's
     /// message lengths, on the incident arm as on the submit arm.
     /// The description is the merged pull request's text, and
-    /// `forward_line` is geectl's own forwarding line for it
-    /// ([`ForwardLine`], `Some` for a forward, `None` for a plain
-    /// filing): the function assembles the forwarded description
-    /// from the two, so the length exemption covers only the line
-    /// geectl built, never text embedded in the description. The `.changes`
+    /// `forward_line` is the builder-supplied forwarding line for
+    /// it ([`ForwardLine`], `Some` for a forward, `None` for a
+    /// plain filing): the function assembles the forwarded
+    /// description from the two, so the length exemption covers
+    /// only that line, and only when it passes the bounded shape
+    /// check — never text embedded in the description. The `.changes`
     /// entry is the caller's, and the filed request carries no
     /// cleanup, like the accept-coupled forward:
     /// accept must not delete the devel package. A single hop
@@ -4988,8 +4998,9 @@ impl<'a> ObsClient<'a> {
                 let filing = SrFiling::new(self, dry_run, validators.clone())
                     .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
                 // The forwarded description is assembled here, from
-                // geectl's own line and the pull request's text, so
-                // the length exemption covers only that line — the
+                // the builder-supplied line and the pull request's
+                // text, so the length exemption covers only that
+                // line, subject to the bounded shape check — the
                 // same build-then-validate shape as
                 // [`ObsClient::forward_request`]. A plain filing
                 // carries no line and is validated as given.
@@ -7195,6 +7206,24 @@ mod tests {
         ));
         assert!(!posted[0].1.contains("<options>"));
         assert!(!posted[0].1.contains("sourceupdate"));
+    }
+
+    #[test]
+    fn forward_request_malformed_server_creator_is_server_error() {
+        let xml = accepted_request_xml("accepted").replace("scarabeus_iv", "a");
+        let http = FakeHttp::new().with_get(FORWARD_SHOW_URL, &xml);
+        let client = forward_client(&http);
+        let err = client
+            .forward_request(
+                "1398492",
+                None,
+                &[],
+                &ValidatorRegistry::new(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("creator"), "{}", err.context);
     }
 
     #[test]
