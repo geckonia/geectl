@@ -481,9 +481,10 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
                 // One macro span under the shared span
                 // contract: nested macros and balanced
                 // quoted closers end nothing early.
-                let span = crate::document::macro_spans(rest)
-                    .into_iter()
-                    .next()
+                // First-span scan only: rescanning the
+                // remaining suffix per macro is quadratic
+                // in adjacent references.
+                let span = crate::document::first_macro_span(rest)
                     .filter(|span| span.span.start == 0 && span.closed);
                 if let Some(span) = span {
                     let inner = &rest[2..span.span.end - 1];
@@ -976,6 +977,11 @@ mod tests {
         assert_eq!(
             expand_macros("https://example.com/%{expand:'}'}/%{scope}", &defs),
             "https://example.com/%{expand:'}'}/openai"
+        );
+        // Adjacent references expand one span at a time.
+        assert_eq!(
+            expand_macros(&"%{scope}".repeat(200), &defs),
+            "openai".repeat(200)
         );
     }
 

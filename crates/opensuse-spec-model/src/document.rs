@@ -41,6 +41,7 @@ use crate::spec::{
     TagNumber, consume_macro_number,
 };
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Which opener a macro span opened with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,6 +122,24 @@ impl MacroSpan {
 /// Every macro span in `text`, under the [`MacroSpan`]
 /// contract, sorted by start offset.
 pub fn macro_spans(text: &str) -> Vec<MacroSpan> {
+    scan_macro_spans(text, false)
+}
+
+/// The first macro span in `text` under the [`MacroSpan`]
+/// contract — the span [`macro_spans`] would sort first —
+/// scanning only as far as that span's closer. A consumer
+/// walking adjacent macros one at a time (expanding or
+/// wildcarding each) reads each span once; taking
+/// `macro_spans(rest).next()` per macro instead rescans the
+/// whole remaining suffix per macro, quadratic in adjacent
+/// references. An unterminated first span runs to the end
+/// of the text with [`MacroSpan::closed`] false, as in
+/// [`macro_spans`].
+pub fn first_macro_span(text: &str) -> Option<MacroSpan> {
+    scan_macro_spans(text, true).into_iter().next()
+}
+
+fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
     // Drive the shared scanner state line by line, the way
     // the validator's macro-body scan does: the quote
     // judgement is line-scoped, shell frames inside a body
@@ -172,6 +191,20 @@ pub fn macro_spans(text: &str) -> Vec<MacroSpan> {
                 span.span.end = at + c.len_utf8();
                 span.closed = true;
                 spans.push(span);
+            }
+            // The first span is complete once the stack it
+            // opened empties; nothing past its closer can
+            // change it, so a first-span scan stops here
+            // instead of walking the remaining suffix.
+            if first_only && !spans.is_empty() && open.is_empty() {
+                spans.sort_by(|a, b| {
+                    a.span
+                        .start
+                        .cmp(&b.span.start)
+                        .then(b.span.end.cmp(&a.span.end))
+                });
+                spans.truncate(1);
+                return spans;
             }
             i += 1;
         }
@@ -466,6 +499,141 @@ pub struct ConditionalFrame<'a> {
     pub branch_expression: &'a str,
 }
 
+/// The conditional blocks in effect for one line: a shared
+/// parent-linked chain, outermost frame first when read
+/// through [`ConditionalContext::iter`] or indexing. Taking
+/// the per-line snapshot is O(1) — the chain is shared with
+/// neighbouring lines, never copied — so a document of
+/// deeply nested `%if` lines retains one frame per opener,
+/// not one copy of the whole stack per line. A branch
+/// directive (`%else`/`%elif`) replaces only the innermost
+/// frame; snapshots taken before it keep the branch they
+/// saw.
+#[derive(Clone)]
+pub struct ConditionalContext<'a> {
+    head: Option<Arc<ConditionalNode<'a>>>,
+}
+
+struct ConditionalNode<'a> {
+    frame: ConditionalFrame<'a>,
+    parent: Option<Arc<ConditionalNode<'a>>>,
+    depth: usize,
+}
+
+// Dropping a deep chain must not recurse one stack frame
+// per nesting level.
+impl Drop for ConditionalNode<'_> {
+    fn drop(&mut self) {
+        let mut parent = self.parent.take();
+        while let Some(node) = parent {
+            match Arc::try_unwrap(node) {
+                Ok(mut node) => parent = node.parent.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl<'a> ConditionalContext<'a> {
+    fn empty() -> Self {
+        ConditionalContext { head: None }
+    }
+
+    fn push(&self, frame: ConditionalFrame<'a>) -> Self {
+        ConditionalContext {
+            head: Some(Arc::new(ConditionalNode {
+                frame,
+                depth: self.len() + 1,
+                parent: self.head.clone(),
+            })),
+        }
+    }
+
+    /// Replace the innermost frame (a branch directive
+    /// updating the branch in effect); the parent chain is
+    /// shared with the snapshot this replaces.
+    fn replace_innermost(&self, frame: ConditionalFrame<'a>) -> Self {
+        match &self.head {
+            Some(head) => ConditionalContext {
+                head: Some(Arc::new(ConditionalNode {
+                    frame,
+                    depth: head.depth,
+                    parent: head.parent.clone(),
+                })),
+            },
+            None => self.clone(),
+        }
+    }
+
+    fn pop(&self) -> Self {
+        ConditionalContext {
+            head: self.head.as_ref().and_then(|head| head.parent.clone()),
+        }
+    }
+
+    fn innermost(&self) -> Option<&ConditionalFrame<'a>> {
+        self.head.as_ref().map(|head| &head.frame)
+    }
+
+    /// How many conditional blocks guard the line.
+    pub fn len(&self) -> usize {
+        self.head.as_ref().map_or(0, |head| head.depth)
+    }
+
+    /// Whether no conditional block guards the line.
+    pub fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
+    /// The frame at `index`, outermost first, when it
+    /// stands in the context.
+    pub fn get(&self, index: usize) -> Option<&ConditionalFrame<'a>> {
+        let mut node = self.head.as_deref()?;
+        if index >= node.depth {
+            return None;
+        }
+        for _ in index + 1..node.depth {
+            node = node.parent.as_deref()?;
+        }
+        Some(&node.frame)
+    }
+
+    /// Every frame, outermost first.
+    pub fn iter(&self) -> impl Iterator<Item = &ConditionalFrame<'a>> {
+        let mut frames: Vec<&ConditionalFrame<'a>> = Vec::with_capacity(self.len());
+        let mut node = self.head.as_deref();
+        while let Some(current) = node {
+            frames.push(&current.frame);
+            node = current.parent.as_deref();
+        }
+        frames.reverse();
+        frames.into_iter()
+    }
+}
+
+impl std::fmt::Debug for ConditionalContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl PartialEq for ConditionalContext<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for ConditionalContext<'_> {}
+
+impl<'a> std::ops::Index<usize> for ConditionalContext<'a> {
+    type Output = ConditionalFrame<'a>;
+
+    fn index(&self, index: usize) -> &ConditionalFrame<'a> {
+        self.get(index)
+            .unwrap_or_else(|| panic!("conditional index {index} out of range"))
+    }
+}
+
 /// A run of consecutive comment lines — `#` lines and
 /// `%dnl` lines alike, the macro-safe comment spelling
 /// included: the block a lint attaches to the tag or
@@ -530,7 +698,7 @@ pub struct SpecLine<'a> {
     /// that and the duplicate-`%else` shapes explicitly. A
     /// conditional-shaped line inside a macro body carries
     /// the context around the body, unchanged.
-    pub conditionals: Vec<ConditionalFrame<'a>>,
+    pub conditionals: ConditionalContext<'a>,
     /// Invalid conditional structure on this line, when the
     /// line is a top-level conditional directive that does
     /// not fit the open blocks. Macro-body and changelog
@@ -708,7 +876,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
     let mut lines: Vec<SpecLine<'_>> = Vec::with_capacity(raw.len());
     let mut comment_blocks: Vec<CommentBlock> = Vec::new();
     let mut section: Option<SectionContext> = None;
-    let mut conditionals: Vec<ConditionalFrame<'_>> = Vec::new();
+    let mut conditionals = ConditionalContext::empty();
     let mut in_changelog = false;
     for (index, range) in raw.iter().enumerate() {
         let number = index + 1;
@@ -756,7 +924,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
             } else if let Some(kind) = ConditionalKind::classify(token) {
                 if top_level {
                     if kind.is_opener() {
-                        conditionals.push(ConditionalFrame {
+                        conditionals = conditionals.push(ConditionalFrame {
                             kind,
                             line: number,
                             expression: args,
@@ -765,7 +933,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
                             branch_expression: args,
                         });
                     } else if kind.is_branch() {
-                        match conditionals.last_mut() {
+                        match conditionals.innermost() {
                             None => conditional_issue = Some(ConditionalIssue::Unmatched),
                             // A second `%else`, or an `%elif`
                             // after `%else`, is rpm-invalid:
@@ -779,9 +947,11 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
                                 });
                             }
                             Some(frame) => {
+                                let mut frame = frame.clone();
                                 frame.branch_kind = kind;
                                 frame.branch_line = number;
                                 frame.branch_expression = args;
+                                conditionals = conditionals.replace_innermost(frame);
                             }
                         }
                     } else if conditionals.is_empty() {
@@ -834,7 +1004,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
                 })
             )
         {
-            conditionals.pop();
+            conditionals = conditionals.pop();
         }
 
         lines.push(SpecLine {
@@ -855,7 +1025,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
         lines,
         comment_blocks,
         macro_spans: spans,
-        unclosed_conditionals: conditionals,
+        unclosed_conditionals: conditionals.iter().cloned().collect(),
     }
 }
 
@@ -1207,6 +1377,70 @@ Prose Name: not a tag read
         let open = parse_document("%if 1\nName: foo\n");
         assert_eq!(open.unclosed_conditionals.len(), 1);
         assert_eq!(open.unclosed_conditionals[0].line, 1);
+    }
+
+    #[test]
+    fn document_deep_conditional_nesting_shares_snapshots() {
+        // 5,000 nested openers: one retained frame per
+        // opener, O(1) snapshot per line — a copied stack
+        // per line would retain ~12.5M frames here.
+        let mut text = String::new();
+        for _ in 0..5_000 {
+            text.push_str("%if 1\n");
+        }
+        text.push_str("Name: foo\n%else\nName: bar\n");
+        for _ in 0..5_000 {
+            text.push_str("%endif\n");
+        }
+        let doc = parse_document(&text);
+        let guarded = doc.line(5_001).expect("guarded line");
+        assert_eq!(guarded.conditional_depth(), 5_000);
+        assert_eq!(guarded.conditionals.len(), 5_000);
+        assert_eq!(guarded.conditionals[0].line, 1);
+        assert_eq!(guarded.conditionals[4_999].line, 5_000);
+        assert_eq!(guarded.conditionals.iter().count(), 5_000);
+        // The branch replaces only the innermost frame;
+        // the snapshot before it keeps the opener branch.
+        let branch = doc.line(5_003).expect("branch line");
+        assert_eq!(
+            branch.conditionals[4_999].branch_kind,
+            ConditionalKind::Else
+        );
+        assert_eq!(guarded.conditionals[4_999].branch_kind, ConditionalKind::If);
+        assert_eq!(branch.conditionals[0].line, 1);
+        let last = doc.lines.last().expect("last line");
+        assert_eq!(last.conditional_depth(), 1);
+        assert!(doc.unclosed_conditionals.is_empty());
+    }
+
+    #[test]
+    fn first_macro_span_is_the_first_sorted_span() {
+        for text in [
+            "a %{outer %(inner) end} b %{second}",
+            "%%{name} %{real} %{later}",
+            "%{expand:echo '} ; echo '} %{later}",
+            "x %{open",
+            "no macros %name %%",
+            "%(echo %{inner}) %{later}",
+        ] {
+            assert_eq!(
+                first_macro_span(text),
+                macro_spans(text).into_iter().next(),
+                "{text}"
+            );
+        }
+        // Adjacent references: each first-span read ends at
+        // its own closer, so walking them is linear.
+        let text = "%{a}".repeat(1_000);
+        let mut rest = text.as_str();
+        let mut count = 0;
+        while let Some(span) = first_macro_span(rest) {
+            assert_eq!(span.span.start, 0);
+            rest = &rest[span.span.end..];
+            count += 1;
+        }
+        assert_eq!(count, 1_000);
+        assert!(rest.is_empty());
     }
 
     #[test]

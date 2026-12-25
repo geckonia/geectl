@@ -2440,10 +2440,11 @@ pub fn source_value_matches(value: &str, file: &str) -> bool {
         // One macro span under the shared span contract:
         // a nested macro or a balanced quoted closer does
         // not end the wildcard early.
-        let span = crate::document::macro_spans(&rest[idx..])
-            .into_iter()
-            .next()
-            .filter(|span| span.span.start == 0);
+        // First-span scan only: rescanning the remaining
+        // suffix per wildcard is quadratic in adjacent
+        // macro references.
+        let span =
+            crate::document::first_macro_span(&rest[idx..]).filter(|span| span.span.start == 0);
         match span {
             Some(span) if span.closed => rest = &rest[idx + span.span.end..],
             _ => {
@@ -3284,6 +3285,16 @@ mod tests {
         assert_eq!(info.build_requires, ["pkgconfig"]);
         let indented = parse_spec("  Name: bar\nVersion: 1.0\n");
         assert_eq!(indented.name.as_deref(), Some("bar"));
+    }
+
+    #[test]
+    fn source_value_matches_walks_adjacent_macros() {
+        // Adjacent references each wildcard once; the
+        // first-span scan keeps the walk linear.
+        let value = "%{a}".repeat(200) + "-1.0.tar.gz";
+        let file = "x".repeat(200) + "-1.0.tar.gz";
+        assert!(source_value_matches(&value, &file));
+        assert!(!source_value_matches(&value, "other-2.0.tar.gz"));
     }
 
     #[test]
