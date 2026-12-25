@@ -224,6 +224,13 @@ fn tag_prefix(url: &str) -> Option<String> {
     }
     let main = url.split('#').next().unwrap_or(url);
     let lower = main.to_ascii_lowercase();
+    // Every `%{version}` position once: searching the
+    // suffix per pattern occurrence is quadratic in
+    // repeated `/tags/` segments.
+    let version_positions: Vec<usize> = lower
+        .match_indices("%{version}")
+        .map(|(at, _)| at)
+        .collect();
     for pattern in [
         "/refs/tags/",
         "/tags/",
@@ -238,10 +245,11 @@ fn tag_prefix(url: &str) -> Option<String> {
         while let Some(found) = lower[at..].find(pattern) {
             let start = at + found;
             let after_start = start + pattern.len();
-            let Some(end) = lower[after_start..].find("%{version}") else {
+            let version_index = version_positions.partition_point(|&at| at < after_start);
+            let Some(&version_at) = version_positions.get(version_index) else {
                 break;
             };
-            let prefix = &main[after_start..after_start + end];
+            let prefix = &main[after_start..version_at];
             if !prefix.contains('/') {
                 return Some(prefix.to_string());
             }
@@ -459,6 +467,12 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
     for _ in 0..5 {
         let mut out = String::with_capacity(value.len());
         let mut changed = false;
+        // One span scan per pass, walked with a cursor:
+        // rescanning the suffix per macro is quadratic in
+        // adjacent references and cubic in unterminated
+        // ones, where every nested `%{` rescans to EOF.
+        let spans = crate::document::macro_spans(&value);
+        let mut span_at = 0;
         let mut i = 0;
         while i < value.len() {
             let rest = &value[i..];
@@ -481,21 +495,23 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
                 // One macro span under the shared span
                 // contract: nested macros and balanced
                 // quoted closers end nothing early.
-                // First-span scan only: rescanning the
-                // remaining suffix per macro is quadratic
-                // in adjacent references.
-                let span = crate::document::first_macro_span(rest)
-                    .filter(|span| span.span.start == 0 && span.closed);
+                while span_at < spans.len() && spans[span_at].span.start < i {
+                    span_at += 1;
+                }
+                let span = spans
+                    .get(span_at)
+                    .filter(|span| span.span.start == i && span.closed);
                 if let Some(span) = span {
-                    let inner = &rest[2..span.span.end - 1];
+                    let span_len = span.span.end - i;
+                    let inner = &rest[2..span_len - 1];
                     let (optional, key) = match inner.strip_prefix('?') {
                         Some(key) => (true, key),
                         None => (false, inner),
                     };
-                    let whole = &value[i..i + span.span.end];
+                    let whole = &value[i..i + span_len];
                     if key == "version" || key.is_empty() {
                         out.push_str(whole);
-                        i += span.span.end;
+                        i += span_len;
                         continue;
                     }
                     match defs.get(key) {
@@ -514,7 +530,7 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
                             }
                         }
                     }
-                    i += span.span.end;
+                    i += span_len;
                     continue;
                 }
                 // No closing `}`: the `%` is literal text.
@@ -983,6 +999,10 @@ mod tests {
             expand_macros(&"%{scope}".repeat(200), &defs),
             "openai".repeat(200)
         );
+        // Unterminated references stay literal, one scan
+        // per pass however many nest.
+        let unterminated = "%{scope".repeat(200);
+        assert_eq!(expand_macros(&unterminated, &defs), unterminated);
     }
 
     #[test]
