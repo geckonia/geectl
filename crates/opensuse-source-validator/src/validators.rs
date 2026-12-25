@@ -34,8 +34,9 @@ use crate::changelog::validate::{
 };
 use crate::error::{Error, ErrorKind};
 use crate::spec::{
-    MacroClosers, ScanStep, ScannerState, ShellKind, TagNumber, colon_value, extract_spec_version,
-    is_conditional_directive, is_parser_directive, numbered_tag_definition,
+    MacroClosers, MacroCoverage, ScanStep, ScannerState, ShellKind, TagNumber, colon_value,
+    extract_spec_version, is_conditional_directive, is_parser_directive, numbered_tag_definition,
+    spec_section_name,
 };
 use crate::support::md5_of_file;
 use crate::text::has_suffix_ci;
@@ -1130,36 +1131,46 @@ enum PatchSection {
 
 /// The section kind a directive opens, or `None` for a directive
 /// that opens no section. `%package` returns to a tag preamble.
+/// Classified by the canonical section name
+/// (`spec_section_name`): exact and case-insensitive like rpm,
+/// so `%PREP` is the prep section and `%filetriggerfoo` opens
+/// nothing. `%changelog` is no patch section: the scans stop
+/// there through the same canonical name.
 fn patch_section(token: &str) -> Option<PatchSection> {
-    match token {
-        "%package" => Some(PatchSection::Preamble),
-        "%prep"
-        | "%generate_buildrequires"
-        | "%conf"
-        | "%build"
-        | "%install"
-        | "%check"
-        | "%clean"
-        | "%pre"
-        | "%post"
-        | "%preun"
-        | "%postun"
-        | "%pretrans"
-        | "%posttrans"
-        | "%preuntrans"
-        | "%postuntrans"
-        | "%verifyscript"
-        | "%trigger"
-        | "%triggerin"
-        | "%triggerun"
-        | "%triggerpostun"
-        | "%triggerprein" => Some(PatchSection::Script),
-        "%description" | "%files" | "%sepolicy" | "%end" => Some(PatchSection::Prose),
-        "%patchlist" => Some(PatchSection::PatchList),
-        "%sourcelist" => Some(PatchSection::SourceList),
-        _ if token.starts_with("%filetrigger") || token.starts_with("%transfiletrigger") => {
-            Some(PatchSection::Script)
-        }
+    match spec_section_name(token)? {
+        "package" => Some(PatchSection::Preamble),
+        "prep"
+        | "generate_buildrequires"
+        | "conf"
+        | "build"
+        | "install"
+        | "check"
+        | "clean"
+        | "pre"
+        | "post"
+        | "preun"
+        | "postun"
+        | "pretrans"
+        | "posttrans"
+        | "preuntrans"
+        | "postuntrans"
+        | "verifyscript"
+        | "trigger"
+        | "triggerin"
+        | "triggerun"
+        | "triggerpostun"
+        | "triggerprein"
+        | "filetrigger"
+        | "filetriggerin"
+        | "filetriggerun"
+        | "filetriggerpostun"
+        | "transfiletrigger"
+        | "transfiletriggerin"
+        | "transfiletriggerun"
+        | "transfiletriggerpostun" => Some(PatchSection::Script),
+        "description" | "files" | "sepolicy" | "end" => Some(PatchSection::Prose),
+        "patchlist" => Some(PatchSection::PatchList),
+        "sourcelist" => Some(PatchSection::SourceList),
         _ => None,
     }
 }
@@ -2499,12 +2510,13 @@ fn autopatch_application(tokens: &[&str]) -> (PatchAuto, Option<&'static str>) {
     (auto, None)
 }
 
-/// Where a mentioned application sits: a macro definition body
-/// or a shell function body. The warning names the context, so
-/// the two record separately.
+/// Where a mentioned application sits: a macro definition or
+/// non-expanding invocation body, or a shell function body.
+/// The warning names the context, so the two record
+/// separately.
 #[derive(Clone, Copy)]
 enum MentionContext {
-    MacroDefinition,
+    MacroBody,
     ShellFunction,
 }
 
@@ -2515,7 +2527,7 @@ enum MentionContext {
 fn record_mentioned_line(scan: &mut PatchScan, line: &str, context: MentionContext) {
     let applications = line_applications(line);
     let (mentioned, auto) = match context {
-        MentionContext::MacroDefinition => (&mut scan.macro_mentioned, &mut scan.macro_auto),
+        MentionContext::MacroBody => (&mut scan.macro_mentioned, &mut scan.macro_auto),
         MentionContext::ShellFunction => (&mut scan.function_mentioned, &mut scan.function_auto),
     };
     mentioned.extend(applications.numbers);
@@ -2541,41 +2553,6 @@ fn record_commented_line(scan: &mut PatchScan, line: &str) {
     if !applications.unjudgeable.is_empty() {
         scan.commented_auto.all = true;
     }
-}
-
-/// Update the macro-body closer stack for one line: `%{`/`%(`
-/// open a macro, `${`/`$(` and a shell brace group or
-/// subshell open shell frames, and plain delimiters follow
-/// the shared `MacroClosers` model — so `${HOME}`,
-/// `{ echo; }`, and awk `'}'` inside a macro body never exit
-/// the macro early, and a balanced define line
-/// (`%define foo %{?with_x:%(echo {)foo}bar}`) never swallows
-/// the lines after it. Quoted spans follow the shared
-/// `QuoteState` model and a comment tail outside a macro
-/// span carries no brace state. One helper for the
-/// logical-line joiner and the patch scan, so the two
-/// cannot disagree about where a macro body ends.
-fn macro_stack_update(stack: &mut MacroClosers, line: &str) {
-    let chars: Vec<char> = line.chars().collect();
-    // The shared scanner-state model in body mode: shell
-    // openers and plain openers open shell frames/depth,
-    // the span-scoped quote decision and the escape rule
-    // read as in every other scan, and a comment tail
-    // outside a macro span carries no brace state.
-    let mut scanner = ScannerState::body(std::mem::take(stack));
-    let mut i = 0;
-    while i < chars.len() {
-        match scanner.step(chars[i], &chars[i + 1..], chars.get(i + 1).copied()) {
-            ScanStep::Comment => break,
-            ScanStep::MacroOpen
-            | ScanStep::PlainMacroOpen
-            | ScanStep::ShellOpen(_)
-            | ScanStep::EscapedPercent => i += 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    *stack = scanner.into_closers();
 }
 
 /// What a heredoc operator opens: a delimiter word read
@@ -3135,9 +3112,11 @@ fn logical_lines(content: &str) -> Vec<String> {
     // (backslash) or one space (open quote).
     let mut pending: Option<(String, bool)> = None;
     let mut section = PatchSection::Preamble;
-    // Closers of a macro definition body still open: lines
-    // inside are macro body, joined like script lines.
-    let mut macro_stack = MacroClosers::default();
+    // The shared macro coverage: lines inside a suppressing
+    // body (a definition or non-expanding invocation) are
+    // macro body, joined like script lines; a generator
+    // body line is spec text and joins by its section.
+    let mut coverage = MacroCoverage::default();
     let mut heredoc: Option<String> = None;
     let mut stopped = false;
     for line in content.lines() {
@@ -3166,10 +3145,11 @@ fn logical_lines(content: &str) -> Vec<String> {
         }
         let trimmed = joined.trim_start();
         let token = first_token(trimmed);
-        let in_macro_body = !macro_stack.is_empty();
+        let in_macro_body = coverage.covered();
         let is_define = token == "%define" || token == "%global";
+        let is_changelog = spec_section_name(token) == Some("changelog");
         let joinable = patch_section(token).is_none()
-            && token != "%changelog"
+            && !is_changelog
             && (in_macro_body || section == PatchSection::Script || is_define);
         let trailing_backslashes = joined.chars().rev().take_while(|c| *c == '\\').count();
         let backslash_continuation = trailing_backslashes % 2 == 1;
@@ -3184,17 +3164,21 @@ fn logical_lines(content: &str) -> Vec<String> {
             }
             continue;
         }
-        if token == "%changelog" {
-            stopped = true;
-        } else if let Some(next) = patch_section(token) {
-            section = next;
+        // A section spelled inside a suppressing macro body
+        // is macro text: it opens no section and a
+        // `%changelog` there stops nothing. A generated
+        // section is a section.
+        if !in_macro_body {
+            if is_changelog {
+                stopped = true;
+            } else if let Some(next) = patch_section(token) {
+                section = next;
+            }
         }
         if section == PatchSection::Script && !in_macro_body && !is_define {
             heredoc = heredoc_body_state(heredoc_delimiter(&joined));
         }
-        if in_macro_body || is_define {
-            macro_stack_update(&mut macro_stack, &joined);
-        }
+        coverage.observe(&joined);
         lines.push(joined);
     }
     if let Some((head, _)) = pending {
@@ -3210,9 +3194,11 @@ fn logical_lines(content: &str) -> Vec<String> {
 fn scan_patches(content: &str) -> PatchScan {
     let mut scan = PatchScan::default();
     let mut section = PatchSection::Preamble;
-    // Closers of a macro definition body still open: lines
-    // inside are macro body, not applications.
-    let mut macro_stack = MacroClosers::default();
+    // The shared macro coverage, read the same way
+    // `parse_spec` and `scan_spec_lines` read it: a line
+    // inside a suppressing body is a mention, a generator
+    // body line is spec text.
+    let mut coverage = MacroCoverage::default();
     // A `BuildSystem:` tag generates `%prep` (applying every
     // patch) only when the spec defines no `%prep` of its
     // own; an explicit `%prep` without `%buildsystem_prep`
@@ -3231,20 +3217,29 @@ fn scan_patches(content: &str) -> PatchScan {
     let mut pending_function = false;
     for line in logical_lines(content) {
         let trimmed = line.trim_start();
-        if first_token(trimmed) == "%changelog" {
+        let covered = coverage.covered();
+        let punctuation = coverage.span_punctuation(&line);
+        // A `%changelog` inside a suppressing macro body is
+        // macro text and stops nothing; a generated one
+        // stops the scan. The canonical name decides, so
+        // `%CHANGELOG` stops the scan like `%changelog`.
+        if !covered && spec_section_name(first_token(trimmed)) == Some("changelog") {
             break;
         }
-        if !macro_stack.is_empty() {
-            macro_stack_update(&mut macro_stack, &line);
-            record_mentioned_line(&mut scan, trimmed, MentionContext::MacroDefinition);
+        if covered {
+            coverage.observe(&line);
+            record_mentioned_line(&mut scan, trimmed, MentionContext::MacroBody);
             continue;
         }
         if let Some(delimiter) = &heredoc {
+            // Heredoc body lines are shell text: they open
+            // no macro span for the lines after the body.
             if trimmed.trim_end() == delimiter {
                 heredoc = None;
             }
             continue;
         }
+        coverage.observe(&line);
         if trimmed.starts_with('#') {
             // A commented application in a script or the preamble
             // is a deliberate disable: recorded, not applied.
@@ -3256,7 +3251,7 @@ fn scan_patches(content: &str) -> PatchScan {
         let token = first_token(trimmed);
         if let Some(next) = patch_section(token) {
             section = next;
-            if token == "%prep" {
+            if spec_section_name(token) == Some("prep") {
                 saw_prep = true;
             }
             function_depth = None;
@@ -3272,8 +3267,7 @@ fn scan_patches(content: &str) -> PatchScan {
             // The definition line itself names the macro; an
             // application in its body may or may not expand
             // where it is invoked.
-            record_mentioned_line(&mut scan, trimmed, MentionContext::MacroDefinition);
-            macro_stack_update(&mut macro_stack, &line);
+            record_mentioned_line(&mut scan, trimmed, MentionContext::MacroBody);
             continue;
         }
         if section == PatchSection::Script
@@ -3299,6 +3293,7 @@ fn scan_patches(content: &str) -> PatchScan {
         match section {
             PatchSection::PatchList => {
                 if !trimmed.is_empty()
+                    && !punctuation
                     && !is_conditional_directive(token)
                     && !is_parser_directive(token)
                 {
@@ -8058,6 +8053,89 @@ mod tests {
         assert!(
             has_rule(&rules, Severity::Error, "patch-not-applied"),
             "defined-not-applied errors: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn patches_scan_reads_canonical_sections_and_macro_bodies() {
+        // Section names are case-insensitive in rpm: `%PREP`
+        // is the prep section, so the application there counts.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%PREP\n%patch0 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%PREP applies Patch0: {rules:?}"
+        );
+        // A `%changelog` spelled inside a macro body is macro
+        // text: it stops no scan, and the definition and
+        // application after the body still count.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%define body %{{expand:\n%changelog\n}}\nPatch0: fix.patch\n%prep\n%patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "macro-body %changelog stops nothing: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn patches_scan_distinguishes_generator_from_macro_body() {
+        // A bare generator body in `%prep` is spec text:
+        // the application inside it applies.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%{{expand:\n%patch0 -p1\n}}\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "generated application applies: {rules:?}"
+        );
+        // A generated `%changelog` starts the changelog:
+        // the application after the span is prose, so the
+        // defined patch is not applied.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%{{expand:\n%changelog\n}}\n%prep\n%patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "generated changelog stops the scan: {rules:?}"
+        );
+        // A non-expanding body stops nothing and applies
+        // nothing: a `%changelog` in lua code is macro
+        // text, and the definition/application after it
+        // still count.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%{{lua:\n%changelog\n}}\n%prep\n%patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "lua-body %changelog stops nothing: {rules:?}"
+        );
+        // An application spelled in a lua body in `%prep`
+        // is mentioned, not applied: it warns like a
+        // macro-definition mention instead of passing.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%{{lua:\n%patch0 -p1\n}}\n");
+        let findings = shape_findings(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            findings.iter().any(|finding| {
+                finding.severity == Severity::Warning && finding.rule == "patch-macro-mentioned"
+            }),
+            "lua-body application warns as mentioned: {findings:?}"
+        );
+        // A patchlist entry generated inside a span is
+        // Patch0; the opener/closer lines are punctuation,
+        // not entries shifting the numbering.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}%patchlist\n%{{expand:\nfix.patch\n}}\n%prep\n%patch0 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "generated patchlist entry is Patch0: {rules:?}"
         );
     }
 

@@ -184,12 +184,12 @@ pub(crate) mod signature_auth;
 /// re-exported so `geectl::spec` paths compile unchanged. The
 /// doc-hidden seam helpers stay crate-internal.
 pub mod spec {
-    pub use opensuse_source_validator::spec::{SpecInfo, parse_spec};
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::spec::{
-        TARBALL_SUFFIXES, extract_spec_version, glob_match, is_spec_section_directive,
-        resolves_via_obscpio, source_value_matches_expanded, spec_tag,
+        MacroCoverage, TARBALL_SUFFIXES, extract_spec_version, glob_match, resolves_via_obscpio,
+        source_value_matches_expanded, spec_section_name, spec_tag,
     };
+    pub use opensuse_source_validator::spec::{SpecInfo, parse_spec};
 }
 pub mod staging;
 pub mod url;

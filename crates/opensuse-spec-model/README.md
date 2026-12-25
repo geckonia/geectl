@@ -1,8 +1,9 @@
 # opensuse-spec-model
 
 The RPM spec text model for openSUSE packaging: the spec
-section/tag model with macro-span modelling (`spec`), the one RPM
-version ordering and typed EVR (`version`), and the mixed-encoding
+section/tag model with macro-span modelling, the canonical
+section classification and the line-level tag/directive scan
+(`spec`), the one RPM version ordering and typed EVR (`version`), and the mixed-encoding
 text decoding the model reads through (`text`).
 
 Model only, no validation rules: `opensuse-source-validator`

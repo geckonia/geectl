@@ -18,6 +18,7 @@
 //! an offline commit stays possible.
 
 use crate::changelog::spec::parse_spec;
+use crate::spec::{MacroCoverage, spec_section_name};
 use crate::support::percent_decode;
 
 /// One upstream release: the version it publishes, the tag that
@@ -552,11 +553,24 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
 /// wins, a redefinition to a different value reads as undefined.
 /// The one macro scan in the tree — the validator never expands
 /// the spec's own macros, so it stays here, beside the one
-/// consumer that needs it.
+/// consumer that needs it. It reads by the shared macro
+/// coverage and changelog stop, like every other reader: a
+/// definition in a suppressing body or changelog prose
+/// defines nothing, a generated one does.
 fn collect_defs(text: &str) -> std::collections::HashMap<String, Option<String>> {
     let mut defs: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
+    let mut coverage = MacroCoverage::default();
     for line in text.lines() {
+        let covered = coverage.covered();
+        coverage.observe(line);
+        if covered {
+            continue;
+        }
+        let directive = line.split_whitespace().next().unwrap_or_default();
+        if spec_section_name(directive) == Some("changelog") {
+            break;
+        }
         if let Some(rest) = line
             .strip_prefix("%global")
             .or_else(|| line.strip_prefix("%define"))
@@ -867,6 +881,24 @@ mod tests {
             src.as_deref(),
             Some("https://registry.npmjs.org/openai/thing/-/thing-%{version}.tgz")
         );
+    }
+
+    #[test]
+    fn spec_facts_macro_defs_read_coverage() {
+        // A definition in a suppressing body or changelog
+        // prose defines nothing; a generated one does.
+        let (_, _, url, _) = spec_facts(
+            "Name: thing\nVersion: 1.0\nURL: https://example.com/%{scope}\n%{lua:\n%global scope hidden\n}\n",
+        );
+        assert_eq!(url.as_deref(), Some("https://example.com/%{scope}"));
+        let (_, _, url, _) = spec_facts(
+            "Name: thing\nVersion: 1.0\nURL: https://example.com/%{scope}\n%{expand:\n%global scope real\n}\n",
+        );
+        assert_eq!(url.as_deref(), Some("https://example.com/real"));
+        let (_, _, url, _) = spec_facts(
+            "Name: thing\nVersion: 1.0\nURL: https://example.com/%{scope}\n%changelog\n%global scope prose\n",
+        );
+        assert_eq!(url.as_deref(), Some("https://example.com/%{scope}"));
     }
 
     #[test]

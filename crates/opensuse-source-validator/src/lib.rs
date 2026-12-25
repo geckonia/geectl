@@ -12,8 +12,8 @@
 //!   fetching seams it judges through.
 //! - [`text`], [`spec`] and [`version`]: the spec model in
 //!   `opensuse-spec-model`, re-exported here so existing paths
-//!   compile unchanged; scanner internals are doc-hidden seam
-//!   items for this crate, not stable API.
+//!   compile unchanged; the macro-span scanner internals are
+//!   doc-hidden seam items for this crate, not stable API.
 
 pub mod changelog;
 #[doc(hidden)]

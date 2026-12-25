@@ -22,7 +22,7 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{RoleKind, valid_obs_name, valid_role_name};
 use crate::plan::plan_bypass_suffix;
-use crate::spec::{is_spec_section_directive, spec_tag};
+use crate::spec::{MacroCoverage, spec_section_name, spec_tag};
 use crate::text::has_suffix_ci;
 use crate::url::build_url;
 use crate::url::normalize_repo_url;
@@ -999,11 +999,16 @@ struct SpecMeta {
 /// tag blocks nothing here where `parse_spec` reads an empty
 /// first `Name:`/`Version:` as missing. What the scan shares
 /// with `parse_spec` is the `%changelog` stop, the section
-/// rule, and the `spec_tag` reader — case-insensitive, space
-/// before the colon, comment-only value naming nothing — so
-/// the two agree about the same spec. The `%description` body
-/// stays hand-rolled too, since it is not in `parse_spec`'s
-/// output.
+/// rule, the macro coverage, and the `spec_tag` reader —
+/// case-insensitive, space before the colon, comment-only
+/// value naming nothing — so the two agree about the same
+/// spec. The `%description` body stays hand-rolled too,
+/// since it is not in `parse_spec`'s output, but it reads
+/// by the same coverage and changelog stop: a
+/// `%description` in a suppressing macro body or in
+/// changelog prose opens nothing, a generated one is real,
+/// and covered or span-punctuation lines neither open nor
+/// end the description.
 fn parse_spec_meta(spec: &str) -> SpecMeta {
     let mut title = None;
     let mut url = None;
@@ -1011,14 +1016,25 @@ fn parse_spec_meta(spec: &str) -> SpecMeta {
     // %description prose or a comment is not a tag, the same
     // section rule parse_spec reads tags by.
     let mut in_preamble = true;
+    let mut coverage = MacroCoverage::default();
     for line in spec.lines() {
+        // A line inside a suppressing macro body opened on
+        // an earlier line is macro text: a `%changelog` or
+        // `%package` spelled there mutates no section
+        // state, the same coverage `parse_spec` reads by.
+        // A generator body line is spec text.
+        let covered = coverage.covered();
+        coverage.observe(line);
+        if covered {
+            continue;
+        }
         if is_changelog_section(line) {
             break;
         }
         let trimmed = line.trim_start();
         let directive = trimmed.split_whitespace().next().unwrap_or_default();
-        if is_spec_section_directive(directive) {
-            in_preamble = directive == "%package";
+        if let Some(section) = spec_section_name(directive) {
+            in_preamble = section == "package";
             continue;
         }
         if !in_preamble || trimmed.starts_with('#') {
@@ -1036,7 +1052,21 @@ fn parse_spec_meta(spec: &str) -> SpecMeta {
     let mut description = None;
     let mut in_description = false;
     let mut collected = Vec::new();
+    let mut coverage = MacroCoverage::default();
     for line in spec.lines() {
+        let covered = coverage.covered();
+        let punctuation = coverage.span_punctuation(line);
+        coverage.observe(line);
+        // Covered lines and span punctuation neither open
+        // nor end the description and contribute no prose;
+        // the changelog stops the scan, so a
+        // `%description` in its prose opens nothing.
+        if covered || punctuation {
+            continue;
+        }
+        if is_changelog_section(line) {
+            break;
+        }
         if !in_description {
             if is_bare_section(line, "%description") {
                 in_description = true;
@@ -1057,13 +1087,13 @@ fn parse_spec_meta(spec: &str) -> SpecMeta {
     }
 }
 
-/// True when `line` starts the `%changelog` section: the prose
-/// after it carries no tags — the same stop `parse_spec` applies.
+/// True when `line` starts the `%changelog` section, in any
+/// case rpm accepts: the prose after it carries no tags — the
+/// same stop `parse_spec` applies, through the canonical
+/// section name.
 fn is_changelog_section(line: &str) -> bool {
     let trimmed = line.trim_start();
-    trimmed == "%changelog"
-        || trimmed.starts_with("%changelog ")
-        || trimmed.starts_with("%changelog\t")
+    spec_section_name(trimmed.split_whitespace().next().unwrap_or_default()) == Some("changelog")
 }
 
 /// True when `line` is exactly the bare section header `section`
@@ -5950,6 +5980,21 @@ mod tests {
     }
 
     #[test]
+    fn parse_spec_meta_reads_canonical_sections_and_macro_bodies() {
+        // Section names are case-insensitive in rpm: a
+        // Summary under `%DESCRIPTION` is prose, `%Package`
+        // reopens a preamble, and `%CHANGELOG` stops the scan.
+        let parsed = parse_spec_meta(
+            "%DESCRIPTION\nSummary: prose\n%Package devel\nSummary: devel\n%CHANGELOG\nSummary: changelog\n",
+        );
+        assert_eq!(parsed.title.as_deref(), Some("devel"));
+        // A `%changelog` spelled inside a macro body is macro
+        // text and stops nothing.
+        let parsed = parse_spec_meta("%define body %{expand:\n%changelog\n}\nSummary: real\n");
+        assert_eq!(parsed.title.as_deref(), Some("real"));
+    }
+
+    #[test]
     fn parse_spec_meta_tags_stop_at_the_changelog() {
         // The `%changelog` stop is the discipline the tag scan
         // shares with `parse_spec`: a tag inside changelog prose
@@ -5976,6 +6021,39 @@ mod tests {
             parse_spec_meta("Summary:\nSummary: real\nUrl:\nUrl: https://example.com/foo\n");
         assert_eq!(parsed.title.as_deref(), Some("real"));
         assert_eq!(parsed.url.as_deref(), Some("https://example.com/foo"));
+    }
+
+    #[test]
+    fn parse_spec_meta_description_reads_macro_coverage_and_changelog_stop() {
+        // A `%description` spelled in a definition body is
+        // macro text: the real section after the body is
+        // the description, and the body lines neither open
+        // nor end it.
+        let parsed = parse_spec_meta(
+            "%define body %{expand:\n%description\nmacro prose\n}\n%description\nreal desc\n",
+        );
+        assert_eq!(parsed.description.as_deref(), Some("real desc"));
+        // A `%description` in changelog prose is prose.
+        let parsed = parse_spec_meta("%changelog\n%description\nprose\n");
+        assert_eq!(parsed.description, None);
+        // A bare generator body is spec text: the
+        // `%description` inside it is real, and the span
+        // punctuation around it is not description text.
+        let parsed = parse_spec_meta("%{expand:\n%description\nreal desc\n}\n%prep\n");
+        assert_eq!(parsed.description.as_deref(), Some("real desc"));
+        let parsed = parse_spec_meta("%description\n%{expand:\ngenerated desc\n}\n%prep\n");
+        assert_eq!(parsed.description.as_deref(), Some("generated desc"));
+        // A non-expanding body inside the description
+        // contributes no lines and ends nothing.
+        let parsed = parse_spec_meta("%description\nreal\n%{lua:\nprint(1)\n}\nmore\n%prep\n");
+        assert_eq!(parsed.description.as_deref(), Some("real\nmore"));
+        // The title loop reads the same distinction: a
+        // generated Summary is the title, a lua-body one
+        // is not.
+        let parsed = parse_spec_meta("%{expand:\nSummary: generated\n}\n");
+        assert_eq!(parsed.title.as_deref(), Some("generated"));
+        let parsed = parse_spec_meta("%{lua:\nSummary: hidden\n}\nSummary: real\n");
+        assert_eq!(parsed.title.as_deref(), Some("real"));
     }
 
     #[test]
