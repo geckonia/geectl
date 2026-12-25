@@ -477,17 +477,24 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
                 i += 2;
                 continue;
             }
-            if let Some(braced) = after_pct.strip_prefix('{') {
-                if let Some(end) = braced.find('}') {
-                    let inner = &braced[..end];
+            if after_pct.starts_with('{') {
+                // One macro span under the shared span
+                // contract: nested macros and balanced
+                // quoted closers end nothing early.
+                let span = crate::document::macro_spans(rest)
+                    .into_iter()
+                    .next()
+                    .filter(|span| span.span.start == 0 && span.closed);
+                if let Some(span) = span {
+                    let inner = &rest[2..span.span.end - 1];
                     let (optional, key) = match inner.strip_prefix('?') {
                         Some(key) => (true, key),
                         None => (false, inner),
                     };
-                    let whole = &value[i..i + 2 + end + 1];
+                    let whole = &value[i..i + span.span.end];
                     if key == "version" || key.is_empty() {
                         out.push_str(whole);
-                        i += 2 + end + 1;
+                        i += span.span.end;
                         continue;
                     }
                     match defs.get(key) {
@@ -506,7 +513,7 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
                             }
                         }
                     }
-                    i += 2 + end + 1;
+                    i += span.span.end;
                     continue;
                 }
                 // No closing `}`: the `%` is literal text.
@@ -550,24 +557,34 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
 
 /// The spec's own `%define`/`%global` macros: first definition
 /// wins, a redefinition to a different value reads as undefined.
-/// The one macro scan in the tree — the validator never expands
-/// the spec's own macros, so it stays here, beside the one
-/// consumer that needs it.
+/// Read through the document model, like every other reader:
+/// token-exact, case-insensitive, indent-tolerant, and a
+/// define spelled in changelog prose or a macro body is not
+/// a definition and poisons nothing. The one macro scan in
+/// the tree — the validator never expands the spec's own
+/// macros, so it stays here, beside the one consumer that
+/// needs it.
 fn collect_defs(text: &str) -> std::collections::HashMap<String, Option<String>> {
     let mut defs: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
-    for line in text.lines() {
-        if let Some(rest) = line
-            .strip_prefix("%global")
-            .or_else(|| line.strip_prefix("%define"))
-        {
-            let rest = rest.trim_start();
-            if let Some((key, val)) = rest.split_once(|c: char| c.is_whitespace()) {
-                let val = val.trim().to_string();
-                let entry = defs.entry(key.to_string()).or_insert(Some(val.clone()));
-                if *entry != Some(val) {
-                    *entry = None;
-                }
+    for line in crate::document::parse_document(text).lines {
+        if line.macro_depth > 0 {
+            continue;
+        }
+        let crate::document::LineKind::ParserDirective(directive) = &line.kind else {
+            continue;
+        };
+        if !matches!(
+            directive.kind,
+            crate::spec::ParserDirectiveKind::Define | crate::spec::ParserDirectiveKind::Global
+        ) {
+            continue;
+        }
+        if let Some((key, val)) = directive.args.split_once(|c: char| c.is_whitespace()) {
+            let val = val.trim().to_string();
+            let entry = defs.entry(key.to_string()).or_insert(Some(val.clone()));
+            if *entry != Some(val) {
+                *entry = None;
             }
         }
     }
@@ -896,6 +913,28 @@ mod tests {
     }
 
     #[test]
+    fn collect_defs_reads_the_document_classification() {
+        // Case-insensitive, indented, token-exact defines
+        // count; %definefoo invents nothing, and a define
+        // spelled in changelog prose or a macro body does
+        // not poison the real definition.
+        let defs = collect_defs(
+            "%GLOBAL scope openai\n  %define ver 1.2\n%definefoo bar baz\n%define body %{expand:\n%define ver 9.9\n}\n%changelog\n%define ver 8.8\n%global scope evil\n",
+        );
+        assert_eq!(defs.get("scope"), Some(&Some("openai".to_string())));
+        assert_eq!(defs.get("ver"), Some(&Some("1.2".to_string())));
+        assert!(!defs.contains_key("foo"));
+        // The expansion consumer sees the same definitions.
+        let (_, _, _, src) = spec_facts(
+            "Name: thing\n%GLOBAL scope openai\nSource0: https://registry.npmjs.org/%{scope}/thing/-/thing.tgz\n",
+        );
+        assert_eq!(
+            src.as_deref(),
+            Some("https://registry.npmjs.org/openai/thing/-/thing.tgz")
+        );
+    }
+
+    #[test]
     fn expand_macros_expands_bare_names_and_keeps_double_percent() {
         let mut defs = std::collections::HashMap::new();
         defs.insert("name".to_string(), Some("thing".to_string()));
@@ -911,6 +950,22 @@ mod tests {
         assert_eq!(
             expand_macros("https://example.com/café/%{name}.tar.gz", &defs),
             "https://example.com/café/thing.tar.gz"
+        );
+    }
+
+    #[test]
+    fn expand_macros_reads_nested_and_quoted_macro_spans_whole() {
+        let mut defs = std::collections::HashMap::new();
+        defs.insert("scope".to_string(), Some("openai".to_string()));
+        // An optional nested macro is removed whole, and a
+        // balanced quoted closer ends nothing early.
+        assert_eq!(
+            expand_macros("https://example.com/%{?missing:%{scope}}/thing", &defs),
+            "https://example.com//thing"
+        );
+        assert_eq!(
+            expand_macros("https://example.com/%{expand:'}'}/%{scope}", &defs),
+            "https://example.com/%{expand:'}'}/openai"
         );
     }
 

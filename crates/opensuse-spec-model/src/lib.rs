@@ -8,15 +8,29 @@
 //! unchanged; model-only consumers depend on this crate alone.
 //! Versioned in lockstep with geectl.
 //!
-//! - [`spec`]: the spec text model (`parse_spec` / `SpecInfo`);
-//!   scanner internals are doc-hidden seam items for the
-//!   validator, not stable API.
+//! - [`spec`]: the spec text model (`parse_spec` / `SpecInfo`),
+//!   the exact case-insensitive section / conditional / parser
+//!   directive classification, numbered-tag definitions, and
+//!   the `Source:`/`Patch:` value helpers.
+//! - [`document`]: the line-indexed document model over
+//!   [`spec`]: every line classified with line number, byte
+//!   span, section and conditional context, comment blocks,
+//!   and the macro-span contract.
 //! - [`version`]: the one RPM version ordering and the typed
 //!   EVR parsed fail-closed over it.
 //! - [`text`]: mixed-encoding text decoding shared with the
 //!   model; only the helpers geectl also uses are public API,
 //!   the rest is doc-hidden seam.
+//!
+//! The remaining doc-hidden items in [`spec`] are the
+//! scanner state machine the validator drives character by
+//! character; they are a seam between these two crates, not
+//! stable API, because the stable surface over that model is
+//! [`document`] — freezing raw scan mechanics would invite
+//! consumers to reimplement the scans instead of reading the
+//! classified document.
 
+pub mod document;
 pub mod spec;
 pub mod text;
 pub mod version;

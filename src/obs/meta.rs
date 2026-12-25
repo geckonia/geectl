@@ -22,7 +22,8 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{RoleKind, valid_obs_name, valid_role_name};
 use crate::plan::plan_bypass_suffix;
-use crate::spec::{is_spec_section_directive, spec_tag};
+use crate::spec::document::{LineKind, parse_document};
+use crate::spec::{SectionKind, spec_tag};
 use crate::text::has_suffix_ci;
 use crate::url::build_url;
 use crate::url::normalize_repo_url;
@@ -992,62 +993,88 @@ struct SpecMeta {
 /// Read the title, URL, and description from a spec file, like osc's
 /// `read_meta_from_spec`: the first `Summary:` and `Url:` lines
 /// and the first bare `%description` section, whose lines run
-/// until a line starting with `%`. An absent or empty value
+/// until the next directive line. An absent or empty value
 /// clears the field, like osc. The tag scan stays its own reader
 /// instead of the shared `parse_spec`: `Summary:` is not in
 /// `parse_spec`'s output, and an empty or comment-only first
 /// tag blocks nothing here where `parse_spec` reads an empty
 /// first `Name:`/`Version:` as missing. What the scan shares
-/// with `parse_spec` is the `%changelog` stop, the section
-/// rule, and the `spec_tag` reader — case-insensitive, space
-/// before the colon, comment-only value naming nothing — so
-/// the two agree about the same spec. The `%description` body
-/// stays hand-rolled too, since it is not in `parse_spec`'s
-/// output.
+/// with `parse_spec` is the document model — section,
+/// macro-body, and `%changelog` context — and the `spec_tag`
+/// reader, so the two agree about the same spec.
 fn parse_spec_meta(spec: &str) -> SpecMeta {
     let mut title = None;
     let mut url = None;
-    // Tags live in a preamble: a Summary:/Url: line in
-    // %description prose or a comment is not a tag, the same
-    // section rule parse_spec reads tags by.
-    let mut in_preamble = true;
-    for line in spec.lines() {
-        if is_changelog_section(line) {
-            break;
+    let mut description = None;
+    let mut in_description = false;
+    let mut description_done = false;
+    let mut collected = Vec::new();
+    // One document read for both scans: section, macro-body,
+    // and changelog context come from the shared model, so
+    // an indented or uppercase section reads the same here
+    // as in `parse_spec`, and a Summary or %description
+    // spelled inside a macro body or changelog prose is not
+    // the meta.
+    for line in parse_document(spec).lines {
+        if in_description {
+            // The description runs until the next top-level
+            // directive line — a section, conditional,
+            // parser, or other %-directive, indented or not.
+            // A macro-expansion prose line (`%{name} does
+            // ...`) and its body lines are description text,
+            // not directives.
+            if line.macro_depth == 0
+                && matches!(
+                    line.kind,
+                    LineKind::Section(_)
+                        | LineKind::Conditional(_)
+                        | LineKind::ParserDirective(_)
+                        | LineKind::Directive(_)
+                )
+            {
+                // The first bare description is the meta;
+                // the directive line itself still reads for
+                // the tag scan below.
+                in_description = false;
+                description_done = true;
+            } else {
+                collected.push(line.text);
+                continue;
+            }
         }
-        let trimmed = line.trim_start();
-        let directive = trimmed.split_whitespace().next().unwrap_or_default();
-        if is_spec_section_directive(directive) {
-            in_preamble = directive == "%package";
+        if line.macro_depth > 0 {
             continue;
         }
-        if !in_preamble || trimmed.starts_with('#') {
+        if let LineKind::Section(section) = &line.kind {
+            if section.kind == SectionKind::Changelog {
+                break;
+            }
+            // The bare %description only: `%description -n
+            // foo` is a subpackage's, not the main one.
+            if !description_done
+                && section.kind == SectionKind::Description
+                && section.args.is_empty()
+            {
+                in_description = true;
+            }
+            continue;
+        }
+        // Tags live in a preamble: a Summary:/Url: line in
+        // %description prose or a comment is not a tag, the
+        // same section rule parse_spec reads tags by.
+        if !line.in_preamble() || matches!(line.kind, LineKind::Comment(_)) {
             continue;
         }
         // An empty first tag names nothing: it must not block
         // the real tag after it.
         if title.is_none() {
-            title = spec_tag(line, "Summary").filter(|v| !v.is_empty());
+            title = spec_tag(line.text, "Summary").filter(|v| !v.is_empty());
         }
         if url.is_none() {
-            url = spec_tag(line, "Url").filter(|v| !v.is_empty());
+            url = spec_tag(line.text, "Url").filter(|v| !v.is_empty());
         }
     }
-    let mut description = None;
-    let mut in_description = false;
-    let mut collected = Vec::new();
-    for line in spec.lines() {
-        if !in_description {
-            if is_bare_section(line, "%description") {
-                in_description = true;
-            }
-        } else if line.starts_with('%') {
-            break;
-        } else {
-            collected.push(line);
-        }
-    }
-    if in_description {
+    if in_description || description_done {
         description = Some(collected.join("\n").trim().to_string());
     }
     SpecMeta {
@@ -1055,22 +1082,6 @@ fn parse_spec_meta(spec: &str) -> SpecMeta {
         url: url.filter(|v| !v.is_empty()),
         description: description.filter(|v| !v.is_empty()),
     }
-}
-
-/// True when `line` starts the `%changelog` section: the prose
-/// after it carries no tags — the same stop `parse_spec` applies.
-fn is_changelog_section(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed == "%changelog"
-        || trimmed.starts_with("%changelog ")
-        || trimmed.starts_with("%changelog\t")
-}
-
-/// True when `line` is exactly the bare section header `section`
-/// (trailing whitespace allowed), case insensitive: `%description`
-/// starts the section, `%description -n foo` does not.
-fn is_bare_section(line: &str, section: &str) -> bool {
-    line.trim_end().eq_ignore_ascii_case(section)
 }
 
 impl<'a> ObsClient<'a> {
@@ -5983,6 +5994,34 @@ mod tests {
         let parsed =
             parse_spec_meta("%description -n foo\nNamed only.\n%description\nBare one.\n%prep\n");
         assert_eq!(parsed.description.as_deref(), Some("Bare one."));
+    }
+
+    #[test]
+    fn parse_spec_meta_description_and_tags_read_the_document_model() {
+        // Indented bare %description starts the section, an
+        // indented section ends it, and a macro-expansion
+        // prose line is description text.
+        let parsed = parse_spec_meta(
+            "Summary: A foo package\n  %DESCRIPTION\n%{name} does foo things.\nMore.\n  %package sub\nSummary: sub\n",
+        );
+        assert_eq!(
+            parsed.description.as_deref(),
+            Some("%{name} does foo things.\nMore.")
+        );
+        // A %description / Summary spelled inside a macro
+        // body or changelog prose is not the meta.
+        let parsed = parse_spec_meta(
+            "%define body %{expand:\nSummary: evil\n%description\nEvil.\n}\nSummary: real\n%description\nReal.\n%changelog\n%description\nChangelog prose.\n",
+        );
+        assert_eq!(parsed.title.as_deref(), Some("real"));
+        assert_eq!(parsed.description.as_deref(), Some("Real."));
+        // A multiline macro expansion inside the description
+        // is description text, body lines included.
+        let parsed = parse_spec_meta("%description\n%{expand:\nGenerated text.\n}\nMore.\n%prep\n");
+        assert_eq!(
+            parsed.description.as_deref(),
+            Some("%{expand:\nGenerated text.\n}\nMore.")
+        );
     }
 
     #[test]
