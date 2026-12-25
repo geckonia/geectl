@@ -12257,18 +12257,17 @@ impl<'a> LocalBuild<'a> {
         // validators compare specs, `.changes` files, and the file
         // names alike, so the registry sees the directory as the
         // package stands. Content rides only for `.spec` and
-        // `.changes` files; every other file is present by name
-        // only, and a source tarball is never read into memory.
+        // `.changes` files, raw bytes for the byte-judged files
+        // (patch, zip, signature, keyring); every other file is
+        // present by name only, and a source tarball is never
+        // read into memory.
         // The view is the one the filing check reads: the same
         // effective package, so the gate and the filing never
         // disagree about what the package holds.
-        let new_view = EffectivePackage::new(
-            PackageSnapshot::from_dir(source_dir)
-                .map_err(|e| snapshot_read_error(source_dir, e))?
-                .files
-                .into_iter()
-                .collect(),
-        );
+        let (snapshot, file_bytes) = PackageSnapshot::from_dir_with_bytes(source_dir)
+            .map_err(|e| snapshot_read_error(source_dir, e))?;
+        let new_view =
+            EffectivePackage::new(snapshot.files.into_iter().collect()).with_file_bytes(file_bytes);
         // The package does not exist on the server yet: a first
         // submission has no base, so the registry runs with no base
         // instead of skipping — the local-only rules still refuse,

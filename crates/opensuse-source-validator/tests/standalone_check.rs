@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 // The binary under test is the subject; no test pins to reach it.
@@ -331,4 +331,127 @@ fn specless_head_refuses_even_with_base() {
     fs::write(dir.join("_link"), "<link/>").expect("write");
     let out = run_os(&[OsStr::new("--base"), base.as_os_str(), dir.as_os_str()]);
     assert_eq!(out.status.code(), Some(2));
+}
+
+/// A base/head pair whose `.changes` compare clean: the base
+/// carries the older entry, the head carries the new entry on
+/// top of it. The new entry mentions dropping `fix.patch`, so
+/// a base-only patch of that name deletes changelog-clean —
+/// the base file name is still compared, only its bytes are
+/// not read.
+fn base_and_head(tmp: &Path) -> (PathBuf, PathBuf) {
+    let base = tmp.join("base");
+    package(&base, GOOD_SPEC);
+    fs::write(
+        base.join("foo.changes"),
+        "-------------------------------------------------------------------\n\
+         Sun Dec 21 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Older package\n",
+    )
+    .expect("write base changes");
+    let dir = tmp.join("foo");
+    package(&dir, GOOD_SPEC);
+    fs::write(
+        dir.join("foo.changes"),
+        "-------------------------------------------------------------------\n\
+         Mon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Initial package; drop fix.patch\n\n\
+         -------------------------------------------------------------------\n\
+         Sun Dec 21 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Older package\n",
+    )
+    .expect("write package changes");
+    (base, dir)
+}
+
+#[test]
+fn oversized_base_byte_file_does_not_fail_the_check() {
+    // The byte-content validator judges the head only, so a
+    // byte-judged file that exists only in the base is listed by
+    // name and never read: an oversized base patch must not fail
+    // the load. The same file in the head still refuses.
+    use opensuse_source_validator::changelog::validate::MAX_VALIDATOR_FILE_BYTES;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (base, dir) = base_and_head(tmp.path());
+    // Sparse: the length is the point, not the content.
+    let oversized = fs::File::create(base.join("fix.patch")).expect("create base patch");
+    oversized
+        .set_len((MAX_VALIDATOR_FILE_BYTES + 1) as u64)
+        .expect("extend base patch past the cap");
+    drop(oversized);
+    let out = run_os(&[OsStr::new("--base"), base.as_os_str(), dir.as_os_str()]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let oversized = fs::File::create(dir.join("fix.patch")).expect("create head patch");
+    oversized
+        .set_len((MAX_VALIDATOR_FILE_BYTES + 1) as u64)
+        .expect("extend head patch past the cap");
+    drop(oversized);
+    let out = run_os(&[OsStr::new("--base"), base.as_os_str(), dir.as_os_str()]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "an oversized head patch still refuses the load: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_base_byte_file_does_not_fail_the_check() {
+    // As the oversized case, for the symlink refusal: a linked
+    // byte-judged file in the base alone is listed by name, never
+    // read; the same link in the head still refuses the load.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (base, dir) = base_and_head(tmp.path());
+    let target = tmp.path().join("target.patch");
+    fs::write(&target, b"--- a/foo\n+++ b/foo\n@@ -1 +1 @@\n-a\n+b\n").expect("write target patch");
+    std::os::unix::fs::symlink(&target, base.join("fix.patch")).expect("symlink base patch");
+    let out = run_os(&[OsStr::new("--base"), base.as_os_str(), dir.as_os_str()]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    std::os::unix::fs::symlink(&target, dir.join("fix.patch")).expect("symlink head patch");
+    let out = run_os(&[OsStr::new("--base"), base.as_os_str(), dir.as_os_str()]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a symlinked head patch still refuses the load: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn empty_patch_fails_the_byte_content_check() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("foo");
+    package(
+        &dir,
+        &GOOD_SPEC.replace(
+            "Source0:        foo-%{version}.tar.gz\n",
+            "Source0:        foo-%{version}.tar.gz\nPatch0:         fix.patch\n",
+        ),
+    );
+    fs::write(dir.join("fix.patch"), b"").expect("write empty patch");
+    let out = run(&[&dir]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_ne!(out.status.code(), Some(0), "stdout: {stdout}");
+    assert!(
+        stdout.contains("patch-empty"),
+        "the byte rule names itself: {stdout}"
+    );
 }

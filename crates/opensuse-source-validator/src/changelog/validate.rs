@@ -374,7 +374,25 @@ impl PackageSnapshot {
     /// directory, so a non-directory is refused by the open itself
     /// before any open handler runs or `read_dir` is reached.
     pub fn from_dir(dir: &std::path::Path) -> std::io::Result<Self> {
-        Self::from_dir_impl(dir, None)
+        Self::from_dir_impl(dir, None, false).map(|(snapshot, _)| snapshot)
+    }
+
+    /// Read a directory into a snapshot plus the raw bytes of
+    /// its byte-judged files (patches, zips, signatures,
+    /// keyrings — the set `crate::validators` judges by bytes),
+    /// for [`crate::validators::EffectivePackage::with_file_bytes`].
+    /// The byte reads carry the same bound and symlink refusal
+    /// as the `.spec`/`.changes` reads
+    /// ([`MAX_VALIDATOR_FILE_BYTES`]): an oversized or linked
+    /// byte-judged file fails the load naming itself, never
+    /// reads as empty and never passes unjudged. The plain
+    /// [`Self::from_dir`] reads no byte-judged file, so a
+    /// changelog-only caller never pays for — or fails on —
+    /// bytes it does not judge.
+    pub fn from_dir_with_bytes(
+        dir: &std::path::Path,
+    ) -> std::io::Result<(Self, std::collections::BTreeMap<String, Vec<u8>>)> {
+        Self::from_dir_impl(dir, None, true)
     }
 
     /// Test-only entry: the same load, but runs `hook` once after
@@ -390,7 +408,7 @@ impl PackageSnapshot {
         dir: &std::path::Path,
         mut hook: impl FnMut(),
     ) -> std::io::Result<Self> {
-        Self::from_dir_impl(dir, Some(&mut hook))
+        Self::from_dir_impl(dir, Some(&mut hook), false).map(|(snapshot, _)| snapshot)
     }
 
     /// The directory load, with an optional post-open hook (see
@@ -402,8 +420,10 @@ impl PackageSnapshot {
     fn from_dir_impl(
         dir: &std::path::Path,
         hook: Option<&mut dyn FnMut()>,
-    ) -> std::io::Result<Self> {
+        collect_bytes: bool,
+    ) -> std::io::Result<(Self, BTreeMap<String, Vec<u8>>)> {
         let mut files = BTreeMap::new();
+        let mut file_bytes = BTreeMap::new();
         // Open the directory once, non-blocking, as a directory:
         // the open itself refuses a non-directory, so a device at
         // the path never runs its open handler and a FIFO never
@@ -568,11 +588,15 @@ impl PackageSnapshot {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(named_read_error(&file_name, e)),
                 }
+                if collect_bytes && crate::validators::is_byte_judged_file(&name) {
+                    let bytes = read_content(&file_name)?;
+                    file_bytes.insert(name.clone(), bytes);
+                }
                 String::new()
             };
             files.insert(name, content);
         }
-        Ok(PackageSnapshot { files })
+        Ok((PackageSnapshot { files }, file_bytes))
     }
 
     pub fn spec_names(&self) -> Vec<&str> {

@@ -51,16 +51,34 @@ impl From<String> for CheckError {
     }
 }
 
-/// Read one package directory into the effective-package view via
-/// the crate's hardened snapshot load: bounded, symlink-safe
-/// `.spec`/`.changes` content reads with the shared decode policy
-/// (`.changes` normalized, `.spec` UTF-8-lossy), every other file
-/// present by name only. How the listing binds to the reads is
+/// Read the head package directory into the effective-package
+/// view via the crate's hardened snapshot load: bounded,
+/// symlink-safe `.spec`/`.changes` content reads with the shared decode policy
+/// (`.changes` normalized, `.spec` UTF-8-lossy), the byte-judged
+/// files' raw bytes beside them, every other file present by
+/// name only. How the listing binds to the reads is
 /// the loader's platform guarantee (see
 /// `PackageSnapshot::from_dir`): only Linux binds both to the
 /// opened handle; elsewhere an identity re-check leaves a
 /// check/use window.
 fn read_package(dir: &Path) -> Result<EffectivePackage, String> {
+    let (snapshot, bytes) = PackageSnapshot::from_dir_with_bytes(dir)
+        .map_err(|err| format!("cannot read package directory {}: {err}", dir.display()))?;
+    Ok(EffectivePackage::new(snapshot.files.into_iter().collect()).with_file_bytes(bytes))
+}
+
+/// Read the base package directory the plain way, without the
+/// byte-judged files' raw bytes: the byte-content validator
+/// judges the head only, and the base-relative rules compare
+/// `.spec`/`.changes` content and file names, so base bytes
+/// nobody judges must not fail the load — an oversized or
+/// symlinked patch, zip, signature, or keyring that exists only
+/// in the base is present by name, never read. The
+/// `.spec`/`.changes` reads keep the plain loader's bound and
+/// symlink refusal, and the head keeps the byte-carrying load,
+/// so a byte-judged head file still refuses oversized or
+/// linked.
+fn read_base_package(dir: &Path) -> Result<EffectivePackage, String> {
     let snapshot = PackageSnapshot::from_dir(dir)
         .map_err(|err| format!("cannot read package directory {}: {err}", dir.display()))?;
     Ok(EffectivePackage::new(snapshot.files.into_iter().collect()))
@@ -86,7 +104,7 @@ pub fn run_check(
     let base = options
         .base
         .as_deref()
-        .map(read_package)
+        .map(read_base_package)
         .transpose()?
         // An empty base directory is a first submission: there
         // is no base to compare against.
