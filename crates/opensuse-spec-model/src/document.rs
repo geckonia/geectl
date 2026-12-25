@@ -147,69 +147,66 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
     // boundary are body state. Outside a span the scanner
     // is macro-text blind, so comment and changelog spans
     // are recorded raw.
-    let mut closers = MacroClosers::default();
     let mut open: Vec<MacroSpan> = Vec::new();
     let mut spans: Vec<MacroSpan> = Vec::new();
-    let mut line_start = 0;
-    for line in text.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        let content = content.strip_suffix('\r').unwrap_or(content);
-        // Lazy walk: materializing the line per call makes
-        // a first-span walk over adjacent macros quadratic
-        // in the remaining suffix.
-        let mut scanner = ScannerState::document(std::mem::take(&mut closers));
-        let mut chars = content.char_indices().peekable();
-        while let Some((offset, c)) = chars.next() {
-            let at = line_start + offset;
-            let next = chars.peek().map(|(_, next)| *next);
-            let before = scanner.macro_frame_count();
-            match scanner.step(c, &content[offset + c.len_utf8()..], next) {
-                ScanStep::MacroOpen | ScanStep::PlainMacroOpen => {
-                    let opener = next.expect("macro opener");
-                    open.push(MacroSpan {
-                        span: at..at,
-                        kind: if opener == '{' {
-                            MacroKind::Brace
-                        } else {
-                            MacroKind::Paren
-                        },
-                        depth: open.len(),
-                        closed: false,
-                    });
-                    chars.next();
-                }
-                ScanStep::ShellOpen(_) | ScanStep::EscapedPercent => {
-                    chars.next();
-                }
-                _ => {}
-            }
-            // A delimiter that popped macro frames closes
-            // those spans here; shell frames popped along
-            // the way were never spans.
-            let after = scanner.macro_frame_count();
-            for _ in after..before {
-                let mut span = open.pop().expect("a popped frame has an open span");
-                span.span.end = at + c.len_utf8();
-                span.closed = true;
-                spans.push(span);
-            }
-            // The first span is complete once the stack it
-            // opened empties; nothing past its closer can
-            // change it, so a first-span scan stops here
-            // instead of walking the remaining suffix.
-            if first_only && !spans.is_empty() && open.is_empty() {
-                spans.sort_by(|a, b| {
-                    a.span
-                        .start
-                        .cmp(&b.span.start)
-                        .then(b.span.end.cmp(&a.span.end))
-                });
-                spans.truncate(1);
-                return spans;
-            }
+    // Single lazy pass, scanner renewed per line: splitting
+    // the text into lines first scans to end-of-line per
+    // call, which makes a first-span walk over adjacent
+    // macros on one line quadratic. The quote judgement
+    // bounds its own suffix reads at the line end.
+    let mut scanner = ScannerState::document(MacroClosers::default());
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c == '\n' {
+            scanner = ScannerState::document(scanner.into_closers());
+            continue;
         }
-        closers = scanner.into_closers();
-        line_start += line.len();
+        let next = chars.peek().map(|(_, next)| *next);
+        let before = scanner.macro_frame_count();
+        match scanner.step(c, &text[at + c.len_utf8()..], next) {
+            ScanStep::MacroOpen | ScanStep::PlainMacroOpen => {
+                let opener = next.expect("macro opener");
+                open.push(MacroSpan {
+                    span: at..at,
+                    kind: if opener == '{' {
+                        MacroKind::Brace
+                    } else {
+                        MacroKind::Paren
+                    },
+                    depth: open.len(),
+                    closed: false,
+                });
+                chars.next();
+            }
+            ScanStep::ShellOpen(_) | ScanStep::EscapedPercent => {
+                chars.next();
+            }
+            _ => {}
+        }
+        // A delimiter that popped macro frames closes
+        // those spans here; shell frames popped along
+        // the way were never spans.
+        let after = scanner.macro_frame_count();
+        for _ in after..before {
+            let mut span = open.pop().expect("a popped frame has an open span");
+            span.span.end = at + c.len_utf8();
+            span.closed = true;
+            spans.push(span);
+        }
+        // The first span is complete once the stack it
+        // opened empties; nothing past its closer can
+        // change it, so a first-span scan stops here
+        // instead of walking the remaining suffix.
+        if first_only && !spans.is_empty() && open.is_empty() {
+            spans.sort_by(|a, b| {
+                a.span
+                    .start
+                    .cmp(&b.span.start)
+                    .then(b.span.end.cmp(&a.span.end))
+            });
+            spans.truncate(1);
+            return spans;
+        }
     }
     // Unterminated spans run to the end of the text, visibly
     // unclosed.
@@ -512,6 +509,7 @@ pub struct ConditionalFrame<'a> {
 #[derive(Clone)]
 pub struct ConditionalContext<'a> {
     head: Option<Arc<ConditionalNode<'a>>>,
+    outermost: Option<ConditionalFrame<'a>>,
 }
 
 struct ConditionalNode<'a> {
@@ -536,11 +534,15 @@ impl Drop for ConditionalNode<'_> {
 
 impl<'a> ConditionalContext<'a> {
     fn empty() -> Self {
-        ConditionalContext { head: None }
+        ConditionalContext {
+            head: None,
+            outermost: None,
+        }
     }
 
     fn push(&self, frame: ConditionalFrame<'a>) -> Self {
         ConditionalContext {
+            outermost: self.outermost.clone().or_else(|| Some(frame.clone())),
             head: Some(Arc::new(ConditionalNode {
                 frame,
                 depth: self.len() + 1,
@@ -555,6 +557,11 @@ impl<'a> ConditionalContext<'a> {
     fn replace_innermost(&self, frame: ConditionalFrame<'a>) -> Self {
         match &self.head {
             Some(head) => ConditionalContext {
+                outermost: if head.depth == 1 {
+                    Some(frame.clone())
+                } else {
+                    self.outermost.clone()
+                },
                 head: Some(Arc::new(ConditionalNode {
                     frame,
                     depth: head.depth,
@@ -566,8 +573,14 @@ impl<'a> ConditionalContext<'a> {
     }
 
     fn pop(&self) -> Self {
+        let head = self.head.as_ref().and_then(|head| head.parent.clone());
         ConditionalContext {
-            head: self.head.as_ref().and_then(|head| head.parent.clone()),
+            outermost: if head.is_some() {
+                self.outermost.clone()
+            } else {
+                None
+            },
+            head,
         }
     }
 
@@ -582,7 +595,7 @@ impl<'a> ConditionalContext<'a> {
 
     /// The outermost frame, when a block guards the line.
     pub fn first(&self) -> Option<&ConditionalFrame<'a>> {
-        self.get(0)
+        self.outermost.as_ref()
     }
 
     /// How many conditional blocks guard the line.

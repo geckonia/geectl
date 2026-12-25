@@ -429,18 +429,17 @@ impl SpecInfo {
         self.requires_conditional.extend(other.requires_conditional);
         self.provides.extend(other.provides);
         self.build_requires.extend(other.build_requires);
+        let mut seen_names: std::collections::HashSet<String> =
+            self.other_names.iter().cloned().collect();
         let mut extra: Vec<String> = Vec::new();
         if let Some(name) = other_name
             && self.name.as_deref() != Some(name.as_str())
-            && !self.other_names.contains(&name)
+            && seen_names.insert(name.clone())
         {
             extra.push(name);
         }
         for name in other.other_names {
-            if self.name.as_deref() != Some(name.as_str())
-                && !self.other_names.contains(&name)
-                && !extra.contains(&name)
-            {
+            if self.name.as_deref() != Some(name.as_str()) && seen_names.insert(name.clone()) {
                 extra.push(name);
             }
         }
@@ -1188,6 +1187,11 @@ pub(crate) struct QuoteState {
     /// Backslash escape inside a plain double-quoted
     /// segment: the next character cannot close it.
     plain_escaped: bool,
+    /// A quote character already proven to have no closing
+    /// quote on this line: later occurrences in the suffix
+    /// cannot close either, so the suffix scan runs once
+    /// per line, not once per quote.
+    no_close: Option<char>,
     /// The open quote is a `$'...'` ANSI-C quote, where
     /// a backslash escapes the next character.
     ansi: bool,
@@ -1296,12 +1300,19 @@ impl QuoteState {
             return true;
         }
         if matches!(c, '\'' | '"') {
-            if !closers.is_empty() && !quote_is_inert(c, rest, closers, body) {
-                if quote_closes_at(c, rest).is_some() {
+            if !closers.is_empty() {
+                if self.no_close == Some(c) {
+                    return false;
+                }
+                let Some(close_at) = quote_closes_at(c, rest) else {
+                    self.no_close = Some(c);
+                    return false;
+                };
+                if !quote_is_inert(c, rest, close_at, closers, body) {
                     self.plain = Some(c);
                     self.plain_escaped = false;
+                    return false;
                 }
-                return false;
             }
             self.open = Some(c);
             return true;
@@ -1329,10 +1340,13 @@ impl QuoteState {
 /// plain reading ends the span otherwise, the quote pair
 /// straddles the closer and the quote is plain macro
 /// text.
-fn quote_is_inert(quote: char, rest: &str, closers: &MacroClosers, body: bool) -> bool {
-    let Some(close_at) = quote_closes_at(quote, rest) else {
-        return false;
-    };
+fn quote_is_inert(
+    quote: char,
+    rest: &str,
+    close_at: usize,
+    closers: &MacroClosers,
+    body: bool,
+) -> bool {
     // A macro opener inside the quoted segment is live
     // macro text in the segment (macro expansion
     // precedes shell quoting), so the quote is a plain
@@ -1381,6 +1395,9 @@ fn simulate_span(
     let mut closers = closers.clone();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        if c == '\n' {
+            break;
+        }
         match c {
             '\\' => {
                 chars.next();
@@ -1407,6 +1424,9 @@ fn simulate_span(
 fn quote_closes_at(quote: char, rest: &str) -> Option<usize> {
     let mut escaped = false;
     for (at, c) in rest.char_indices() {
+        if c == '\n' {
+            return None;
+        }
         if escaped {
             escaped = false;
         } else if c == '\\' && quote == '"' {
