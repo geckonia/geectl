@@ -476,6 +476,17 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
         let mut i = 0;
         while i < value.len() {
             let rest = &value[i..];
+            // `\%` escapes the percent for both spellings,
+            // as in the shared span model (`macro_spans`
+            // reports no span for `\%{name}`): copy it
+            // literally so the bare branch cannot expand
+            // `\%name` either. An escaped backslash is
+            // copied whole, leaving a following percent live.
+            if rest.starts_with("\\%") || rest.starts_with("\\\\") {
+                out.push_str(&rest[..2]);
+                i += 2;
+                continue;
+            }
             let Some(after_pct) = rest.strip_prefix('%') else {
                 // The next whole char, so non-ASCII survives.
                 if let Some(ch) = rest.chars().next() {
@@ -973,6 +984,17 @@ mod tests {
         );
         // `%%` stays `%%`, and the `{name}` after it never expands.
         assert_eq!(expand_macros("100%%{name}", &defs), "100%%{name}");
+        // `\%` escapes the percent for both spellings, as in
+        // the shared span model: neither expands. An escaped
+        // backslash leaves the percent live.
+        assert_eq!(
+            expand_macros("\\%{name} \\%name", &defs),
+            "\\%{name} \\%name"
+        );
+        assert_eq!(
+            expand_macros("\\\\%{name} \\\\%name", &defs),
+            "\\\\thing \\\\thing"
+        );
         // Non-ASCII survives the expansion.
         assert_eq!(
             expand_macros("https://example.com/café/%{name}.tar.gz", &defs),

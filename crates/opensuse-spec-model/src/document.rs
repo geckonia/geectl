@@ -1645,6 +1645,12 @@ Prose Name: not a tag read
         let doc = parse_document(text);
         assert_eq!(doc.line(4).expect("line").macro_depth, 0);
         assert!(doc.line(4).expect("line").in_preamble());
+        // A trailing backslash does not let the next line's
+        // closer decide the quote: simulation is bounded to
+        // the physical line, so the quoted closer ends the
+        // span on its own line.
+        let text = "%{expand:echo '}' \\\n}\n";
+        assert_eq!(macro_spans(text)[0].text(text), "%{expand:echo '}");
         // A macro opener inside a straddling quote segment
         // is live nested macro text.
         let text = "%{expand:echo '%{x}'}";
@@ -1652,6 +1658,26 @@ Prose Name: not a tag read
         assert_eq!(spans.len(), 2, "{spans:?}");
         assert!(spans.iter().all(|span| span.closed), "{spans:?}");
         assert_eq!(spans[0].text(text), text);
+    }
+
+    #[test]
+    fn macro_spans_adjacent_quoted_macros_are_not_quadratic() {
+        // Quote simulation stops when the span ends; a
+        // line-bound pre-scan per quote made adjacent
+        // quoted macros quadratic in line length.
+        let text = "%{expand:'x'} ".repeat(40_000);
+        let started = std::time::Instant::now();
+        let spans = macro_spans(&text);
+        assert_eq!(spans.len(), 40_000);
+        assert!(spans.iter().all(|span| span.closed));
+        #[cfg(not(debug_assertions))]
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "macro_spans took {:?}",
+            started.elapsed()
+        );
+        #[cfg(debug_assertions)]
+        let _ = started;
     }
 
     #[test]
