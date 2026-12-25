@@ -1016,6 +1016,12 @@ fn parse_spec_meta(spec: &str) -> SpecMeta {
     // spelled inside a macro body or changelog prose is not
     // the meta.
     for line in parse_document(spec).lines {
+        if !line.context_exact {
+            // The context from here is the fallback
+            // reading: no summary, URL, or description past
+            // it is read as exact meta.
+            break;
+        }
         if in_description {
             // The description runs until the next top-level
             // directive line — a section, conditional,
@@ -5987,6 +5993,20 @@ mod tests {
             parse_spec_meta("Summary:\nSummary: real\nUrl:\nUrl: https://example.com/foo\n");
         assert_eq!(parsed.title.as_deref(), Some("real"));
         assert_eq!(parsed.url.as_deref(), Some("https://example.com/foo"));
+    }
+
+    #[test]
+    fn parse_spec_meta_stops_at_inexact_context() {
+        // Repeated reactive quotes exhaust the quote
+        // budget and the macro body boundary reads under
+        // the fallback: meta after it is not read exact.
+        let repeated = "'{'".repeat(100);
+        let spec = format!(
+            "Summary: A foo package\n%{{expand:{repeated}'}} ; echo '\n}}\nUrl: https://example.com/evil\n"
+        );
+        let parsed = parse_spec_meta(&spec);
+        assert_eq!(parsed.title.as_deref(), Some("A foo package"));
+        assert_eq!(parsed.url, None);
     }
 
     #[test]

@@ -1651,7 +1651,13 @@ fn ends_in_quote(line: &str) -> bool {
         }
         i += 1;
     }
-    scanner.quote_open()
+    // An exotic construct on the line (quote simulation
+    // past its budget judging pairs inert, or kin) leaves
+    // the quote state itself uncertain: the next line
+    // joins, so the joined line reports unjudgeable
+    // instead of the next line judging exactly as a fresh
+    // command the exact reading would still quote.
+    scanner.quote_open() || scanner.exotic_construct()
 }
 
 /// The tokens of one shell command from its command position:
@@ -2241,8 +2247,37 @@ fn conditional_patch_expansion(token: &str) -> bool {
     // the outer span's text too, and the outermost spans
     // are disjoint, so nested conditionals stay linear
     // instead of rescanning the remaining span per opener.
+    let spans = crate::document::macro_spans(token);
+    // An inexact span boundary decides nothing here: a
+    // patch marker inside it, after its fallback end, or
+    // in a conditional it may swallow is unjudgeable,
+    // never read as inside or outside a conditional by
+    // the fallback end. The caller records the token
+    // unjudgeable and no expansion in it applies.
+    if spans.iter().any(|span| !span.exact)
+        && [
+            "%{P:",
+            "%{PATCH",
+            "%{Patch",
+            "%{patches}",
+            ":%patch",
+            ":%autopatch",
+            ":%autosetup",
+            "%patch",
+            "%autopatch",
+            "%autosetup",
+            "%{patch",
+            "%{autopatch",
+            "%{autosetup",
+            "%{buildsystem_prep",
+        ]
+        .iter()
+        .any(|marker| token.contains(marker))
+    {
+        return true;
+    }
     let mut covered_until = 0;
-    for span in crate::document::macro_spans(token) {
+    for span in spans {
         if span.span.start < covered_until {
             continue;
         }
@@ -2593,7 +2628,7 @@ fn record_commented_line(scan: &mut PatchScan, line: &str) {
 /// span carries no brace state. One helper for the
 /// logical-line joiner and the patch scan, so the two
 /// cannot disagree about where a macro body ends.
-fn macro_stack_update(stack: &mut MacroClosers, line: &str) {
+fn macro_stack_update(stack: &mut MacroClosers, line: &str) -> bool {
     let chars: Vec<(usize, char)> = line.char_indices().collect();
     // The shared scanner-state model in body mode: shell
     // openers and plain openers open shell frames/depth,
@@ -2618,7 +2653,15 @@ fn macro_stack_update(stack: &mut MacroClosers, line: &str) {
         }
         i += 1;
     }
+    // The exotic signal travels with the stack: the
+    // carried frames are the fallback reading (the span
+    // only reads longer, so later lines read as macro
+    // body, mentioned never applied), and the caller
+    // records the spec unjudgeable instead of judging
+    // where the body ends by the fallback boundary.
+    let exotic = scanner.exotic_construct();
     *stack = scanner.into_closers();
+    exotic
 }
 
 /// What a heredoc operator opens: a delimiter word read
@@ -3148,6 +3191,14 @@ fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
                 // takes plain chars, cached above.
                 let word_chars =
                     word_chars.get_or_insert_with(|| chars.iter().map(|(_, c)| *c).collect());
+                if scanner.exotic_construct() {
+                    // The operator stands after an exotic
+                    // construct: whether it is inside the
+                    // macro span the fallback read longer is
+                    // unjudgeable, never a certain heredoc
+                    // swallowing the following lines.
+                    return Some(HeredocDelimiter::Unjudgeable);
+                }
                 if let Some((delimiter, _)) =
                     heredoc_word(word_chars, j, scanner.plain_nested_closer())
                 {
@@ -3171,6 +3222,14 @@ fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
             _ => {}
         }
         i += 1;
+    }
+    // No operator found, but an exotic construct may have
+    // hidden one inside the span the fallback read
+    // longer: unjudgeable, never a certain non-heredoc.
+    // A delimiter read before any exotic construct above
+    // returns exact, as written.
+    if scanner.exotic_construct() {
+        return Some(HeredocDelimiter::Unjudgeable);
     }
     None
 }
@@ -3253,7 +3312,12 @@ fn logical_lines(content: &str) -> Vec<String> {
             heredoc = heredoc_body_state(heredoc_delimiter(&joined));
         }
         if in_macro_body || is_define {
-            macro_stack_update(&mut macro_stack, &joined);
+            // An exotic body line joins the next line
+            // through `ends_in_quote` above and its stack
+            // is the fallback reading; the patch scan
+            // records the unjudgeable verdict on the joined
+            // line, so no separate signal is kept here.
+            let _ = macro_stack_update(&mut macro_stack, &joined);
         }
         lines.push(joined);
     }
@@ -3295,7 +3359,9 @@ fn scan_patches(content: &str) -> PatchScan {
         // heredoc body is body text, not the section: the
         // stop is judged only at top level.
         if !macro_stack.is_empty() {
-            macro_stack_update(&mut macro_stack, &line);
+            if macro_stack_update(&mut macro_stack, &line) {
+                scan.add_unjudgeable("a macro body read under the exotic fallback");
+            }
             record_mentioned_line(&mut scan, trimmed, MentionContext::MacroDefinition);
             continue;
         }
@@ -3336,14 +3402,26 @@ fn scan_patches(content: &str) -> PatchScan {
             // application in its body may or may not expand
             // where it is invoked.
             record_mentioned_line(&mut scan, trimmed, MentionContext::MacroDefinition);
-            macro_stack_update(&mut macro_stack, &line);
+            if macro_stack_update(&mut macro_stack, &line) {
+                scan.add_unjudgeable("a macro body read under the exotic fallback");
+            }
             continue;
         }
         if section == PatchSection::Script
             && (function_depth.is_some() || pending_function || is_function_definition(trimmed))
         {
             let opens = function_body_opens(trimmed);
-            let depth = function_depth.unwrap_or(0) + brace_delta(trimmed);
+            let (delta, exotic) = brace_delta(trimmed);
+            // An exotic line's brace state is the fallback
+            // reading: the function body stays open and the
+            // spec reports unjudgeable, never a depth judged
+            // exact by a boundary the fallback moved.
+            let depth = if exotic {
+                scan.add_unjudgeable("a shell function body read under the exotic fallback");
+                (function_depth.unwrap_or(0) + delta).max(1)
+            } else {
+                function_depth.unwrap_or(0) + delta
+            };
             record_mentioned_line(&mut scan, trimmed, MentionContext::ShellFunction);
             if depth > 0 {
                 function_depth = Some(depth);
@@ -3469,7 +3547,7 @@ fn function_body_opens(trimmed: &str) -> bool {
 /// Net body-brace delta of one line outside quotes and macro
 /// expansions: `{`/`}` brace groups and `(`/`)` subshells
 /// both nest a function body.
-fn brace_delta(line: &str) -> i32 {
+fn brace_delta(line: &str) -> (i32, bool) {
     // The shared scanner-state model: delimiters inside
     // quotes, a comment, a macro span, or a shell
     // expansion carry no brace state, and an escaped or
@@ -3511,7 +3589,7 @@ fn brace_delta(line: &str) -> i32 {
         }
         i += 1;
     }
-    delta
+    (delta, scanner.exotic_construct())
 }
 /// Whether a preamble line is a `BuildSystem:` tag with a value:
 /// the build-system macros apply the defined patches in `%prep`.
@@ -8259,24 +8337,80 @@ mod tests {
     }
 
     #[test]
+    fn exotic_fallback_uncertainty_reaches_every_scan() {
+        // Repeated reactive quotes exhaust the quote
+        // budget and the straddling quote reads inert: the
+        // fallback boundary decides nothing in any scan
+        // that discards the scanner's exotic signal.
+        let repeated = "'{'".repeat(100);
+        let line = format!("%{{expand:{repeated}'}} ; echo '}}");
+        // The joiner joins the next line instead of
+        // judging it a fresh command.
+        assert!(ends_in_quote(&line), "{line}");
+        // The brace scan reports the exotic reading beside
+        // its delta.
+        assert!(brace_delta(&line).1, "{line}");
+        // A heredoc operator after the exotic construct,
+        // or hidden inside it, is unjudgeable; one read
+        // before it stays exact.
+        assert!(matches!(
+            heredoc_delimiter(&format!("echo {line} <<EOF")),
+            Some(HeredocDelimiter::Unjudgeable)
+        ));
+        assert!(matches!(
+            heredoc_delimiter(&format!("echo %{{expand:{repeated}'}} <<EOF '}}")),
+            Some(HeredocDelimiter::Unjudgeable)
+        ));
+        assert!(matches!(
+            heredoc_delimiter(&format!("cat <<EOF {line}")),
+            Some(HeredocDelimiter::Word(ref word)) if word == "EOF"
+        ));
+        // A patch marker in a token carrying an inexact
+        // span is unjudgeable, never inside or outside a
+        // conditional by the fallback end.
+        let token = format!("%{{?with_x:{repeated}'}}%{{P:0}} ; echo '}}");
+        assert!(conditional_patch_expansion(&token), "{token}");
+        let token = format!("%{{expand:{repeated}'}} ; echo '}}%{{P:0}}");
+        assert!(conditional_patch_expansion(&token), "{token}");
+        // A macro body read under the fallback reports the
+        // spec unjudgeable instead of judging where the
+        // body ends.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%define foo %{{expand:{repeated}'}} ; echo '\n}}\nPatch0: fix.patch\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "macro body under the exotic fallback is unjudgeable: {rules:?}"
+        );
+        assert!(
+            skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "macro body under the exotic fallback reports skipped"
+        );
+    }
+
+    #[test]
     fn macro_ancestor_plain_openers_extend_quote_and_brace_scans() {
         // The plain `{` inside `%()` matches the ancestor
         // `%{}` frame, so the macro is still open at the
         // quote / brace group: neither carries shell state.
         assert!(!ends_in_quote("%{?with_x:%(echo {)foo}\""));
-        assert_eq!(brace_delta("%{?with_x:%(echo {)foo}{"), 0);
+        assert_eq!(brace_delta("%{?with_x:%(echo {)foo}{").0, 0);
         // Once the conditional really ends, shell state
         // counts again.
         assert!(ends_in_quote("%{?with_x:%(echo {)foo}%{P:0}}\""));
-        assert_eq!(brace_delta("%{?with_x:%(echo {)foo}%{P:0}}{"), 1);
+        assert_eq!(brace_delta("%{?with_x:%(echo {)foo}%{P:0}}{").0, 1);
         // One shared quote model: a balanced quote inside
         // a macro span is inert in the joiner and the
         // brace scan alike, and an unclosed quote inside
         // the macro is plain text, never a continuation.
         assert!(!ends_in_quote("%{expand:echo '}'}"));
-        assert_eq!(brace_delta("%{expand:echo '}'} {"), 1);
+        assert_eq!(brace_delta("%{expand:echo '}'} {").0, 1);
         assert!(!ends_in_quote("%{expand:echo '}"));
-        assert_eq!(brace_delta("%{expand:echo '} {"), 1);
+        assert_eq!(brace_delta("%{expand:echo '} {").0, 1);
         // The command scan reads the same span: the
         // command after the macro still applies.
         let spec = format!(

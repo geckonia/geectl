@@ -77,6 +77,16 @@ pub struct SpecInfo {
     /// builds its own main package, so its name is a package
     /// this submission provides.
     pub other_names: Vec<String>,
+    /// The document context went inexact partway (an exotic
+    /// macro span covering later lines, see
+    /// [`crate::document::SpecLine::context_exact`]):
+    /// collection stopped at the first inexact line, so the
+    /// facts here are the exact prefix and later tags,
+    /// sections, and entries are unjudged, never read under
+    /// the fallback boundary. A judge that needs the whole
+    /// spec fails closed on this instead of passing on the
+    /// prefix.
+    pub context_inexact: bool,
 }
 
 /// The line after a case-insensitive tag prefix, with leading
@@ -176,6 +186,13 @@ pub fn extract_spec_version(spec_text: &str) -> Option<String> {
     // read the document model, so a `%changelog` or `%package`
     // spelled inside a macro body moves neither reader.
     for line in crate::document::parse_document(spec_text).lines {
+        if !line.context_exact {
+            // The context from here is the fallback reading:
+            // a `Version:` after it may stand in a macro body
+            // or changelog prose the exact boundary would
+            // show, so no version is judged past this line.
+            break;
+        }
         if line.macro_depth > 0 {
             continue;
         }
@@ -225,6 +242,15 @@ pub fn parse_spec(text: &str) -> SpecInfo {
     // consumer checks it as if the condition held
     // (fail-closed) and names the guard in the refusal.
     for spec_line in crate::document::parse_document(text).lines {
+        if !spec_line.context_exact {
+            // Collection stops at the first inexact line:
+            // the facts are the exact prefix, and
+            // `context_inexact` says the rest is unjudged
+            // instead of presenting fallback-read tags,
+            // sections, or entries as exact.
+            info.context_inexact = true;
+            break;
+        }
         if spec_line.macro_depth > 0 {
             continue;
         }
@@ -429,6 +455,7 @@ impl SpecInfo {
         self.requires_conditional.extend(other.requires_conditional);
         self.provides.extend(other.provides);
         self.build_requires.extend(other.build_requires);
+        self.context_inexact |= other.context_inexact;
         let mut seen_names: std::collections::HashSet<String> =
             self.other_names.iter().cloned().collect();
         let mut extra: Vec<String> = Vec::new();
@@ -2418,9 +2445,12 @@ pub(crate) fn consume_macro_number(mut rest: &str) -> Option<&str> {
         // number ends, first span only: rescanning the
         // remaining suffix per adjacent macro is
         // quadratic, and a straddling quoted closer ends
-        // the span where the model ends it.
+        // the span where the model ends it. An inexact span
+        // ends nowhere judgable: the shape is refused like
+        // an unclosed one, never numbered by the fallback
+        // end.
         let span = crate::document::first_macro_span(rest)
-            .filter(|span| span.span.start == 0 && span.closed)?;
+            .filter(|span| span.span.start == 0 && span.closed && span.exact)?;
         rest = &rest[span.span.end..];
     }
     Some(rest)
@@ -2696,8 +2726,12 @@ pub fn source_value_matches(value: &str, file: &str) -> bool {
         let span =
             crate::document::first_macro_span(&rest[idx..]).filter(|span| span.span.start == 0);
         match span {
-            Some(span) if span.closed => rest = &rest[idx + span.span.end..],
+            Some(span) if span.closed && span.exact => rest = &rest[idx + span.span.end..],
             _ => {
+                // Unclosed or inexact: the wildcard takes
+                // the whole rest, so no suffix after a
+                // fallback end is judged as literal text the
+                // file must carry.
                 rest = "";
                 break;
             }
@@ -2727,6 +2761,22 @@ pub fn source_value_matches(value: &str, file: &str) -> bool {
 /// credential sanitizer cannot see the userinfo and the credential
 /// echoes in the report.
 fn expand_known_macros(value: &str, name: Option<&str>, version: Option<&str>) -> String {
+    // The span model owns exactness here too: from the
+    // first inexact span on, the value stays literal and
+    // unexpanded, so no `%{name}`/`%{version}` inside or
+    // after a fallback boundary pins a value the exact
+    // boundary might place inside the macro — including a
+    // bare macro after an inexact span nested in an exact
+    // outer one, whose standing the fallback decides. The
+    // exact prefix expands as before.
+    if let Some(span) = crate::document::macro_spans(value)
+        .iter()
+        .find(|span| !span.exact)
+    {
+        let mut out = expand_known_macros(&value[..span.span.start], name, version);
+        out.push_str(&value[span.span.start..]);
+        return out;
+    }
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(idx) = rest.find(['\\', '%']) {
@@ -3687,6 +3737,63 @@ mod tests {
             "%{?with_x:%{name}}-1.tar.gz",
             "foo-1.tar.gz"
         ));
+    }
+
+    #[test]
+    fn inexact_spans_fail_closed_in_span_consumers() {
+        // Repeated reactive quotes exhaust the quote
+        // budget; the straddling quote then reads inert and
+        // the span closes at the fallback end. No consumer
+        // judges by that end.
+        let repeated = "'{'".repeat(100);
+        // A macro number read under the fallback is
+        // refused, never numbered by the fallback colon.
+        let line = format!("Patch%{{expand:{repeated}'}} ; echo '}}: a.patch");
+        assert!(numbered_tag_definition(&line, "Patch").is_none(), "{line}");
+        assert!(parse_tag_line(&line).is_none(), "{line}");
+        // The source glob wildcards the whole rest after an
+        // inexact span: no suffix past the fallback end is
+        // literal text the file must carry.
+        let value = format!("%{{expand:{repeated}'}} ; echo '}}-1.0.tar.gz");
+        assert!(
+            source_value_matches(&value, "anything-9.9.tar.gz"),
+            "{value}"
+        );
+        // Name/version pinning does not expand inside or
+        // after an inexact span, and the value stays
+        // unresolved instead of pinning a fallback reading.
+        let value = format!("%{{expand:{repeated}'}} ; echo '}}-%{{version}}.tar.gz");
+        let expanded = expand_source_value(&value, Some("foo"), Some("2.0"));
+        assert!(expanded.contains("%{version}"), "{expanded}");
+        assert!(has_unresolved_macro(&value, Some("foo"), Some("2.0")));
+        assert!(source_value_matches_expanded(
+            &value,
+            "anything-9.9.tar.gz",
+            Some("foo"),
+            Some("2.0")
+        ));
+        // A bare macro after an inexact span nested in an
+        // exact outer one stays literal too.
+        let value = format!("%{{?x:%{{expand:{repeated}'}} %version ; echo '}}}}.tar.gz");
+        let expanded = expand_source_value(&value, Some("foo"), Some("2.0"));
+        assert!(expanded.contains("%version"), "{expanded}");
+        // parse_spec collects the exact prefix and flags
+        // the rest unjudged; extract_spec_version judges no
+        // version past the taint.
+        let text = format!(
+            "Name: foo\n%{{expand:{repeated}'}} ; echo '\n}}\nVersion: 9.9\nPatch0: a.patch\n"
+        );
+        let info = parse_spec(&text);
+        assert_eq!(info.name.as_deref(), Some("foo"));
+        assert_eq!(info.version, None);
+        assert!(info.patches.is_empty());
+        assert!(info.context_inexact);
+        assert_eq!(extract_spec_version(&text), None);
+        let exact = parse_spec("Name: foo\nVersion: 1.0\n");
+        assert!(!exact.context_inexact);
+        let mut merged = exact;
+        merged.merge(info);
+        assert!(merged.context_inexact);
     }
 
     #[test]
