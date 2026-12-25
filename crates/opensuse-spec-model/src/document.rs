@@ -911,12 +911,18 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
                 })
         })
         .map(|(range, _)| range.start);
-    if let Some(at) = changelog_at {
-        for (span, counts) in spans.iter().zip(&mut counted) {
-            *counts = *counts && span.span.start < at;
+    // Without a top-level `%changelog` the counted set
+    // never changes, so the preliminary sweep is the
+    // final one; only a changelog exclusion re-sweeps.
+    let depths = match changelog_at {
+        Some(at) => {
+            for (span, counts) in spans.iter().zip(&mut counted) {
+                *counts = *counts && span.span.start < at;
+            }
+            covering_depths(&raw, &spans, &counted)
         }
-    }
-    let depths = covering_depths(&raw, &spans, &counted);
+        None => preliminary,
+    };
 
     let mut lines: Vec<SpecLine<'_>> = Vec::with_capacity(raw.len());
     let mut comment_blocks: Vec<CommentBlock> = Vec::new();
@@ -1080,12 +1086,16 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
 /// so the cost is linearithmic in spans, never lines ×
 /// spans.
 fn covering_depths(raw: &[Range<usize>], spans: &[MacroSpan], counted: &[bool]) -> Vec<usize> {
-    let starts: Vec<usize> = spans
+    // Spans arrive ordered by start, so the counted starts
+    // are consumed through a peekable iterator during the
+    // sweep; only the ends, unordered under nesting, need
+    // a sorted buffer.
+    let mut starts = spans
         .iter()
         .zip(counted)
         .filter(|(_, counts)| **counts)
         .map(|(span, _)| span.span.start)
-        .collect();
+        .peekable();
     let mut ends: Vec<usize> = spans
         .iter()
         .zip(counted)
@@ -1097,7 +1107,8 @@ fn covering_depths(raw: &[Range<usize>], spans: &[MacroSpan], counted: &[bool]) 
     let mut started = 0;
     let mut ended = 0;
     for range in raw {
-        while started < starts.len() && starts[started] < range.start {
+        while starts.peek().is_some_and(|start| *start < range.start) {
+            starts.next();
             started += 1;
         }
         while ended < ends.len() && ends[ended] <= range.start {
@@ -1639,6 +1650,11 @@ Prose Name: not a tag read
         assert_eq!(macro_spans(text)[0].text(text), text);
         let text = "%{expand:echo '}";
         assert_eq!(macro_spans(text)[0].text(text), text);
+        // `%%{` inside the segment is a literal percent
+        // segment, never a phantom macro frame keeping the
+        // straddling quote inert.
+        let text = "%{expand:'}%%{'\n}\n";
+        assert_eq!(macro_spans(text)[0].text(text), "%{expand:'}");
         // A balanced quote in a shell construct on a macro
         // body line is body shell state.
         let text = "%define body %{expand:\necho $(echo '}')\n}\nName: foo\n";
@@ -1674,6 +1690,72 @@ Prose Name: not a tag read
         assert!(
             started.elapsed() < std::time::Duration::from_millis(100),
             "macro_spans took {:?}",
+            started.elapsed()
+        );
+        #[cfg(debug_assertions)]
+        let _ = started;
+    }
+
+    #[test]
+    fn macro_spans_repeated_quotes_in_unclosed_macro_are_not_quadratic() {
+        // A define line whose macro does not close on the
+        // line: neither quote simulation empties its stack,
+        // so rescanning the suffix per quote pair is
+        // quadratic in the number of pairs. The span still
+        // ends at the closer on the next line.
+        for segment in ["'a'", "'{print}'", "'{'"] {
+            let text = format!("%define x %{{expand:{}\n}}\n", segment.repeat(40_000));
+            let started = std::time::Instant::now();
+            let spans = macro_spans(&text);
+            assert_eq!(spans.len(), 1, "{segment}");
+            assert!(spans[0].closed, "{segment}");
+            assert!(spans[0].text(&text).starts_with("%{expand:"), "{segment}");
+            assert!(spans[0].text(&text).ends_with('}'), "{segment}");
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "{segment} macro_spans took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
+        }
+        // Nesting depth multiplies per-quote stack work:
+        // a segment with nothing reactive needs no clone,
+        // and reactive segments charge depth to the budget.
+        for segment in ["'a'", "'{print}'"] {
+            let text = format!(
+                "{}{}\n}}\n",
+                "%{expand:".repeat(20_000),
+                segment.repeat(20_000)
+            );
+            let started = std::time::Instant::now();
+            let spans = macro_spans(&text);
+            assert_eq!(spans.len(), 20_000, "{segment}");
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "{segment} at depth macro_spans took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
+        }
+        // Shell depth carried on one frame multiplies the
+        // same clone: command kinds on a paren frame are
+        // charged beside the frame count.
+        let text = format!(
+            "%(expand:{}{}\n)\n",
+            "$(echo ".repeat(20_000),
+            "'{print}'".repeat(20_000)
+        );
+        let started = std::time::Instant::now();
+        let spans = macro_spans(&text);
+        assert_eq!(spans.len(), 1);
+        #[cfg(not(debug_assertions))]
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "shell-depth macro_spans took {:?}",
             started.elapsed()
         );
         #[cfg(debug_assertions)]

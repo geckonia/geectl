@@ -843,7 +843,7 @@ impl ShellKind {
 /// [`crate::document::macro_spans`], which wraps this model;
 /// exposing the raw stack would freeze scan mechanics no
 /// consumer should reimplement.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct MacroClosers {
     frames: Vec<MacroFrame>,
@@ -859,6 +859,10 @@ pub struct MacroClosers {
     /// Line generation: frames opened before the current
     /// generation are carried from an earlier line.
     generation: u64,
+    /// Total shell depth: shell frames plus shell kinds
+    /// carried on macro frames, maintained incrementally
+    /// so reading it is O(1) at any nesting depth.
+    shell_depth: usize,
 }
 
 fn closer_index(closer: char) -> usize {
@@ -867,7 +871,7 @@ fn closer_index(closer: char) -> usize {
 
 /// One open frame: a macro (`%{`/`%(`) or, in the macro-body
 /// scan, a shell expansion or group (`${`, `$(`, `{`, `(`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct MacroFrame {
     closer: char,
     plain_depth: usize,
@@ -906,6 +910,7 @@ impl MacroClosers {
     }
 
     fn push_frame(&mut self, frame: MacroFrame) {
+        self.shell_depth += frame.shell_kinds.len() + usize::from(frame.shell);
         let at = self.frames.len();
         let index = closer_index(frame.closer);
         self.frame_positions[index].push(at);
@@ -917,6 +922,7 @@ impl MacroClosers {
 
     fn pop_frame(&mut self) -> Option<MacroFrame> {
         let frame = self.frames.pop()?;
+        self.shell_depth -= frame.shell_kinds.len() + usize::from(frame.shell);
         let at = self.frames.len();
         let index = closer_index(frame.closer);
         debug_assert_eq!(self.frame_positions[index].last(), Some(&at));
@@ -989,6 +995,7 @@ impl MacroClosers {
         let closer = if open == '{' { '}' } else { ')' };
         if let Some(at) = self.nearest_macro(closer) {
             self.frames[at].shell_kinds.push(kind);
+            self.shell_depth += 1;
             self.refresh_depth(at);
         } else {
             self.push_frame(MacroFrame {
@@ -1024,13 +1031,17 @@ impl MacroClosers {
         self.generation += 1;
     }
 
+    /// What cloning and comparing this stack costs, in
+    /// frames plus shell depth carried on them: the
+    /// quote-simulation budget charge for a simulation.
+    pub(crate) fn clone_cost(&self) -> usize {
+        self.frames.len() + self.shell_level()
+    }
+
     /// Total shell nesting: shell frames plus shell depth
     /// carried on macro frames.
     fn shell_level(&self) -> usize {
-        self.frames
-            .iter()
-            .map(|frame| frame.shell_kinds.len() + usize::from(frame.shell))
-            .sum()
+        self.shell_depth
     }
 
     /// Whether the shell context sits inside a macro
@@ -1109,6 +1120,7 @@ impl MacroClosers {
             if frame.plain_depth + frame.shell_kinds.len() > 0 {
                 if !frame.shell_kinds.is_empty() {
                     frame.shell_kinds.pop();
+                    self.shell_depth -= 1;
                 } else {
                     frame.plain_depth -= 1;
                 }
@@ -1123,6 +1135,7 @@ impl MacroClosers {
             let frame = &mut self.frames[at];
             if !frame.shell_kinds.is_empty() {
                 frame.shell_kinds.pop();
+                self.shell_depth -= 1;
             } else {
                 frame.plain_depth -= 1;
             }
@@ -1195,6 +1208,24 @@ pub(crate) struct QuoteState {
     /// The open quote is a `$'...'` ANSI-C quote, where
     /// a backslash escapes the next character.
     ansi: bool,
+    /// Remaining quote-simulation work for this scan, in
+    /// bytes scanned plus closer-stack depth charged per
+    /// simulation clone, set from the first quote's line
+    /// length. Repeated quotes inside a macro that does
+    /// not close on the line would otherwise rescan the
+    /// unchanged suffix per quote, quadratic in the
+    /// number of quote pairs (and in nesting depth, via
+    /// the stack clone). Past the budget a quote judges
+    /// inert and the scan is exotic (see
+    /// `budget_exhausted`): the span only reads longer,
+    /// and consumers that report exotic composition
+    /// report the line unjudgeable instead of judging
+    /// the longer span exactly.
+    sim_budget: Option<usize>,
+    /// The simulation budget ran out: quote judgement
+    /// past this point is the inert fallback, exotic
+    /// composition beyond the judged bound.
+    budget_exhausted: bool,
 }
 
 impl QuoteState {
@@ -1308,7 +1339,7 @@ impl QuoteState {
                     self.no_close = Some(c);
                     return false;
                 };
-                if !quote_is_inert(c, rest, close_at, closers, body) {
+                if !self.quote_is_inert(c, rest, close_at, closers, body) {
                     self.plain = Some(c);
                     self.plain_escaped = false;
                     return false;
@@ -1321,65 +1352,172 @@ impl QuoteState {
     }
 }
 
-/// Whether a quote opening inside a macro span is inert:
-/// it closes on the line, and either the span still ends
-/// on the line with the quoted segment inert, or the
-/// span ends on the line under neither reading (a
-/// multiline body whose closer is on a later line).
-/// Shell context alone does not make it inert: a quote
-/// pair straddling the closer inside a shell frame
-/// (`%{expand:$(echo '} ; echo '`) is plain macro text
-/// like any other straddle, because the shell construct
-/// never closes on the line and only the plain reading
-/// ends the span. The balanced shell quote
-/// (`%{expand:$(echo '}')}`) ends the span under the
-/// inert reading, and a shell quote in a body carried
-/// from an earlier line whose construct closes after
-/// the quote (`echo $(echo '}')` inside a multiline
-/// `%{expand:` body) is body shell state. When only the
-/// plain reading ends the span otherwise, the quote pair
-/// straddles the closer and the quote is plain macro
-/// text.
-fn quote_is_inert(
-    quote: char,
-    rest: &str,
-    close_at: usize,
-    closers: &MacroClosers,
-    body: bool,
-) -> bool {
-    // A macro opener inside the quoted segment is live
-    // macro text in the segment (macro expansion
-    // precedes shell quoting), so the quote is a plain
-    // segment even when a plain brace pair inside the
-    // nested macro keeps the span open on the line
-    // under the plain reading.
-    let segment = &rest[..close_at];
-    let bytes = segment.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && bytes.get(i + 1) == Some(&b'%') {
-            i += 2;
-            continue;
+impl QuoteState {
+    /// Whether a quote opening inside a macro span is inert:
+    /// it closes on the line, and either the span still ends
+    /// on the line with the quoted segment inert, or the
+    /// span ends on the line under neither reading (a
+    /// multiline body whose closer is on a later line).
+    /// Shell context alone does not make it inert: a quote
+    /// pair straddling the closer inside a shell frame
+    /// (`%{expand:$(echo '} ; echo '`) is plain macro text
+    /// like any other straddle, because the shell construct
+    /// never closes on the line and only the plain reading
+    /// ends the span. The balanced shell quote
+    /// (`%{expand:$(echo '}')}`) ends the span under the
+    /// inert reading, and a shell quote in a body carried
+    /// from an earlier line whose construct closes after
+    /// the quote (`echo $(echo '}')` inside a multiline
+    /// `%{expand:` body) is body shell state. When only the
+    /// plain reading ends the span otherwise, the quote pair
+    /// straddles the closer and the quote is plain macro
+    /// text.
+    fn quote_is_inert(
+        &mut self,
+        quote: char,
+        rest: &str,
+        close_at: usize,
+        closers: &MacroClosers,
+        body: bool,
+    ) -> bool {
+        // A macro opener inside the quoted segment is live
+        // macro text in the segment (macro expansion
+        // precedes shell quoting), so the quote is a plain
+        // segment even when a plain brace pair inside the
+        // nested macro keeps the span open on the line
+        // under the plain reading.
+        let segment = &rest[..close_at];
+        let bytes = segment.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && bytes.get(i + 1) == Some(&b'%') {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'%' && matches!(bytes.get(i + 1), Some(b'{' | b'(')) {
+                return false;
+            }
+            i += 1;
         }
-        if bytes[i] == b'%' && matches!(bytes.get(i + 1), Some(b'{' | b'(')) {
+        self.ensure_sim_budget(rest);
+        // A segment carrying nothing the simulation reacts
+        // to (no delimiter, escape, or opener) leaves the
+        // closer stack exactly as it found it under the
+        // plain reading, so both readings judge the same
+        // and the quote is inert — no stack clone, however
+        // deep the nesting.
+        let reactive = bytes
+            .iter()
+            .any(|byte| matches!(byte, b'\\' | b'{' | b'}' | b'(' | b')'))
+            || (body
+                && bytes
+                    .windows(2)
+                    .any(|pair| pair[0] == b'$' && matches!(pair[1], b'{' | b'(')));
+        if !reactive {
+            return true;
+        }
+        // A segment whose plain reading leaves the closer
+        // stack exactly as it found it (`'{print}'`)
+        // judges the same under both readings: the plain
+        // simulation over the rest is this segment, then the
+        // same suffix the inert simulation reads, so the
+        // quote is inert without rescanning that suffix per
+        // quote pair inside a macro that does not close on
+        // the line. The simulation clones the stack, so it
+        // is charged depth plus segment length against the
+        // budget; exhaustion judges inert, exotic.
+        if !self.charge_sim_budget(closers.clone_cost() + segment.len()) {
+            return true;
+        }
+        if simulate_span(closers, segment, body, false, None)
+            .is_some_and(|(after_segment, _)| after_segment == *closers)
+        {
+            return true;
+        }
+        // Early exit once the span ends: simulating the whole
+        // suffix per quote is quadratic in adjacent quoted
+        // macros. The remaining simulations share one work
+        // budget for the scan (see `sim_budget`); exhausting
+        // it judges inert, the longer-span reading.
+        let Some(inert_after) =
+            self.simulate_budgeted(closers, &rest[close_at + quote.len_utf8()..], body, true)
+        else {
+            return true;
+        };
+        if inert_after.is_empty() {
+            return true;
+        }
+        if closers.in_shell_context()
+            && closers.shell_context_carried()
+            && inert_after.shell_level() < closers.shell_level()
+        {
+            return true;
+        }
+        match self.simulate_budgeted(closers, rest, body, false) {
+            Some(plain_after) => !plain_after.is_empty(),
+            None => true,
+        }
+    }
+
+    /// One suffix simulation charged against the scan's
+    /// simulation budget: `None` when the budget runs out
+    /// before the simulation reaches the line end or an
+    /// empty stack. The budget is a multiple of the first
+    /// simulation's line length, so a line's ordinary
+    /// quotes (each simulation ending at its span's
+    /// closer) never exhaust it; only repeated rescans of
+    /// an unchanged suffix do.
+    fn simulate_budgeted(
+        &mut self,
+        closers: &MacroClosers,
+        text: &str,
+        body: bool,
+        stop_when_empty: bool,
+    ) -> Option<MacroClosers> {
+        // The simulation clones the closer stack; charge
+        // its depth beside the bytes scanned so deep
+        // nesting cannot multiply the work per quote.
+        if !self.charge_sim_budget(closers.clone_cost()) {
+            return None;
+        }
+        let budget = self.sim_budget.unwrap_or(0);
+        match simulate_span(closers, text, body, stop_when_empty, Some(budget)) {
+            Some((result, scanned)) => {
+                self.sim_budget = Some(budget.saturating_sub(scanned));
+                Some(result)
+            }
+            None => {
+                // The capped scan spent the whole budget;
+                // later quotes must not rescan it again.
+                self.sim_budget = Some(0);
+                self.budget_exhausted = true;
+                None
+            }
+        }
+    }
+
+    /// Set the simulation budget from the first quote's
+    /// line length: a multiple of it, so a line's
+    /// ordinary quotes never exhaust it.
+    fn ensure_sim_budget(&mut self, rest: &str) {
+        self.sim_budget.get_or_insert_with(|| {
+            let line_len = rest.find('\n').unwrap_or(rest.len());
+            line_len.saturating_mul(8).saturating_add(4096)
+        });
+    }
+
+    /// Charge `cost` against the simulation budget:
+    /// false, marking the scan exotic, when it runs out.
+    fn charge_sim_budget(&mut self, cost: usize) -> bool {
+        let budget = self.sim_budget.unwrap_or(0);
+        if cost > budget {
+            self.sim_budget = Some(0);
+            self.budget_exhausted = true;
             return false;
         }
-        i += 1;
+        self.sim_budget = Some(budget - cost);
+        true
     }
-    // Early exit once the span ends: simulating the whole
-    // suffix per quote is quadratic in adjacent quoted
-    // macros.
-    let inert_after = simulate_span(closers, &rest[close_at + quote.len_utf8()..], body, true);
-    if inert_after.is_empty() {
-        return true;
-    }
-    if closers.in_shell_context()
-        && closers.shell_context_carried()
-        && inert_after.shell_level() < closers.shell_level()
-    {
-        return true;
-    }
-    !simulate_span(closers, rest, body, false).is_empty()
 }
 
 /// The closer stack after feeding `chars` as macro-span
@@ -1391,40 +1529,65 @@ fn simulate_span(
     text: &str,
     body: bool,
     stop_when_empty: bool,
-) -> MacroClosers {
+    cap: Option<usize>,
+) -> Option<(MacroClosers, usize)> {
     // Bound to the physical line, lazily so the
     // early exit still stops a few chars in on a long
     // line: a trailing backslash must not consume the
     // newline and let the next line's closer decide
     // this line's quote.
     let mut closers = closers.clone();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut chars = text.char_indices().peekable();
+    let mut scanned = 0;
+    while let Some((at, c)) = chars.next() {
         if c == '\n' {
             break;
         }
+        if cap.is_some_and(|cap| at > cap) {
+            return None;
+        }
+        scanned = at + c.len_utf8();
         match c {
             '\\' => {
-                if matches!(chars.peek(), None | Some('\n')) {
+                if matches!(chars.peek(), None | Some((_, '\n'))) {
                     break;
                 }
-                chars.next();
+                let (at, next) = chars.next().expect("peeked escape");
+                scanned = at + next.len_utf8();
             }
-            '%' if matches!(chars.peek(), Some('{' | '(')) => {
-                closers.open_macro(chars.next().expect("peeked opener"));
+            '%' if matches!(chars.peek(), Some((_, '%'))) => {
+                // `%%` is one literal percent segment, as
+                // in every other scan: the second `%` opens
+                // nothing (`%%{` is literal text, `%%%{`
+                // is a literal percent plus a live opener).
+                let (at, percent) = chars.next().expect("peeked percent");
+                scanned = at + percent.len_utf8();
             }
-            '$' if body && matches!(chars.peek(), Some('{' | '(')) => {
-                closers.open_shell(chars.next().expect("peeked opener"));
+            '%' if matches!(chars.peek(), Some((_, '{' | '('))) => {
+                let (at, opener) = chars.next().expect("peeked opener");
+                scanned = at + opener.len_utf8();
+                closers.open_macro(opener);
             }
-            '{' | '(' | '}' | ')' if body => closers.plain_or_shell(c),
-            '{' | '(' | '}' | ')' => closers.plain_or_close(c),
+            // Plain and shell openers feed the stack only
+            // inside a span, as in the scanner model: once
+            // the stack empties, a `{` is token text and
+            // opens no shell frame keeping the plain
+            // reading alive (`'}%%{'` straddles). A macro
+            // opener outside the span still opens one.
+            '$' if body && !closers.is_empty() && matches!(chars.peek(), Some((_, '{' | '('))) => {
+                let (at, opener) = chars.next().expect("peeked opener");
+                scanned = at + opener.len_utf8();
+                closers.open_shell(opener);
+            }
+            '{' | '(' | '}' | ')' if body && !closers.is_empty() => closers.plain_or_shell(c),
+            '{' | '(' | '}' | ')' if !closers.is_empty() => closers.plain_or_close(c),
             _ => {}
         }
         if stop_when_empty && closers.is_empty() {
             break;
         }
     }
-    closers
+    Some((closers, scanned))
 }
 
 /// Where `quote` closes in `rest`, honouring backslash
@@ -1762,6 +1925,13 @@ impl ScannerState {
     #[doc(hidden)]
     pub fn step(&mut self, c: char, rest: &str, next: Option<char>) -> ScanStep {
         let step = self.step_inner(c, rest, next);
+        if self.quote.budget_exhausted {
+            // Quote judgement past the simulation budget
+            // is the inert fallback: exotic composition,
+            // reported unjudgeable by consumers that judge
+            // shell composition, never judged exactly.
+            self.exotic_construct = true;
+        }
         self.prev_char = Some(c);
         step
     }
@@ -2226,8 +2396,8 @@ pub fn numbered_tag_definition<'a>(line: &'a str, tag: &str) -> Option<NumberedT
 /// shape is unjudgeable, never guessed at. One reader for
 /// [`numbered_tag_definition`] and the document tag reader,
 /// so the two cannot disagree about a macro-numbered tag;
-/// plain delimiters, escapes and quotes follow the shared
-/// scanner-state model (`Patch%{?n:{2}}:` ends at the
+/// plain delimiters, escapes and quotes follow the
+/// document span model (`Patch%{?n:{2}}:` ends at the
 /// macro's own `}`, not the brace group's).
 pub(crate) fn consume_macro_number(mut rest: &str) -> Option<&str> {
     while rest.starts_with('%') {
@@ -2244,28 +2414,14 @@ pub(crate) fn consume_macro_number(mut rest: &str) -> Option<&str> {
             rest = &rest[1 + name_len..];
             continue;
         }
-        let mut scanner = ScannerState::macro_only();
-        let mut end = None;
-        // Lazy walk: materializing the remaining suffix
-        // per adjacent macro is quadratic.
-        let mut chars = rest.char_indices().peekable();
-        while let Some((at, c)) = chars.next() {
-            let next = chars.peek().map(|(_, next)| *next);
-            match scanner.step(c, &rest[at + c.len_utf8()..], next) {
-                ScanStep::MacroOpen
-                | ScanStep::PlainMacroOpen
-                | ScanStep::ShellOpen(_)
-                | ScanStep::EscapedPercent => {
-                    chars.next();
-                }
-                ScanStep::Delimiter if !scanner.in_macro() => {
-                    end = Some(at + c.len_utf8());
-                    break;
-                }
-                _ => {}
-            }
-        }
-        rest = &rest[end?..];
+        // The document span model owns where the macro
+        // number ends, first span only: rescanning the
+        // remaining suffix per adjacent macro is
+        // quadratic, and a straddling quoted closer ends
+        // the span where the model ends it.
+        let span = crate::document::first_macro_span(rest)
+            .filter(|span| span.span.start == 0 && span.closed)?;
+        rest = &rest[span.span.end..];
     }
     Some(rest)
 }
@@ -3509,6 +3665,12 @@ mod tests {
         let definition =
             numbered_tag_definition("Patch%{expand:'}'}: a.patch", "Patch").expect("definition");
         assert_eq!(definition.value, "a.patch");
+        // A straddling quoted closer ends the macro number
+        // where the document span model ends the span: the
+        // quote after it is junk before the colon, never
+        // part of a longer macro number swallowing the
+        // next expansion.
+        assert!(numbered_tag_definition("Patch%{expand:'}'%{n}: a.patch", "Patch").is_none());
         assert!(numbered_tag_definition("Patch(post): a.patch", "Patch").is_none());
     }
 
