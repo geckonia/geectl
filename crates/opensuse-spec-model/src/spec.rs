@@ -1392,6 +1392,11 @@ fn simulate_span(
     body: bool,
     stop_when_empty: bool,
 ) -> MacroClosers {
+    // Bound to the physical line, lazily so the
+    // early exit still stops a few chars in on a long
+    // line: a trailing backslash must not consume the
+    // newline and let the next line's closer decide
+    // this line's quote.
     let mut closers = closers.clone();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1400,6 +1405,9 @@ fn simulate_span(
         }
         match c {
             '\\' => {
+                if matches!(chars.peek(), None | Some('\n')) {
+                    break;
+                }
                 chars.next();
             }
             '%' if matches!(chars.peek(), Some('{' | '(')) => {
@@ -2478,7 +2486,8 @@ fn glob_here(pat: &[char], mut pi: usize, txt: &[char], mut ti: usize) -> bool {
     pi == pat.len()
 }
 
-/// Placeholder for a literal `%` from an escaped `%%` (see
+/// Placeholder for a literal `%` from an escaped `%%` or
+/// `\%` (see
 /// [`expand_known_macros`]): a control character no filename
 /// carries, so the glob stage cannot mistake it for a macro start.
 /// Restored to `%` in [`source_value_matches`] once the `%{...}`
@@ -2564,7 +2573,33 @@ pub fn source_value_matches(value: &str, file: &str) -> bool {
 fn expand_known_macros(value: &str, name: Option<&str>, version: Option<&str>) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
-    while let Some(idx) = rest.find('%') {
+    while let Some(idx) = rest.find(['\\', '%']) {
+        if rest[idx..].starts_with('\\') {
+            out.push_str(&rest[..idx]);
+            // `\%` escapes the percent for both spellings,
+            // as in the shared span model: emit the
+            // placeholder so neither the braced nor the
+            // bare form expands or wildcards; the escape
+            // is consumed, like `%%`, and the literal `%`
+            // is restored downstream. An escaped backslash
+            // is copied whole, leaving a following percent
+            // live.
+            match rest[idx + 1..].chars().next() {
+                Some('%') => {
+                    out.push(ESCAPED_PERCENT);
+                    rest = &rest[idx + 2..];
+                }
+                Some('\\') => {
+                    out.push_str("\\\\");
+                    rest = &rest[idx + 2..];
+                }
+                _ => {
+                    out.push('\\');
+                    rest = &rest[idx + 1..];
+                }
+            }
+            continue;
+        }
         out.push_str(&rest[..idx]);
         let after = &rest[idx + 1..];
         if let Some(braced) = after.strip_prefix('{') {
@@ -2647,7 +2682,7 @@ fn expand_known_macros(value: &str, name: Option<&str>, version: Option<&str>) -
 
 /// Expand `%{name}`/`%{version}` (braced or bare) in a `Source:`/
 /// `Patch:` value to the spec's own tags: the expanded value, for
-/// download or display. A literal `%%` comes back as `%`. Unknown
+/// download or display. A literal `%%` or `\%` comes back as `%`. Unknown
 /// macros stay as `%{...}` (braced) or `*` (bare), so a value that
 /// still carries either after expansion cannot be downloaded as-is.
 pub fn expand_source_value(value: &str, name: Option<&str>, version: Option<&str>) -> String {
@@ -2655,7 +2690,7 @@ pub fn expand_source_value(value: &str, name: Option<&str>, version: Option<&str
 }
 
 /// Whether a `Source:`/`Patch:` value still carries a macro the spec
-/// cannot resolve after expansion: an escaped `%%{...}` is a literal
+/// cannot resolve after expansion: an escaped `%%{...}` or `\%{...}` is a literal
 /// `%{...}`, not an unresolved macro, so the check runs on the
 /// expansion before the escaped percent is restored.
 pub fn has_unresolved_macro(value: &str, name: Option<&str>, version: Option<&str>) -> bool {
@@ -3568,6 +3603,30 @@ mod tests {
             name,
             version
         ));
+        // `\%` escapes the percent for both spellings, as in
+        // the shared span model: literal in both matchers,
+        // never expanded or wildcarded, and not unresolved.
+        for (value, literal) in [
+            ("\\%{name}.tar.gz", "%{name}.tar.gz"),
+            ("\\%name.tar.gz", "%name.tar.gz"),
+        ] {
+            assert!(source_value_matches(value, literal), "{value}");
+            assert!(
+                source_value_matches_expanded(value, literal, name, version),
+                "{value}"
+            );
+            assert_eq!(expand_source_value(value, name, version), literal);
+            assert!(!has_unresolved_macro(value, name, version), "{value}");
+        }
+        // An escaped backslash leaves the percent live.
+        assert_eq!(
+            expand_source_value("\\\\%{name}.tar.gz", name, version),
+            "\\\\foo.tar.gz"
+        );
+        assert_eq!(
+            expand_source_value("\\\\%name.tar.gz", name, version),
+            "\\\\foo.tar.gz"
+        );
     }
 
     #[test]

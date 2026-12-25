@@ -1627,8 +1627,7 @@ fn arithmetic_patch_construct(line: &str) -> bool {
 /// the next physical line is still quoted text. Macro
 /// expansions and a comment tail carry no quote state.
 fn ends_in_quote(line: &str) -> bool {
-    let chars: Vec<char> = line.chars().collect();
-    let offsets: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
     // The shared scanner-state model, as in the
     // macro-body scan: a balanced quote inside the macro
     // span opens no continuation, a straddling or
@@ -1637,10 +1636,11 @@ fn ends_in_quote(line: &str) -> bool {
     let mut scanner = ScannerState::span();
     let mut i = 0;
     while i < chars.len() {
+        let (at, c) = chars[i];
         match scanner.step(
-            chars[i],
-            &line[offsets[i] + chars[i].len_utf8()..],
-            chars.get(i + 1).copied(),
+            c,
+            &line[at + c.len_utf8()..],
+            chars.get(i + 1).map(|(_, next)| *next),
         ) {
             ScanStep::Comment => break,
             ScanStep::MacroOpen
@@ -2612,8 +2612,7 @@ fn record_commented_line(scan: &mut PatchScan, line: &str) {
 /// logical-line joiner and the patch scan, so the two
 /// cannot disagree about where a macro body ends.
 fn macro_stack_update(stack: &mut MacroClosers, line: &str) {
-    let chars: Vec<char> = line.chars().collect();
-    let offsets: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
     // The shared scanner-state model in body mode: shell
     // openers and plain openers open shell frames/depth,
     // the span-scoped quote decision and the escape rule
@@ -2622,10 +2621,11 @@ fn macro_stack_update(stack: &mut MacroClosers, line: &str) {
     let mut scanner = ScannerState::body(std::mem::take(stack));
     let mut i = 0;
     while i < chars.len() {
+        let (at, c) = chars[i];
         match scanner.step(
-            chars[i],
-            &line[offsets[i] + chars[i].len_utf8()..],
-            chars.get(i + 1).copied(),
+            c,
+            &line[at + c.len_utf8()..],
+            chars.get(i + 1).map(|(_, next)| *next),
         ) {
             ScanStep::Comment => break,
             ScanStep::MacroOpen
@@ -3094,8 +3094,7 @@ fn heredoc_macro_segment(chars: &[char], at: usize) -> (Option<String>, usize, b
 /// a macro span, or arithmetic (`$((a << b))`) is not an
 /// operator. The body lines are text, not commands.
 fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
-    let chars: Vec<char> = line.chars().collect();
-    let offsets: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
     // The shared scanner-state model: a `<<` inside
     // quotes, a comment, or a macro span is not an
     // operator — a macro expansion that expands to a
@@ -3103,17 +3102,23 @@ fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
     // a `<<` inside a span is unjudgeable, never a certain
     // heredoc swallowing the following lines.
     let mut scanner = ScannerState::span();
+    // Plain chars for the delimiter reader, materialized
+    // once at the first heredoc operator: a line of
+    // failed `<<` operators must not re-collect per try.
+    let mut word_chars: Option<Vec<char>> = None;
     let mut i = 0;
     while i < chars.len() {
-        let c = chars[i];
+        let (at, c) = chars[i];
         if (!scanner.in_macro() || (scanner.in_plain_nested() && !scanner.plain_segment_open()))
             && !scanner.quote_open()
             && !scanner.is_escaped()
             && !scanner.in_word_text_expansion()
         {
-            let arithmetic =
-                (c == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'('))
-                    || (c == '(' && chars.get(i + 1) == Some(&'(') && scanner.at_word_start);
+            let next = chars.get(i + 1).map(|(_, next)| *next);
+            let arithmetic = (c == '$'
+                && next == Some('(')
+                && chars.get(i + 2).map(|(_, next)| *next) == Some('('))
+                || (c == '(' && next == Some('(') && scanner.at_word_start);
             if arithmetic {
                 // Arithmetic: `<<` inside is a shift, not a
                 // heredoc. A bare `((` whose span does not
@@ -3122,7 +3127,7 @@ fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
                 let mut depth = 0usize;
                 let mut j = if c == '$' { i + 1 } else { i };
                 while j < chars.len() {
-                    match chars[j] {
+                    match chars[j].1 {
                         '(' => depth += 1,
                         ')' => {
                             depth -= 1;
@@ -3141,24 +3146,28 @@ fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
                     continue;
                 }
             }
-            if c == '<' && chars.get(i + 1) == Some(&'<') {
-                if chars.get(i + 2) == Some(&'<') {
+            if c == '<' && next == Some('<') {
+                if chars.get(i + 2).map(|(_, next)| *next) == Some('<') {
                     // Herestring: no body follows.
                     i += 3;
                     scanner.at_word_start = false;
                     continue;
                 }
                 let mut j = i + 2;
-                if chars.get(j) == Some(&'-') {
+                if chars.get(j).map(|(_, next)| *next) == Some('-') {
                     j += 1;
                 }
-                while chars.get(j).is_some_and(|c| c.is_whitespace()) {
+                while chars.get(j).is_some_and(|(_, c)| c.is_whitespace()) {
                     j += 1;
                 }
                 // The delimiter word reads through escape,
                 // quote, and macro state, never truncated
-                // at the first quote or macro.
-                if let Some((delimiter, _)) = heredoc_word(&chars, j, scanner.plain_nested_closer())
+                // at the first quote or macro. Its reader
+                // takes plain chars, cached above.
+                let word_chars =
+                    word_chars.get_or_insert_with(|| chars.iter().map(|(_, c)| *c).collect());
+                if let Some((delimiter, _)) =
+                    heredoc_word(word_chars, j, scanner.plain_nested_closer())
                 {
                     return Some(delimiter);
                 }
@@ -3169,8 +3178,8 @@ fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
         }
         match scanner.step(
             c,
-            &line[offsets[i] + c.len_utf8()..],
-            chars.get(i + 1).copied(),
+            &line[at + c.len_utf8()..],
+            chars.get(i + 1).map(|(_, next)| *next),
         ) {
             ScanStep::Comment => break,
             ScanStep::MacroOpen
@@ -3489,17 +3498,16 @@ fn brace_delta(line: &str) -> i32 {
     // nothing.
     let mut scanner = ScannerState::span();
     let mut delta = 0i32;
-    let chars: Vec<char> = line.chars().collect();
-    let offsets: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
     let mut i = 0;
     while i < chars.len() {
-        let c = chars[i];
+        let (at, c) = chars[i];
         let was_in_macro = scanner.in_macro() && !scanner.in_plain_nested();
         let was_in_shell = scanner.in_shell_expansion();
         match scanner.step(
             c,
-            &line[offsets[i] + c.len_utf8()..],
-            chars.get(i + 1).copied(),
+            &line[at + c.len_utf8()..],
+            chars.get(i + 1).map(|(_, next)| *next),
         ) {
             ScanStep::Comment => break,
             ScanStep::MacroOpen
@@ -3507,8 +3515,8 @@ fn brace_delta(line: &str) -> i32 {
             | ScanStep::ShellOpen(_)
             | ScanStep::EscapedPercent => i += 1,
             ScanStep::Delimiter if !was_in_macro && !was_in_shell => {
-                let hash_attached =
-                    chars.get(i + 1) == Some(&'#') || (i > 0 && chars[i - 1] == '#');
+                let hash_attached = chars.get(i + 1).map(|(_, next)| *next) == Some('#')
+                    || (i > 0 && chars[i - 1].1 == '#');
                 delta += match c {
                     '(' => 1,
                     ')' => -1,
