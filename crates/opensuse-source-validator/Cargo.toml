@@ -1,6 +1,6 @@
 [package]
 name = "opensuse-source-validator"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Typed source-package validation for openSUSE packaging: changelog rules and the validator registry over the opensuse-spec-model spec model"
@@ -18,7 +18,7 @@ path = "src/lib.rs"
 [dependencies]
 # The spec model, versioned in lockstep; the path is the
 # workspace form, stripped from the published manifest.
-opensuse-spec-model = { version = "0.5.1", path = "../opensuse-spec-model" }
+opensuse-spec-model = { version = "0.5.2", path = "../opensuse-spec-model" }
 md5 = "0.8"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
