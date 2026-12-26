@@ -12285,6 +12285,13 @@ fn serve_obs_gitea_merge_forward(
                 (200, "Name: systemd\nVersion: 257\n".to_string())
             } else if target.contains("/source/openSUSE:Factory/systemd/systemd.spec") {
                 (200, "Name: systemd\nVersion: 256\n".to_string())
+            } else if target.contains("/_attribute/OSRT:Config") {
+                // An explicit allowing config: the filing guard
+                // reads it instead of failing open.
+                (
+                    200,
+                    "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = True\n</value></attribute></attributes>".to_string(),
+                )
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else {
@@ -12358,6 +12365,13 @@ fn serve_obs_gitea_merge_forward_ambiguous(
                 (200, search_xml.to_string())
             } else if target.contains("search/project/id") || target.contains("search/request") {
                 (200, empty_collection.to_string())
+            } else if target.contains("/_attribute/OSRT:Config") {
+                // An explicit allowing config: the filing guard
+                // reads it instead of failing open.
+                (
+                    200,
+                    "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = True\n</value></attribute></attributes>".to_string(),
+                )
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else {
@@ -13062,6 +13076,13 @@ fn serve_obs_gitea_merge_cleanup(
                 (200, "Name: systemd\nVersion: 257\n".to_string())
             } else if target.contains("/source/openSUSE:Factory/systemd/systemd.spec") {
                 (200, "Name: systemd\nVersion: 256\n".to_string())
+            } else if target.contains("/_attribute/OSRT:Config") {
+                // An explicit allowing config: the filing guard
+                // reads it instead of failing open.
+                (
+                    200,
+                    "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = True\n</value></attribute></attributes>".to_string(),
+                )
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else {
@@ -13512,6 +13533,13 @@ fn serve_obs_gitea_merge_forward_outcomes(
                 (200, "Name: systemd\nVersion: 257\n".to_string())
             } else if target.contains("/source/openSUSE:Factory/systemd/systemd.spec") {
                 (200, "Name: systemd\nVersion: 256\n".to_string())
+            } else if target.contains("/_attribute/OSRT:Config") {
+                // An explicit allowing config: the filing guard
+                // reads it instead of failing open.
+                (
+                    200,
+                    "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = True\n</value></attribute></attributes>".to_string(),
+                )
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else {
@@ -14069,7 +14097,7 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"][0],
-        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, or open requests)"
+        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)"
     );
 }
 
@@ -14239,7 +14267,7 @@ fn pull_request_submit_obs_title_and_body_file_the_description() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"][0],
-        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, or open requests)"
+        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)"
     );
 }
 

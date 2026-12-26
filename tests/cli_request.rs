@@ -2912,6 +2912,13 @@ fn serve_accept_forward_live() -> (
                 (200, "Name: foo\nVersion: 2.0\n".to_string())
             } else if target.contains("/source/openSUSE:Factory/foo/foo.spec") {
                 (200, "Name: foo\nVersion: 1.0\n".to_string())
+            } else if target.contains("/_attribute/OSRT:Config") {
+                // An explicit allowing config: the filing guard
+                // reads it instead of failing open.
+                (
+                    200,
+                    "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = True\n</value></attribute></attributes>".to_string(),
+                )
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else if target.starts_with("/request/") {
@@ -3040,6 +3047,13 @@ fn serve_accept_forward_refused() -> (
                 (200, empty_collection.to_string())
             } else if target.contains("_scmsync.obsinfo") {
                 (404, "<status code=\"not_found\" />".to_string())
+            } else if target.contains("/_attribute/OSRT:Config") {
+                // An explicit allowing config: the filing guard
+                // reads it instead of failing open.
+                (
+                    200,
+                    "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = True\n</value></attribute></attributes>".to_string(),
+                )
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else if target.starts_with("/request/") {
@@ -3175,6 +3189,13 @@ fn serve_accept_forward_transient_check_error() -> (
                 (500, "<status code=\"internal_error\" />".to_string())
             } else if target.contains("search/project/id") || target.contains("search/request") {
                 (200, empty_collection.to_string())
+            } else if target.contains("/_attribute/OSRT:Config") {
+                // An explicit allowing config: the filing guard
+                // reads it instead of failing open.
+                (
+                    200,
+                    "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = True\n</value></attribute></attributes>".to_string(),
+                )
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else if target.starts_with("/request/") {
@@ -3309,6 +3330,13 @@ fn serve_accept_forward_with_parent_meta(
                 (404, "<status code=\"not_found\" />".to_string())
             } else if target.contains("search/project/id") || target.contains("search/request") {
                 (200, empty_collection.to_string())
+            } else if target.contains("/_attribute/OSRT:Config") {
+                // An explicit allowing config: the filing guard
+                // reads it instead of failing open.
+                (
+                    200,
+                    "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = True\n</value></attribute></attributes>".to_string(),
+                )
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else if target.starts_with("/request/") {
@@ -3786,6 +3814,13 @@ fn serve_merge_no_link_parent() -> (
                 (200, empty_collection.to_string())
             } else if target.contains("_scmsync.obsinfo") {
                 (404, "<status code=\"not_found\" />".to_string())
+            } else if target.contains("/_attribute/OSRT:Config") {
+                // An explicit allowing config: the filing guard
+                // reads it instead of failing open.
+                (
+                    200,
+                    "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = True\n</value></attribute></attributes>".to_string(),
+                )
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else if target.starts_with("/request/") {

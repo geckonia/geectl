@@ -237,6 +237,12 @@ pub enum ErrorKind {
     /// from git and takes no submit requests. The context names
     /// the refused target.
     ScmsyncFedTarget,
+    /// Filing into a target that declines the package as SLE-base
+    /// or SLFO was refused: the package routes through the SLE
+    /// workflow (or the Leap feature-request route) instead of a
+    /// direct submit. The context names the refused target, the
+    /// package, and the redirect.
+    SleRoutedTarget,
     /// A write into a devel project was refused while the opt-in
     /// guard is on (`GEECTL_GUARD_DEVEL_WRITES=1`): the target
     /// project is the devel project of the package being written,
@@ -302,6 +308,7 @@ impl ErrorKind {
             ErrorKind::TooManyRepositories => "too_many_repositories",
             ErrorKind::MaintainedProductWrite => "maintained_product_write",
             ErrorKind::ScmsyncFedTarget => "scmsync_fed_target",
+            ErrorKind::SleRoutedTarget => "sle_routed_target",
             ErrorKind::DevelProjectWrite => "devel_project_write",
         }
     }
@@ -364,6 +371,7 @@ impl ErrorKind {
             "too_many_repositories" => Some(ErrorKind::TooManyRepositories),
             "maintained_product_write" => Some(ErrorKind::MaintainedProductWrite),
             "scmsync_fed_target" => Some(ErrorKind::ScmsyncFedTarget),
+            "sle_routed_target" => Some(ErrorKind::SleRoutedTarget),
             "devel_project_write" => Some(ErrorKind::DevelProjectWrite),
             _ => None,
         }
@@ -445,6 +453,9 @@ impl ErrorKind {
             }
             ErrorKind::MaintainedProductWrite => "writing into a maintained product is refused",
             ErrorKind::ScmsyncFedTarget => "filing into a scmsync-fed target is refused",
+            ErrorKind::SleRoutedTarget => {
+                "filing an SLE-base or SLFO package into the target is refused"
+            }
             ErrorKind::DevelProjectWrite => "writing directly into a devel project is refused",
         }
     }
@@ -579,6 +590,9 @@ impl ErrorKind {
             ErrorKind::ScmsyncFedTarget => {
                 "file against the git source the target syncs from instead; a scmsync-fed project takes no submit requests"
             }
+            ErrorKind::SleRoutedTarget => {
+                "submit through the SLE workflow to the SLE project, or open a Leap feature request for an SLFO package, instead of filing directly"
+            }
             ErrorKind::DevelProjectWrite => {
                 "branch the package into your home project and file it from there, or bypass the guard to write into the devel project directly"
             }
@@ -649,6 +663,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedOs => 33,
             ErrorKind::MaintainedProductWrite => 40,
             ErrorKind::ScmsyncFedTarget => 42,
+            ErrorKind::SleRoutedTarget => 59,
             ErrorKind::DevelProjectWrite => 43,
         }
     }
@@ -709,6 +724,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedOs,
             ErrorKind::MaintainedProductWrite,
             ErrorKind::ScmsyncFedTarget,
+            ErrorKind::SleRoutedTarget,
             ErrorKind::DevelProjectWrite,
         ]
     }
@@ -1488,7 +1504,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 54);
+        assert_eq!(ErrorKind::all().len(), 55);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));

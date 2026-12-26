@@ -142,6 +142,7 @@ pub(crate) mod rebuild;
 pub(crate) mod remote;
 pub(crate) mod request;
 pub(crate) mod services;
+pub(crate) mod sle;
 pub(crate) mod staging;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -345,6 +346,9 @@ pub use self::services::ServiceParam;
 pub use self::services::ServiceTrigger;
 pub use self::services::SkippedService;
 pub use self::services::parse_service_defs;
+pub use self::sle::SleMembership;
+pub use self::sle::SleMembershipKind;
+pub use self::sle::SleRoutingConfig;
 pub use self::staging::StagedRequest;
 pub use self::staging::StagingProject;
 pub use self::staging::StagingReadOptions;

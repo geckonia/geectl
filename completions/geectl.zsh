@@ -756,6 +756,19 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package to look up:_default' \
 && ret=0
 ;;
+(sle-membership)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The target project (for example openSUSE\:Leap\:16.0):_default' \
+':package -- The package to look up:_default' \
+&& ret=0
+;;
 (published-version)
 _arguments "${_arguments_options[@]}" : \
 '--arch=[The architecture to read (default\: x86_64; a noarch binary counts for every architecture)]:ARCH:_default' \
@@ -1292,6 +1305,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (versions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(sle-membership)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5373,6 +5390,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(sle-membership)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (published-version)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -8299,6 +8320,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
+'sle-membership:Show whether a package submitted to a target project would be declined as SLE-base or SLFO (the target'\''s OSRT\:Config routing)\: SLE-base packages submit through the SLE workflow to the SLE project, SLFO packages update through a Leap feature request. Meta (00*/_*) and patchinfo.* packages are never declined. A malformed or unreadable config is an error, never a not-sle verdict' \
 'published-version:Show the version of a package published in a distribution repository (for example openSUSE\:Tumbleweed \`standard\`), or no version when the repository carries no such binary\: the read a caller polls while a dependent submission waits for a version to reach the snapshot. A download-on-demand repository answers from its repository metadata; a repository OBS publishes answers from the published-binary index' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
@@ -8610,6 +8632,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__set-package-meta_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__set-project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote set-project-meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__sle-membership_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__sle-membership_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote sle-membership commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__staging-project_commands() {
@@ -9649,6 +9676,7 @@ _geectl__subcmd__remote_commands() {
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
+'sle-membership:Show whether a package submitted to a target project would be declined as SLE-base or SLFO (the target'\''s OSRT\:Config routing)\: SLE-base packages submit through the SLE workflow to the SLE project, SLFO packages update through a Leap feature request. Meta (00*/_*) and patchinfo.* packages are never declined. A malformed or unreadable config is an error, never a not-sle verdict' \
 'published-version:Show the version of a package published in a distribution repository (for example openSUSE\:Tumbleweed \`standard\`), or no version when the repository carries no such binary\: the read a caller polls while a dependent submission waits for a version to reach the snapshot. A download-on-demand repository answers from its repository metadata; a repository OBS publishes answers from the published-binary index' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
@@ -9821,6 +9849,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
+'sle-membership:Show whether a package submitted to a target project would be declined as SLE-base or SLFO (the target'\''s OSRT\:Config routing)\: SLE-base packages submit through the SLE workflow to the SLE project, SLFO packages update through a Leap feature request. Meta (00*/_*) and patchinfo.* packages are never declined. A malformed or unreadable config is an error, never a not-sle verdict' \
 'published-version:Show the version of a package published in a distribution repository (for example openSUSE\:Tumbleweed \`standard\`), or no version when the repository carries no such binary\: the read a caller polls while a dependent submission waits for a version to reach the snapshot. A download-on-demand repository answers from its repository metadata; a repository OBS publishes answers from the published-binary index' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
@@ -10139,6 +10168,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__set-project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help set-project-meta commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__sle-membership_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__sle-membership_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help sle-membership commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__staging-project_commands() {
     local commands; commands=()
@@ -10363,6 +10397,11 @@ _geectl__subcmd__remote__subcmd__set-package-meta_commands() {
 _geectl__subcmd__remote__subcmd__set-project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote set-project-meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__sle-membership_commands] )) ||
+_geectl__subcmd__remote__subcmd__sle-membership_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote sle-membership commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__remote__subcmd__staging-project_commands() {

@@ -2128,6 +2128,18 @@ pub(crate) const FILING_CHANGES_BASE: &str = "----------------------------------
 /// says so.
 pub(crate) const FILING_CHANGES_NEW_DEP: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n  * Add a dependency.\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
 
+/// Answer `project`'s `OSRT:Config` read with an allowing
+/// config, so a filing fixture exercises the SLE/SLFO guard's
+/// allow path explicitly instead of its transport fail-open.
+/// A fixture that needs another config registers it after this
+/// one: a later body overwrites, a later error takes precedence.
+pub(crate) fn with_allowing_osrt_config(http: FakeHttp, project: &str) -> FakeHttp {
+    http.with_get(
+        &format!("https://api.opensuse.org/source/{project}/_attribute/OSRT:Config"),
+        "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = True\n</value></attribute></attributes>",
+    )
+}
+
 pub(crate) fn with_filing_spec_versions(
     http: FakeHttp,
     source_project: &str,

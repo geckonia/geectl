@@ -116,10 +116,11 @@ use crate::obs::{
     Notification, NotificationQuery, ObsClient, Owner, PackageDiff, PackageDiffStatus,
     PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch, ProjectMeta, PublishedVersion,
     ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, RevisionPatch, RevisionRange,
-    RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile, StagedRequest, StagingProject,
-    StagingReadOptions, TokenEntry, TokenOperation, parse_package_meta, parse_project_meta,
-    validate_maintainer_change, validate_meta_devel_package, validate_meta_devel_project,
-    validate_meta_file_grantees, validate_meta_scmsync, validate_meta_url, validate_role,
+    RevisionSpec, RoleGrant, ScmsyncProjectList, SleMembership, SleMembershipKind, SourceFile,
+    StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
+    parse_package_meta, parse_project_meta, validate_maintainer_change,
+    validate_meta_devel_package, validate_meta_devel_project, validate_meta_file_grantees,
+    validate_meta_scmsync, validate_meta_url, validate_role,
 };
 use crate::obs_name::{RoleKind, valid_obs_login, valid_obs_name, valid_role_name};
 use crate::output::CommandOutput;
@@ -892,6 +893,19 @@ pub enum RemoteCommand {
     /// whether a fix has landed everywhere. A product that does not
     /// carry the package reports no version.
     Versions {
+        /// The package to look up.
+        package: String,
+    },
+    /// Show whether a package submitted to a target project
+    /// would be declined as SLE-base or SLFO (the target's
+    /// OSRT:Config routing): SLE-base packages submit through
+    /// the SLE workflow to the SLE project, SLFO packages update
+    /// through a Leap feature request. Meta (00*/_*) and
+    /// patchinfo.* packages are never declined. A malformed or
+    /// unreadable config is an error, never a not-sle verdict.
+    SleMembership {
+        /// The target project (for example openSUSE:Leap:16.0).
+        project: String,
         /// The package to look up.
         package: String,
     },
@@ -2213,6 +2227,10 @@ pub fn run_remote(
         RemoteCommand::Versions { package } => {
             let versions = client.package_versions(&package)?;
             versions_result(&package, versions)
+        }
+        RemoteCommand::SleMembership { project, package } => {
+            let membership = client.sle_membership(&project, &package)?;
+            Ok(sle_membership_result(&project, &package, &membership))
         }
         RemoteCommand::PublishedVersion {
             project,
@@ -6185,6 +6203,67 @@ fn expand_link_result(
     ))
 }
 
+/// The `sle-membership` result: the payload carries the target,
+/// the package, the verdict spelling, the redirect coordinates
+/// when a decline applies, and the routing config the verdict was
+/// decided from; the text carries the same as lines.
+fn sle_membership_result(
+    project: &str,
+    package: &str,
+    membership: &SleMembership,
+) -> CommandOutput {
+    let (sle_project, pseudometa_project, pseudometa_package, packagelist_file) =
+        match &membership.kind {
+            SleMembershipKind::NotSle => (None, None, None, None),
+            SleMembershipKind::SleBase { sle_project } => {
+                (Some(sle_project.as_str()), None, None, None)
+            }
+            SleMembershipKind::Slfo {
+                pseudometa_project,
+                pseudometa_package,
+                packagelist_file,
+            } => (
+                None,
+                Some(pseudometa_project.as_str()),
+                Some(pseudometa_package.as_str()),
+                Some(packagelist_file.as_str()),
+            ),
+        };
+    let config = &membership.config;
+    let payload = json!({
+        "project": project,
+        "package": package,
+        "membership": membership.kind.as_str(),
+        "sle_project": sle_project,
+        "pseudometa_project": pseudometa_project,
+        "pseudometa_package": pseudometa_package,
+        "slfo_packagelist_file": packagelist_file,
+        "config": {
+            "allow_source_in_sle": config.allow_source_in_sle,
+            "sle_project": config.sle_project,
+            "slfo_packagelist_file": config.slfo_packagelist_file,
+            "pseudometa_project": config.pseudometa_project,
+            "pseudometa_package": config.pseudometa_package,
+        },
+    });
+    let text = match &membership.kind {
+        SleMembershipKind::NotSle => {
+            format!("membership: not-sle (may submit to {project} directly)")
+        }
+        SleMembershipKind::SleBase { sle_project } => format!(
+            "membership: sle-base (submit to {sle_project} through the SLE workflow)"
+        ),
+        SleMembershipKind::Slfo { .. } => {
+            "membership: slfo (update through a Leap feature request: https://code.opensuse.org/leap/features/issues)"
+                .to_string()
+        }
+    };
+    CommandOutput::new(
+        payload,
+        with_header(&format!("project: {project} package: {package}"), text),
+    )
+}
+
 fn devel_project_result(target: &str, package: &str, devel: Option<DevelRecord>) -> CommandOutput {
     let payload = json!({
         "project": target,
@@ -9285,6 +9364,22 @@ mod tests {
                 target_project: Some(ref target),
                 ..
             } if target == "test:factory"
+        ));
+    }
+
+    #[test]
+    fn sle_membership_parses_project_and_package() {
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "sle-membership",
+            "openSUSE:Leap:16.0",
+            "vim",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::SleMembership { ref project, ref package }
+                if project == "openSUSE:Leap:16.0" && package == "vim"
         ));
     }
 
@@ -16558,6 +16653,33 @@ mod tests {
         )
         .expect("table renders");
         assert!(text.contains("git: pool/vim (no _maintainership.json)"));
+    }
+
+    #[test]
+    fn sle_membership_result_carries_verdict_and_config() {
+        let membership = SleMembership {
+            config: crate::obs::SleRoutingConfig {
+                allow_source_in_sle: false,
+                sle_project: Some("SUSE:SLE-16:GA".to_string()),
+                slfo_packagelist_file: None,
+                pseudometa_project: "openSUSE:Leap:16.0:Staging".to_string(),
+                pseudometa_package: "dashboard".to_string(),
+            },
+            kind: SleMembershipKind::SleBase {
+                sle_project: "SUSE:SLE-16:GA".to_string(),
+            },
+        };
+        let CommandOutput { payload, text, .. } =
+            sle_membership_result("openSUSE:Leap:16.0", "vim", &membership);
+        assert_eq!(payload["project"], "openSUSE:Leap:16.0");
+        assert_eq!(payload["package"], "vim");
+        assert_eq!(payload["membership"], "sle-base");
+        assert_eq!(payload["sle_project"], "SUSE:SLE-16:GA");
+        assert_eq!(payload["config"]["allow_source_in_sle"], false);
+        assert_eq!(
+            text,
+            "project: openSUSE:Leap:16.0 package: vim\nmembership: sle-base (submit to SUSE:SLE-16:GA through the SLE workflow)"
+        );
     }
 
     #[test]

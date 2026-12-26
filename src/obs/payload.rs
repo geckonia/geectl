@@ -10,12 +10,14 @@ use super::RequestAction;
 use super::RequestSearch;
 use super::RequestState;
 use super::RevisionSpec;
+use super::SleMembershipKind;
 use super::action_tag_type;
 use super::changelog_names_cve;
 use super::common::parse_obsinfo_commit;
 use super::maintenance::refuse_delete_of_devel_package;
 use super::parse_request_ids_with_targets;
 use super::request_block_matches_action;
+use super::sle::accepted_before_sle_block;
 use super::valid_attribute_name;
 use super::validate_request_id;
 use crate::debug::{Debug, flatten_one_line, strip_terminal_controls};
@@ -5383,7 +5385,7 @@ impl<'a> SrFiling<'a> {
         let warnings = self.open_submission_warnings_for(payload, &exclude_ids);
         *self.open_submission_warnings.borrow_mut() = warnings;
         if !self.dry_run.allow(&format!(
-            "file submit request for {} to {} (unverified: dry-run does not check the scmsync target, source freshness, or open requests)",
+            "file submit request for {} to {} (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)",
             payload.target_package, payload.target_project
         )) {
             // Dry-run: log exactly what would be filed, in full, so
@@ -5501,6 +5503,7 @@ impl<'a> SrFiling<'a> {
         // Live-only, after the dry-run branch: see
         // [`check_scmsync_target`].
         self.check_scmsync_target(payload)?;
+        self.check_sle_target(payload)?;
         // A git-backed source must be current before anything
         // files: the OBS side must carry the git head, or the
         // filing would submit a stale source. The check runs here,
@@ -6179,16 +6182,19 @@ impl<'a> SrFiling<'a> {
     /// index answers when the meta records no devel: a git-backed devel
     /// package carries no `<devel>` in its meta, only a line in the
     /// file. The check runs only for targets that could be a devel
-    /// project: a home or branch project, a staging project, or a
-    /// release or maintenance project can never be a devel, so the
-    /// Factory record cannot name it — the check is skipped and the
-    /// filing proceeds without it. The read is the authenticated
-    /// package-meta read, for the same hidden-404 reason as the
+    /// project: a home or branch project, a staging project, a
+    /// release or maintenance project, or the Factory ARM port can
+    /// never be a devel, so the Factory record cannot name it —
+    /// the check is skipped and the filing proceeds without it.
+    /// The read is the authenticated package-meta read, for the
+    /// same hidden-404 reason as the
     /// target-meta check. A 404 on the authenticated read means the
     /// package really is missing for this caller, so the first
     /// submission to the target proceeds.
     fn check_factory_record(&self, payload: &SrPayload) -> Result<TargetDevelCheck, GeectlError> {
-        if !is_plausible_devel_target(&payload.target_project) {
+        if !is_plausible_devel_target(&payload.target_project)
+            || payload.target_project == "openSUSE:Factory:ARM"
+        {
             return Ok(TargetDevelCheck::SkippedNonDevelTarget);
         }
         let source = format!("{}/{}", payload.source_project, payload.source_package);
@@ -6280,6 +6286,82 @@ impl<'a> SrFiling<'a> {
                 ));
                 Ok(())
             }
+        }
+    }
+
+    /// Refuse a filing check_source would decline as SLE-base or
+    /// SLFO: the target's `OSRT:Config` disallows source in SLE
+    /// and the package exists in the configured SLE project, or
+    /// is listed in the SLFO packagelist. The refusal names the
+    /// redirect upstream names — the SLE project for SLE-base,
+    /// the Leap feature-request route for SLFO. Like the
+    /// scmsync guard the check runs on the live path only, after
+    /// the dry-run branch, so a dry-run plan still prints "would
+    /// file" for a filing the live check would refuse; a caller
+    /// that needs the verdict before planning reads
+    /// [`ObsClient::sle_membership`] itself. Only a transport
+    /// failure reading the membership proceeds, logged on the
+    /// debug channel: check_source remains the backstop that
+    /// declines, and a config that cannot be reached must never
+    /// block a filing the server would accept. Every other
+    /// failure — a malformed config or packagelist above all,
+    /// which check_source chokes on too — refuses the filing
+    /// with that error instead of filing into the decline.
+    fn check_sle_target(&self, payload: &SrPayload) -> Result<(), GeectlError> {
+        // Meta and patchinfo target packages are accepted before
+        // the SLE block upstream, so the guard skips them without
+        // reading the config; the membership leaf answers the
+        // same verdict after its config read.
+        if accepted_before_sle_block(&payload.target_package) {
+            return Ok(());
+        }
+        // The decline is a distribution-target rule: check_source
+        // reviews Factory and Leap submissions (their ARM ports
+        // included), and a devel-target filing is the correct
+        // route for an SLE package's devel work, so only
+        // Factory/Leap targets read the config.
+        if !matches!(
+            payload.target_project.as_str(),
+            FACTORY_PROJECT | "openSUSE:Factory:ARM"
+        ) && !payload.target_project.starts_with("openSUSE:Leap:")
+        {
+            return Ok(());
+        }
+        let membership = match self
+            .obs
+            .sle_membership(&payload.target_project, &payload.target_package)
+        {
+            Ok(membership) => membership,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NetworkError | ErrorKind::Timeout | ErrorKind::TlsError
+                ) =>
+            {
+                self.debug.emit(&format!(
+                    "decision: proceeding without the SLE/SLFO guard for {}/{}: the membership read failed: {err}",
+                    payload.target_project, payload.target_package
+                ));
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        match membership.kind {
+            SleMembershipKind::NotSle => Ok(()),
+            SleMembershipKind::SleBase { sle_project } => Err(GeectlError::new(
+                ErrorKind::SleRoutedTarget,
+                format!(
+                    "refusing to file a submit request for {}/{}: {} is an SLE-base package (it exists in {sle_project}); submit to {sle_project} through the SLE workflow instead",
+                    payload.target_project, payload.target_package, payload.target_package
+                ),
+            )),
+            SleMembershipKind::Slfo { .. } => Err(GeectlError::new(
+                ErrorKind::SleRoutedTarget,
+                format!(
+                    "refusing to file a submit request for {}/{}: {} is an SLFO package; create a feature request at https://code.opensuse.org/leap/features/issues for updating it from SLFO (SLES, SL Micro) instead",
+                    payload.target_project, payload.target_package, payload.target_package
+                ),
+            )),
         }
     }
 
@@ -8139,8 +8221,8 @@ impl<'a> SrFiling<'a> {
     /// single-action filing runs, before anything files: a submit
     /// action is validated, cleanup-scoped, devel-verified, and —
     /// dry-run and live alike — new-dependency and
-    /// source-validator checked, with the scmsync-target and
-    /// source-freshness checks live-only, exactly as
+    /// source-validator checked, with the scmsync-target,
+    /// SLE/SLFO, and source-freshness checks live-only, exactly as
     /// [`SrFiling::file`] runs them; a delete, add-role,
     /// set-bugowner, or change-devel action runs its open-request
     /// dedup (and, for a delete, the devel-package guard; for a
@@ -8286,7 +8368,7 @@ impl<'a> SrFiling<'a> {
             .collect::<Vec<_>>()
             .join("; ");
         let unverified = if payload.has_submit() {
-            " (unverified: dry-run does not check the scmsync target, source freshness, or open submit requests)"
+            " (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open submit requests)"
         } else {
             ""
         };
@@ -8349,12 +8431,13 @@ impl<'a> SrFiling<'a> {
             });
         }
         // Live-only submit guards, per action, before the create:
-        // the scmsync target and the source freshness, as on the
-        // single-action path.
+        // the scmsync target, the SLE/SLFO guard, and the source
+        // freshness, as on the single-action path.
         let mut freshness = Vec::new();
         for action in payload.actions() {
             if let CreateRequestAction::Submit { payload: sr } = action {
                 self.check_scmsync_target(sr)?;
+                self.check_sle_target(sr)?;
                 freshness.push(self.check_source_freshness(sr)?);
             }
         }
@@ -8889,7 +8972,7 @@ mod tests {
     use crate::obs::test_support::{
         FILING_CHANGES_BASE, FILING_CHANGES_NEW, FILING_CHANGES_NEW_DEP, FakeHttp,
         basic_credentials, payload, run_test_in_subprocess, warnings_search_url,
-        with_factory_meta_recording_target, with_filing_spec_versions,
+        with_allowing_osrt_config, with_factory_meta_recording_target, with_filing_spec_versions,
     };
     use crate::url::build_url;
     use std::cell::Cell;
@@ -9123,6 +9206,417 @@ mod tests {
     }
 
     #[test]
+    fn sle_base_target_refused_on_file() {
+        // A target whose OSRT:Config disallows source in SLE and
+        // whose SLE project carries the package refuses the live
+        // filing, naming the SLE project to submit to instead —
+        // before the filing POST.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "openSUSE:Leap:16.0",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta",
+                "<project name=\"openSUSE:Leap:16.0\"><title>Leap 16.0</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/_attribute/OSRT:Config",
+                "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = False\ncheck-source-sle-project = SUSE:SLE-16:GA\n</value></attribute></attributes>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/SUSE:SLE-16:GA/foo/_meta",
+                "<package name=\"foo\" project=\"SUSE:SLE-16:GA\"/>",
+            )
+            .with_get(
+                &warnings_search_url("openSUSE:Leap:16.0", "foo"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SleRoutedTarget);
+        assert_eq!(err.exit_code(), 59);
+        assert!(
+            err.context.contains("SUSE:SLE-16:GA"),
+            "refusal names the SLE project: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn slfo_target_refused_on_file() {
+        // A package listed in the SLFO packagelist refuses the
+        // live filing, naming the feature-request route.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "openSUSE:Leap:16.0",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta",
+                "<project name=\"openSUSE:Leap:16.0\"><title>Leap 16.0</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/_attribute/OSRT:Config",
+                "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = False\ncheck-source-slfo-packagelist-file = slfo-packagelist.xml\n</value></attribute></attributes>",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0:Staging/dashboard/slfo-packagelist.xml?expand=1",
+                b"<packagelist><package name=\"foo\"/></packagelist>",
+            )
+            .with_get(
+                &warnings_search_url("openSUSE:Leap:16.0", "foo"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SleRoutedTarget);
+        assert!(
+            err.context
+                .contains("https://code.opensuse.org/leap/features/issues"),
+            "refusal names the feature-request route: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn sle_base_target_refused_on_multi_action_file() {
+        // The multi-action path runs the SLE/SLFO guard per submit
+        // action: the second action's SLE-base package refuses the
+        // whole filing, and nothing posts.
+        let description = "Update foo and bar";
+        let submit = |package: &str| {
+            CreateRequestAction::submit(
+                SrPayload::new(
+                    "home:alice:branches:devel:tools",
+                    package,
+                    "openSUSE:Leap:16.0",
+                    package,
+                    description,
+                    "- Update to version 2.0.\n",
+                    &[],
+                )
+                .unwrap(),
+            )
+        };
+        let payload =
+            CreateRequestPayload::new(description, vec![submit("foo"), submit("bar")]).unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta",
+                "<project name=\"openSUSE:Leap:16.0\"><title>Leap 16.0</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/_attribute/OSRT:Config",
+                "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = False\ncheck-source-sle-project = SUSE:SLE-16:GA\n</value></attribute></attributes>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/SUSE:SLE-16:GA/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/SUSE:SLE-16:GA/bar/_meta",
+                "<package name=\"bar\" project=\"SUSE:SLE-16:GA\"/>",
+            )
+            .with_get(
+                &warnings_search_url("openSUSE:Leap:16.0", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &warnings_search_url("openSUSE:Leap:16.0", "bar"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file_create_request(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SleRoutedTarget);
+        assert!(
+            err.context.contains("bar"),
+            "refusal names the SLE-base action's package: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn meta_and_patchinfo_targets_skip_the_sle_guard() {
+        // check_source accepts meta (00*/_*) and patchinfo.*
+        // target packages before the SLE block: the guard skips
+        // them without reading the config, while a regular package
+        // under the same config is refused.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/_attribute/OSRT:Config",
+                "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = False\ncheck-source-sle-project = SUSE:SLE-16:GA\n</value></attribute></attributes>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/SUSE:SLE-16:GA/foo/_meta",
+                "<package name=\"foo\" project=\"SUSE:SLE-16:GA\"/>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        for package in ["00Meta", "_product", "patchinfo.foo"] {
+            let payload = SrPayload::new(
+                "home:alice:branches:devel:tools",
+                package,
+                "openSUSE:Leap:16.0",
+                package,
+                "Update the meta package",
+                "- Update.\n",
+                &[],
+            )
+            .unwrap();
+            filing.check_sle_target(&payload).unwrap();
+        }
+        assert!(
+            http.get_calls().is_empty(),
+            "meta/patchinfo targets read no config: {:?}",
+            http.get_calls()
+        );
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "openSUSE:Leap:16.0",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let err = filing.check_sle_target(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SleRoutedTarget);
+    }
+
+    #[test]
+    fn factory_arm_target_refused_on_file() {
+        // openSUSE:Factory:ARM is a distribution target with the
+        // same SLE routing as Factory: the guard reads its config
+        // and refuses an SLE-base package.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "openSUSE:Factory:ARM",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory:ARM/_meta",
+                "<project name=\"openSUSE:Factory:ARM\"><title>Factory ARM</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory:ARM/_attribute/OSRT:Config",
+                "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = False\ncheck-source-sle-project = SUSE:SLE-16:GA\n</value></attribute></attributes>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/SUSE:SLE-16:GA/foo/_meta",
+                "<package name=\"foo\" project=\"SUSE:SLE-16:GA\"/>",
+            )
+            .with_get(
+                &warnings_search_url("openSUSE:Factory:ARM", "foo"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SleRoutedTarget);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn malformed_sle_config_and_packagelist_refuse_the_filing() {
+        // A deterministic malformed config or packagelist refuses:
+        // check_source chokes on the same bytes, so filing anyway
+        // only earns the decline. Nothing posts.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "openSUSE:Leap:16.0",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let leap_meta = (
+            "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta",
+            "<project name=\"openSUSE:Leap:16.0\"><title>Leap 16.0</title></project>",
+        );
+        let http = FakeHttp::new()
+            .with_get(leap_meta.0, leap_meta.1)
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/_attribute/OSRT:Config",
+                "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>not a config line\n</value></attribute></attributes>",
+            )
+            .with_get(
+                &warnings_search_url("openSUSE:Leap:16.0", "foo"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError, "{}", err.context);
+        assert!(http.post_calls().is_empty());
+        // Malformed packagelist XML refuses the same way.
+        let http = FakeHttp::new()
+            .with_get(leap_meta.0, leap_meta.1)
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/_attribute/OSRT:Config",
+                "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = False\ncheck-source-slfo-packagelist-file = slfo-packagelist.xml\n</value></attribute></attributes>",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0:Staging/dashboard/slfo-packagelist.xml?expand=1",
+                b"<packagelist><package name=\"foo\"></packagelist>",
+            )
+            .with_get(
+                &warnings_search_url("openSUSE:Leap:16.0", "foo"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError, "{}", err.context);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn sle_guard_transport_failure_proceeds_with_a_decision_line() {
+        // A transport failure reading the membership proceeds,
+        // logged on the debug channel: check_source remains the
+        // backstop, and an unreadable config never blocks a filing
+        // the server would accept.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "openSUSE:Leap:16.0",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let search_url = probe_obs
+            .search_url_for_target(
+                "home:alice:branches:devel:tools",
+                "foo",
+                "openSUSE:Leap:16.0",
+                "foo",
+            )
+            .unwrap();
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:alice:branches:devel:tools",
+            "foo",
+            "2.0",
+            "openSUSE:Leap:16.0",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta",
+            "<project name=\"openSUSE:Leap:16.0\"><title>Leap 16.0</title></project>",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/openSUSE:Leap:16.0/_attribute/OSRT:Config",
+            ErrorKind::NetworkError,
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let (debug, lines) = Debug::captured(true, false);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new()).with_debug(debug);
+        assert_eq!(
+            filing.file(&payload).unwrap().map(|filed| filed.id),
+            Some("1400001".to_string())
+        );
+        let got: Vec<String> = lines.lock().unwrap().clone();
+        assert!(
+            got.iter().any(|line| line.starts_with(
+                "decision: proceeding without the SLE/SLFO guard for openSUSE:Leap:16.0/foo: the membership read failed: network_error"
+            )),
+            "decision line names the transport failure: {got:?}"
+        );
+    }
+
+    #[test]
+    fn sle_guard_dry_run_plans_without_reading_the_config() {
+        // The guard is live-only: a dry-run plan for a Leap target
+        // reads no OSRT:Config and its unverified enumeration names
+        // the SLE/SLFO guard among the checks it does not run.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "openSUSE:Leap:16.0",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &warnings_search_url("openSUSE:Leap:16.0", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        assert!(filing.file(&payload).unwrap().is_none());
+        assert!(
+            dry.plan().iter().any(|line| line.contains(
+                "dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests"
+            )),
+            "plan names the unchecked SLE/SLFO guard: {:?}",
+            dry.plan()
+        );
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.contains("OSRT:Config")),
+            "dry-run reads no config: {:?}",
+            http.get_calls()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn scmsync_fed_target_refusal_never_echoes_scmsync_userinfo() {
         // The target meta may carry a token-embedded scmsync URL;
         // the refusal names the sanitized URL, never the credential.
@@ -9342,6 +9836,16 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                 true
             )
+        );
+        // A devel target is the correct route for SLE work: the
+        // SLE/SLFO guard reads no config for it.
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.contains("OSRT:Config")),
+            "devel target reads no config: {:?}",
+            http.get_calls()
         );
         assert_eq!(http.post_calls().len(), 1);
     }
@@ -11674,7 +12178,7 @@ mod tests {
             dry.plan(),
             vec![
                 "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
-                "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, or open requests)"
+                "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)"
                     .to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: home:scarabeus_iv/foo".to_string(),
@@ -13200,6 +13704,7 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -13214,12 +13719,13 @@ mod tests {
             })
         );
         // The devel check read the target meta first, then the
-        // guard read the target project meta, then the open-request
+        // guards read the target project meta and the SLE routing
+        // config, then the open-request
         // search ran, then the new-dependency check read both specs
         // and listed both packages again, then the filing POST.
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -13281,6 +13787,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRelease: 1\n%changelog\n",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -13364,6 +13871,7 @@ mod tests {
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -13526,6 +14034,7 @@ mod tests {
             &warnings_search_url("openSUSE:Factory", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -13610,6 +14119,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -13631,7 +14141,7 @@ mod tests {
         // the Factory meta read for the new dep ran.
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
     }
 
     #[test]
@@ -13689,6 +14199,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -14849,6 +15360,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -14884,7 +15396,7 @@ mod tests {
         // check read both specs and listed both packages, then
         // the two Factory meta reads ran, each followed by its
         // published-binary probe.
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
     }
 
     #[test]
@@ -14954,6 +15466,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -14975,7 +15488,7 @@ mod tests {
         // packages — and no Factory meta read for `foo*` ran.
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
     }
 
     #[test]
@@ -15033,6 +15546,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -15046,7 +15560,7 @@ mod tests {
             err.context
         );
         assert!(http.post_calls().is_empty());
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
     }
 
     #[test]
@@ -15104,6 +15618,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -15194,6 +15709,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -15210,7 +15726,7 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         // The doc dep costs no Factory read: it is provided by
         // the submission itself, so no meta read for it runs.
         assert!(
@@ -16319,6 +16835,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -16337,7 +16854,7 @@ mod tests {
         // Seven reads without the validator check, plus the two
         // directory listings the source-vs-base check re-reads —
         // the spec and `.changes` reads ride the byte route.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         // The allowed dep costs no Factory read: it is filtered
         // before probing, so no meta read for it ever runs.
         assert!(
@@ -16403,6 +16920,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -16419,7 +16937,7 @@ mod tests {
         // the Factory meta read for the new dep on the line ran,
         // followed by its published-binary probe — `bar` is
         // already in the target, so it is never read.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert!(
             !http
                 .get_calls()
@@ -16490,6 +17008,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -16504,7 +17023,7 @@ mod tests {
         // check read both specs and listed both packages, then
         // the Factory meta read for the new dep ran, followed by
         // its published-binary probe.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
     }
 
     #[test]
@@ -16573,6 +17092,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -16589,7 +17109,7 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         assert!(
             !http
                 .get_calls()
@@ -16650,6 +17170,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -16738,6 +17259,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -16754,7 +17276,7 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         // The only meta reads are the devel check target meta,
         // the required-maintainer source project meta, and the
         // scmsync check target project meta: no Factory meta
@@ -16838,6 +17360,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -16854,10 +17377,11 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
-        // The only Factory meta reads are the devel check target
-        // meta read and the scmsync check project meta read: no
-        // Factory meta read runs for the own subpackage.
+        assert_eq!(http.get_calls().len(), 11);
+        // The only meta reads are the devel check target meta,
+        // the required-maintainer source project meta, and the
+        // scmsync check target project meta: no Factory meta
+        // read runs for the own subpackage.
         assert!(
             !http
                 .get_calls()
@@ -16935,6 +17459,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -16951,7 +17476,7 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         // The only meta reads are the devel check target meta,
         // the required-maintainer source project meta, and the
         // scmsync check target project meta: no Factory meta
@@ -17018,6 +17543,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -17039,7 +17565,7 @@ mod tests {
         // source spec and the source listing — and the validator
         // check re-read the plain source listing, so the skip
         // returns before the target spec is read.
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
     }
 
     #[test]
@@ -17103,6 +17629,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -17121,7 +17648,7 @@ mod tests {
         // the source spec and its listing, the missing target spec
         // and listing, then the two Factory meta reads ran, the
         // missing one followed by its published-binary probe.
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
     }
 
     #[test]
@@ -17250,6 +17777,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -17325,6 +17853,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -17401,6 +17930,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -17483,6 +18013,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -17537,6 +18068,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -17949,6 +18481,7 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -18039,6 +18572,7 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -18128,6 +18662,7 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -18226,7 +18761,7 @@ mod tests {
             dry.plan(),
             vec![
                 "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
-                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string(),
+                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: openSUSE:Factory/foo".to_string(),
@@ -18330,6 +18865,7 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -18592,7 +19128,7 @@ mod tests {
             dry.plan(),
             vec![
                 "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
-                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string(),
+                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: openSUSE:Factory/foo".to_string(),
@@ -18993,7 +19529,7 @@ mod tests {
         );
         assert_eq!(
             dry.plan()[1],
-            "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string()
+            "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)".to_string()
         );
     }
 
@@ -19129,7 +19665,7 @@ mod tests {
         );
         assert_eq!(
             dry.plan()[1],
-            "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string()
+            "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)".to_string()
         );
     }
 
@@ -19186,7 +19722,7 @@ mod tests {
         );
         assert_eq!(
             dry.plan()[1],
-            "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string()
+            "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)".to_string()
         );
     }
 
@@ -19315,7 +19851,7 @@ mod tests {
             dry.plan(),
             vec![
                 "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
-                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string(),
+                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: openSUSE:Factory/foo".to_string(),
@@ -19404,6 +19940,7 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -19558,7 +20095,7 @@ mod tests {
             dry.plan(),
             vec![
                 "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
-                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string(),
+                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: openSUSE:Factory/foo".to_string(),
@@ -20074,7 +20611,7 @@ mod tests {
             dry.plan(),
             vec![
                 "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
-                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string(),
+                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: devel:other/foo".to_string(),
@@ -20173,7 +20710,7 @@ mod tests {
             dry.plan(),
             vec![
                 "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
-                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string(),
+                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: devel:other/foo".to_string(),
@@ -20431,7 +20968,7 @@ mod tests {
             dry.plan(),
             vec![
                 "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
-                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string(),
+                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: home:scarabeus_iv:branches:devel:other/foo".to_string(),
                 "[dry-run] target: devel:other/foo".to_string(),
@@ -20832,6 +21369,7 @@ mod tests {
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Leap:15.6");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -20847,7 +21385,7 @@ mod tests {
         );
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert!(
             !http
                 .get_calls()
@@ -22965,7 +23503,7 @@ mod tests {
             dry.plan(),
             vec![
                 "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
-                "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, or open requests)"
+                "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open requests)"
                     .to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: home:scarabeus_iv/foo".to_string(),
@@ -27507,6 +28045,12 @@ mod tests {
         assert_eq!(outcome.id, None);
         assert!(http.post_calls().is_empty());
         let plan = dry.plan().join("\n");
+        assert!(
+            plan.contains(
+                "dry-run does not check the scmsync target, the SLE/SLFO guard, source freshness, or open submit requests"
+            ),
+            "{plan}"
+        );
         assert!(
             plan.contains(
                 "action 1: submit home:alice:branches:devel:tools/foo -> devel:tools/foo"
