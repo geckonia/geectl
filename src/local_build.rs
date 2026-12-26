@@ -9035,9 +9035,10 @@ struct CollectedRpms {
 ///
 /// The listing is complete or unjudged, never a silent subset: a
 /// directory that cannot be listed, an entry that cannot be read,
-/// a symlinked or non-regular `*.rpm` entry (never followed into
-/// the record), a tree deeper than the bound, and an output tree
-/// that cannot be verified contained each record why, and the
+/// a symlinked subdirectory or a symlinked or non-regular `*.rpm`
+/// entry (never followed into the record), a tree deeper than the
+/// bound, and an output tree that cannot be verified contained
+/// each record why, and the
 /// caller keeps the verdict off green over the partial set. An
 /// absent `.mount` or `.build.packages` is a judged empty listing:
 /// the build produced no RPMs there.
@@ -9114,8 +9115,9 @@ fn collect_rpms(root: &Path) -> CollectedRpms {
 /// (planted, or left by the engine) must not pull RPMs from
 /// outside the root into the record, and a link cycle must not
 /// recurse until the path length gives out. A symlinked `*.rpm`
-/// entry is unjudged for the same reason: it names an RPM the
-/// listing cannot judge without following it. Depth is bounded:
+/// entry and a symlinked subdirectory are unjudged for the same
+/// reason: each names RPMs the listing cannot judge without
+/// following it. Depth is bounded:
 /// the engine's output layout is a few levels deep, and a tree
 /// past the bound is unjudged rather than silently truncated.
 fn collect_rpms_under(dir: &Path, collected: &mut CollectedRpms) {
@@ -9187,6 +9189,14 @@ fn collect_rpms_bounded(dir: &Path, collected: &mut CollectedRpms, depth: usize)
         } else if is_rpm {
             collected.unjudged.push(format!(
                 "{} is not a regular file and is not followed; the built RPM listing is unjudged",
+                path.display()
+            ));
+        } else if file_type.is_symlink() && path.is_dir() {
+            // A symlinked subdirectory is never followed, so
+            // whatever RPMs it holds are unjudged: recording why
+            // keeps the verdict off green over the readable subset.
+            collected.unjudged.push(format!(
+                "{}: symlinked directory is not followed; the built RPM listing is unjudged",
                 path.display()
             ));
         }
@@ -16315,6 +16325,35 @@ mod tests {
             assert_eq!(collected.rpms.len(), 2);
             assert!(collected.unjudged.is_empty());
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn collect_rpms_reports_a_symlinked_subdirectory_as_unjudged() {
+        // A symlinked subdirectory is never followed, so the RPMs
+        // behind it are unjudged: the readable RPMs are a partial
+        // set and the listing records why, so no green verdict
+        // rides on the subset.
+        let dir = TempDir::new();
+        let root = dir.path();
+        let rpms = root.join(".mount").join(".build.packages").join("RPMS");
+        fs::create_dir_all(&rpms).unwrap();
+        let real = rpms.join("foo-1.0-1.x86_64.rpm");
+        fs::write(&real, b"real").unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("bar-1.0-1.x86_64.rpm"), b"behind the link").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, rpms.join("linked")).unwrap();
+        let collected = collect_rpms(root);
+        // Never followed: the RPM behind the link is not collected.
+        assert_eq!(collected.rpms, vec![real]);
+        assert!(
+            collected.unjudged.iter().any(|reason| reason
+                .contains("symlinked directory is not followed")
+                && reason.contains("linked")),
+            "unjudged: {:?}",
+            collected.unjudged
+        );
     }
 
     #[test]
