@@ -1700,6 +1700,45 @@ pub fn audit_rpm_sets(candidate_paths: &[PathBuf], against_paths: &[PathBuf]) ->
     }
 }
 
+/// The metadata of a path whose presence or shape decides where
+/// RPMs are listed, judged whole: `None` only when the path is
+/// absent (or an ancestor is not a directory, so it cannot
+/// exist), `Some` with the followed metadata when it is present
+/// — a symlink is judged by its target. A dangling symlink and
+/// any other stat failure are an error, never absence: reading
+/// them as absent would fall back to a different directory and
+/// audit that subset as the whole.
+fn judged_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, GeectlError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::metadata(path).map(Some).map_err(|e| {
+                let message = format!(
+                    "cannot inspect {}: {e}; the listing is unjudged",
+                    path.display()
+                );
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    invalid(message)
+                } else {
+                    internal(message)
+                }
+            })
+        }
+        Ok(meta) => Ok(Some(meta)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(internal(format!(
+            "cannot inspect {}: {e}; the listing is unjudged",
+            path.display()
+        ))),
+    }
+}
+
 /// The RPMs under a directory, recursively: `*.rpm` except
 /// debuginfo, debugsource, and source RPMs, as the script filters
 /// them. Sorted, so the audit order is stable.
@@ -1707,11 +1746,14 @@ pub fn audit_rpm_sets(candidate_paths: &[PathBuf], against_paths: &[PathBuf]) ->
 /// The listing is complete or it is an error: a directory that
 /// cannot be listed, an entry that cannot be read, a symlinked
 /// directory (never followed, so whatever RPMs it holds are
-/// unjudged), and a non-regular `*.rpm` entry all fail the listing
-/// instead of returning the subset that could be read — a soname
-/// audit over that subset could pass clean over RPMs it never saw.
-/// A symlinked `*.rpm` file is listed: the audit reads through the
-/// link, and a dangling one is a skipped input there.
+/// unjudged), a dangling symlink (it may have named such a
+/// directory), and a non-regular `*.rpm` entry all fail the
+/// listing instead of returning the subset that could be read — a
+/// soname audit over that subset could pass clean over RPMs it
+/// never saw. A symlinked `*.rpm` file is listed: the audit reads
+/// through the link, and a dangling one is a skipped input there.
+/// A symlink to a regular non-RPM file holds no RPMs and is
+/// judged.
 pub fn rpms_in_dir(dir: &Path) -> Result<Vec<PathBuf>, GeectlError> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1744,11 +1786,22 @@ pub fn rpms_in_dir(dir: &Path) -> Result<Vec<PathBuf>, GeectlError> {
                     "{}: not a regular file; the RPM listing is unjudged",
                     path.display()
                 )));
-            } else if file_type.is_symlink() && path.is_dir() {
-                return Err(invalid(format!(
-                    "{}: symlinked directory is not followed; the RPM listing is unjudged",
-                    path.display()
-                )));
+            } else if file_type.is_symlink() {
+                match judged_metadata(&path)? {
+                    Some(meta) if meta.is_dir() => {
+                        return Err(invalid(format!(
+                            "{}: symlinked directory is not followed; the RPM listing is unjudged",
+                            path.display()
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        return Err(invalid(format!(
+                            "{}: cannot inspect the symlink target; the RPM listing is unjudged",
+                            path.display()
+                        )));
+                    }
+                }
             }
         }
     }
@@ -1759,45 +1812,59 @@ pub fn rpms_in_dir(dir: &Path) -> Result<Vec<PathBuf>, GeectlError> {
 /// The directory holding a build root's built RPMs: the `.build.log`
 /// `BUILD_ROOT` when the log names one, the `.mount` tree for a
 /// kvm root, else the root's own `.build.packages/RPMS`. A log
-/// that exists but cannot be read is an error, never the fallback
-/// directory: the log may name a different `BUILD_ROOT`, and
-/// auditing the fallback would judge a partial set as the whole.
-/// The log reads lossily, so a non-UTF-8 build log still yields
-/// its `BUILD_ROOT` line.
+/// that exists but cannot be read whole is an error, never the
+/// fallback directory: the log may name a different
+/// `BUILD_ROOT`, and auditing the fallback would judge a partial
+/// set as the whole. A dangling `.build.log`, `img`, or `.mount`
+/// symlink is the same error, never an absent marker: each
+/// decides which tree holds the RPMs, so an unjudgeable marker
+/// leaves the choice unjudged. The log reads lossily, so a
+/// non-UTF-8 build log still yields its `BUILD_ROOT` line.
 pub fn rpmdir_of(root: &Path) -> Result<PathBuf, GeectlError> {
     let log_path = root.join(".build.log");
-    match std::fs::read(&log_path) {
-        Ok(bytes) => {
-            let log = String::from_utf8_lossy(&bytes);
-            for line in log.lines() {
-                if let Some(rest) = line.split_once("Using BUILD_ROOT=") {
-                    let build_root = rest.1;
-                    return Ok(PathBuf::from(build_root)
-                        .join(".build.packages")
-                        .join("RPMS"));
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(internal(format!(
-                "cannot read build log {}: {e}; the RPM listing is unjudged",
+    if let Some(meta) = judged_metadata(&log_path)? {
+        if !meta.is_file() {
+            return Err(invalid(format!(
+                "{}: not a regular file; the RPM listing is unjudged",
                 log_path.display()
             )));
         }
+        let bytes = std::fs::read(&log_path).map_err(|e| {
+            internal(format!(
+                "cannot read build log {}: {e}; the RPM listing is unjudged",
+                log_path.display()
+            ))
+        })?;
+        let log = String::from_utf8_lossy(&bytes);
+        for line in log.lines() {
+            if let Some(rest) = line.split_once("Using BUILD_ROOT=") {
+                let build_root = rest.1;
+                return Ok(PathBuf::from(build_root)
+                    .join(".build.packages")
+                    .join("RPMS"));
+            }
+        }
     }
-    if root.join("img").exists() && root.join(".mount").is_dir() {
+    let img = judged_metadata(&root.join("img"))?;
+    let mount = judged_metadata(&root.join(".mount"))?;
+    if img.is_some() && mount.is_some_and(|meta| meta.is_dir()) {
         return Ok(root.join(".mount").join(".build.packages").join("RPMS"));
     }
     Ok(root.join(".build.packages").join("RPMS"))
 }
 
 /// True when a directory is a build root: it carries a build log, a
-/// packages tree, or an image.
-pub fn is_build_root(dir: &Path) -> bool {
-    dir.join(".build.log").exists()
-        || dir.join(".build.packages").exists()
-        || dir.join("img").exists()
+/// packages tree, or an image. A marker that cannot be judged
+/// — a dangling symlink, a stat failure — is an error, never an
+/// absent marker: reading it as absent would scan the directory
+/// itself and audit that subset as the whole.
+pub fn is_build_root(dir: &Path) -> Result<bool, GeectlError> {
+    for marker in [".build.log", ".build.packages", "img"] {
+        if judged_metadata(&dir.join(marker))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The directory to scan for a build root's RPMs: the resolved
@@ -1807,15 +1874,17 @@ pub fn is_build_root(dir: &Path) -> bool {
 /// name, so scanning the root is what the replaced script's `find`
 /// did. An empty resolved dir falls back the same way: a root
 /// reused across build methods can hold its RPMs elsewhere while
-/// the resolved dir sits empty. A resolved dir whose listing
-/// cannot be read whole is an error, never the fallback: falling
-/// back would audit a different, partial set as if it were whole.
+/// the resolved dir sits empty. Only a judged absent or not-a-directory resolved path falls
+/// back: a dangling symlink at the resolved path, a stat failure
+/// on it, and a listing that cannot be read whole are errors,
+/// never the fallback — falling back would audit a different,
+/// partial set as if it were whole, and an external `BUILD_ROOT`
+/// tree is not inside the root scan at all.
 pub fn rpmdir_of_or_root(root: &Path) -> Result<PathBuf, GeectlError> {
     let dir = rpmdir_of(root)?;
-    if dir.is_dir() && !rpms_in_dir(&dir)?.is_empty() {
-        Ok(dir)
-    } else {
-        Ok(root.to_path_buf())
+    match judged_metadata(&dir)? {
+        Some(meta) if meta.is_dir() && !rpms_in_dir(&dir)?.is_empty() => Ok(dir),
+        _ => Ok(root.to_path_buf()),
     }
 }
 
@@ -1825,7 +1894,7 @@ pub fn rpmdir_of_or_root(root: &Path) -> Result<PathBuf, GeectlError> {
 /// itself is scanned instead. The listing is complete or an error
 /// (see [`rpms_in_dir`]).
 pub fn rpms_in_build_root(root: &Path) -> Result<Vec<PathBuf>, GeectlError> {
-    if is_build_root(root) {
+    if is_build_root(root)? {
         rpms_in_dir(&rpmdir_of_or_root(root)?)
     } else {
         rpms_in_dir(root)
@@ -1836,13 +1905,28 @@ pub fn rpms_in_build_root(root: &Path) -> Result<Vec<PathBuf>, GeectlError> {
 /// [`newest_build_root`]: the real subdirectories, complete or an
 /// error. A symlinked directory is unjudged — never followed, so a
 /// root behind it would be silently dropped from the candidates
-/// and an older root audited as the newest. A plain file is not a
-/// directory level and is judged as holding no roots.
+/// and an older root audited as the newest — and a dangling
+/// symlink is the same refusal, never an absent level. A plain
+/// file is not a directory level and is judged as holding no
+/// roots. A missing base level is empty only when it is judged
+/// absent; a dangling base symlink is unjudged, not no-roots.
 fn build_root_subdirs(dir: &Path, missing_is_empty: bool) -> Result<Vec<PathBuf>, GeectlError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if missing_is_empty && e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
+        Err(e)
+            if missing_is_empty
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+        {
+            if judged_metadata(dir)?.is_none() {
+                return Ok(Vec::new());
+            }
+            return Err(internal(format!(
+                "cannot list build roots in {}: {e}",
+                dir.display()
+            )));
         }
         Err(e) => {
             return Err(internal(format!(
@@ -1864,11 +1948,22 @@ fn build_root_subdirs(dir: &Path, missing_is_empty: bool) -> Result<Vec<PathBuf>
         })?;
         if file_type.is_dir() {
             out.push(path);
-        } else if file_type.is_symlink() && path.is_dir() {
-            return Err(invalid(format!(
-                "{}: symlinked directory is not followed; the build-root listing is unjudged",
-                path.display()
-            )));
+        } else if file_type.is_symlink() {
+            match judged_metadata(&path)? {
+                Some(meta) if meta.is_dir() => {
+                    return Err(invalid(format!(
+                        "{}: symlinked directory is not followed; the build-root listing is unjudged",
+                        path.display()
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    return Err(invalid(format!(
+                        "{}: cannot inspect the symlink target; the build-root listing is unjudged",
+                        path.display()
+                    )));
+                }
+            }
         }
     }
     Ok(out)
@@ -1936,8 +2031,12 @@ pub fn newest_build_root(cache_dir: &Path) -> Result<Option<PathBuf>, GeectlErro
                 resolved.push((dir, mtime));
             }
         } else {
+            // The synthetic base fallback: a judged absent or
+            // not-a-directory RPMS path yields no root, but a
+            // dangling symlink or a stat failure there is
+            // unjudged, never no-roots.
             let dir = rpmdir_of(&candidate)?;
-            if dir.is_dir() {
+            if judged_metadata(&dir)?.is_some_and(|meta| meta.is_dir()) {
                 let modified = std::fs::metadata(&dir)
                     .and_then(|metadata| metadata.modified())
                     .map_err(|e| {
@@ -3249,6 +3348,289 @@ mod tests {
         std::fs::create_dir_all(rpms.parent().unwrap()).unwrap();
         std::fs::write(&rpms, b"not a dir").unwrap();
         assert_eq!(rpmdir_of_or_root(&root).unwrap(), root);
+    }
+
+    #[test]
+    fn rpmdir_of_reads_build_root_from_a_non_utf8_log() {
+        // The log reads lossily: non-UTF-8 bytes elsewhere in it
+        // must not lose the BUILD_ROOT line.
+        let dir = test_dir();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".build.log"),
+            b"\xff\xfe noise\nUsing BUILD_ROOT=/srv/roots/x86_64\n",
+        )
+        .unwrap();
+        assert_eq!(
+            rpmdir_of(&root).unwrap(),
+            PathBuf::from("/srv/roots/x86_64/.build.packages/RPMS")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rpmdir_of_refuses_an_unreadable_build_log() {
+        // A log that exists but cannot be read may name a
+        // different BUILD_ROOT: unjudged, never the fallback dir.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let log = root.join(".build.log");
+        std::fs::write(&log, "Using BUILD_ROOT=/elsewhere\n").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root bypasses the mode: only assert the refusal when the
+        // fixture is actually denied.
+        let denied = std::fs::read(&log).is_err();
+        let resolved = rpmdir_of(&root);
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if denied {
+            let err = resolved.unwrap_err();
+            assert!(err.to_string().contains("unjudged"), "got: {err}");
+            assert!(err.to_string().contains(".build.log"), "got: {err}");
+        } else {
+            assert!(resolved.is_ok());
+        }
+        // A directory where the log belongs is present but
+        // unreadable as a log on every host: same refusal.
+        let root = dir.join("root-dir-log");
+        std::fs::create_dir_all(root.join(".build.log")).unwrap();
+        let err = rpmdir_of(&root).unwrap_err();
+        assert!(err.to_string().contains("unjudged"), "got: {err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rpmdir_of_or_root_refuses_a_dangling_resolved_rpms_dir() {
+        // The log names an external BUILD_ROOT whose RPMS path is
+        // a dangling symlink: falling back to the root would audit
+        // the root subset as the whole and pass clean.
+        let dir = test_dir();
+        let root = dir.join("root");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(root.join(".build.packages")).unwrap();
+        std::fs::create_dir_all(elsewhere.join(".build.packages")).unwrap();
+        std::fs::write(root.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
+        std::os::unix::fs::symlink(
+            dir.join("missing"),
+            elsewhere.join(".build.packages").join("RPMS"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".build.log"),
+            format!("Using BUILD_ROOT={}\n", elsewhere.display()),
+        )
+        .unwrap();
+        let err = rpmdir_of_or_root(&root).unwrap_err();
+        assert!(err.to_string().contains("unjudged"), "got: {err}");
+        assert!(err.to_string().contains("RPMS"), "got: {err}");
+        assert!(rpms_in_build_root(&root).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rpmdir_of_or_root_refuses_a_resolved_rpms_dir_behind_a_no_exec_ancestor() {
+        // A stat failure on the resolved dir is not absence: the
+        // external tree may hold RPMs the root subset never shows.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir();
+        let root = dir.join("root");
+        let elsewhere = dir.join("elsewhere");
+        let rpms = elsewhere.join(".build.packages").join("RPMS");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&rpms).unwrap();
+        std::fs::write(root.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
+        std::fs::write(rpms.join("libbar1-1.0.x86_64.rpm"), b"x").unwrap();
+        std::fs::write(
+            root.join(".build.log"),
+            format!("Using BUILD_ROOT={}\n", elsewhere.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root bypasses the mode: only assert the refusal when the
+        // fixture is actually denied.
+        let denied = std::fs::metadata(&rpms).is_err();
+        let resolved = rpmdir_of_or_root(&root);
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if denied {
+            let err = resolved.unwrap_err();
+            assert!(err.to_string().contains("unjudged"), "got: {err}");
+        } else {
+            assert_eq!(resolved.unwrap(), rpms);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rpmdir_of_refuses_dangling_log_and_mount_markers() {
+        // A dangling marker symlink is present but unjudgeable:
+        // the log may have named an external BUILD_ROOT, and the
+        // img/.mount pair decides the kvm tree. Neither reads as
+        // absent and falls back to a subset.
+        let dir = test_dir();
+        let root = dir.join("root-dangling-log");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), root.join(".build.log")).unwrap();
+        let err = rpmdir_of(&root).unwrap_err();
+        assert!(err.to_string().contains("unjudged"), "got: {err}");
+        assert!(rpms_in_build_root(&root).is_err());
+
+        let root = dir.join("root-dangling-mount");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("img"), b"image").unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), root.join(".mount")).unwrap();
+        let err = rpmdir_of(&root).unwrap_err();
+        assert!(err.to_string().contains("unjudged"), "got: {err}");
+        assert!(err.to_string().contains(".mount"), "got: {err}");
+
+        let root = dir.join("root-dangling-img");
+        std::fs::create_dir_all(root.join(".mount")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), root.join("img")).unwrap();
+        let err = rpmdir_of(&root).unwrap_err();
+        assert!(err.to_string().contains("unjudged"), "got: {err}");
+        assert!(err.to_string().contains("img"), "got: {err}");
+
+        // A dangling .mount with no img still names a tree that
+        // may hold the RPMs: unjudged, not a judged absence.
+        let root = dir.join("root-mount-only");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), root.join(".mount")).unwrap();
+        assert!(rpmdir_of(&root).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rpms_in_dir_refuses_a_dangling_symlink_and_judges_a_file_link() {
+        // A symlink to a regular non-RPM file holds no RPMs and
+        // is judged; a dangling symlink may have named a
+        // directory of RPMs and is unjudged.
+        let dir = test_dir();
+        let rpms = dir.join("rpms");
+        std::fs::create_dir_all(&rpms).unwrap();
+        std::fs::write(rpms.join("a-1-1.x86_64.rpm"), b"x").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"notes").unwrap();
+        std::os::unix::fs::symlink(dir.join("notes.txt"), rpms.join("notes")).unwrap();
+        assert_eq!(
+            rpms_in_dir(&rpms).unwrap(),
+            vec![rpms.join("a-1-1.x86_64.rpm")]
+        );
+        std::os::unix::fs::symlink(dir.join("missing"), rpms.join("x86_64")).unwrap();
+        let err = rpms_in_dir(&rpms).unwrap_err();
+        assert!(err.to_string().contains("unjudged"), "got: {err}");
+        assert!(err.to_string().contains("x86_64"), "got: {err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn newest_build_root_refuses_symlinked_levels() {
+        // A symlinked project, package, or root level is never
+        // followed, so a root behind it would be silently dropped
+        // and an older root audited as the newest: unjudged. A
+        // dangling level symlink is the same refusal, not an
+        // absent level.
+        for level in ["project", "package", "root", "dangling"] {
+            let cache = test_dir();
+            let outside = cache.join("outside");
+            let outside_rpms = outside.join(".build.packages").join("RPMS");
+            std::fs::create_dir_all(&outside_rpms).unwrap();
+            std::fs::write(outside_rpms.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
+            let base = cache.join("build-roots");
+            match level {
+                "project" => {
+                    std::fs::create_dir_all(&base).unwrap();
+                    // outside stands in for the project dir: the
+                    // walk refuses the link before descending.
+                    std::os::unix::fs::symlink(&outside, base.join("proj")).unwrap();
+                }
+                "package" => {
+                    std::fs::create_dir_all(base.join("proj")).unwrap();
+                    std::os::unix::fs::symlink(&outside, base.join("proj").join("pkg")).unwrap();
+                }
+                "root" => {
+                    std::fs::create_dir_all(base.join("proj").join("pkg")).unwrap();
+                    std::os::unix::fs::symlink(
+                        &outside,
+                        base.join("proj").join("pkg").join("root"),
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    std::fs::create_dir_all(&base).unwrap();
+                    std::os::unix::fs::symlink(cache.join("missing"), base.join("proj")).unwrap();
+                }
+            }
+            let err = newest_build_root(&cache).unwrap_err();
+            assert!(err.to_string().contains("unjudged"), "{level}: got: {err}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn newest_build_root_refuses_an_unreadable_level_and_candidate_listing() {
+        // A level that cannot be listed, and a candidate whose
+        // RPM listing cannot be read whole, are unjudged: picking
+        // another root would audit a subset as the newest whole.
+        use std::os::unix::fs::PermissionsExt;
+        let cache = test_dir();
+        write_build_root(&cache, "proj", "pkg", "root");
+        let package = cache.join("build-roots").join("proj").join("pkg");
+        std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root bypasses the mode: only assert the refusal when the
+        // fixture is actually denied.
+        let denied = std::fs::read_dir(&package).is_err();
+        let found = newest_build_root(&cache);
+        std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if denied {
+            let err = found.unwrap_err();
+            assert!(err.to_string().contains("cannot list"), "got: {err}");
+        } else {
+            assert!(found.unwrap().is_some());
+        }
+
+        let cache = test_dir();
+        let rpms = write_build_root(&cache, "proj", "pkg", "root");
+        std::fs::set_permissions(&rpms, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = std::fs::read_dir(&rpms).is_err();
+        let found = newest_build_root(&cache);
+        std::fs::set_permissions(&rpms, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if denied {
+            let err = found.unwrap_err();
+            assert!(err.to_string().contains("cannot list"), "got: {err}");
+        } else {
+            assert_eq!(found.unwrap(), Some(rpms));
+        }
+
+        // The non-walked base fallback: a dangling RPMS symlink
+        // under build-roots itself is unjudged, never no-roots.
+        let cache = test_dir();
+        let packages = cache.join("build-roots").join(".build.packages");
+        std::fs::create_dir_all(&packages).unwrap();
+        std::os::unix::fs::symlink(cache.join("missing"), packages.join("RPMS")).unwrap();
+        let err = newest_build_root(&cache).unwrap_err();
+        assert!(err.to_string().contains("unjudged"), "got: {err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn is_build_root_judges_markers_whole() {
+        // Absent markers are no build root and a present marker
+        // is one; a dangling marker symlink is unjudged, never an
+        // absent marker that scans the directory itself.
+        let dir = test_dir();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!is_build_root(&root).unwrap());
+        std::fs::write(root.join("img"), b"image").unwrap();
+        assert!(is_build_root(&root).unwrap());
+        for marker in [".build.log", ".build.packages", "img"] {
+            let root = dir.join(format!("root-dangling-{marker}"));
+            std::fs::create_dir_all(&root).unwrap();
+            std::os::unix::fs::symlink(dir.join("missing"), root.join(marker)).unwrap();
+            let err = is_build_root(&root).unwrap_err();
+            assert!(err.to_string().contains("unjudged"), "{marker}: got: {err}");
+        }
     }
 
     /// A parsed file entry owned by root:root with no link target,

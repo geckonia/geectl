@@ -2755,6 +2755,26 @@ mod tests {
     }
 
     #[test]
+    fn build_renders_an_unjudged_listing_as_failed() {
+        // A partial built-RPM listing never renders green: the
+        // verdict line says failed and each unjudged reason is
+        // named, so the readable subset cannot pass as the whole.
+        let mut record = build_record();
+        record.verdict = "failed".to_string();
+        record.kept_rpms = vec![];
+        record.unjudged_rpms = vec![
+            "/tmp/root/.mount/.build.packages/RPMS/linked: symlinked directory is not followed; the built RPM listing is unjudged"
+                .to_string(),
+        ];
+        let text = render_build(&record);
+        assert!(text.contains("verdict: failed"), "{text}");
+        assert!(!text.contains("verdict: green"), "{text}");
+        assert!(text.contains("unjudged-rpms: "), "{text}");
+        assert!(text.contains("RPMS/linked"), "{text}");
+        assert!(!text.contains("kept-rpm:"), "{text}");
+    }
+
+    #[test]
     fn build_renders_plan_and_record() {
         let text = render_build(&dry_run_build_record());
         assert!(text.contains("plan: build --root=/tmp/root foo.spec"));

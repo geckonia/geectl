@@ -1636,7 +1636,7 @@ fn resolve_soname_inputs(
     build_root: Option<&Path>,
 ) -> Result<(Vec<PathBuf>, String), GeectlError> {
     if let Some(root) = build_root {
-        let dir = if rpm::is_build_root(root) {
+        let dir = if rpm::is_build_root(root)? {
             rpm::rpmdir_of_or_root(root)?
         } else {
             root.to_path_buf()
@@ -1678,7 +1678,11 @@ fn resolve_soname_inputs(
 /// Resolve the compared-against set: each entry is an RPM file or a
 /// directory scanned like a build root. A directory listing that
 /// cannot be read whole is an error: comparing against the subset
-/// that could be listed would leave the comparison partial.
+/// that could be listed would leave the comparison partial. An
+/// entry that is not a judged directory — a dangling symlink, a
+/// stat failure — is pushed as a file input, so the audit reads
+/// it as a skipped input and fails unjudged, never as an absent
+/// comparison set.
 fn resolve_soname_against(against: &[PathBuf]) -> Result<Vec<PathBuf>, GeectlError> {
     let mut out = Vec::new();
     for entry in against {
