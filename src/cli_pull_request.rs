@@ -4572,6 +4572,49 @@ mod tests {
         let text = comment_text(&reference, &comment, "note", Some(&diff_anchor), &live);
         assert!(!text.contains("unverified"), "text: {text}");
 
+        // A diff anchor the list cannot fully render reports
+        // unverified: index-named file, revision pin, action-id
+        // selection, and no target selection alike.
+        for partial in [
+            CommentAnchor::new(
+                Some("openSUSE:Factory"),
+                Some("vim"),
+                None,
+                crate::obs::DiffPosition::new(Some(0), None, Some(42), None, None)
+                    .expect("diff position validates"),
+            )
+            .expect("anchor validates"),
+            CommentAnchor::new(
+                Some("openSUSE:Factory"),
+                Some("vim"),
+                None,
+                crate::obs::DiffPosition::new(None, Some("vim.spec"), Some(42), Some("1"), None)
+                    .expect("diff position validates"),
+            )
+            .expect("anchor validates"),
+            CommentAnchor::new(
+                None,
+                None,
+                Some("7"),
+                crate::obs::DiffPosition::new(None, Some("vim.spec"), Some(42), None, None)
+                    .expect("diff position validates"),
+            )
+            .expect("anchor validates"),
+            CommentAnchor::new(
+                None,
+                None,
+                None,
+                crate::obs::DiffPosition::new(None, Some("vim.spec"), Some(42), None, None)
+                    .expect("diff position validates"),
+            )
+            .expect("anchor validates"),
+        ] {
+            let payload = comment_payload(&reference, &comment, Some(&partial), &live).unwrap();
+            assert_eq!(payload["anchor_verified"], false, "{partial:?}");
+            let text = comment_text(&reference, &comment, "note", Some(&partial), &live);
+            assert!(text.contains("anchor unverified"), "text: {text}");
+        }
+
         let dry = DryRun::new(true);
         let payload = comment_payload(&reference, &None, Some(&diff_anchor), &dry).unwrap();
         assert_eq!(payload["anchor_verified"], false);

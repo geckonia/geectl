@@ -66,18 +66,24 @@ pub struct SleRoutingConfig {
     pub pseudometa_package: String,
     /// `required-source-maintainer`: the group that must be an
     /// explicit maintainer of a source project filed to this
-    /// target. Factory defaults to `factory-maintainers`; other
-    /// targets carry no requirement unless their config names
-    /// one. A blank value overrides the default to none.
+    /// target. Factory defaults to `factory-maintainers`; its
+    /// ports and every other target carry no requirement
+    /// unless their own config names one, never a guessed
+    /// name. A blank value overrides the default to none.
     pub required_source_maintainer: Option<String>,
     /// `devel-whitelist`: source projects accepted as devel
-    /// projects of this target even when no package records
-    /// them as such.
+    /// projects of Factory even when no package records them
+    /// as such. Parsed from any target's config, consumed by
+    /// the Factory membership guard only: the devel mapping
+    /// it complements is Factory's, so no other target's
+    /// whitelist authorizes a filing.
     pub devel_whitelist: Vec<String>,
-    /// `devel-project-enforce`: whether a filing with no
-    /// recorded devel must come from a known devel project.
-    /// Factory defaults to true; other targets only when their
-    /// config enables it.
+    /// `devel-project-enforce`: whether a Factory filing with
+    /// no recorded devel must come from a known devel
+    /// project. Factory defaults to true. Parsed from any
+    /// target's config, consumed by the Factory membership
+    /// guard only; enabling it on another target changes no
+    /// filing guard.
     pub devel_project_enforce: bool,
 }
 

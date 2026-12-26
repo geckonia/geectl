@@ -253,7 +253,11 @@ impl<'a> ObsClient<'a> {
     /// with no recorded devel; a plausible devel-shaped name is
     /// not membership. A config or index read failure is an
     /// error, never `false` or `true`: membership is unproven
-    /// and the caller fails closed.
+    /// and the caller fails closed. On a non-production OBS
+    /// base the devel-packages index is empty by design (it
+    /// names the real Factory's mappings), so mapping
+    /// membership answers `false` there and only the
+    /// whitelist can answer `true`.
     pub fn is_known_factory_devel_project(
         &self,
         source_project: &str,
