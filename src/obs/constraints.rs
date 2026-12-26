@@ -596,7 +596,9 @@ impl BuildConstraints {
 fn valid_token(value: &str, what: &str) -> Result<(), GeectlError> {
     if value.is_empty()
         || value.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '&' | '<' | '>' | '"' | '\'')
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '&' | '<' | '>' | '"' | '\'' | '\u{fffe}' | '\u{ffff}')
         })
     {
         return Err(invalid(format!("{what} is not a token: {value:?}")));
@@ -884,7 +886,7 @@ mod tests {
             BuildConstraints {
                 exclude: None,
                 blocks: vec![ConstraintBlock::HostLabel {
-                    label: "a&b\u{1}".to_string(),
+                    label: "a&b\u{1}\u{fffe}\u{ffff}".to_string(),
                     exclude: false,
                 }],
             },
