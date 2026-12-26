@@ -129,6 +129,10 @@
 //!   reverse: it carries plaintext passwords.
 //!   `oscrc::read_oscrc_sections` is the public read surface
 //!   and never returns a password.
+//!   The one plaintext return that stays public is
+//!   `auth::load_dotenv`, the opt-in startup-load seam; its
+//!   map carries values as written and is secret-bearing by
+//!   contract.
 //!
 //! # Example
 //!

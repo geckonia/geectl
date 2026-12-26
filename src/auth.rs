@@ -1467,7 +1467,10 @@ pub type FileReader<'a> = &'a dyn Fn(&Path) -> std::io::Result<String>;
 /// One opener, not a separate mode lookup plus a reader: the mode
 /// and the content come from the same open file, so the type and
 /// permission checks and the read cannot be separated by a path
-/// swap in between.
+/// swap in between. The production opener is
+/// crate-internal; a
+/// consumer supplying its own opener owns that same-open mode
+/// read and the bounded, symlink-safe read behind it.
 pub type SecretFileOpener<'a> = &'a dyn Fn(&Path) -> std::io::Result<(Option<u32>, String)>;
 
 /// Re-attribute a credential validation failure to the configuration
@@ -3916,7 +3919,11 @@ static DOTENV_CACHE: OnceLock<Result<Option<HashMap<String, String>>, GeectlErro
 /// the opt-in the file is never read, so a stray `.env` in a
 /// working copy cannot change a run. A `GEECTL_DOTENV=1` line in
 /// the file itself never opts in. The loaded snapshot is cached
-/// for the process.
+/// for the process. The returned map carries the values as
+/// written, secrets included: treat it as secret and never log
+/// it. It stays public as the startup-load seam a consumer
+/// calls once to fail fast on a misconfigured file; credential
+/// resolution itself reads the same cached snapshot internally.
 pub fn load_dotenv() -> Result<Option<HashMap<String, String>>, GeectlError> {
     // Under `cfg(test)` the opt-in is pinned per test thread
     // (see `crate::env`), so the process-wide cache would leak
