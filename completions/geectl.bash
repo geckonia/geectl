@@ -14903,7 +14903,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__file)
-            opts="-h --source-project --source-package --target-project --target-package --description --changes-entry --cve --without-cleanup --source-rev --allow-missing-factory-dep --also-submit-json --force --entries --format --debug --debug-body --live --instance --help"
+            opts="-h --source-project --source-package --target-project --target-package --description --changes-entry --cve --without-cleanup --source-rev --allow-missing-factory-dep --also-submit-json --force --entries --explicit-target-form --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14951,6 +14951,10 @@ _geectl() {
                     ;;
                 --entries)
                     COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --explicit-target-form)
+                    COMPREPLY=($(compgen -W "geectl osc-sr" -- "${cur}"))
                     return 0
                     ;;
                 --format)
