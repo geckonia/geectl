@@ -9,6 +9,25 @@ repository = "https://github.com/geckonia/geectl"
 documentation = "https://docs.rs/geectl"
 keywords = ["opensuse", "rpm", "packaging", "obs", "cli"]
 categories = ["command-line-utilities"]
+# The published package is an allowlist: repository machinery
+# (agent instructions, CI workflows, lint and toolchain config,
+# scripts) stays out of the .crate, and a new top-level entry
+# ships only when listed here. clippy.toml ships because the
+# library test suite reads it; packaging/ ships because the
+# prune templates under it are embedded at compile time.
+include = [
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/clippy.toml",
+    "/src/**/*",
+    "/benches/**/*",
+    "/tests/**/*",
+    "/man/**/*",
+    "/completions/**/*",
+    "/docs/**/*",
+    "/packaging/**/*",
+]
 
 [lib]
 name = "geectl"
