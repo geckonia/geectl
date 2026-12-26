@@ -995,13 +995,58 @@ struct RepoLabel {
 }
 
 /// Bounded retries of a merge POST answering 405 while Gitea
-/// recomputes mergeability: attempts after the first, one
-/// second apart in production, no delay in tests.
+/// recomputes mergeability, and bounded re-reads of a
+/// `mergeable: false` read while that recomputation settles:
+/// attempts after the first, one second apart in production,
+/// no delay in tests. One bound for both: they wait out the
+/// same asynchronous check, and a persistent false is a
+/// genuine conflict that refuses once the bound runs out.
 const MERGE_RETRY_ATTEMPTS: u32 = 30;
 #[cfg(not(test))]
 const MERGE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(test)]
 const MERGE_RETRY_DELAY: std::time::Duration = std::time::Duration::ZERO;
+
+/// The refusal for a pull request whose `mergeable: false`
+/// persisted past the bounded re-reads: a genuine conflict,
+/// naming the remedy the bare POST 405 would not.
+fn not_mergeable_error(owner: &str, repo: &str, number: u64) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!("pull request {owner}/{repo}#{number} is not mergeable"),
+    )
+    .with_remediation("resolve the conflict or satisfy the required checks and reviews, then retry")
+}
+
+/// The refusal for a pull request whose head moved away from
+/// the checked head while merging: both heads are named, and
+/// an empty head on either side reads as no revision rather
+/// than a blank.
+fn head_changed_error(
+    owner: &str,
+    repo: &str,
+    number: u64,
+    checked_head: &str,
+    current_head: &str,
+) -> GeectlError {
+    let checked = if checked_head.is_empty() {
+        "(no head revision)"
+    } else {
+        checked_head
+    };
+    let current = if current_head.is_empty() {
+        "(no head revision)"
+    } else {
+        current_head
+    };
+    GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "pull request {owner}/{repo}#{number} head changed from {checked} to {current} while merging; refusing to merge a head that was not checked"
+        ),
+    )
+    .with_remediation("re-check the pull request at its new head, then retry the merge")
+}
 
 /// The body of a merge POST: the merge style, the merge commit
 /// message, and the checked head. The style is always sent:
@@ -5733,10 +5778,19 @@ impl<'a> GiteaClient<'a> {
     /// remediation field — instead of a 405/422 from the POST,
     /// which would map to `InvalidInput` with no remedy at all. A
     /// mergeability the server has not computed (`None`) still
-    /// lets the server decide. Every POST pins the head the
-    /// pre-check read (`head_commit_id`), and a 405 retry
+    /// lets the server decide. A `mergeable: false` read is
+    /// re-read boundedly before it refuses, in the pre-check
+    /// and in the retry re-check alike: Gitea recomputes
+    /// mergeability asynchronously and the flag can read false
+    /// transiently on a mergeable PR, while a false that
+    /// persists past the bound is a genuine conflict and
+    /// refuses with the remedy. Every re-read re-judges the
+    /// head and state, so a head that moved or a state that
+    /// turned during the wait refuses instead of merging what
+    /// was never checked. Every POST pins the head the
+    /// pre-check first read (`head_commit_id`), and a 405 retry
     /// re-reads the PR first: a head that moved, or a state that
-    /// turned closed, draft, or unmergeable, refuses instead of
+    /// turned closed or draft, refuses instead of
     /// merging what was never checked; a concurrent merge counts
     /// as success only at the checked head. DryRun-guarded like
     /// `pr_review`:
@@ -5774,36 +5828,60 @@ impl<'a> GiteaClient<'a> {
         // Refuse first: a 405/422 from the POST would map to a remedy-less InvalidInput, so the read names the PR and the remedy.
         // Draft outranks unmergeable (same bare 405 either way); a closed PR is refused even with mergeability uncomputed.
         // An uncomputed mergeability (`None`) on an open PR still lets the server decide.
-        let pr = self.pr_get(owner, repo, number)?;
-        if pr.merged {
-            return Err(GeectlError::new(
-                ErrorKind::AlreadyExists,
-                format!("pull request {owner}/{repo}#{number} is already merged"),
-            )
-            .with_remediation("the pull request is already merged; nothing further to do"));
-        }
-        if pr.state == "closed" {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("pull request {owner}/{repo}#{number} is closed without being merged"),
-            )
-            .with_remediation("reopen it before merging"));
-        }
-        if pr.draft {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("pull request {owner}/{repo}#{number} is a draft"),
-            )
-            .with_remediation("mark the pull request ready for review before merging"));
-        }
+        // A `mergeable: false` read re-reads boundedly: the flag
+        // is recomputed asynchronously and can read false
+        // transiently on a mergeable PR, so only a false that
+        // persists past the bound refuses. Every re-read
+        // re-judges the state, and the head must still be the
+        // first read's: the POST pins that head, so a push
+        // landing during the wait refuses instead of silently
+        // re-pinning the merge to a head nobody checked. A
+        // failed re-read returns its own error: the transient
+        // false is neither confirmed nor cleared.
+        let mut first_head: Option<String> = None;
+        let mut rereads = 0;
+        let pr = loop {
+            let pr = self.pr_get(owner, repo, number)?;
+            match &first_head {
+                None => first_head = Some(pr.head.sha.clone()),
+                Some(head) if *head != pr.head.sha => {
+                    return Err(head_changed_error(owner, repo, number, head, &pr.head.sha));
+                }
+                Some(_) => {}
+            }
+            if pr.merged {
+                return Err(GeectlError::new(
+                    ErrorKind::AlreadyExists,
+                    format!("pull request {owner}/{repo}#{number} is already merged"),
+                )
+                .with_remediation("the pull request is already merged; nothing further to do"));
+            }
+            if pr.state == "closed" {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("pull request {owner}/{repo}#{number} is closed without being merged"),
+                )
+                .with_remediation("reopen it before merging"));
+            }
+            if pr.draft {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("pull request {owner}/{repo}#{number} is a draft"),
+                )
+                .with_remediation("mark the pull request ready for review before merging"));
+            }
+            if pr.mergeable == Some(false) && rereads < MERGE_RETRY_ATTEMPTS {
+                rereads += 1;
+                self.debug.emit(&format!(
+                    "retry: merge {owner}/{repo}#{number} read not mergeable (mergeability not settled), re-read {rereads}/{MERGE_RETRY_ATTEMPTS}"
+                ));
+                std::thread::sleep(MERGE_RETRY_DELAY);
+                continue;
+            }
+            break pr;
+        };
         if pr.mergeable == Some(false) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("pull request {owner}/{repo}#{number} is not mergeable"),
-            )
-            .with_remediation(
-                "resolve the conflict or satisfy the required checks and reviews, then retry",
-            ));
+            return Err(not_mergeable_error(owner, repo, number));
         }
         // No head revision means no pin: an unguarded POST could
         // merge whatever head stands when it lands, so refuse as
@@ -5817,6 +5895,8 @@ impl<'a> GiteaClient<'a> {
                 ),
             ));
         }
+        // The loop refused any head but the first read's, so
+        // this is that head.
         let checked_head = pr.head.sha.clone();
         let request = MergePullRequestRequest {
             do_: method.map(|method| method.as_str()).unwrap_or("merge"),
@@ -5926,10 +6006,15 @@ impl<'a> GiteaClient<'a> {
     /// head the pre-check saw. A moved head refuses first,
     /// naming both heads — including a concurrent merge of the
     /// new head, which is not this merge's success. The checked
-    /// head merged meanwhile is success; closed, draft, and
-    /// unmergeable refuse with the pre-check's remedies. An
-    /// uncomputed mergeability (`None`) still proceeds: the
-    /// server decides.
+    /// head merged meanwhile is success; closed and draft
+    /// refuse with the pre-check's remedies. A
+    /// `mergeable: false` read re-reads boundedly, like the
+    /// pre-check: the flag can read false transiently while
+    /// Gitea recomputes it, so only a false that persists past
+    /// the bound refuses as unmergeable, and every re-read
+    /// re-judges the head and state. An uncomputed
+    /// mergeability (`None`) still proceeds: the server
+    /// decides.
     fn merge_recheck(
         &self,
         owner: &str,
@@ -5937,58 +6022,56 @@ impl<'a> GiteaClient<'a> {
         number: u64,
         checked_head: &str,
     ) -> Result<MergeRecheck, GeectlError> {
-        let pr = self.pr_get(owner, repo, number)?;
-        if pr.head.sha != checked_head {
-            let current = if pr.head.sha.is_empty() {
-                "(no head revision)".to_string()
-            } else {
-                pr.head.sha.clone()
-            };
-            return Ok(MergeRecheck::Refused(
-                GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "pull request {owner}/{repo}#{number} head changed from {checked_head} to {current} while merging; refusing to merge a head that was not checked"
-                    ),
-                )
-                .with_remediation(
-                    "re-check the pull request at its new head, then retry the merge",
-                ),
-            ));
+        let mut rereads = 0;
+        loop {
+            let pr = self.pr_get(owner, repo, number)?;
+            if pr.head.sha != checked_head {
+                return Ok(MergeRecheck::Refused(head_changed_error(
+                    owner,
+                    repo,
+                    number,
+                    checked_head,
+                    &pr.head.sha,
+                )));
+            }
+            if pr.merged {
+                return Ok(MergeRecheck::AlreadyMerged);
+            }
+            if pr.state == "closed" {
+                return Ok(MergeRecheck::Refused(
+                    GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "pull request {owner}/{repo}#{number} is closed without being merged"
+                        ),
+                    )
+                    .with_remediation("reopen it before merging"),
+                ));
+            }
+            if pr.draft {
+                return Ok(MergeRecheck::Refused(
+                    GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("pull request {owner}/{repo}#{number} is a draft"),
+                    )
+                    .with_remediation("mark the pull request ready for review before merging"),
+                ));
+            }
+            if pr.mergeable == Some(false) {
+                if rereads < MERGE_RETRY_ATTEMPTS {
+                    rereads += 1;
+                    self.debug.emit(&format!(
+                        "retry: merge {owner}/{repo}#{number} re-check read not mergeable (mergeability not settled), re-read {rereads}/{MERGE_RETRY_ATTEMPTS}"
+                    ));
+                    std::thread::sleep(MERGE_RETRY_DELAY);
+                    continue;
+                }
+                return Ok(MergeRecheck::Refused(not_mergeable_error(
+                    owner, repo, number,
+                )));
+            }
+            return Ok(MergeRecheck::Proceed);
         }
-        if pr.merged {
-            return Ok(MergeRecheck::AlreadyMerged);
-        }
-        if pr.state == "closed" {
-            return Ok(MergeRecheck::Refused(
-                GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("pull request {owner}/{repo}#{number} is closed without being merged"),
-                )
-                .with_remediation("reopen it before merging"),
-            ));
-        }
-        if pr.draft {
-            return Ok(MergeRecheck::Refused(
-                GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("pull request {owner}/{repo}#{number} is a draft"),
-                )
-                .with_remediation("mark the pull request ready for review before merging"),
-            ));
-        }
-        if pr.mergeable == Some(false) {
-            return Ok(MergeRecheck::Refused(
-                GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("pull request {owner}/{repo}#{number} is not mergeable"),
-                )
-                .with_remediation(
-                    "resolve the conflict or satisfy the required checks and reviews, then retry",
-                ),
-            ));
-        }
-        Ok(MergeRecheck::Proceed)
     }
 
     /// Close a pull request (`PATCH
@@ -14826,13 +14909,14 @@ mod tests {
 
     #[test]
     fn pr_merge_405_retry_names_the_current_state() {
-        // The PR turns closed, draft, or unmergeable during the
-        // retries: the re-check before the first retry names
-        // that state and no further POST goes out; a PR merged
-        // meanwhile at the checked head reads as success.
+        // The PR turns closed or draft during the retries: the
+        // re-check before the first retry names that state and
+        // no further POST goes out; a PR merged meanwhile at
+        // the checked head reads as success. An unmergeable
+        // re-check re-reads boundedly instead of refusing at
+        // once; the persistent case is pinned separately.
         let open = pr_json(122, "open", false);
         let draft = open.replace("\"draft\": false", "\"draft\": true");
-        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
         for (second, expect_ok, needle) in [
             (
                 pr_json(122, "closed", false),
@@ -14840,7 +14924,6 @@ mod tests {
                 "closed without being merged",
             ),
             (draft, false, "is a draft"),
-            (unmergeable, false, "is not mergeable"),
             (pr_json(122, "closed", true), true, ""),
         ] {
             let errors = vec![(ErrorKind::InvalidInput, 405); 40];
@@ -15198,7 +15281,10 @@ mod tests {
 
     #[test]
     fn pr_merge_refuses_an_unmergeable_pr() {
-        // The pre-check reads the PR first: a PR the server reports as not mergeable is refused naming it, and the POST never runs.
+        // The pre-check reads the PR first: a PR the server
+        // persistently reports as not mergeable is refused
+        // naming it after the bounded re-reads, and the POST
+        // never runs.
         let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "open", "draft": false, "merged": false, "mergeable": false, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
         let http = FakeHttp::new()
             .with_get(
@@ -15220,6 +15306,7 @@ mod tests {
             "got {err}"
         );
         assert!(http.post_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 31);
     }
 
     #[test]
@@ -15320,6 +15407,286 @@ mod tests {
             .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
             .unwrap();
         assert!(merged.is_some());
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_merge_precheck_rereads_a_transient_unmergeable() {
+        // Mergeability is recomputed asynchronously and can
+        // read false transiently: the pre-check re-reads
+        // boundedly instead of refusing, and the POST pins the
+        // head the first read saw.
+        let open = pr_json(122, "open", false);
+        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[unmergeable.as_str(), unmergeable.as_str(), open.as_str()],
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let merged = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .unwrap();
+        assert!(merged.is_some());
+        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.post_calls().len(), 1);
+        assert!(
+            http.post_calls()[0]
+                .1
+                .contains("e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"),
+            "got {}",
+            http.post_calls()[0].1
+        );
+    }
+
+    #[test]
+    fn pr_merge_precheck_reread_stops_at_uncomputed_mergeability() {
+        // A transient false that settles to uncomputed (`None`)
+        // lets the server decide, like a first-read `None`.
+        let open = pr_json(122, "open", false);
+        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
+        let uncomputed = open.replace("\"mergeable\": true", "\"mergeable\": null");
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[unmergeable.as_str(), uncomputed.as_str()],
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let merged = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .unwrap();
+        assert!(merged.is_some());
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_merge_precheck_reread_refuses_a_head_change() {
+        // A push lands while the pre-check re-reads a transient
+        // false: the merge must not pin the new head nobody
+        // checked, so it refuses naming both heads.
+        let open = pr_json(122, "open", false);
+        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
+        let moved = pr_json_with_shas(
+            122,
+            "open",
+            false,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+        );
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[unmergeable.as_str(), moved.as_str()],
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a head change during the pre-check re-read must refuse");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("head changed"), "got {err}");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_merge_precheck_reread_names_a_state_turn() {
+        // The PR turns draft, closed, or merged while the
+        // pre-check re-reads a transient false: the re-read
+        // names that state instead of waiting out the bound.
+        let open = pr_json(122, "open", false);
+        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
+        let draft = unmergeable.replace("\"draft\": false", "\"draft\": true");
+        let closed =
+            pr_json(122, "closed", false).replace("\"mergeable\": true", "\"mergeable\": false");
+        for (second, kind, needle) in [
+            (draft, ErrorKind::InvalidInput, "is a draft"),
+            (
+                closed,
+                ErrorKind::InvalidInput,
+                "closed without being merged",
+            ),
+            (
+                pr_json(122, "closed", true),
+                ErrorKind::AlreadyExists,
+                "already merged",
+            ),
+        ] {
+            let http = FakeHttp::new()
+                .with_get_sequence(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                    &[unmergeable.as_str(), second.as_str()],
+                )
+                .with_post(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                    "",
+                );
+            let err = client(&http)
+                .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+                .expect_err("a state turn during the re-read must refuse");
+            assert_eq!(err.kind(), kind, "got {err}");
+            assert!(err.to_string().contains(needle), "got {err}");
+            assert_eq!(http.get_calls().len(), 2);
+            assert!(http.post_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn pr_merge_precheck_reread_failure_refuses_the_post() {
+        // The re-read itself fails: the transient false is
+        // neither confirmed nor cleared, so the read error
+        // returns and no POST goes out.
+        let open = pr_json(122, "open", false);
+        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[unmergeable.as_str()],
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a failed re-read must refuse the POST");
+        assert!(
+            !err.to_string().contains("not mergeable"),
+            "the read error returns, not a mergeability refusal; got {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_merge_recheck_rereads_a_transient_unmergeable() {
+        // The 405 re-check reads mergeable false transiently
+        // while Gitea recomputes: it re-reads boundedly, then
+        // the retry POST lands at the checked head.
+        let open = pr_json(122, "open", false);
+        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[open.as_str(), unmergeable.as_str(), open.as_str()],
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                405,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let merged = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .unwrap();
+        assert!(merged.is_some());
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
+    #[test]
+    fn pr_merge_recheck_persistent_unmergeable_refuses() {
+        // The re-check reads mergeable false persistently: a
+        // genuine conflict refuses naming the remedy after the
+        // bounded re-reads, and no retry POST goes out.
+        let open = pr_json(122, "open", false);
+        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &unmergeable,
+            )
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[open.as_str()],
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                405,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a persistent unmergeable re-check must refuse");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not mergeable"), "got {err}");
+        assert_eq!(
+            err.remediation(),
+            "resolve the conflict or satisfy the required checks and reviews, then retry",
+            "got {err}"
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 32);
+    }
+
+    #[test]
+    fn pr_merge_recheck_reread_refuses_a_head_change() {
+        // A push lands while the re-check re-reads a transient
+        // false: the retry must not merge the new head.
+        let open = pr_json(122, "open", false);
+        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
+        let moved = pr_json_with_shas(
+            122,
+            "open",
+            false,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+        );
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[open.as_str(), unmergeable.as_str(), moved.as_str()],
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                405,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a head change during the re-check re-read must refuse");
+        assert!(err.to_string().contains("head changed"), "got {err}");
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_merge_409_recheck_rereads_a_transient_unmergeable() {
+        // A terminal 409 whose re-check first reads mergeable
+        // false transiently, then true: the original 409
+        // returns instead of a mergeability refusal.
+        let open = pr_json(122, "open", false);
+        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[open.as_str(), unmergeable.as_str(), open.as_str()],
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::AlreadyExists,
+                409,
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("the terminal 409 must return");
+        assert_eq!(err.status(), Some(409));
+        assert!(!err.to_string().contains("not mergeable"), "got {err}");
         assert_eq!(http.post_calls().len(), 1);
     }
 
