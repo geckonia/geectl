@@ -20,8 +20,11 @@
 //! read is one
 //! non-recursive `repo_tree_complete` of the package root per side — the
 //! commit tree, or the scmsync `?subdir=` walked down — plus one
-//! `repo_blob` per spec/changes file (and per byte file
-//! on the head), read by blob ID — except a listing the caller will skip, which reads no blob at all: the listing is classified first; a truncated
+//! capped `repo_blob_capped` per spec/changes file
+//! (and per byte file on the head), read by blob ID under
+//! the view's remaining budget — except a listing the
+//! caller will skip, which reads no blob at all: the
+//! listing is classified first; a truncated
 //! listing refuses, never a partial view. A `_link` at the package
 //! root skips the check: a link expands only through an OBS read,
 //! and the sync path still covers it post-merge. A root with no
@@ -373,7 +376,25 @@ impl GiteaTreeView {
         let mut files: Vec<(String, String)> = Vec::new();
         let mut md5s: HashMap<String, String> = self.committed.md5s.clone();
         for (name, sha) in &self.pending {
-            let bytes = gitea.repo_blob(owner, repo, sha)?;
+            // The read runs capped at the remaining budget: an
+            // oversized blob refuses during the read, not after
+            // a whole download charged after the fact. The cap
+            // is on the blob's bytes while the charge below is
+            // on the decoded text, so a blob whose text would
+            // shrink under the budget still refuses at the
+            // read — the bounded read is the point. A spent
+            // budget still reads one byte, so an empty blob
+            // charges cleanly and a non-empty one refuses at
+            // the charge with the same budget refusal.
+            let bytes = gitea
+                .repo_blob_capped(owner, repo, sha, budget.remaining_bytes().max(1))
+                .map_err(|e| {
+                    if e.kind() == ErrorKind::ContentTooLarge {
+                        budget.refusal(name)
+                    } else {
+                        e
+                    }
+                })?;
             let content = decode_tree_text(name, &bytes)?;
             // The byte budget is charged before the content is
             // retained: a blob that would push the view past the
@@ -395,7 +416,30 @@ impl GiteaTreeView {
             // is carried only into what they leave, so a payload
             // can never push a judged file past the budget.
             for blob in self.pending_bytes.iter().filter(|blob| blob.required) {
-                let bytes = gitea.repo_blob(owner, repo, &blob.sha)?;
+                // The read runs capped at the remaining byte
+                // budget, like the spec/changes reads: a
+                // size-less listing cannot pull a blob whole
+                // only for the charge to refuse it after.
+                let remaining = byte_budget.remaining_bytes();
+                let bytes = gitea
+                    .repo_blob_capped(owner, repo, &blob.sha, remaining.max(1))
+                    .map_err(|e| {
+                        if e.kind() == ErrorKind::ContentTooLarge {
+                            if remaining >= bound {
+                                GeectlError::new(
+                                    ErrorKind::ContentTooLarge,
+                                    format!(
+                                        "refusing to validate {owner}/{repo}: the {:?} blob is past the {bound}-byte validator bound",
+                                        blob.name
+                                    ),
+                                )
+                            } else {
+                                byte_budget.refusal(&blob.name)
+                            }
+                        } else {
+                            e
+                        }
+                    })?;
                 if bytes.len() > bound {
                     return Err(GeectlError::new(
                         ErrorKind::ContentTooLarge,
@@ -424,7 +468,12 @@ impl GiteaTreeView {
                 // A payload that cannot be read is omitted, not
                 // a refusal: verification reports the signed
                 // file skipped, like the local byte load.
-                let Ok(bytes) = gitea.repo_blob(owner, repo, &blob.sha) else {
+                let Ok(bytes) = gitea.repo_blob_capped(
+                    owner,
+                    repo,
+                    &blob.sha,
+                    byte_budget.remaining_bytes().min(bound).max(1),
+                ) else {
                     continue;
                 };
                 if bytes.len() > bound || !byte_budget.try_charge(bytes.len()) {
@@ -1348,7 +1397,12 @@ mod tests {
             .unwrap();
         assert_eq!(view.package.file_bytes("foo-2.0.tar.gz"), None);
         assert_eq!(view.pending_bytes.len(), 3);
-        assert_eq!(http.get_calls().len(), 2, "1 tree + 1 spec blob GET");
+        assert_eq!(http.get_calls().len(), 1, "the tree read only");
+        assert_eq!(
+            http.get_bytes_capped_calls().len(),
+            1,
+            "the spec blob, capped"
+        );
     }
 
     #[test]
@@ -1402,7 +1456,12 @@ mod tests {
             .unwrap();
         assert_eq!(view.package.file_bytes("fix.patch"), None);
         assert_eq!(view.pending_bytes.len(), 1);
-        assert_eq!(http.get_calls().len(), 2, "1 tree + 1 spec blob GET");
+        assert_eq!(http.get_calls().len(), 1, "the tree read only");
+        assert_eq!(
+            http.get_bytes_capped_calls().len(),
+            1,
+            "the spec blob, capped"
+        );
         view.fetch_blobs(&client(&http), "openSUSE", "geectl", true)
             .unwrap();
         assert_eq!(view.package.file_bytes("fix.patch"), Some(patch.as_bytes()));
@@ -1419,7 +1478,12 @@ mod tests {
         // A further carrying fetch is a no-op.
         view.fetch_blobs(&client(&http), "openSUSE", "geectl", true)
             .unwrap();
-        assert_eq!(http.get_calls().len(), 3, "1 tree + 2 blob GETs");
+        assert_eq!(http.get_calls().len(), 1, "the tree read only");
+        assert_eq!(
+            http.get_bytes_capped_calls().len(),
+            2,
+            "the spec and patch blobs, capped"
+        );
     }
 
     #[test]
@@ -2282,10 +2346,12 @@ mod tests {
                 .map(|(_, content)| content.as_str()),
             Some(SPEC)
         );
-        // The third call makes no further GET: the fetch ran
+        // The third call makes no further read: the fetch ran
         // once, and the view is never rebuilt over fetched
-        // contents.
-        assert_eq!(http.get_calls().len(), 3, "1 tree + 2 blob GETs");
+        // contents. The blob reads are the capped shape, so
+        // they record apart from the tree's plain GET.
+        assert_eq!(http.get_calls().len(), 1, "the tree read only");
+        assert_eq!(http.get_bytes_capped_calls().len(), 2, "2 blob reads");
     }
 
     #[test]
@@ -2334,7 +2400,103 @@ mod tests {
                 .map(|(_, content)| content.as_str()),
             Some("")
         );
-        assert_eq!(http.get_calls().len(), 3, "1 tree + 2 blob GETs");
+        assert_eq!(http.get_calls().len(), 1, "the tree read only");
+        // Both attempts read the blob capped at the whole
+        // remaining budget: the transport cap derived from
+        // 10 MiB decoded (base64 form plus envelope allowance)
+        // is what the fake records, and the refusal is the
+        // budget's, at read time.
+        let transport_cap = MAX_TREE_CONTENT_BYTES.div_ceil(3) * 4 + 4096;
+        assert_eq!(
+            http.get_bytes_capped_calls(),
+            vec![
+                (
+                    blob_url("openSUSE", "geectl", blob_sha),
+                    transport_cap,
+                    true
+                ),
+                (
+                    blob_url("openSUSE", "geectl", blob_sha),
+                    transport_cap,
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn fetch_blobs_caps_each_blob_at_the_remaining_budget() {
+        // Each blob read is capped at the budget the blobs
+        // before it left: the second read's cap is the whole
+        // budget minus the first blob's charged text, so the
+        // combined download is bounded during the reads, not
+        // charged after them.
+        let http = FakeHttp::new()
+            .with_get(
+                &tree_url("openSUSE", "geectl"),
+                &tree_json(
+                    &[
+                        (
+                            "foo.spec",
+                            "blob",
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "100644",
+                        ),
+                        (
+                            "foo.changes",
+                            "blob",
+                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "100644",
+                        ),
+                    ],
+                    false,
+                ),
+            )
+            .with_get(
+                &blob_url(
+                    "openSUSE",
+                    "geectl",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                ),
+                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+            )
+            .with_get(
+                &blob_url(
+                    "openSUSE",
+                    "geectl",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                ),
+                &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
+            );
+        let mut view =
+            GiteaTreeView::build_listing(&client(&http), "openSUSE", "geectl", HEAD_SHA, None)
+                .unwrap();
+        view.fetch_blobs(&client(&http), "openSUSE", "geectl", true)
+            .unwrap();
+        let transport_cap = |decoded: usize| decoded.div_ceil(3) * 4 + 4096;
+        assert_eq!(
+            http.get_bytes_capped_calls(),
+            vec![
+                (
+                    blob_url(
+                        "openSUSE",
+                        "geectl",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    ),
+                    transport_cap(MAX_TREE_CONTENT_BYTES),
+                    true,
+                ),
+                (
+                    blob_url(
+                        "openSUSE",
+                        "geectl",
+                        "cccccccccccccccccccccccccccccccccccccccc"
+                    ),
+                    transport_cap(MAX_TREE_CONTENT_BYTES - SPEC.len()),
+                    true,
+                ),
+            ]
+        );
     }
 
     #[test]
