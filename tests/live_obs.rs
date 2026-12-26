@@ -5141,7 +5141,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             client.search_url("foo").unwrap(),
-            "http://127.0.0.1:3000/search/request?match=action%2Ftarget%2F%40package%3D%27foo%27%20and%20%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29"
+            "http://127.0.0.1:3000/search/request?match=action%2Ftarget%2F%40package%3D%27foo%27%20and%20%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27submit%27"
         );
         assert!(
             ObsClient::with_base_and_credentials(&http, "http://example.com", live_credentials())

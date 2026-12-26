@@ -3671,12 +3671,11 @@ fn validate_xpath_value(label: &str, value: &str) -> Result<(), GeectlError> {
 impl<'a> ObsClient<'a> {
     /// True when an open submit request targets `package`.
     ///
-    /// Uses the OBS search API, matching on actions targeting the
-    /// package in the `new`/`review` states, then keeping only the
-    /// requests that carry a submit action: the type filter lives
-    /// client-side in `parse_submit_request_ids` as defence-in-depth —
-    /// the engine does whitelist `action/@type`, so filtering
-    /// server-side is a follow-up, not this change. The search has no
+    /// Uses the OBS search API, matching on submit actions
+    /// targeting the package in the `new`/`review` states: the
+    /// engine whitelists `action/@type`, so the type filter runs
+    /// server-side, and `parse_submit_request_ids` re-checks it
+    /// client-side as defence-in-depth. The search has no
     /// public equivalent: it runs authenticated with the client's
     /// validated credentials — a failed check is fail-closed (an
     /// error), never "no open SR". An unexpected response (no `matches`
@@ -6909,9 +6908,10 @@ mod tests {
 
     #[test]
     fn has_open_sr_ignores_non_submit_requests() {
-        // The search match does not filter by action type (the
-        // filter lives client-side), so a delete request targeting
-        // the package must not read as an open submit request.
+        // The search match filters by action type server-side and
+        // the parser re-checks it client-side, so a delete request
+        // targeting the package in the response must not read as an
+        // open submit request.
         let http_for_url = FakeHttp::new();
         let client = ObsClient::with_credentials(&http_for_url, basic_credentials()).unwrap();
         let url = client.search_url("foo").unwrap();

@@ -8125,10 +8125,12 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Build the OBS search URL for open submit requests targeting
-    /// `package`. The match expression is XPath over the request XML;
-    /// the submit restriction is applied client-side in
-    /// `parse_submit_request_ids`, so a request of another type that
-    /// targets the package does not block filing.
+    /// `package`. The match expression is XPath over the request XML
+    /// and carries the submit restriction server-side
+    /// (`action/@type='submit'`); `parse_submit_request_ids`
+    /// re-checks the type client-side, so a request of another type
+    /// that targets the package does not block filing even if the
+    /// server returns one.
     /// The package name goes into a single-quoted XPath string
     /// literal, so it must be a valid OBS package name
     /// (`[A-Za-z0-9_.+-:]`); anything else is rejected rather than
@@ -8136,15 +8138,15 @@ impl<'a> ObsClient<'a> {
     /// name would break out of the literal.
     pub fn search_url(&self, package: &str) -> Result<String, GeectlError> {
         validate_obs_names(&[("package", package)])?;
-        // The match narrows to actions targeting the package in the
-        // open states. It does NOT filter by action type: the submit
-        // filter lives client-side in `parse_submit_request_ids`, on
-        // the response the server actually returns. The search
-        // engine does whitelist `action/@type`, so the match could
-        // filter server-side — that is a follow-up, not this change;
-        // the client-side filter stays as defence-in-depth.
+        // The match narrows to submit actions targeting the package
+        // in the open states: the search engine whitelists
+        // `action/@type`, so the type filter runs server-side and
+        // requests with no submit action never reach the client.
+        // The client-side filter in `parse_submit_request_ids`
+        // stays as defence-in-depth on the response the server
+        // actually returns.
         let match_expr = format!(
-            "action/target/@package='{package}' and {}",
+            "action/target/@package='{package}' and {} and action/@type='submit'",
             RequestState::states_xpath(RequestState::OPEN_STATES)
         );
         Ok(build_url(
@@ -8164,9 +8166,11 @@ impl<'a> ObsClient<'a> {
     /// hop across actions: the package of one action and the
     /// project of another never counts. A forward filing therefore
     /// finds only an earlier forward for the same hop, never an
-    /// open request for the same package aimed elsewhere. All four
-    /// names go into single-quoted XPath string literals, so all
-    /// must be valid OBS names.
+    /// open request for the same package aimed elsewhere. The
+    /// match also carries `action/@type='submit'` server-side; the
+    /// parser re-checks the type and the hop on one action
+    /// client-side. All four names go into single-quoted XPath
+    /// string literals, so all must be valid OBS names.
     pub fn search_url_for_target(
         &self,
         source_project: &str,
@@ -8197,7 +8201,7 @@ impl<'a> ObsClient<'a> {
             }
         }
         let match_expr = format!(
-            "action[source/@project='{source_project}' and source/@package='{source_package}' and target/@project='{target_project}' and target/@package='{target_package}'] and {}",
+            "action[source/@project='{source_project}' and source/@package='{source_package}' and target/@project='{target_project}' and target/@package='{target_package}'] and {} and action/@type='submit'",
             RequestState::states_xpath(RequestState::OPEN_STATES)
         );
         Ok(build_url(
@@ -10267,6 +10271,14 @@ mod tests {
         // Valid OBS names pass.
         assert!(client.search_url("python3-requests").is_ok());
         assert!(client.search_url("foo:bar").is_ok());
+        // The match filters by action type server-side: the search
+        // engine whitelists `action/@type`, so non-submit requests
+        // targeting the package never reach the client-side filter.
+        let url = client.search_url("foo").unwrap();
+        assert!(
+            url.contains("action%2F%40type%3D%27submit%27"),
+            "search URL filters action/@type server-side: {url}"
+        );
     }
 
     #[test]
@@ -10289,6 +10301,10 @@ mod tests {
         assert!(
             url.contains("action%5Bsource%2F%40project%3D%27devel%3Alanguages%3Apython%27"),
             "the hop is scoped to one action: {url}"
+        );
+        assert!(
+            url.contains("action%2F%40type%3D%27submit%27"),
+            "scoped search URL filters action/@type server-side: {url}"
         );
         assert!(
             client

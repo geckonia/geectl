@@ -806,14 +806,13 @@ pub(crate) fn parse_request_ids(body: &str) -> Option<Vec<String>> {
 /// The ids of the open SUBMIT requests in an OBS search response
 /// (`<collection matches="N">` of full `<request>` elements): a
 /// request counts only when one of its `<action>` elements has
-/// `type="submit"`. The search engine does whitelist `action/@type`,
-/// so the type filter could live in the match — it lives here
-/// instead, on the response the server actually returns, as
-/// defence-in-depth. The search match still
-/// narrows to the package and the open states; this only drops the
-/// non-submit requests it also returns. A request element is kept
-/// only when its own block contains a submit action; a self-closing
-/// request tag carries no action and never counts. None when the
+/// `type="submit"`. The search match already filters on
+/// `action/@type` server-side; the type is re-checked here, on the
+/// response the server actually returns, as defence-in-depth. This
+/// only drops any non-submit requests the response still carries.
+/// A request element is kept only when its own block contains a
+/// submit action; a self-closing request tag carries no action and
+/// never counts. None when the
 /// response is not a collection at all, has no matches count, when
 /// any request tag carries no numeric id, or when the count says
 /// there are requests but none parsed — same fail-closed discipline
