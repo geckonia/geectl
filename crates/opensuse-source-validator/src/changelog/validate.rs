@@ -9798,6 +9798,61 @@ mod tests {
         assert!(plain.files.contains_key("_service"));
     }
 
+
+    #[test]
+    fn from_dir_bounds_entry_count_and_retained_totals() {
+        // The per-file cap alone does not bound the load: many
+        // entries, many byte-judged files, and retained text or
+        // bytes past the total budget each refuse instead of
+        // accumulating without bound.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..4097 {
+            std::fs::write(dir.path().join(format!("f{i:04}.txt")), "").unwrap();
+        }
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("entries"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..513 {
+            std::fs::write(dir.path().join(format!("p{i:03}.patch")), "x\n").unwrap();
+        }
+        let err = PackageSnapshot::from_dir_with_bytes(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("byte"), "{err}");
+
+        // Sparse fixtures: the retained-total refusal reads
+        // under the remaining budget, never the whole second
+        // file past it.
+        let sparse = |dir: &std::path::Path, name: &str, len: u64| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_len(len).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        sparse(dir.path(), "a.patch", 60 * 1024 * 1024);
+        sparse(dir.path(), "b.patch", 60 * 1024 * 1024);
+        let err = PackageSnapshot::from_dir_with_bytes(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("total"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        sparse(dir.path(), "a.spec", 60 * 1024 * 1024);
+        sparse(dir.path(), "b.spec", 60 * 1024 * 1024);
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("total"), "{err}");
+
+        // A signed payload past the byte budget is omitted, not
+        // a load failure: verification reports it skipped, like
+        // a payload past the per-file bound.
+        let dir = tempfile::tempdir().unwrap();
+        sparse(dir.path(), "src.tar.gz", 101 * 1024 * 1024);
+        std::fs::write(dir.path().join("src.tar.gz.asc"), "sig\n").unwrap();
+        std::fs::write(dir.path().join("foo.keyring"), "key\n").unwrap();
+        let (_snapshot, bytes) = PackageSnapshot::from_dir_with_bytes(dir.path()).unwrap();
+        assert!(!bytes.contains_key("src.tar.gz"), "{:?}", bytes.keys());
+    }
+
     #[test]
     #[cfg(unix)]
     fn from_dir_refuses_a_symlinked_spec() {
