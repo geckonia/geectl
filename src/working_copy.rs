@@ -8497,12 +8497,14 @@ fn run_service_gate(
 /// violation in a file the commit does not touch is pre-existing
 /// state, not this commit's entry, and the target-relative rules
 /// are skipped (local-only mode) — the gate validates what this
-/// commit sends, it does not require an entry. entry-sequence is file-global in
-/// validate, so the gate scopes it to the entries the commit adds:
+/// commit sends, it does not require an entry. entry-sequence and
+/// future-entry-date are file-global in validate, so the gate
+/// scopes both to the entries the commit adds:
 /// the staged file's newest entries with no matching entry in the
 /// base file, matched from the end, so a deleted or edited old
-/// entry never hides an added one. An entry-sequence finding in an older entry
-/// is frozen history — old entries change only through the
+/// entry never hides an added one. An entry-sequence or
+/// future-entry-date finding in an older entry is frozen
+/// history — old entries change only through the
 /// whole-file normalization, which already ran on the snapshot —
 /// so it does not refuse the commit. A descending-order entry-sequence is the
 /// exception: check_sequence attributes it to the lower entry's
@@ -8556,7 +8558,7 @@ fn run_changelog_gate(
         };
         files.insert(name.clone(), content);
     }
-    // The entry-sequence scope, per staged file: the line spans of the entries
+    // The added-entry scope, per staged file: the line spans of the entries
     // the commit adds, against the base file. A file absent from
     // the base is all added; a base read failure fails the gate
     // instead of guessing the scope.
@@ -8600,11 +8602,13 @@ fn run_changelog_gate(
             if !staged.contains(finding.file.as_str()) {
                 return false;
             }
-            if finding.rule != Rule::EntrySequence {
+            if finding.rule != Rule::EntrySequence && finding.rule != Rule::FutureEntryDate {
                 return true;
             }
-            // An entry-sequence finding refuses only inside an added entry's
-            // span. Every staged file has a scope computed above, so the
+            // An entry-sequence or future-entry-date finding refuses
+            // only inside an added entry's span (a descending
+            // entry-sequence also through its upper entry's line).
+            // Every staged file has a scope computed above, so the
             // lookup always hits.
             entry_sequence_finding_refuses(finding, &added_spans[finding.file.as_str()])
         })
@@ -15287,6 +15291,47 @@ mod tests {
         let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (UTC_2020, OLD_BODY)]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
         changelog_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn changelog_gate_passes_an_untouched_future_dated_old_entry() {
+        // A future-dated header in frozen history the commit
+        // does not touch does not block an unrelated added
+        // entry: future-entry-date is scoped to added spans,
+        // like entry-sequence. The descending pair around the
+        // future entry is likewise frozen history.
+        const FUTURE_2099: &str = "Thu Jan  1 16:31:48 UTC 2099 - Jane Packager <jane@example.com>";
+        let dir = TempDirGuard::new("changelog-gate-future-old");
+        let base = changes_file_entries(&[
+            (UTC_2025, OLD_BODY),
+            (FUTURE_2099, OLD_BODY),
+            (UTC_2020, OLD_BODY),
+        ]);
+        let staged = changes_file_entries(&[
+            (NEW_HEADER, NEW_BODY),
+            (UTC_2025, OLD_BODY),
+            (FUTURE_2099, OLD_BODY),
+            (UTC_2020, OLD_BODY),
+        ]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        changelog_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn changelog_gate_refuses_a_future_dated_added_entry() {
+        // The added entry itself dated in the future refuses.
+        const FUTURE_2099: &str = "Thu Jan  1 16:31:48 UTC 2099 - Jane Packager <jane@example.com>";
+        let dir = TempDirGuard::new("changelog-gate-future-added");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
+        let staged = changes_file_entries(&[(FUTURE_2099, NEW_BODY), (UTC_2025, OLD_BODY)]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        let err = changelog_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let message = err.to_string();
+        assert!(
+            message.contains("foo.changes:2: future-entry-date"),
+            "message: {message}"
+        );
     }
 
     #[test]

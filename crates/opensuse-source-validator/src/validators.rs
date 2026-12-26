@@ -2185,9 +2185,6 @@ fn built_packages(view: &EffectivePackage) -> BuiltPackages {
         for sub in &parsed.subpackages {
             record(sub, &mut names);
         }
-        for other in &parsed.other_names {
-            record(other, &mut names);
-        }
     }
     if !saw_spec && unjudgeable.is_none() {
         unjudgeable = Some("the view carries no .spec file".to_string());
@@ -2273,6 +2270,9 @@ fn baselibs_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
 /// check does not judge. See [`BaselibsValidator`] for the
 /// judged shapes.
 fn baselibs_references(text: &str) -> (Vec<(usize, String)>, Vec<String>) {
+    // A single initial UTF-8 BOM is an encoding marker, not
+    // part of the first line, as in the `_service` parser.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut references = Vec::new();
     let mut skipped = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -2297,10 +2297,22 @@ fn baselibs_references(text: &str) -> (Vec<(usize, String)>, Vec<String>) {
             continue;
         };
         if matches!(*first, "arch" | "targettype" | "targetarch" | "targetname") {
-            // Configuration, not a reference — except the
-            // `package <name>` segment, which names the package
-            // the directive configures.
-            if let Some(at) = tokens.iter().position(|token| *token == "package") {
+            // Configuration, not a reference — except every
+            // `package <name>` segment, each naming a package
+            // the directive configures; a second segment is
+            // judged like the first, never silently passed
+            // behind it.
+            let mut covered = vec![false; tokens.len()];
+            let mut first_segment = None;
+            for (at, token) in tokens.iter().enumerate() {
+                if *token != "package" {
+                    continue;
+                }
+                first_segment.get_or_insert(at);
+                covered[at] = true;
+                if at + 1 < tokens.len() {
+                    covered[at + 1] = true;
+                }
                 match tokens.get(at + 1) {
                     Some(name) if is_package_name_shape(name) => {
                         references.push((line_no, name.to_string()));
@@ -2309,6 +2321,18 @@ fn baselibs_references(text: &str) -> (Vec<(usize, String)>, Vec<String>) {
                         "skipped: baselibs: baselibs.conf:{line_no}: the package segment names no plain package, so it was not judged"
                     )),
                 }
+            }
+            // A bare token after the first segment belongs to
+            // no segment and is no configuration this check
+            // judges: report the line skipped rather than pass
+            // the tail silently; the segments above are still
+            // judged.
+            if let Some(first) = first_segment
+                && covered[first..].iter().any(|covered| !covered)
+            {
+                skipped.push(format!(
+                    "skipped: baselibs: baselibs.conf:{line_no}: tokens after the package segment were not judged"
+                ));
             }
             continue;
         }
@@ -2372,41 +2396,57 @@ impl SourceValidator for BaselibsValidator {
 /// requiring `rust`, `cargo`, or `cargo-packaging` needs the
 /// audit capability configured: no `_service` file warns (the
 /// audit cannot run), a `_service` carrying no `cargo_audit`
-/// service refuses, and a `cargo_vendor` service without
-/// `update=true` warns. The deprecated `rust-packaging`
-/// requirement is the spec-shape check's refusal and does not
-/// trigger this one. Service presence is judged by name, like
-/// upstream; the service mode is not judged. A `_service` the
+/// service refuses, and any `cargo_vendor` service without
+/// `update=true` warns. A spec whose context turns inexact
+/// before a rust requirement is read reports skipped, since
+/// one may sit in the unread suffix. The deprecated
+/// `rust-packaging` requirement is the spec-shape check's
+/// refusal and does not trigger this one. Service presence
+/// is judged by name, like upstream; the service mode is not judged. A `_service` the
 /// view carries without bytes reports skipped; a `_service`
 /// that does not parse as the services document refuses,
 /// because `cargo_audit` presence is then unproven — fail
-/// closed, never a silent pass. A package with no rust build
-/// requirement is not judged here at all, malformed `_service`
-/// included.
+/// closed, never a silent pass. A package proven to carry no
+/// rust build requirement is not judged here at all, malformed
+/// `_service` included.
 pub struct RustServiceValidator;
 
 /// One rust-service outcome: findings and skipped reasons, the
 /// shared walk behind `validate` and `skipped`.
 fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
-    let rust_specs: Vec<&str> = view
-        .files()
-        .iter()
-        .filter(|(name, _)| has_suffix_ci(name, ".spec"))
-        .filter(|(_, content)| {
-            parse_spec(content).build_requires.iter().any(|value| {
-                value
-                    .split(|c: char| c.is_whitespace() || c == ',')
-                    .any(|token| {
-                        ["rust", "cargo", "cargo-packaging"]
-                            .iter()
-                            .any(|name| build_requires_token_names(token, name))
-                    })
-            })
-        })
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let mut rust_specs: Vec<&str> = Vec::new();
+    // A spec whose context turns inexact before any rust
+    // requirement is read may carry one in the unread suffix
+    // `parse_spec` stops before: rust cannot be ruled out, so
+    // the spec is reported skipped per spec, as
+    // `built_packages` reports its inexact specs, never passed
+    // silently. A rust requirement in the exact prefix is
+    // proven and judged normally, inexact suffix or not.
+    let mut skipped: Vec<String> = Vec::new();
+    for (name, content) in view.files() {
+        if !has_suffix_ci(name, ".spec") {
+            continue;
+        }
+        let parsed = parse_spec(content);
+        let rust = parsed.build_requires.iter().any(|value| {
+            value
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .any(|token| {
+                    ["rust", "cargo", "cargo-packaging"]
+                        .iter()
+                        .any(|name| build_requires_token_names(token, name))
+                })
+        });
+        if rust {
+            rust_specs.push(name.as_str());
+        } else if parsed.context_inexact {
+            skipped.push(format!(
+                "skipped: rust-service: {name}: inexact spec context, so a rust build requirement in the unread suffix cannot be ruled out"
+            ));
+        }
+    }
     if rust_specs.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), skipped);
     }
     if !view.has_service_file() {
         return (
@@ -2421,17 +2461,14 @@ fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) 
                     )
                 })
                 .collect(),
-            Vec::new(),
+            skipped,
         );
     }
     let Some(bytes) = view.file_bytes("_service") else {
-        return (
-            Vec::new(),
-            vec![
-                "skipped: rust-service: _service: the view carries no bytes for this file"
-                    .to_string(),
-            ],
+        skipped.push(
+            "skipped: rust-service: _service: the view carries no bytes for this file".to_string(),
         );
+        return (Vec::new(), skipped);
     };
     let services = match parse_service_entries(bytes) {
         Ok(services) => services,
@@ -2441,21 +2478,28 @@ fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) 
                     "rust-service-unparsable",
                     format!("_service: {reason}, so cargo_audit presence cannot be judged"),
                 )],
-                Vec::new(),
+                skipped,
             );
         }
     };
     let has_audit = services.iter().any(|service| service.name == "cargo_audit");
-    let vendor: Vec<&ServiceEntry> = services
+    // Any vendor service without update=true warns: one
+    // updating vendor service does not cover another that
+    // does not update, and inside one service update is
+    // proven only when at least one update param exists and
+    // every update param is true — a true beside a false is
+    // ambiguous, not updating.
+    let vendor_lacks_update = services
         .iter()
         .filter(|service| service.name == "cargo_vendor")
-        .collect();
-    let vendor_updates = vendor.iter().any(|service| {
-        service
-            .params
-            .iter()
-            .any(|(name, value)| name == "update" && value.trim() == "true")
-    });
+        .any(|service| {
+            let mut updates = service
+                .params
+                .iter()
+                .filter(|(name, _)| name == "update")
+                .peekable();
+            updates.peek().is_none() || updates.any(|(_, value)| value.trim() != "true")
+        });
     let mut findings = Vec::new();
     for spec in &rust_specs {
         if !has_audit {
@@ -2466,14 +2510,14 @@ fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) 
                 ),
             ));
         }
-        if !vendor.is_empty() && !vendor_updates {
+        if vendor_lacks_update {
             findings.push(Finding::warning(
                 "rust-cargo-vendor-update",
                 format!("{spec}: cargo_vendor service in _service does not set update=true"),
             ));
         }
     }
-    (findings, Vec::new())
+    (findings, skipped)
 }
 
 /// One `<service>` of a `_service` file: its name and its
@@ -8005,10 +8049,24 @@ mod tests {
         (new, base)
     }
 
+    /// A fixed clock after the June 2026 fixture entries
+    /// (newest Tue Jun  2 16:31:48 UTC 2026, timestamp
+    /// 1780417908): assertions over the fixture judge against
+    /// it, never the host clock.
+    const FIXTURE_NOW: i64 = 1_780_504_308;
+
     #[test]
     fn changelog_validator_passes_a_clean_submission() {
         let (new, base) = changelog_pair();
-        let findings = ChangelogValidator.validate(&new, Some(&base), ValidationCtx::default());
+        let options = ValidateOptions {
+            now: Some(FIXTURE_NOW),
+            ..ValidateOptions::default()
+        };
+        let findings = ChangelogValidator.validate(
+            &new,
+            Some(&base),
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
         assert!(findings.is_empty(), "findings: {findings:?}");
     }
 
@@ -8045,10 +8103,14 @@ mod tests {
     #[test]
     fn registry_force_downgrades_errors_to_warnings() {
         let (_, base) = changelog_pair();
+        let options = ValidateOptions {
+            now: Some(FIXTURE_NOW),
+            ..ValidateOptions::default()
+        };
         let findings = ValidatorRegistry::new().with_force(true).run(
             &base,
             Some(&base),
-            ValidationCtx::default(),
+            changelog_ctx(&options, &ExpectedRefs::default()),
         );
         // Pin the findings exactly: the entry-less submission
         // error, downgraded — nothing else rides along masked.
@@ -8136,7 +8198,15 @@ mod tests {
         // submission carries no new entry, and the finding renders
         // with the rule, the file and the line.
         let (_, base) = changelog_pair();
-        let findings = ChangelogValidator.validate(&base, Some(&base), ValidationCtx::default());
+        let options = ValidateOptions {
+            now: Some(FIXTURE_NOW),
+            ..ValidateOptions::default()
+        };
+        let findings = ChangelogValidator.validate(
+            &base,
+            Some(&base),
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, Severity::Error);
         assert_eq!(
@@ -8150,7 +8220,15 @@ mod tests {
         // A first submission has no target: the target-relative
         // rules skip, and the clean local file passes.
         let (new, _) = changelog_pair();
-        let findings = ChangelogValidator.validate(&new, None, ValidationCtx::default());
+        let options = ValidateOptions {
+            now: Some(FIXTURE_NOW),
+            ..ValidateOptions::default()
+        };
+        let findings = ChangelogValidator.validate(
+            &new,
+            None,
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
         assert!(findings.is_empty(), "findings: {findings:?}");
     }
 
@@ -8187,7 +8265,15 @@ mod tests {
         let mut files = new.files().to_vec();
         files.push(("stray.txt".to_string(), String::new()));
         let new = EffectivePackage::new(files);
-        let findings = ChangelogValidator.validate(&new, Some(&base), ValidationCtx::default());
+        let options = ValidateOptions {
+            now: Some(FIXTURE_NOW),
+            ..ValidateOptions::default()
+        };
+        let findings = ChangelogValidator.validate(
+            &new,
+            Some(&base),
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
         assert!(
             findings
                 .iter()
@@ -8217,6 +8303,7 @@ mod tests {
         let (new, base) = changelog_pair();
         let options = ValidateOptions {
             expected_author: Some("Jane Packager <jane@example.com>"),
+            now: Some(FIXTURE_NOW),
             ..ValidateOptions::default()
         };
         let report = ChangelogValidator.report(
@@ -8239,6 +8326,7 @@ mod tests {
         );
         let options = ValidateOptions {
             expected_author: Some("Other Packager <other@example.com>"),
+            now: Some(FIXTURE_NOW),
             ..ValidateOptions::default()
         };
         let report = ChangelogValidator.report(
@@ -14509,6 +14597,55 @@ mod baselibs_rust_tests {
     }
 
     #[test]
+    fn baselibs_every_package_segment_is_judged() {
+        // An arch directive carrying two `package` segments
+        // judges both: a stale second segment refuses, never
+        // silently passes behind the first.
+        let (findings, skipped) = baselibs(SPEC, Some(b"arch ppc package foo package libgone\n"));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].message.contains("libgone"), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (findings, skipped) = baselibs(SPEC, Some(b"arch ppc package foo package foo-devel\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        // A bare token after a segment is neither a segment
+        // nor configuration this check judges: the line is
+        // reported skipped, never silently passed, while the
+        // segment itself is still judged.
+        let (findings, skipped) = baselibs(SPEC, Some(b"arch ppc package foo libgone\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("baselibs.conf:1:"), "{skipped:?}");
+        let (findings, skipped) = baselibs(SPEC, Some(b"arch ppc package libgone tail\n"));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        // A non-plain second segment is reported skipped.
+        let (findings, skipped) = baselibs(SPEC, Some(b"arch ppc package foo package <name>\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+    }
+
+    #[test]
+    fn baselibs_bom_first_reference_is_judged() {
+        // A UTF-8 BOM is an encoding marker, not part of the
+        // first package name: a stale first reference refuses,
+        // and a built first reference passes, exactly as
+        // without the BOM.
+        let (findings, skipped) = baselibs(SPEC, Some("\u{feff}libgone\nfoo\n".as_bytes()));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "baselibs-stale-package");
+        assert!(
+            findings[0].message.contains("baselibs.conf:1:"),
+            "{findings:?}"
+        );
+        assert!(findings[0].message.contains("libgone"), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (findings, skipped) = baselibs(SPEC, Some("\u{feff}foo\n".as_bytes()));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
     fn baselibs_missing_bytes_skip_never_pass_silently() {
         let (findings, skipped) = baselibs(SPEC, None);
         assert!(findings.is_empty(), "{findings:?}");
@@ -14644,6 +14781,68 @@ mod baselibs_rust_tests {
         assert!(skipped.is_empty(), "{skipped:?}");
         let (findings, _) = rust(RUST_SPEC, Some(Some(AUDIT_SERVICE)));
         assert!(findings.is_empty(), "{findings:?}");
+        // A mixed pair: one vendor service updating does not
+        // cover the other — any vendor service without
+        // update=true warns, in either order.
+        for service in [
+            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\">true</param></service><service name=\"cargo_vendor\"/></services>"[..],
+            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"/><service name=\"cargo_vendor\"><param name=\"update\">true</param></service></services>"[..],
+        ] {
+            let (findings, _) = rust(RUST_SPEC, Some(Some(service)));
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].rule, "rust-cargo-vendor-update");
+        }
+        // Duplicate update params inside one vendor service:
+        // update is proven only when every update param is
+        // true; a true beside a false warns in either order.
+        for service in [
+            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\">true</param><param name=\"update\">false</param></service></services>"[..],
+            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\">false</param><param name=\"update\">true</param></service></services>"[..],
+        ] {
+            let (findings, _) = rust(RUST_SPEC, Some(Some(service)));
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].rule, "rust-cargo-vendor-update");
+        }
+        let service = b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\">true</param><param name=\"update\">true</param></service></services>";
+        let (findings, skipped) = rust(RUST_SPEC, Some(Some(service)));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        // Both updating passes clean.
+        let service = b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\">true</param></service><service name=\"cargo_vendor\"><param name=\"update\">true</param></service></services>";
+        let (findings, skipped) = rust(RUST_SPEC, Some(Some(service)));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn rust_inexact_spec_context_skips_instead_of_passing_silently() {
+        // parse_spec stops at the inexact context, so a rust
+        // BuildRequires in the unread suffix cannot be ruled
+        // out: the check reports a per-spec skip, never a
+        // silent pass, with or without a _service file.
+        let repeated = "'{'".repeat(100);
+        let spec = format!(
+            "Name: foo\nVersion: 1.0\n%{{expand:{repeated}'}} ; echo '\n}}\nBuildRequires: cargo\n%changelog\n"
+        );
+        for service in [None, Some(Some(AUDIT_SERVICE))] {
+            let (findings, skipped) = rust(&spec, service);
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
+            assert!(
+                skipped[0].starts_with("skipped: rust-service: foo.spec:"),
+                "{skipped:?}"
+            );
+            assert!(skipped[0].contains("inexact"), "{skipped:?}");
+        }
+        // A rust requirement in the exact prefix is proven, so
+        // it is judged normally even when the suffix is unread.
+        let spec = format!(
+            "Name: foo\nVersion: 1.0\nBuildRequires: cargo\n%{{expand:{repeated}'}} ; echo '\n}}\n%changelog\n"
+        );
+        let (findings, skipped) = rust(&spec, None);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "rust-service-missing");
+        assert!(skipped.is_empty(), "{skipped:?}");
     }
 
     #[test]
