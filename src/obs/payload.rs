@@ -9786,10 +9786,12 @@ mod tests {
     }
 
     #[test]
-    fn sle_guard_dry_run_plans_without_reading_the_config() {
+    fn sle_guard_dry_run_plans_without_checking_membership() {
         // The guard is live-only: a dry-run plan for a Leap target
-        // reads no OSRT:Config and its unverified enumeration names
-        // the SLE/SLFO guard among the checks it does not run.
+        // does not check SLE/SLFO membership and its unverified
+        // enumeration names the SLE/SLFO guard among the checks it
+        // does not run. The target config is read once, for the
+        // required-maintainer check.
         let payload = SrPayload::new(
             "home:alice:branches:devel:tools",
             "foo",
@@ -9820,12 +9822,13 @@ mod tests {
             "plan names the unchecked SLE/SLFO guard: {:?}",
             dry.plan()
         );
-        assert!(
-            !http
-                .get_calls()
+        assert_eq!(
+            http.get_calls()
                 .iter()
-                .any(|(url, _)| url.contains("OSRT:Config")),
-            "dry-run reads no config: {:?}",
+                .filter(|(url, _)| url.contains("OSRT:Config"))
+                .count(),
+            1,
+            "dry-run reads the config once, for required maintainer: {:?}",
             http.get_calls()
         );
         assert!(http.post_calls().is_empty());
@@ -9906,6 +9909,11 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![
+                (
+                    "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/_attribute/OSRT:Config"
+                        .to_string(),
+                    true
+                ),
                 (
                     "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo"
                         .to_string(),
@@ -12455,8 +12463,7 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing
             .check_factory_record(&payload())
-            .err()
-            .expect("gone meta must error");
+            .expect_err("gone meta must error");
         assert_eq!(err.status(), Some(410));
     }
 
@@ -14319,6 +14326,10 @@ mod tests {
         );
         let http = FakeHttp::new()
             .with_project_meta("devel:languages:python")
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "baz devel:languages:python\n",
+            )
             .with_project_meta("openSUSE:Factory")
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -18481,6 +18492,10 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_project_meta("devel:languages:python")
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "baz devel:languages:python\n",
+            )
             .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
@@ -18550,7 +18565,7 @@ mod tests {
         // the source spec and its listing, the missing target spec
         // and listing, then the two Factory meta reads ran, the
         // missing one followed by its published-binary probe.
-        assert_eq!(http.get_calls().len(), 12);
+        assert_eq!(http.get_calls().len(), 13);
     }
 
     #[test]
@@ -19460,7 +19475,7 @@ mod tests {
             )
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
-                "bar devel:tools\n",
+                "bar devel:tools\nbaz devel:languages:python\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
@@ -19546,7 +19561,7 @@ mod tests {
             )
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
-                "bar devel:tools\n",
+                "bar devel:tools\nbaz devel:languages:python\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
@@ -19604,7 +19619,7 @@ mod tests {
             )
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
-                "bar devel:tools\n",
+                "bar devel:tools\nbaz devel:languages:python\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
@@ -20003,6 +20018,11 @@ mod tests {
                     true
                 ),
                 (
+                    "https://api.opensuse.org/source/openSUSE:Factory/_attribute/OSRT:Config"
+                        .to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
                 ),
@@ -20351,6 +20371,11 @@ mod tests {
                     true
                 ),
                 (
+                    "https://api.opensuse.org/source/openSUSE:Factory/_attribute/OSRT:Config"
+                        .to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
                 ),
@@ -20668,6 +20693,10 @@ mod tests {
         // to check against.
         let http = FakeHttp::new()
             .with_project_meta("devel:languages:python")
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "baz devel:languages:python\n",
+            )
             .with_project_meta("openSUSE:Factory")
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -20705,6 +20734,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 ErrorKind::NotFound,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let http = http.with_get(
             &warnings_search_url("openSUSE:Factory", "foo"),
             "<collection matches=\"0\"></collection>",
@@ -20723,6 +20753,15 @@ mod tests {
                 ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/_attribute/OSRT:Config"
+                        .to_string(),
+                    true
+                ),
+                (
+                    crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
                     true
                 ),
                 (
@@ -20967,6 +21006,11 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/_attribute/OSRT:Config"
+                        .to_string(),
                     true
                 ),
                 (

@@ -245,6 +245,39 @@ impl<'a> ObsClient<'a> {
             .map(|project| (project.clone(), package.to_string())))
     }
 
+    /// Whether `source_project` is a known devel project of
+    /// `openSUSE:Factory`: named in the Factory `OSRT:Config`
+    /// `devel-whitelist`, or a value in the Factory
+    /// devel-packages mapping. This is the membership upstream
+    /// check_source requires before accepting a Factory filing
+    /// with no recorded devel; a plausible devel-shaped name is
+    /// not membership. A config or index read failure is an
+    /// error, never `false` or `true`: membership is unproven
+    /// and the caller fails closed.
+    pub fn is_known_factory_devel_project(
+        &self,
+        source_project: &str,
+    ) -> Result<bool, GeectlError> {
+        if !valid_obs_name(source_project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {source_project:?}"),
+            ));
+        }
+        let config = self.sle_routing_config("openSUSE:Factory")?;
+        if config
+            .devel_whitelist
+            .iter()
+            .any(|entry| entry == source_project)
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .devel_packages_index()?
+            .values()
+            .any(|devel| devel.as_deref() == Some(source_project)))
+    }
+
     /// Whether `project`/`package` is git-backed, or None when
     /// the status cannot be determined: the meta read is
     /// authenticated, so a 404 here means the package is absent
@@ -355,6 +388,45 @@ mod tests {
         assert_eq!(
             client.devel_packages_lookup("hwdata").unwrap(),
             Some(("devel:openSUSE:Factory".to_string(), "hwdata".to_string()))
+        );
+    }
+
+    #[test]
+    fn known_factory_devel_project_membership() {
+        // Whitelisted and mapping-value sources are members; a
+        // plausible unknown is not.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/_attribute/OSRT:Config",
+                "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>devel-whitelist = server:monitoring:glitchtip\n</value></attribute></attributes>",
+            )
+            .with_get(DEVEL_PACKAGES_URL, "foo devel:languages:python\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .is_known_factory_devel_project("server:monitoring:glitchtip")
+                .unwrap()
+        );
+        assert!(
+            client
+                .is_known_factory_devel_project("devel:languages:python")
+                .unwrap()
+        );
+        assert!(
+            !client
+                .is_known_factory_devel_project("devel:unknown")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn known_factory_devel_project_unreadable_config_errors() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .is_known_factory_devel_project("devel:tools")
+                .is_err()
         );
     }
 
