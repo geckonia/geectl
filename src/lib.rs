@@ -215,7 +215,7 @@ pub mod validators {
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::validators::{
         DirCommitted, ListingCommitted, SourceEntry, UrlSourceReport, UrlSourceStatus,
-        check_url_sources, has_pending_url_downloads,
+        check_url_sources, has_pending_url_downloads, invalid_filename,
     };
     #[cfg(test)]
     #[doc(hidden)]

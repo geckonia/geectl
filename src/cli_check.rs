@@ -24,7 +24,11 @@
 //! `check source-files` cross-checks a package's spec `Source:` and
 //! `Patch:` entries against the files actually committed, in both
 //! directions: every entry must resolve to a committed file, and every
-//! committed source file must be referenced by an entry. `Source:`
+//! committed source file must be referenced by an entry. A committed
+//! file name the shared invalid-name judgement refuses (shell
+//! metacharacters, whitespace, a leading `-`) fails the run too,
+//! naming the file, whether or not an entry references it — the same
+//! refusal the validator registry makes. `Source:`
 //! values are usually bare filenames, sometimes URLs — only the
 //! basename is matched — and `%{name}`/`%{version}` pin to the spec's
 //! own tags, so a Source: naming one version while another is
@@ -66,7 +70,7 @@ use crate::rpm::{
 use crate::text::has_suffix_ci;
 use crate::validators::{
     DirCommitted, ListingCommitted, SourceEntry, UrlSourceReport, UrlSourceStatus,
-    check_url_sources,
+    check_url_sources, invalid_filename,
 };
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -99,7 +103,9 @@ pub enum CheckCommand {
     /// Cross-check a package's spec `Source:`/`Patch:` entries
     /// against the files actually committed: every entry must resolve
     /// to a committed file, and every committed source file must be
-    /// referenced by an entry. A mismatch fails the run (exit 24);
+    /// referenced by an entry. A committed file with an invalid name
+    /// (shell metacharacters, whitespace, a leading `-`) fails too.
+    /// A mismatch fails the run (exit 24);
     /// clean exits 0 with `verdict: "pass"`. Links are expanded, so a
     /// linked package is checked against the files the build sees.
     SourceFiles {
@@ -370,6 +376,7 @@ fn source_files_clean_payload(
         "entries": entries,
         "missing": [],
         "unreferenced": [],
+        "invalid": [],
         "verdict": "pass",
     })
 }
@@ -382,17 +389,25 @@ fn source_files_clean_text(header: &str, files: usize, entries: usize) -> String
 }
 
 /// The mismatch message: one summary line, then one line per
-/// `Source:`/`Patch:` entry with no committed file and per committed
-/// file with no entry.
+/// committed file with an invalid name, per `Source:`/`Patch:`
+/// entry with no committed file, and per committed file with no
+/// entry. An invalid name renders debug-quoted, like the
+/// registry finding: a name carrying a newline must not break
+/// the diagnostic line.
 fn source_mismatch_message(
     project: &str,
     package: &str,
+    invalid: &[String],
     missing: &[MissingSource],
     unreferenced: &[String],
 ) -> String {
     let mut text = format!(
         "Source:/Patch: entries do not match the committed files of {package} in {project}"
     );
+    for file in invalid {
+        text.push('\n');
+        text.push_str(&format!("{file:?} is not a valid package file name"));
+    }
     for entry in missing {
         text.push('\n');
         text.push_str(&format!(
@@ -428,12 +443,27 @@ fn source_files(
         .iter()
         .map(|entry| entry.name.clone())
         .collect();
+    // An invalid committed name refuses regardless of the spec,
+    // like the registry rule: the name alone is the problem, so
+    // a spec-less package carrying one fails validation (exit
+    // 24) naming it instead of reading as a plain no-spec input.
+    let invalid: Vec<String> = files
+        .iter()
+        .filter(|name| invalid_filename(name))
+        .cloned()
+        .collect();
     let spec_names: Vec<String> = files
         .iter()
         .filter(|name| has_suffix_ci(name, ".spec"))
         .cloned()
         .collect();
     if spec_names.is_empty() {
+        if !invalid.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::ValidationFailed,
+                source_mismatch_message(project, package, &invalid, &[], &[]),
+            ));
+        }
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!("no .spec file in {project}/{package}"),
@@ -496,7 +526,9 @@ fn source_files(
     // findings describe one drift from both sides.
     let mut unreferenced: Vec<String> = Vec::new();
     for file in &files {
-        if needs_no_source_line(file) {
+        if needs_no_source_line(file) || invalid_filename(file) {
+            // An invalid name already refused above; the
+            // unreferenced voice would only repeat it.
             continue;
         }
         let named = entries.iter().any(|entry| {
@@ -511,7 +543,7 @@ fn source_files(
             unreferenced.push(file.clone());
         }
     }
-    if missing.is_empty() && unreferenced.is_empty() {
+    if invalid.is_empty() && missing.is_empty() && unreferenced.is_empty() {
         Ok(CommandOutput::new(
             source_files_clean_payload(project, package, &spec_names, files.len(), entries.len()),
             source_files_clean_text(&header, files.len(), entries.len()),
@@ -519,7 +551,7 @@ fn source_files(
     } else {
         Err(GeectlError::new(
             ErrorKind::ValidationFailed,
-            source_mismatch_message(project, package, &missing, &unreferenced),
+            source_mismatch_message(project, package, &invalid, &missing, &unreferenced),
         ))
     }
 }
@@ -2664,6 +2696,48 @@ mod tests {
         );
     }
 
+    /// A committed file with an invalid name fails even when an
+    /// entry references it, and an invalid unreferenced file is
+    /// named once as invalid, not again as unreferenced: the
+    /// registry's invalid-filename refusal, in the leaf.
+    #[test]
+    fn source_files_flags_invalid_file_names() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nSource1: evil;rm.txt\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz", "evil;rm.txt", "-rf.txt"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                spec,
+            );
+        let client = source_files_client(&http);
+        let err = source_files(&client, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert_eq!(err.exit_code(), 24);
+        assert_eq!(
+            err.context,
+            "Source:/Patch: entries do not match the committed files of foo in home:alice\n\"evil;rm.txt\" is not a valid package file name\n\"-rf.txt\" is not a valid package file name"
+        );
+    }
+
+    /// An invalid name refuses even with no spec to cross-check:
+    /// the name alone is the problem, so the run fails validation
+    /// naming it instead of reading as a no-spec input error.
+    #[test]
+    fn source_files_flags_invalid_names_without_a_spec() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            &directory_xml(&["foo-2.0.tar.gz", "bad name.txt"]),
+        );
+        let client = source_files_client(&http);
+        let err = source_files(&client, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert_eq!(err.exit_code(), 24);
+        assert!(err.context.contains("\"bad name.txt\""), "{}", err.context);
+    }
+
     /// The build-side files no spec ever names are exempt: the
     /// baselibs config, the check-in hook, the keyring, the rpmlintrc,
     /// the obscpio archive and its obsinfo metadata, the link and
@@ -2867,6 +2941,7 @@ mod tests {
             source_mismatch_message(
                 "p",
                 "foo",
+                &["bad name.txt".to_string()],
                 &[MissingSource {
                     spec: "foo.spec".to_string(),
                     kind: "Patch",
@@ -2874,7 +2949,7 @@ mod tests {
                 }],
                 &["stray.txt".to_string()],
             ),
-            "Source:/Patch: entries do not match the committed files of foo in p\nPatch: gone.patch in foo.spec matches no committed file\nstray.txt is in the package but referenced by no Source: or Patch: in the spec"
+            "Source:/Patch: entries do not match the committed files of foo in p\n\"bad name.txt\" is not a valid package file name\nPatch: gone.patch in foo.spec matches no committed file\nstray.txt is in the package but referenced by no Source: or Patch: in the spec"
         );
     }
 
