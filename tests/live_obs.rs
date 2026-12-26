@@ -2685,7 +2685,7 @@ fn live_comment_create_and_list_round_trips() {
     let (id, _) = file_live_request(&client, "2.0");
     let dry = DryRun::new(false);
     client
-        .add_comment(&id, "first comment", None, &dry)
+        .add_comment(&id, "first comment", None, None, &dry)
         .expect("comment on the request on the live instance");
     let comments = client
         .list_comments(&id)
@@ -2697,7 +2697,7 @@ fn live_comment_create_and_list_round_trips() {
     let first_id = comments[0].id;
     let first_id_str = first_id.to_string();
     client
-        .add_comment(&id, "reply to the first", Some(&first_id_str), &dry)
+        .add_comment(&id, "reply to the first", Some(&first_id_str), None, &dry)
         .expect("reply to the comment on the live instance");
     let comments = client
         .list_comments(&id)
@@ -2787,7 +2787,7 @@ fn live_pull_request_comment_round_trip() {
     let reference = PullRequestRef::Obs(id.parse().expect("a filed request id is numeric"));
     let pr = PullRequestClient::new(Some(&client), None);
     let comment = pr
-        .comment(&reference, "first comment", None, &dry)
+        .comment(&reference, "first comment", None, None, &dry)
         .expect("typed comment comments on the request")
         .expect("a live comment returns the comment");
     assert_eq!(comment.author, "Admin");
@@ -2795,7 +2795,13 @@ fn live_pull_request_comment_round_trip() {
     assert_eq!(comment.parent_id, None);
     let first_id = comment.id.to_string();
     let reply = pr
-        .comment(&reference, "reply to the first", Some(&first_id), &dry)
+        .comment(
+            &reference,
+            "reply to the first",
+            Some(&first_id),
+            None,
+            &dry,
+        )
         .expect("typed comment replies to the comment")
         .expect("a live reply returns the comment");
     assert_eq!(reply.body, "reply to the first");

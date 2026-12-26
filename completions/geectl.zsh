@@ -1688,7 +1688,15 @@ _arguments "${_arguments_options[@]}" : \
 (add-comment)
 _arguments "${_arguments_options[@]}" : \
 '--comment=[The comment text. Values starting with \`-\` are taken literally\: the body may open with a \`- \` bullet]:COMMENT:_default' \
-'--parent=[The comment being replied to, when this is a reply]:PARENT:_default' \
+'--parent=[The comment being replied to, when this is a reply. Refused beside the anchor flags\: a reply threads onto its parent'\''s action and anchor]:PARENT:_default' \
+'--target-project=[The target project of the request action the comment is created on. With \`--target-package\` it selects the action when the request has more than one]:TARGET_PROJECT:_default' \
+'--target-package=[The target package of the request action the comment is created on (needs its \`--target-project\`)]:TARGET_PACKAGE:_default' \
+'--action-id=[The id of the request action the comment is created on, selecting it directly]:ACTION_ID:_default' \
+'--diff-file-index=[The index of the file in the request diff the comment is on. Needs \`--diff-line-number\`; \`--filename\` names the file instead]:DIFF_FILE_INDEX:_default' \
+'--filename=[The name of the file in the request diff the comment is on, resolved to its index by the server. Needs \`--diff-line-number\`]:FILENAME:_default' \
+'--diff-line-number=[The line in the diff file the comment is on, counting from 1. Needs \`--diff-file-index\` or \`--filename\`]:DIFF_LINE_NUMBER:_default' \
+'--source-rev=[The source revision the diff comment is made against. Without it the server takes the revision from the request action]:SOURCE_REV:_default' \
+'--target-rev=[The target revision the diff comment is made against. Without it the server takes the revision from the request action]:TARGET_REV:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
@@ -4310,6 +4318,14 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--comment=[The comment text. Values starting with \`-\` are taken literally\: the body may open with a \`- \` bullet]:COMMENT:_default' \
 '--parent=[The comment being replied to, when this is a reply (OBS only; refused on a Gitea ref)]:PARENT:_default' \
+'--target-project=[The target project of the request action the comment is created on. With \`--target-package\` it selects the action when the request has more than one]:TARGET_PROJECT:_default' \
+'--target-package=[The target package of the request action the comment is created on (needs its \`--target-project\`)]:TARGET_PACKAGE:_default' \
+'--action-id=[The id of the request action the comment is created on, selecting it directly]:ACTION_ID:_default' \
+'--diff-file-index=[The index of the file in the request diff the comment is on. Needs \`--diff-line-number\`; \`--filename\` names the file instead]:DIFF_FILE_INDEX:_default' \
+'--filename=[The name of the file in the request diff the comment is on, resolved to its index by the server. Needs \`--diff-line-number\`]:FILENAME:_default' \
+'--diff-line-number=[The line in the diff file the comment is on, counting from 1. Needs \`--diff-file-index\` or \`--filename\`]:DIFF_LINE_NUMBER:_default' \
+'--source-rev=[The source revision the diff comment is made against. Without it the server takes the revision from the request action]:SOURCE_REV:_default' \
+'--target-rev=[The target revision the diff comment is made against. Without it the server takes the revision from the request action]:TARGET_REV:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
@@ -8697,7 +8713,7 @@ _geectl__subcmd__help__subcmd__request_commands() {
 'try-change-state:Best-effort state change\: try it, and report whether it happened' \
 'add-review:Ask a user, group, project, or package to review a submit request' \
 'change-review-state:Change the state of one review on a submit request\: accept it, decline it, or reopen it to new' \
-'add-comment:Comment on a submit request, optionally as a reply to another comment' \
+'add-comment:Comment on a submit request, optionally as a reply to another comment, or anchored to a request action and a diff position with the anchor flags' \
 'file:File a submit request\: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user. Repeat \`--also-submit-json\` to file several submit actions as ONE multi-action request under the one \`--description\`, so lockstep packages land in one staging project instead of splitting across separate requests; every pair runs the same checks a single submit runs, and an omitted target resolves like the primary pair'\''s' \
 'refile:File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
@@ -10462,7 +10478,7 @@ _geectl__subcmd__request_commands() {
 'try-change-state:Best-effort state change\: try it, and report whether it happened' \
 'add-review:Ask a user, group, project, or package to review a submit request' \
 'change-review-state:Change the state of one review on a submit request\: accept it, decline it, or reopen it to new' \
-'add-comment:Comment on a submit request, optionally as a reply to another comment' \
+'add-comment:Comment on a submit request, optionally as a reply to another comment, or anchored to a request action and a diff position with the anchor flags' \
 'file:File a submit request\: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user. Repeat \`--also-submit-json\` to file several submit actions as ONE multi-action request under the one \`--description\`, so lockstep packages land in one staging project instead of splitting across separate requests; every pair runs the same checks a single submit runs, and an omitted target resolves like the primary pair'\''s' \
 'refile:File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
@@ -10604,7 +10620,7 @@ _geectl__subcmd__request__subcmd__help_commands() {
 'try-change-state:Best-effort state change\: try it, and report whether it happened' \
 'add-review:Ask a user, group, project, or package to review a submit request' \
 'change-review-state:Change the state of one review on a submit request\: accept it, decline it, or reopen it to new' \
-'add-comment:Comment on a submit request, optionally as a reply to another comment' \
+'add-comment:Comment on a submit request, optionally as a reply to another comment, or anchored to a request action and a diff position with the anchor flags' \
 'file:File a submit request\: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user. Repeat \`--also-submit-json\` to file several submit actions as ONE multi-action request under the one \`--description\`, so lockstep packages land in one staging project instead of splitting across separate requests; every pair runs the same checks a single submit runs, and an omitted target resolves like the primary pair'\''s' \
 'refile:File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \

@@ -77,15 +77,15 @@ use crate::obs::forward_check::{clean_text, valid_ymd_date, ymd_days_ago};
 use crate::obs::payload::change_devel_remediation;
 use crate::obs::request::validate_request_id;
 use crate::obs::{
-    AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep,
+    AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CommentAnchor,
     CreateRequestAction, CreateRequestOutcome, CreateRequestPayload, CveId, DeletePayload,
-    DeleteTarget, DryRun, FACTORY_PROJECT, FiledMaintenanceIncident, FiledRequest,
-    ForwardActionResult, ForwardCheckResult, ForwardCheckVerdict, ForwardResult, FreshnessOutcome,
-    IncomingRequests, MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload,
-    NoRecordedDevel, ObsClient, ReleasePayload, Request, RequestAction, RequestComment,
-    RequestHistory, RequestPriority, RequestReview, RequestSearch, RequestStaleness,
-    RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState, ReviewTarget,
-    RevisionSpec, SetBugownerPayload, SourceLinkStatus, SrFiling, SrPayload,
+    DeleteTarget, DiffFile, DiffPosition, DryRun, FACTORY_PROJECT, FiledMaintenanceIncident,
+    FiledRequest, ForwardActionResult, ForwardCheckResult, ForwardCheckVerdict, ForwardResult,
+    FreshnessOutcome, IncomingRequests, MaintainershipReader, MaintenanceIncidentPayload,
+    MaintenanceReleasePayload, NoRecordedDevel, ObsClient, ReleasePayload, Request, RequestAction,
+    RequestComment, RequestHistory, RequestPriority, RequestReview, RequestSearch,
+    RequestStaleness, RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState,
+    ReviewTarget, RevisionSpec, SetBugownerPayload, SourceLinkStatus, SrFiling, SrPayload,
 };
 use crate::obs_name::valid_obs_name;
 use crate::output::CommandOutput;
@@ -102,6 +102,110 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+
+/// The anchor flags for a new request comment, shared by
+/// `request add-comment` and `pull-request comment`: the request
+/// action the comment is created on, selected by target or by
+/// action id, and the diff position it is anchored to. Flag names
+/// mirror the server's create parameters.
+#[derive(Debug, Clone, Default, Args)]
+pub(crate) struct CommentAnchorArgs {
+    /// The target project of the request action the comment is
+    /// created on. With `--target-package` it selects the action
+    /// when the request has more than one.
+    #[arg(long)]
+    pub(crate) target_project: Option<String>,
+    /// The target package of the request action the comment is
+    /// created on (needs its `--target-project`).
+    #[arg(long)]
+    pub(crate) target_package: Option<String>,
+    /// The id of the request action the comment is created on,
+    /// selecting it directly.
+    #[arg(long)]
+    pub(crate) action_id: Option<String>,
+    /// The index of the file in the request diff the comment is
+    /// on. Needs `--diff-line-number`; `--filename` names the
+    /// file instead.
+    #[arg(long)]
+    pub(crate) diff_file_index: Option<u64>,
+    /// The name of the file in the request diff the comment is
+    /// on, resolved to its index by the server. Needs
+    /// `--diff-line-number`.
+    #[arg(long)]
+    pub(crate) filename: Option<String>,
+    /// The line in the diff file the comment is on, counting
+    /// from 1. Needs `--diff-file-index` or `--filename`.
+    #[arg(long)]
+    pub(crate) diff_line_number: Option<u64>,
+    /// The source revision the diff comment is made against.
+    /// Without it the server takes the revision from the request
+    /// action.
+    #[arg(long)]
+    pub(crate) source_rev: Option<String>,
+    /// The target revision the diff comment is made against.
+    /// Without it the server takes the revision from the request
+    /// action.
+    #[arg(long)]
+    pub(crate) target_rev: Option<String>,
+}
+
+impl CommentAnchorArgs {
+    /// The validated anchor the flags name, or `None` when no
+    /// anchor flag is given.
+    pub(crate) fn anchor(&self) -> Result<Option<CommentAnchor>, GeectlError> {
+        let diff = DiffPosition::new(
+            self.diff_file_index,
+            self.filename.as_deref(),
+            self.diff_line_number,
+            self.source_rev.as_deref(),
+            self.target_rev.as_deref(),
+        )?;
+        let anchor = CommentAnchor::new(
+            self.target_project.as_deref(),
+            self.target_package.as_deref(),
+            self.action_id.as_deref(),
+            diff,
+        )?;
+        Ok((!anchor.is_empty()).then_some(anchor))
+    }
+}
+
+/// The anchor as payload JSON, keyed by the server's create
+/// parameter names; `null` when the comment carries no anchor.
+pub(crate) fn comment_anchor_json(anchor: Option<&CommentAnchor>) -> Value {
+    match anchor {
+        None => Value::Null,
+        Some(anchor) => {
+            let (diff_file_index, filename, diff_line_number, source_rev, target_rev) =
+                match &anchor.diff {
+                    None => (None, None, None, None, None),
+                    Some(diff) => {
+                        let (index, filename) = match &diff.file {
+                            DiffFile::Index(index) => (Some(*index), None),
+                            DiffFile::Name(filename) => (None, Some(filename.clone())),
+                        };
+                        (
+                            index,
+                            filename,
+                            Some(diff.line),
+                            diff.source_rev.clone(),
+                            diff.target_rev.clone(),
+                        )
+                    }
+                };
+            json!({
+                "target_project": anchor.target_project,
+                "target_package": anchor.target_package,
+                "action_id": anchor.action_id,
+                "diff_file_index": diff_file_index,
+                "filename": filename,
+                "diff_line_number": diff_line_number,
+                "source_rev": source_rev,
+                "target_rev": target_rev,
+            })
+        }
+    }
+}
 
 /// The `request` subcommands: one leaf per library operation, named
 /// after the operation in kebab-case.
@@ -428,7 +532,9 @@ pub enum RequestCommand {
         #[arg(long, default_value = "", allow_hyphen_values = true)]
         comment: String,
     },
-    /// Comment on a submit request, optionally as a reply to another comment.
+    /// Comment on a submit request, optionally as a reply to
+    /// another comment, or anchored to a request action and a
+    /// diff position with the anchor flags.
     AddComment {
         /// The request id.
         id: String,
@@ -441,8 +547,13 @@ pub enum RequestCommand {
         )]
         body: String,
         /// The comment being replied to, when this is a reply.
+        /// Refused beside the anchor flags: a reply threads onto
+        /// its parent's action and anchor.
         #[arg(long)]
         parent: Option<String>,
+        /// The action and diff anchor for a new comment.
+        #[command(flatten)]
+        anchor: CommentAnchorArgs,
     },
     /// File a submit request: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user. Repeat `--also-submit-json` to file several submit actions as ONE multi-action request under the one `--description`, so lockstep packages land in one staging project instead of splitting across separate requests; every pair runs the same checks a single submit runs, and an omitted target resolves like the primary pair's.
     File {
@@ -1542,20 +1653,33 @@ pub fn run_request(
                 Ok(CommandOutput::new(payload, text))
             })
         }
-        RequestCommand::AddComment { id, body, parent } => {
+        RequestCommand::AddComment {
+            id,
+            body,
+            parent,
+            anchor: anchor_args,
+        } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             with_client(debug, instance, |client| {
-                client.add_comment(&id, &body, parent.as_deref(), &dry_run)?;
+                // Auth precedes validation: the anchor validates
+                // after the client resolves.
+                let anchor = anchor_args.anchor()?;
+                client.add_comment(&id, &body, parent.as_deref(), anchor.as_ref(), &dry_run)?;
                 let mut payload = json!({
                     "id": request_id_json(&id),
                     "body": body,
+                    "anchor": comment_anchor_json(anchor.as_ref()),
                     "dry_run": dry_run.enabled(),
                 });
                 add_plan(&mut payload, &dry_run);
+                let anchored = match &anchor {
+                    Some(anchor) => format!(" on {}", anchor.describe()),
+                    None => String::new(),
+                };
                 let text = if dry_run.enabled() {
-                    format!("dry-run: would comment on request {id}: {body}")
+                    format!("dry-run: would comment on request {id}{anchored}: {body}")
                 } else {
-                    format!("commented on request {id}: {body}")
+                    format!("commented on request {id}{anchored}: {body}")
                 };
                 Ok(CommandOutput::new(payload, text))
             })
@@ -6842,6 +6966,35 @@ mod tests {
             cli.command,
             RequestCommand::AddComment { body, .. } if body == "noted"
         ));
+    }
+
+    #[test]
+    fn clap_add_comment_anchor_flags_validate() {
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "add-comment",
+            "42",
+            "--body",
+            "noted",
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "vim",
+            "--filename",
+            "vim.spec",
+            "--diff-line-number",
+            "42",
+        ])
+        .unwrap();
+        let RequestCommand::AddComment { anchor, .. } = cli.command else {
+            panic!("add-comment parses");
+        };
+        let anchor = anchor.anchor().unwrap().expect("anchor present");
+        assert_eq!(anchor.describe(), "openSUSE:Factory/vim vim.spec:42");
+        assert_eq!(
+            comment_anchor_json(Some(&anchor))["diff_line_number"],
+            json!(42)
+        );
     }
 
     #[test]

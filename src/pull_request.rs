@@ -21,8 +21,8 @@ use crate::gitea_name::{valid_gitea_name, valid_scmsync_owner_name};
 use crate::gitea_tree::GiteaTreeView;
 use crate::obs::payload::MAX_GITEA_FORWARD_NAME_CHARS;
 use crate::obs::request::{
-    AcceptCleanup, AcceptCleanupOutcome, ForwardActionResult, ForwardResult, Request,
-    RequestAction, RequestSearch, RequestState, ReviewState, ReviewTarget,
+    AcceptCleanup, AcceptCleanupOutcome, CommentAnchor, DiffFile, ForwardActionResult,
+    ForwardResult, Request, RequestAction, RequestSearch, RequestState, ReviewState, ReviewTarget,
     validate_comment_body_and_parent, validate_request_id,
 };
 use crate::obs::{
@@ -2385,15 +2385,55 @@ impl<'a> PullRequestClient<'a> {
         )
     }
 
+    /// Whether a re-read comment carries the anchor the post
+    /// asked for. A diff anchor matches on the line, on the file
+    /// when the caller named it, and on the target when the
+    /// caller named both halves; a server without diff-comment
+    /// create ignores the parameters and the plain comment it
+    /// creates matches nothing, so the post fails instead of
+    /// reporting an anchored comment that is not anchored. An
+    /// anchor without a diff position, and no anchor, match any
+    /// comment: the list carries no action placement to check.
+    fn anchor_matches(
+        anchor: Option<&CommentAnchor>,
+        diff: Option<&crate::obs::request::DiffAnchor>,
+    ) -> bool {
+        let Some(position) = anchor.and_then(|anchor| anchor.diff.as_ref()) else {
+            return true;
+        };
+        let Some(diff) = diff else {
+            return false;
+        };
+        if diff.line != position.line {
+            return false;
+        }
+        if let DiffFile::Name(filename) = &position.file
+            && diff.file != *filename
+        {
+            return false;
+        }
+        if let Some(anchor) = anchor
+            && let (Some(project), Some(package)) = (&anchor.target_project, &anchor.target_package)
+            && diff.target != format!("{project}/{package}")
+        {
+            return false;
+        }
+        true
+    }
+
     /// Comment on a pull request. `parent` threads the reply
     /// under that comment on OBS and is refused on a Gitea ref:
-    /// issue comments do not thread. Returns the created comment,
-    /// or `None` in dry-run.
+    /// issue comments do not thread. `anchor` selects the OBS
+    /// request action the comment is created on and the diff
+    /// position it is anchored to, and is refused on a Gitea ref:
+    /// issue comments carry no diff position. Returns the created
+    /// comment, or `None` in dry-run.
     pub fn comment(
         &self,
         reference: &PullRequestRef,
         body: &str,
         parent: Option<&str>,
+        anchor: Option<&CommentAnchor>,
         dry_run: &DryRun,
     ) -> Result<Option<ReviewComment>, GeectlError> {
         match reference {
@@ -2404,8 +2444,17 @@ impl<'a> PullRequestClient<'a> {
                 // the baseline read, and the parsed parent is what
                 // the re-read matches on.
                 let parent_id = validate_comment_body_and_parent(body, parent)?;
+                if let Some(anchor) = anchor.filter(|anchor| !anchor.is_empty()) {
+                    anchor.validate()?;
+                    if parent_id.is_some() {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "a reply threads onto its parent comment; an anchor beside --parent names two landings",
+                        ));
+                    }
+                }
                 if dry_run.enabled() {
-                    obs.add_comment(&id.to_string(), body, parent, dry_run)?;
+                    obs.add_comment(&id.to_string(), body, parent, anchor, dry_run)?;
                     return Ok(None);
                 }
                 // The POST answers only a status, no id: the posted
@@ -2433,7 +2482,7 @@ impl<'a> PullRequestClient<'a> {
                     )
                 })?;
                 let baseline = baseline.iter().map(|comment| comment.id).max();
-                obs.add_comment(&id.to_string(), body, parent, dry_run)?;
+                obs.add_comment(&id.to_string(), body, parent, anchor, dry_run)?;
                 let author = obs.credentials().username();
                 let comments = obs.list_comments(&id.to_string()).map_err(|err| {
                     GeectlError::new(
@@ -2451,6 +2500,7 @@ impl<'a> PullRequestClient<'a> {
                             && author.is_none_or(|author| comment.who == author)
                             && baseline.is_none_or(|baseline| comment.id > baseline)
                             && comment.parent_id == parent_id
+                            && Self::anchor_matches(anchor, comment.diff.as_ref())
                     })
                     .map(|comment| ReviewComment {
                         id: comment.id,
@@ -2490,6 +2540,15 @@ impl<'a> PullRequestClient<'a> {
                         ErrorKind::UnsupportedFlagForBackend,
                         format!(
                             "--parent {parent} does not apply to a Gitea pull request: issue comments do not thread"
+                        ),
+                    ));
+                }
+                if let Some(anchor) = anchor.filter(|anchor| !anchor.is_empty()) {
+                    return Err(GeectlError::new(
+                        ErrorKind::UnsupportedFlagForBackend,
+                        format!(
+                            "a comment anchor ({}) does not apply to a Gitea pull request: issue comments carry no diff position",
+                            anchor.describe()
                         ),
                     ));
                 }
@@ -2603,7 +2662,7 @@ impl<'a> PullRequestClient<'a> {
             )),
             PullRequestRef::Gitea { .. } => {
                 let body = build_comment_body(project, package, link, outcomes);
-                self.comment(reference, &body, None, dry_run)
+                self.comment(reference, &body, None, None, dry_run)
             }
         }
     }
@@ -8940,7 +8999,7 @@ mod tests {
             );
         let obs = obs_client(&http);
         let comment = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .comment(&obs_ref(), "Looks good.", None, None, &DryRun::new(false))
             .unwrap()
             .unwrap();
         assert_eq!(comment.id, 7);
@@ -8965,7 +9024,7 @@ mod tests {
             );
         let obs = obs_client(&http);
         let err = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .comment(&obs_ref(), "Looks good.", None, None, &DryRun::new(false))
             .expect_err("a re-read with no matching comment must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
@@ -8993,7 +9052,7 @@ mod tests {
             );
         let obs = obs_client(&http);
         let comment = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .comment(&obs_ref(), "Looks good.", None, None, &DryRun::new(false))
             .unwrap()
             .unwrap();
         assert_eq!(comment.id, 9);
@@ -9026,7 +9085,7 @@ mod tests {
         )
         .unwrap();
         let comment = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .comment(&obs_ref(), "Looks good.", None, None, &DryRun::new(false))
             .unwrap()
             .unwrap();
         assert_eq!(comment.id, 7);
@@ -9056,7 +9115,7 @@ mod tests {
         )
         .unwrap();
         let err = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .comment(&obs_ref(), "Looks good.", None, None, &DryRun::new(false))
             .expect_err("a re-read with no matching comment must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
@@ -9085,7 +9144,7 @@ mod tests {
             );
         let obs = obs_client(&http);
         let err = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .comment(&obs_ref(), "Looks good.", None, None, &DryRun::new(false))
             .expect_err("a re-read with only an older match must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
@@ -9110,7 +9169,7 @@ mod tests {
             );
         let obs = obs_client(&http);
         let err = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .comment(&obs_ref(), "Looks good.", None, None, &DryRun::new(false))
             .expect_err("a failed baseline read must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.to_string().contains("before commenting failed"));
@@ -9125,7 +9184,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = obs_client(&http);
         let err = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "", None, &DryRun::new(false))
+            .comment(&obs_ref(), "", None, None, &DryRun::new(false))
             .expect_err("an empty comment must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
@@ -9140,7 +9199,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = obs_client(&http);
         let err = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "   ", None, &DryRun::new(false))
+            .comment(&obs_ref(), "   ", None, None, &DryRun::new(false))
             .expect_err("a blank comment must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
@@ -9159,6 +9218,7 @@ mod tests {
                 &obs_ref(),
                 "Looks good.",
                 Some("not-a-number"),
+                None,
                 &DryRun::new(false),
             )
             .expect_err("a malformed parent must fail");
@@ -9186,7 +9246,13 @@ mod tests {
             );
         let obs = obs_client(&http);
         let comment = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", Some("1"), &DryRun::new(false))
+            .comment(
+                &obs_ref(),
+                "Looks good.",
+                Some("1"),
+                None,
+                &DryRun::new(false),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(comment.id, 9);
@@ -9211,7 +9277,13 @@ mod tests {
             );
         let obs = obs_client(&http);
         let err = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", Some("1"), &DryRun::new(false))
+            .comment(
+                &obs_ref(),
+                "Looks good.",
+                Some("1"),
+                None,
+                &DryRun::new(false),
+            )
             .expect_err("a re-read with no comment under the parent must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
@@ -9236,7 +9308,7 @@ mod tests {
             );
         let obs = obs_client(&http);
         let err = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .comment(&obs_ref(), "Looks good.", None, None, &DryRun::new(false))
             .expect_err("a failed baseline read must fail");
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         assert!(err.to_string().contains("before commenting failed"));
@@ -9251,11 +9323,103 @@ mod tests {
         );
         let obs = obs_client(&http);
         let comment = act_client(Some(&obs), None)
-            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(true))
+            .comment(&obs_ref(), "Looks good.", None, None, &DryRun::new(true))
             .unwrap();
         assert!(comment.is_none());
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
+    }
+
+    fn diff_anchor() -> CommentAnchor {
+        let diff = crate::obs::DiffPosition::new(None, Some("vim.spec"), Some(42), None, None)
+            .expect("diff position validates")
+            .expect("diff position present");
+        CommentAnchor::new(Some("openSUSE:Factory"), Some("vim"), None, Some(diff))
+            .expect("anchor validates")
+    }
+
+    #[test]
+    fn comment_obs_diff_anchor_posts_and_matches_the_anchored_re_read() {
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/1398977?target_project=openSUSE%3AFactory&target_package=vim&filename=vim.spec&diff_line_number=42",
+                "<status code=\"ok\" />",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/comments/request/1398977",
+                &[
+                    "<comments></comments>",
+                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 42:
+
+please fix</comment></comments>"#,
+                ],
+            );
+        let obs = obs_client(&http);
+        let anchor = diff_anchor();
+        let comment = act_client(Some(&obs), None)
+            .comment(
+                &obs_ref(),
+                "please fix",
+                None,
+                Some(&anchor),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(comment.id, 9);
+        assert_eq!(comment.diff_target.as_deref(), Some("openSUSE:Factory/vim"));
+        assert_eq!(comment.diff_file.as_deref(), Some("vim.spec"));
+        assert_eq!(comment.diff_line, Some(42));
+    }
+
+    #[test]
+    fn comment_obs_diff_anchor_fails_when_the_server_creates_a_plain_comment() {
+        // A server without diff-comment create ignores the anchor
+        // parameters and creates a plain comment: the re-read
+        // carries no diff anchor, so the post fails instead of
+        // reporting an anchored comment.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/1398977?target_project=openSUSE%3AFactory&target_package=vim&filename=vim.spec&diff_line_number=42",
+                "<status code=\"ok\" />",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/comments/request/1398977",
+                &[
+                    "<comments></comments>",
+                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">please fix</comment></comments>"#,
+                ],
+            );
+        let obs = obs_client(&http);
+        let anchor = diff_anchor();
+        let err = act_client(Some(&obs), None)
+            .comment(
+                &obs_ref(),
+                "please fix",
+                None,
+                Some(&anchor),
+                &DryRun::new(false),
+            )
+            .expect_err("a plain re-read must not pass as a diff comment");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn comment_gitea_refuses_an_anchor() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let anchor = diff_anchor();
+        let err = act_client(None, Some(&gitea))
+            .comment(
+                &gitea_ref(),
+                "One nit.",
+                None,
+                Some(&anchor),
+                &DryRun::new(false),
+            )
+            .expect_err("an anchor on a Gitea ref must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -9266,7 +9430,7 @@ mod tests {
         );
         let gitea = gitea_client(&http);
         let comment = act_client(None, Some(&gitea))
-            .comment(&gitea_ref(), "One nit.", None, &DryRun::new(false))
+            .comment(&gitea_ref(), "One nit.", None, None, &DryRun::new(false))
             .unwrap()
             .unwrap();
         assert_eq!(comment.id, 7);
@@ -9280,7 +9444,13 @@ mod tests {
         let http = FakeHttp::new();
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
-            .comment(&gitea_ref(), "A reply.", Some("7"), &DryRun::new(false))
+            .comment(
+                &gitea_ref(),
+                "A reply.",
+                Some("7"),
+                None,
+                &DryRun::new(false),
+            )
             .expect_err("a parent on a Gitea ref must fail");
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--parent 7"));
@@ -9293,7 +9463,7 @@ mod tests {
         let http = FakeHttp::new();
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
-            .comment(&gitea_ref(), "", None, &DryRun::new(false))
+            .comment(&gitea_ref(), "", None, None, &DryRun::new(false))
             .expect_err("an empty comment must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.post_calls().is_empty());
@@ -9307,7 +9477,7 @@ mod tests {
         let http = FakeHttp::new();
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
-            .comment(&gitea_ref(), "  \n\t ", None, &DryRun::new(false))
+            .comment(&gitea_ref(), "  \n\t ", None, None, &DryRun::new(false))
             .expect_err("a blank comment must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.post_calls().is_empty());
