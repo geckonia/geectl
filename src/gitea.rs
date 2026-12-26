@@ -4785,10 +4785,15 @@ impl<'a> GiteaClient<'a> {
     /// blob whose advertised size passes the cap refuses
     /// before its content is decoded, and decoded bytes past
     /// the cap refuse even inside the envelope allowance. The
-    /// cap must be at least 1; a cap past the transport limit
-    /// still reads bounded by that limit, so a blob whose
-    /// encoded form passes it refuses as over-cap. Same
-    /// validation and response checks as `repo_blob`.
+    /// cap must be at least 1. The derived transport cap
+    /// saturates at the transport's 100 MiB body limit, so a
+    /// decoded cap above 78,640,128 bytes (about 75 MiB — the
+    /// largest decoded size whose base64 form plus the
+    /// envelope allowance fits the limit) cannot be honoured
+    /// in full: a blob near such a cap whose encoded form
+    /// plus its envelope passes the limit refuses as over-cap
+    /// even under the caller's cap. Same validation and
+    /// response checks as `repo_blob`.
     pub fn repo_blob_capped(
         &self,
         owner: &str,
@@ -8769,20 +8774,6 @@ fn parse_branch(
     Ok(parsed)
 }
 
-/// Parse a git-trees response into its typed form. The tree SHA
-/// the server answers with is a checksum, not free text: a value
-/// that is not exactly 40 or 64 hex digits is a malformed
-/// response, never a tree. The same holds for every entry SHA:
-/// a blob or subtree SHA that is not a full hex SHA is a
-/// malformed response, never a listing entry.
-/// Parse a blob response: the SHA must match the one asked
-/// for, the encoding must be `base64`, and the content must
-/// decode. A response for another blob, or in another encoding,
-/// is a server error — the caller asked for this blob's bytes.
-/// When the server supplies a size, the decoded bytes must
-/// match it: a blob above the server's cap answers with omitted
-/// content and a nonzero size, which must never read as an
-/// empty file.
 /// The JSON envelope allowance in a capped blob read's
 /// transport cap: the field names, the blob SHA, the size,
 /// and the encoding around the base64 content, with room
@@ -8804,6 +8795,14 @@ fn blob_transport_cap(max_bytes: usize) -> usize {
         .min(crate::http::MAX_BODY_BYTES)
 }
 
+/// Parse a blob response: the SHA must match the one asked
+/// for, the encoding must be `base64`, and the content must
+/// decode. A response for another blob, or in another encoding,
+/// is a server error — the caller asked for this blob's bytes.
+/// When the server supplies a size, the decoded bytes must
+/// match it: a blob above the server's cap answers with omitted
+/// content and a nonzero size, which must never read as an
+/// empty file.
 fn parse_blob(
     body: &str,
     owner: &str,
@@ -8887,6 +8886,12 @@ fn parse_blob(
     Ok(decoded)
 }
 
+/// Parse a git-trees response into its typed form. The tree SHA
+/// the server answers with is a checksum, not free text: a value
+/// that is not exactly 40 or 64 hex digits is a malformed
+/// response, never a tree. The same holds for every entry SHA:
+/// a blob or subtree SHA that is not a full hex SHA is a
+/// malformed response, never a listing entry.
 fn parse_tree(
     body: &str,
     owner: &str,
@@ -12424,6 +12429,13 @@ mod tests {
         // at the transport limit for a cap past it.
         assert_eq!(blob_transport_cap(3), 4 + BLOB_JSON_ENVELOPE_BYTES);
         assert_eq!(blob_transport_cap(4), 8 + BLOB_JSON_ENVELOPE_BYTES);
+        // The saturation threshold the public doc states:
+        // 78,640,128 decoded bytes is the largest cap whose
+        // base64 form plus the envelope allowance fits the
+        // transport limit exactly; one byte past it the
+        // derived cap saturates instead of growing.
+        assert_eq!(blob_transport_cap(78_640_128), crate::http::MAX_BODY_BYTES);
+        assert_eq!(blob_transport_cap(78_640_129), crate::http::MAX_BODY_BYTES);
         assert_eq!(blob_transport_cap(usize::MAX), crate::http::MAX_BODY_BYTES);
         assert_eq!(
             blob_transport_cap(crate::http::MAX_BODY_BYTES),

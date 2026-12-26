@@ -337,6 +337,19 @@ pub mod validators {
             Ok(())
         }
 
+        /// The budget refusal for one file, however it was
+        /// caught: at read time by a remaining-budget cap, or
+        /// at charge time by the retained length.
+        pub(crate) fn refusal(&self, name: &str) -> crate::error::GeectlError {
+            crate::error::GeectlError::new(
+                crate::error::ErrorKind::ServerError,
+                format!(
+                    "refusing to validate: retaining {name:?} would push the retained bytes past the {}-byte budget ({} bytes already retained)",
+                    self.max_bytes, self.total
+                ),
+            )
+        }
+
         /// Charge one file's bytes when they fit, for a file
         /// only signature verification reads: a signed payload
         /// that does not fit the remaining budget is omitted —
