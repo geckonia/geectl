@@ -68,12 +68,13 @@
 //! proxy as `Proxy-Authorization: Basic` on CONNECT. SOCKS proxies
 //! (`socks5://`, `socks4://`) are honoured too.
 //!
-//! Session cookies: a response to a Basic- or
+//! Session cookies: a 2xx response to a Basic- or
 //! Signature-authenticated request can carry a session cookie,
 //! and the next request to the same origin for the same login
 //! sends that cookie instead of the `Authorization` header,
 //! sparing the server a credential verification per request
-//! (see `crate::session_cookie`). A 401 on a
+//! (see `crate::session_cookie`). A non-2xx response proves no
+//! authenticated session and stores nothing. A 401 on a
 //! cookie-authenticated request drops the cookie and retries
 //! the request once with the credential — including a
 //! non-retryable mutation, which a 401 refused before it ran.
@@ -1935,21 +1936,23 @@ impl UreqClient {
     }
 
     /// Record a response's session cookies for the login the
-    /// request authenticated as. An authentication refusal
-    /// (401, 403, 407) or a redirect records nothing: a cookie
-    /// set on such a response is not a proven authenticated
-    /// session — an expired session can answer with a login
-    /// redirect or a 403 carrying an anonymous cookie, and
-    /// storing it would suppress Basic auth on every later
-    /// request with no 401 to drop it.
+    /// request authenticated as. Only a 2xx response to a
+    /// credentialed attempt earns capture: any other status
+    /// proves no authenticated session — an expired session
+    /// can answer with a login redirect or a 403 carrying an
+    /// anonymous cookie, and a 400, 404, 429, or 5xx can carry
+    /// one too — and storing it would suppress credential auth
+    /// on every later request with no 401 to drop it. An
+    /// unsigned Signature attempt presented no credential at
+    /// all, so even its anonymous 2xx records nothing (see
+    /// [`AppliedAuth::key`]).
     fn record_session_cookies(
         &self,
         applied: &AppliedAuth,
         url: &str,
         resp: &ureq::http::Response<ureq::Body>,
     ) {
-        let status = resp.status().as_u16();
-        if matches!(status, 401 | 403 | 407) || resp.status().is_redirection() {
+        if !resp.status().is_success() {
             return;
         }
         let Some(key) = applied.key() else {
@@ -9115,36 +9118,118 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn session_cookie_401_drops_even_when_the_basic_retry_is_spent() {
+    fn session_cookie_is_not_stored_from_unproven_responses() {
         let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
-        // Basic 500 sets a cookie, the cookie retry is refused
-        // and drops it, the Basic retry's 500 sets another, and
-        // that cookie is refused with the retry already spent:
-        // it must still be dropped, so the next call starts
-        // with Basic auth instead of paying another 401.
+        // A non-2xx answer proves no authenticated session: a
+        // 400 or 404 can carry an anonymous cookie, and
+        // storing it would suppress Basic auth on every later
+        // request. Only a 2xx to a credentialed attempt earns
+        // capture.
+        for status in [400, 404] {
+            let server = SessionServer::serve(vec![
+                session_response(status, Some("openSUSE_session=anon; Path=/")),
+                session_response(200, None),
+            ]);
+            let client = UreqClient::new(Timeout::default()).unwrap();
+            let url = server.url();
+            let _ = client.get_with(&url, &basic("alice"));
+            client.get_with(&url, &basic("alice")).unwrap();
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2, "status {status}: {requests:?}");
+            assert!(
+                request_header(&requests[1], "authorization")
+                    .is_some_and(|v| v.starts_with("Basic ")),
+                "status {status}: the unproven cookie must not replace Basic auth"
+            );
+            assert_eq!(request_header(&requests[1], "cookie"), None);
+        }
+        // A cookie-authenticated 404 does not rotate the
+        // stored cookie either: the proven cookie stays.
         let server = SessionServer::serve(vec![
-            session_response(500, Some("openSUSE_session=one; Path=/")),
-            session_response(401, None),
-            session_response(500, Some("openSUSE_session=two; Path=/")),
-            session_response(401, None),
+            session_response(200, Some("openSUSE_session=one; Path=/")),
+            session_response(404, Some("openSUSE_session=two; Path=/")),
             session_response(200, None),
         ]);
         let client = UreqClient::new(Timeout::default()).unwrap();
         let url = server.url();
-        let err = client.get_with(&url, &basic("alice")).unwrap_err();
+        client.get_with(&url, &basic("alice")).unwrap();
+        let _ = client.get_with(&url, &basic("alice"));
+        client.get_with(&url, &basic("alice")).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(
+            request_header(&requests[2], "cookie").as_deref(),
+            Some("openSUSE_session=one")
+        );
+    }
+
+    #[test]
+    fn unsigned_signature_success_stores_no_session_cookie() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let dir = crate::obs::test_support::TestTempDir::new("signature-anon-cookie");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        // The unsigned first attempt draws an anonymous 200
+        // with a cookie: the attempt presented no credential,
+        // so nothing is stored and the next attempt is still
+        // unsigned, never cookie-authenticated.
+        let server = SessionServer::serve(vec![
+            session_response(200, Some("openSUSE_session=anon; Path=/")),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        let err = client.get_with(&url, &credentials).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let err = client.get_with(&url, &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(request_header(&requests[1], "cookie"), None);
+        assert_eq!(request_header(&requests[1], "authorization"), None);
+    }
+
+    #[test]
+    fn session_cookie_401_drops_and_unproven_retry_cookie_is_not_stored() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        // Basic 200 stores a cookie; the cookie is refused and
+        // dropped, the Basic retry draws a 500 carrying a
+        // cookie (unproven, never stored), and the transient
+        // retry carries Basic auth again, not that cookie. Its
+        // 200 stores the fresh cookie for the next call.
+        let server = SessionServer::serve(vec![
+            session_response(200, Some("openSUSE_session=one; Path=/")),
+            session_response(401, None),
+            session_response(500, Some("openSUSE_session=two; Path=/")),
+            session_response(200, Some("openSUSE_session=three; Path=/")),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        client.get_with(&url, &basic("alice")).unwrap();
+        client.get_with(&url, &basic("alice")).unwrap();
         client.get_with(&url, &basic("alice")).unwrap();
         let requests = server.requests();
         assert_eq!(requests.len(), 5, "{requests:?}");
         assert_eq!(
-            request_header(&requests[3], "cookie").as_deref(),
-            Some("openSUSE_session=two")
+            request_header(&requests[1], "cookie").as_deref(),
+            Some("openSUSE_session=one")
         );
         assert!(
-            request_header(&requests[4], "authorization").is_some_and(|v| v.starts_with("Basic ")),
-            "the spent-retry 401 must still drop the cookie"
+            request_header(&requests[2], "authorization").is_some_and(|v| v.starts_with("Basic ")),
+            "the refused cookie is dropped for the Basic retry"
         );
-        assert_eq!(request_header(&requests[4], "cookie"), None);
+        assert_eq!(request_header(&requests[2], "cookie"), None);
+        assert!(
+            request_header(&requests[3], "authorization").is_some_and(|v| v.starts_with("Basic ")),
+            "the 500's cookie is unproven and must not replace Basic auth"
+        );
+        assert_eq!(request_header(&requests[3], "cookie"), None);
+        assert_eq!(
+            request_header(&requests[4], "cookie").as_deref(),
+            Some("openSUSE_session=three")
+        );
     }
 
     #[test]
