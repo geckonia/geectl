@@ -77,7 +77,8 @@ source emits no such notice.
 `-V`/`--version` prints the version and `-h`/`--help` the usage
 text, each as the sole argument. The man page is
 `man/opensuse-source-check.1` in this crate and ships in the
-geectl release tarballs beside the binaries.
+Linux and Windows geectl release tarballs beside the binaries;
+there is no macOS tarball.
 
 ## OBS source service
 
@@ -99,5 +100,7 @@ sources this is reported as skipped; a plain local archive
 source emits no such notice. Base-comparison rules report as
 skipped. The man page is
 `man/source_validator.1`; the binary, both man pages and
-the service definition ship in the geectl release tarballs
-(the service files on the Linux legs).
+the service definition ship in the Linux geectl release
+tarballs. The Windows tarball carries
+`opensuse-source-check.exe` and its man page, not the
+service files. There is no macOS tarball.

@@ -6729,7 +6729,7 @@ impl<'a> ObsClient<'a> {
     /// the API create takes only the body and `parent_id`, so the diff
     /// position (`diff_file_index`, `diff_line_number`, `source_rev`,
     /// `target_rev`) has nowhere to go — anchoring a new comment needs
-    /// the server to accept it. Replying to a diff comment is the only
+    /// the server to accept it (#452). Replying to a diff comment is the only
     /// anchoring the API offers: the reply's `parent_id` resolves to
     /// the diff comment's action. An agent comments to discuss a
     /// request — asking a question, leaving a note for the reviewer —

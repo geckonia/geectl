@@ -82,7 +82,6 @@ struct AdapterError {
 /// The adapter's `Retry-After` signal, mirrored so the roundtrip
 /// keeps the no-retry decision the transport made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
 pub enum AdapterRetryAfter {
     Absent,
     Wait(Duration),

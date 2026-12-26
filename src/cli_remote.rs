@@ -29,8 +29,8 @@
 //! library lists and cats the files itself), so a large `project-diff`
 //! issues many requests, and a differing binary file is listed
 //! (`binary: true`, with its md5 and size) instead of a diff.
-//! And osc `rdiff`'s two-package form has no counterpart here at all:
-//! the library has no public two-package diff op (see issue #74).
+//! osc `rdiff`'s two-package form is `diff-packages` here, also
+//! computed client-side from per-file reads.
 //!
 //! Coordinate header (design rule 1):
 //! every text rendering opens with one header line echoing the query

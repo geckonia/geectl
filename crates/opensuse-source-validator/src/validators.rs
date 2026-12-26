@@ -1098,7 +1098,7 @@ fn dedupe_findings(findings: Vec<Finding>) -> Vec<Finding> {
 /// the directory loader that supplies the bytes, so the set read
 /// from disk is the set judged — a name added to one side alone
 /// would read bytes nobody judges, or judge bytes nobody read.
-pub(crate) fn is_byte_judged_file(name: &str) -> bool {
+pub fn is_byte_judged_file(name: &str) -> bool {
     is_byte_content_file(name) || name == "baselibs.conf" || name == "_service"
 }
 
@@ -1336,11 +1336,21 @@ fn judge_zip(name: &str, bytes: &[u8]) -> ByteOutcome {
     // ZipCrypto and AES alike) or bit 6 (strong encryption,
     // which the format requires to accompany bit 0) on any
     // entry is the refusal.
-    let encrypted = (0..archive.len()).any(|index| {
-        archive
-            .by_index_data(index)
-            .is_ok_and(|entry| entry.encrypted() || entry.flags().as_u16() & 0x40 != 0)
-    });
+    let mut encrypted = false;
+    for index in 0..archive.len() {
+        match archive.by_index_data(index) {
+            Ok(entry) => {
+                encrypted |= entry.encrypted() || entry.flags().as_u16() & 0x40 != 0;
+            }
+            // Unreadable entry metadata is unjudged, never a
+            // clean verdict: the entry could be the encrypted one.
+            // Defensive: the index is bounded by `archive.len()`,
+            // so no archive shape reaches this today.
+            Err(error) => {
+                return ByteOutcome::Unjudged(format!("zip entry metadata unreadable: {error}"));
+            }
+        }
+    }
     if encrypted {
         return ByteOutcome::Findings(vec![Finding::error(
             "zip-encrypted",
@@ -1799,7 +1809,7 @@ fn is_clearsigned(bytes: &[u8]) -> bool {
 /// The file a detached signature signs: its name minus the
 /// signature suffix (`.sig`, `.sign`, `.asc`, `.minisig`),
 /// matched case-insensitively like the rest of the view.
-pub(crate) fn signed_file_name(name: &str) -> Option<String> {
+pub fn signed_file_name(name: &str) -> Option<String> {
     [".minisig", ".sign", ".sig", ".asc"]
         .iter()
         .find(|suffix| has_suffix_ci(name, suffix))
@@ -6626,7 +6636,6 @@ pub fn split_url_rename(value: &str) -> (&str, &str) {
 /// file names, tracked separately from the md5s — a file without
 /// an md5 is still committed, so the `_service` / `*.obscpio`
 /// presence gate sees it.
-#[doc(hidden)]
 pub struct ListingCommitted<'a> {
     md5s: &'a HashMap<String, String>,
     names: &'a HashSet<String>,
@@ -6634,7 +6643,6 @@ pub struct ListingCommitted<'a> {
 
 impl<'a> ListingCommitted<'a> {
     /// The committed side over a listing's md5 map and file names.
-    #[doc(hidden)]
     pub fn new(md5s: &'a HashMap<String, String>, names: &'a HashSet<String>) -> Self {
         ListingCommitted { md5s, names }
     }
@@ -6652,7 +6660,6 @@ impl CommittedFiles for ListingCommitted<'_> {
 
 /// Committed files on disk: the md5 is hashed on first use, and
 /// presence is the directory listing.
-#[doc(hidden)]
 pub struct DirCommitted<'a> {
     dir: &'a Path,
     names: &'a HashSet<String>,
@@ -6661,7 +6668,6 @@ pub struct DirCommitted<'a> {
 impl<'a> DirCommitted<'a> {
     /// The committed side over a source directory and its file
     /// names.
-    #[doc(hidden)]
     pub fn new(dir: &'a Path, names: &'a HashSet<String>) -> Self {
         DirCommitted { dir, names }
     }
@@ -6860,7 +6866,6 @@ pub fn check_url_sources(
 /// unresolved macro, no committed file, non-http(s)) never needs
 /// podman at all. A scan failure counts as pending: the validator
 /// must run to report the mechanism error.
-#[doc(hidden)]
 pub fn has_pending_url_downloads(
     new_files: &EffectivePackage,
     committed: &dyn CommittedFiles,

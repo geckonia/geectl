@@ -230,20 +230,23 @@ pub mod url;
 /// The validator registry lives in `opensuse-source-validator`;
 /// re-exported so `geectl::validators` paths compile unchanged,
 /// with the geectl-error form of the mechanism finding kept here.
-/// The doc-hidden seam items stay crate-internal.
+/// The remaining doc-hidden seam items stay crate-internal.
 pub mod validators {
+    /// The error type the validator seams return, nameable
+    /// through `geectl` alone.
+    pub use opensuse_source_validator::error::{AdapterRetryAfter, Error, ErrorKind};
     pub use opensuse_source_validator::validators::{
         BaselibsValidator, ByteContentValidator, ChangelogInputs, ChangelogValidator,
-        CommittedFiles, CopyrightHolderValidator, EffectivePackage, Finding,
-        PatchesAppliedValidator, RustServiceValidator, Severity, SourceFilesValidator,
-        SourceUrlValidator, SourceValidator, SpecIdentity, SpecShapeValidator, TargetKind,
-        ValidationCtx, ValidatorRegistry, ValidatorReport, VersionDowngradeValidator,
-        partition_findings, target_kind_for,
+        CommittedFiles, CopyrightHolderValidator, DirCommitted, EffectivePackage, Finding,
+        ListingCommitted, PatchesAppliedValidator, RustServiceValidator, ServiceUrlOutcome,
+        Severity, SourceFilesValidator, SourceUrlValidator, SourceValidator, SpecIdentity,
+        SpecShapeValidator, TargetKind, UrlDownloader, ValidationCtx, ValidatorRegistry,
+        ValidatorReport, VersionDowngradeValidator, has_pending_url_downloads,
+        is_byte_judged_file, partition_findings, signed_file_name, target_kind_for,
     };
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::validators::{
-        DirCommitted, ListingCommitted, SourceEntry, UrlSourceReport, UrlSourceStatus,
-        check_url_sources, has_pending_url_downloads, invalid_filename,
+        SourceEntry, UrlSourceReport, UrlSourceStatus, check_url_sources, invalid_filename,
     };
     #[cfg(test)]
     #[doc(hidden)]

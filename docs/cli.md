@@ -2,8 +2,8 @@
 
 The command reference for the geectl binary: one subcommand per
 operation, grouped under a top-level noun (`remote`, `request`,
-`branch`, `build`, `local-build`, `maintenance`, `service`, `gitea`, `pull-request`, `person`, `meta`, `changelog`, `prjconf`), plus `version`
-and `config`, plus the thirteen working-copy leaves (`checkout`, `checkout-pr`, `update`,
+`branch`, `build`, `local-build`, `maintenance`, `service`, `gitea`, `pull-request`, `person`, `meta`, `changelog`, `prjconf`), plus `version`,
+`config`, `check`, `ptf`, and `import-srcpkg`, plus the thirteen working-copy leaves (`checkout`, `checkout-pr`, `update`,
 `status`, `diff`, `add`, `rm`, `addremove`, `commit`, `pull`,
 `resolve`, `push`, `adopt`) that operate on the checkout in the current directory.
 The reference below lists every command with what it does

@@ -298,6 +298,14 @@ The job is a required status check: it gates PRs. The provisioning lives in
 geectl is distributed as an OBS package with tagged releases, fetched via
 zypper. Containers fetch the released version — no building random hashes.
 
+Tagged releases also publish tarballs for Linux (x86_64, aarch64) and
+Windows (x86_64) on the GitHub release page; unpack and put `geectl` on
+`PATH`. There is no macOS tarball: on macOS, install from source with
+`cargo install --git https://github.com/geckonia/geectl --locked geectl`
+(the toolchain pin in `rust-toolchain.toml` is the supported Rust
+version; `rust-version` in `Cargo.toml` moves with it, so older
+toolchains are not supported).
+
 The release tarballs also carry `opensuse-source-check`, the standalone
 sibling binary: it runs the source validators over a local package
 directory before submission, without geectl, an OBS client, or auth.

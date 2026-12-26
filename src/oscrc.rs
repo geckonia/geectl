@@ -13,7 +13,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::auth::{open_file_nonblocking, snapshot_env};
+use crate::auth::{open_file_nonblocking, same_api_url, snapshot_env};
 use crate::config::home_dir;
 use crate::error::{ErrorKind, GeectlError};
 
@@ -253,9 +253,11 @@ pub fn read_oscrc(path: &Path) -> Result<String, GeectlError> {
 /// a `[general]` entry is ignored); without one the import derives
 /// the alias from the apiurl host.
 ///
-/// A malformed line, a key before the first section, or a duplicate
-/// section fails closed with the line number only — never the line
-/// content, which could hold a password.
+/// A malformed line, a key before the first section, a duplicate
+/// section, a duplicate retained key (`user`/`apiurl`/`aliases`)
+/// in one section, or conflicting values for one apiurl across
+/// sections fails closed — never naming line content, which
+/// could hold a password.
 pub fn parse_oscrc(text: &str, path: &Path) -> Result<Vec<OscrcSection>, GeectlError> {
     let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut current: Option<usize> = None;
@@ -343,6 +345,15 @@ pub fn parse_oscrc(text: &str, path: &Path) -> Result<Vec<OscrcSection>, GeectlE
             return Err(malformed(path, line_no));
         }
         if matches!(key.as_str(), "user" | "apiurl" | "aliases") {
+            // A duplicate key in one section fails closed, like a
+            // duplicate section: first-wins would silently pick one
+            // of two usernames/apiurls.
+            if sections[section].1.iter().any(|(k, _)| k == &key) {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!("{}: duplicate oscrc key at line {line_no}", path.display()),
+                ));
+            }
             sections[section].1.push((key, value.to_string()));
             pending_key = Some(sections[section].1.len() - 1);
             pending_dropped = false;
@@ -367,7 +378,7 @@ pub fn parse_oscrc(text: &str, path: &Path) -> Result<Vec<OscrcSection>, GeectlE
             {
                 // `aliases` is a host option: a `[general]` entry
                 // names no instance, so it is ignored here.
-                merge_section(&mut merged, apiurl, username, None);
+                merge_section(&mut merged, apiurl, username, None, path)?;
             }
             continue;
         }
@@ -376,7 +387,7 @@ pub fn parse_oscrc(text: &str, path: &Path) -> Result<Vec<OscrcSection>, GeectlE
                 .iter()
                 .find(|(key, _)| key == "aliases")
                 .and_then(|(_, value)| first_alias(value));
-            merge_section(&mut merged, name, username, aliases);
+            merge_section(&mut merged, name, username, aliases, path)?;
         }
         // Any other section names no instance; ignored.
     }
@@ -416,29 +427,49 @@ fn strip_inline_comment(line: &str) -> &str {
 }
 
 /// Merge one parsed section into the result by apiurl: a second
-/// section for the same URL fills in a missing username or alias
-/// only — the first username and the first alias win, so the order
-/// is deterministic.
+/// section for the same URL fills in a missing username or alias;
+/// a conflicting username or alias for the same URL refuses, like
+/// a duplicate key — first-wins would silently pick one identity.
 fn merge_section(
     merged: &mut Vec<OscrcSection>,
     apiurl: String,
     username: Option<String>,
     aliases: Option<String>,
-) {
-    if let Some(existing) = merged.iter_mut().find(|s| s.apiurl == apiurl) {
-        if existing.username.is_none() {
-            existing.username = username;
+    path: &Path,
+) -> Result<(), GeectlError> {
+    // Spelling variants of one instance (host case, default
+    // port, trailing slash) merge under the same identity the
+    // resolvers use, so a conflict cannot hide behind spelling.
+    if let Some(existing) = merged
+        .iter_mut()
+        .find(|s| s.apiurl == apiurl || same_api_url(&s.apiurl, &apiurl).unwrap_or(false))
+    {
+        for (slot, value) in [
+            (&mut existing.username, username),
+            (&mut existing.aliases, aliases),
+        ] {
+            match (&*slot, value) {
+                (None, value) => *slot = value,
+                (Some(current), Some(value)) if *current != value => {
+                    return Err(GeectlError::new(
+                        ErrorKind::ConfigError,
+                        format!(
+                            "{}: conflicting oscrc values for one apiurl",
+                            path.display()
+                        ),
+                    ));
+                }
+                _ => {}
+            }
         }
-        if existing.aliases.is_none() {
-            existing.aliases = aliases;
-        }
-        return;
+        return Ok(());
     }
     merged.push(OscrcSection {
         apiurl,
         username,
         aliases,
     });
+    Ok(())
 }
 
 /// A malformed oscrc line: the path and line number only, never the
@@ -692,6 +723,55 @@ pass = fake-password-9ZQ4
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("duplicate"), "{}", err.context);
+    }
+
+    #[test]
+    fn parse_duplicate_key_fails_closed() {
+        let err = parse_oscrc(
+            "[https://api.opensuse.org]\nuser = first\nuser = second\n",
+            &oscrc_path(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("duplicate oscrc key"),
+            "{}",
+            err.context
+        );
+        assert!(!err.context.contains("first"), "{}", err.context);
+    }
+
+    #[test]
+    fn parse_conflicting_username_for_one_apiurl_fails_closed() {
+        let err = parse_oscrc(
+            "[general]\napiurl = https://api.opensuse.org\nuser = first\n[https://api.opensuse.org]\nuser = second\n",
+            &oscrc_path(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("conflicting"), "{}", err.context);
+        // A spelling variant of the same apiurl conflicts too.
+        let err = parse_oscrc(
+            "[general]\napiurl = https://API.opensuse.org:443/\nuser = first\n[https://api.opensuse.org]\nuser = second\n",
+            &oscrc_path(),
+        )
+        .unwrap_err();
+        assert!(err.context.contains("conflicting"), "{}", err.context);
+        // An exact-match apiurl the URL parser rejects still
+        // conflicts instead of splitting into two sections.
+        let err = parse_oscrc(
+            "[general]\napiurl = https://api.opensuse.org:99999\nuser = first\n[https://api.opensuse.org:99999]\nuser = second\n",
+            &oscrc_path(),
+        )
+        .unwrap_err();
+        assert!(err.context.contains("conflicting"), "{}", err.context);
+        // The same identity across sections merges cleanly.
+        let sections = parse_oscrc(
+            "[general]\napiurl = https://api.opensuse.org\nuser = first\n[https://api.opensuse.org]\nuser = first\n",
+            &oscrc_path(),
+        )
+        .unwrap();
+        assert_eq!(sections[0].username.as_deref(), Some("first"));
     }
 
     #[test]
