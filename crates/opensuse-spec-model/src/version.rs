@@ -27,7 +27,6 @@ use sandogasa_rpmvercmp::rpmvercmp;
 /// itself uses. Neither side is normalized here — a `v` prefix is
 /// stripped by the caller when the version came from prose (see
 /// [`normalize_version_token`]), not by the comparison.
-#[doc(hidden)]
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
     rpmvercmp(a, b)
 }

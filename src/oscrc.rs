@@ -174,7 +174,7 @@ pub fn resolve_oscrc_path(
 /// them), the read is capped, and the content must be UTF-8. The
 /// content is returned as text; the caller
 /// parses it with [`parse_oscrc`], which drops password values.
-pub fn read_oscrc(path: &Path) -> Result<String, GeectlError> {
+pub(crate) fn read_oscrc(path: &Path) -> Result<String, GeectlError> {
     let file = match open_file_nonblocking(path) {
         Ok(file) => file,
         Err(e) => {
@@ -238,6 +238,14 @@ pub fn read_oscrc(path: &Path) -> Result<String, GeectlError> {
             format!("{}: oscrc is not valid UTF-8", path.display()),
         )
     })
+}
+
+/// Read and parse an oscrc file in one step: the sections the
+/// import migrates, with `pass` values dropped by the parser and
+/// never returned. This is the public read surface; the raw text
+/// (which carries plaintext passwords) stays crate-internal.
+pub fn read_oscrc_sections(path: &Path) -> Result<Vec<OscrcSection>, GeectlError> {
+    parse_oscrc(&read_oscrc(path)?, path)
 }
 
 /// Parse oscrc text (INI: `[section]` headers, `key = value` lines,
@@ -519,6 +527,23 @@ pass = fake-password-9ZQ4
         assert!(!text.contains("fake-password"), "{text}");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_oscrc(&path).unwrap(), TWO_SECTIONS);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn read_oscrc_sections_never_returns_a_password() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oscrc");
+        std::fs::write(&path, TWO_SECTIONS).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sections = read_oscrc_sections(&path).unwrap();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(
+            sections[0].username.as_deref(),
+            Some("fakeuser@example.com")
+        );
+        assert!(!format!("{sections:?}").contains("fake-password"));
     }
 
     #[test]

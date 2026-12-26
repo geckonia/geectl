@@ -876,8 +876,7 @@ fn config_import_oscrc_payload(
         Some(path) => path.to_path_buf(),
         None => oscrc::locate_oscrc_path()?,
     };
-    let text = oscrc::read_oscrc(&oscrc_path)?;
-    let sections = oscrc::parse_oscrc(&text, &oscrc_path)?;
+    let sections = oscrc::read_oscrc_sections(&oscrc_path)?;
     let importable: Vec<oscrc::OscrcSection> = sections
         .iter()
         .filter(|s| s.username.is_some())

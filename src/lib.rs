@@ -107,6 +107,22 @@
 //!   Linux (systemd user timer), macOS (launchd agent) and Windows
 //!   (Task Scheduler).
 //!
+//! # Public-surface bounds
+//!
+//! - Public enums are exhaustive: adding a variant is a
+//!   breaking change for exhaustive matches downstream, and
+//!   lands only as one. Match with a wildcard arm where a
+//!   future variant must not break the build.
+//! - The auth circuit breaker is internal: a tripped breaker
+//!   surfaces to consumers as the refusal error on the request
+//!   that would have carried the rejected credential. There is
+//!   no public handle to inspect or reset breaker state, so
+//!   the salted-fingerprint state never becomes API.
+//! - The raw oscrc text is internal for the same reason in
+//!   reverse: it carries plaintext passwords.
+//!   `oscrc::read_oscrc_sections` is the public read surface
+//!   and never returns a password.
+//!
 //! # Example
 //!
 //! Build a request URL through the one URL builder: path
@@ -388,7 +404,7 @@ pub mod validators {
 /// re-exported so `geectl::version` paths compile unchanged. The
 /// doc-hidden seam helpers stay crate-internal.
 pub mod version {
-    pub use opensuse_source_validator::version::{Evr, compare_evr};
+    pub use opensuse_source_validator::version::{Evr, compare_evr, compare_versions};
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::version::{
         VersionKey, is_prerelease, is_version_token, normalize_version_token,
