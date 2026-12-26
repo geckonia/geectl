@@ -8833,6 +8833,31 @@ mod tests {
             forward_action_text(&plain, &dry_run),
             "skipped devel:languages:python/foo: the action names no target project"
         );
+        // Unknown Factory coordinates name the intended
+        // package, never a guessed command target.
+        let unknown = ForwardActionResult::Skipped {
+            source: "devel:languages:python/python-foo".to_string(),
+            reason:
+                "no openSUSE:Factory package records devel for devel:languages:python/python-foo"
+                    .to_string(),
+            no_recorded_devel: Some(
+                NoRecordedDevel::unknown_factory_package(
+                    "devel:languages:python",
+                    "python-foo",
+                    vec!["foo".to_string()],
+                )
+                .with_source_git_backed(Some(false)),
+            ),
+        };
+        let value = forward_action_json(&unknown, &dry_run);
+        let remediation = value["no_recorded_devel_remediation"].as_str().unwrap();
+        assert!(
+            remediation.contains("name the intended openSUSE:Factory package explicitly")
+                && remediation.contains("openSUSE:Factory/foo")
+                && !remediation.contains("file-change-devel")
+                && !remediation.contains("openSUSE:Factory/python-foo"),
+            "{value}"
+        );
         // In dry-run the same skip names the command with the
         // before-filing lead-in.
         let planned = DryRun::new(true);

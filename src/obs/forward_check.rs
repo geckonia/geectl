@@ -2265,10 +2265,6 @@ mod tests {
 
     /// The request-history search for the devel pair,
     /// answering no recorded hop by default.
-    fn history_search_url() -> String {
-        history_search_url_for(PACKAGE)
-    }
-
     fn history_search_url_for(package: &str) -> String {
         search_url(
             &RequestSearch::new()
@@ -2979,6 +2975,126 @@ mod tests {
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
         assert_eq!(result.request_id, Some(1001));
+    }
+
+    /// An accepted recorded hop from the devel pair to the
+    /// Factory package `target_package`.
+    fn accepted_hop(id: u64, target_package: &str) -> String {
+        request_xml(
+            id,
+            "bob",
+            "accepted",
+            "2026-11-20T10:00:00",
+            "2026-11-20T10:00:00",
+            "bob",
+            "",
+            PROJECT,
+            PACKAGE,
+            Some(DEVEL_SRCMD5),
+            FACTORY_PROJECT,
+            target_package,
+        )
+    }
+
+    #[test]
+    fn forward_check_in_factory_for_a_git_backed_renamed_devel_package() {
+        // Factory `foo` is git-backed: its meta records no
+        // devel and the index line names the devel project
+        // only, so the reverse lookup finds nothing and no
+        // Factory package carries the devel name. The
+        // accepted recorded hop supplies the devel package
+        // the index omits; together they prove the pair, so
+        // matching files read IN-FACTORY under the Factory
+        // name, never NEW-IN-FACTORY.
+        let http = factory_meta_absent(base_http())
+            .with_get(
+                &history_search_url_for(PACKAGE),
+                &collection(&[accepted_hop(900, "foo")]),
+            )
+            .with_get(
+                &package_meta_url(FACTORY_PROJECT, "foo"),
+                &package_meta_xml(FACTORY_PROJECT, "foo", None, &[], &[], None),
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            )
+            .with_get(
+                &directory_url(FACTORY_PROJECT, "foo"),
+                &directory_xml(OTHER_MD5, &[("python-foo.spec", SPEC_MD5)]),
+            )
+            .with_get(
+                &search_url(
+                    &RequestSearch::new()
+                        .source_projects(vec![PROJECT.to_string()])
+                        .target_projects(vec![FACTORY_PROJECT.to_string()])
+                        .target_packages(vec!["foo".to_string()])
+                        .states(RequestState::open_or_declined_states())
+                        .types(vec!["submit".to_string()]),
+                ),
+                &collection(&[]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::InFactory);
+        assert_eq!(result.detail, "");
+    }
+
+    #[test]
+    fn forward_check_unknown_for_an_unverified_recorded_hop_candidate() {
+        // The recorded hop names Factory `foo`, but no
+        // current record verifies the pair: the meta records
+        // no devel and the index carries no line for it.
+        // The verdict is UNKNOWN naming the candidate,
+        // never NEW-IN-FACTORY past a plausible renamed
+        // Factory package.
+        let http = factory_meta_absent(base_http())
+            .with_get(
+                &history_search_url_for(PACKAGE),
+                &collection(&[accepted_hop(900, "foo")]),
+            )
+            .with_get(
+                &package_meta_url(FACTORY_PROJECT, "foo"),
+                &package_meta_xml(FACTORY_PROJECT, "foo", None, &[], &[], None),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert!(
+            result.detail.contains("foo")
+                && result.detail.contains("no current Factory record verifies"),
+            "detail: {}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn forward_check_unknown_when_several_recorded_hops_verify() {
+        // Two recorded hops verify against the index: no
+        // single Factory name is proven, so the verdict is
+        // UNKNOWN naming both.
+        let http = factory_meta_absent(base_http())
+            .with_get(
+                &history_search_url_for(PACKAGE),
+                &collection(&[accepted_hop(900, "foo"), accepted_hop(901, "bar")]),
+            )
+            .with_get(
+                &package_meta_url(FACTORY_PROJECT, "foo"),
+                &package_meta_xml(FACTORY_PROJECT, "foo", None, &[], &[], None),
+            )
+            .with_get(
+                &package_meta_url(FACTORY_PROJECT, "bar"),
+                &package_meta_xml(FACTORY_PROJECT, "bar", None, &[], &[], None),
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\nbar devel:languages:python\n",
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert!(
+            result.detail.contains("bar") && result.detail.contains("foo"),
+            "detail: {}",
+            result.detail
+        );
     }
 
     #[test]
