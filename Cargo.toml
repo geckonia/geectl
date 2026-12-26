@@ -1,6 +1,6 @@
 [package]
 name = "geectl"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Geeko Controller — a CLI for openSUSE packaging workflows"
@@ -32,7 +32,7 @@ harness = false
 [dependencies]
 # The validator crate, versioned in lockstep; the path is the
 # workspace form, stripped from the published manifest.
-opensuse-source-validator = { version = "0.5.2", path = "crates/opensuse-source-validator" }
+opensuse-source-validator = { version = "0.5.3", path = "crates/opensuse-source-validator" }
 # Argon2id for the auth-breaker persisted fingerprint (see
 # `src/auth_breaker.rs`): the fingerprint names a file in a
 # state directory that also holds its salt, so it must be a
