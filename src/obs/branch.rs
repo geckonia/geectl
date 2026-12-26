@@ -497,11 +497,9 @@ fn read_commented_copy_target(
     Ok((parse_directory(&body)?.entries, (rev, srcmd5)))
 }
 
-/// Refuse when the commented-copy target's listing identity
-/// differs from the one the commit list was built from; a
-/// deleted target differs too. Run after staging, before every
-/// commit pass: the validate pass can commit, and the final
-/// passes follow a restage.
+/// Refuse when the commented-copy target listing identity
+/// differs from the identity captured for the commit list.
+/// A missing target also refuses.
 fn refuse_if_commented_copy_target_moved(
     target: &ObsClient,
     target_project: &str,
