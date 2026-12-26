@@ -9035,13 +9035,14 @@ struct CollectedRpms {
 ///
 /// The listing is complete or unjudged, never a silent subset: a
 /// directory that cannot be listed, an entry that cannot be read,
-/// a symlinked subdirectory or a symlinked or non-regular `*.rpm`
-/// entry (never followed into the record), a tree deeper than the
-/// bound, and an output tree that cannot be verified contained
-/// each record why, and the
-/// caller keeps the verdict off green over the partial set. An
-/// absent `.mount` or `.build.packages` is a judged empty listing:
-/// the build produced no RPMs there.
+/// a symlinked subdirectory or dangling symlink (never followed,
+/// so RPMs behind it are unjudged), a symlinked or non-regular
+/// `*.rpm` entry (never followed into the record), a tree deeper
+/// than the bound, and an output tree that cannot be verified
+/// contained each record why, and the caller keeps the verdict
+/// off green over the partial set. An absent `.mount` or
+/// `.build.packages` is a judged empty listing: the build
+/// produced no RPMs there.
 fn collect_rpms(root: &Path) -> CollectedRpms {
     let mut collected = CollectedRpms {
         rpms: Vec::new(),
@@ -9117,9 +9118,11 @@ fn collect_rpms(root: &Path) -> CollectedRpms {
 /// recurse until the path length gives out. A symlinked `*.rpm`
 /// entry and a symlinked subdirectory are unjudged for the same
 /// reason: each names RPMs the listing cannot judge without
-/// following it. Depth is bounded:
-/// the engine's output layout is a few levels deep, and a tree
-/// past the bound is unjudged rather than silently truncated.
+/// following it, and a dangling symlink may have named either. A
+/// symlink to a regular non-RPM file holds no RPMs and is
+/// judged. Depth is bounded: the engine's output layout is a few
+/// levels deep, and a tree past the bound is unjudged rather
+/// than silently truncated.
 fn collect_rpms_under(dir: &Path, collected: &mut CollectedRpms) {
     collect_rpms_bounded(dir, collected, 0);
 }
@@ -9191,14 +9194,22 @@ fn collect_rpms_bounded(dir: &Path, collected: &mut CollectedRpms, depth: usize)
                 "{} is not a regular file and is not followed; the built RPM listing is unjudged",
                 path.display()
             ));
-        } else if file_type.is_symlink() && path.is_dir() {
-            // A symlinked subdirectory is never followed, so
-            // whatever RPMs it holds are unjudged: recording why
-            // keeps the verdict off green over the readable subset.
-            collected.unjudged.push(format!(
-                "{}: symlinked directory is not followed; the built RPM listing is unjudged",
-                path.display()
-            ));
+        } else if file_type.is_symlink() {
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => {
+                    collected.unjudged.push(format!(
+                        "{}: symlinked directory is not followed; the built RPM listing is unjudged",
+                        path.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    collected.unjudged.push(format!(
+                        "cannot inspect {}: {e}; the built RPM listing is unjudged",
+                        path.display()
+                    ));
+                }
+            }
         }
     }
 }
@@ -16330,30 +16341,159 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn collect_rpms_reports_a_symlinked_subdirectory_as_unjudged() {
-        // A symlinked subdirectory is never followed, so the RPMs
-        // behind it are unjudged: the readable RPMs are a partial
-        // set and the listing records why, so no green verdict
-        // rides on the subset.
+        // A symlinked subdirectory of the output tree is never
+        // followed, so RPMs behind it are unjudged — the same
+        // shape rpm.rs refuses — and a dangling symlink may have
+        // named such a directory. A symlink to a regular non-RPM
+        // file holds no RPMs and is judged.
         let dir = TempDir::new();
         let root = dir.path();
         let rpms = root.join(".mount").join(".build.packages").join("RPMS");
+        let outside = dir.path().join("outside");
         fs::create_dir_all(&rpms).unwrap();
-        let real = rpms.join("foo-1.0-1.x86_64.rpm");
-        fs::write(&real, b"real").unwrap();
-        let elsewhere = root.join("elsewhere");
-        fs::create_dir_all(&elsewhere).unwrap();
-        fs::write(elsewhere.join("bar-1.0-1.x86_64.rpm"), b"behind the link").unwrap();
-        std::os::unix::fs::symlink(&elsewhere, rpms.join("linked")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(rpms.join("foo-1.0-1.x86_64.rpm"), b"real").unwrap();
+        fs::write(outside.join("bar-1.0-1.x86_64.rpm"), b"outside").unwrap();
+        fs::write(dir.path().join("notes.txt"), b"notes").unwrap();
+        std::os::unix::fs::symlink(&outside, rpms.join("x86_64")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), rpms.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("notes.txt"), rpms.join("notes")).unwrap();
         let collected = collect_rpms(root);
-        // Never followed: the RPM behind the link is not collected.
-        assert_eq!(collected.rpms, vec![real]);
+        assert_eq!(collected.rpms.len(), 1, "rpms: {:?}", collected.rpms);
         assert!(
-            collected.unjudged.iter().any(|reason| reason
-                .contains("symlinked directory is not followed")
-                && reason.contains("linked")),
+            collected
+                .unjudged
+                .iter()
+                .any(|reason| reason.contains("x86_64")),
             "unjudged: {:?}",
             collected.unjudged
         );
+        assert!(
+            collected
+                .unjudged
+                .iter()
+                .any(|reason| reason.contains("dangling")),
+            "unjudged: {:?}",
+            collected.unjudged
+        );
+        assert!(
+            !collected
+                .unjudged
+                .iter()
+                .any(|reason| reason.contains("notes")),
+            "unjudged: {:?}",
+            collected.unjudged
+        );
+    }
+
+    #[test]
+    fn build_record_unjudged_rpms_serde_compat() {
+        // Records written before unjudged_rpms existed read with
+        // an empty listing; an empty listing is omitted on write
+        // so older readers see the record they always saw; a
+        // non-empty listing round-trips.
+        let old = serde_json::json!({
+            "verdict": "green",
+            "exit_code": 0,
+            "log_path": "/root/.build.log",
+            "rpms": [],
+            "kept_rpms": [],
+            "rpmlint": {"errors": 0, "warnings": 0, "badness": 0},
+            "checks": null,
+            "image_digest": null,
+            "engine_version": null,
+            "root_path": "/root",
+            "root_reused": false,
+            "cache": {"pkg_hits": 0, "pkg_misses": 0, "pkg_preferred": 0, "sccache_hits": null},
+            "eviction": {
+                "ran": false, "cap_bytes": 0, "low_water_bytes": 0,
+                "bytes_before": 0, "bytes_after": 0, "freed_bytes": 0,
+                "evicted": [], "protected_bytes": 0, "shortfall_bytes": 0
+            },
+            "preinstall_image": null,
+            "dry_run": false,
+            "plan": null
+        });
+        let mut record: BuildRecord = serde_json::from_value(old).unwrap();
+        assert!(record.unjudged_rpms.is_empty());
+        let written = serde_json::to_value(&record).unwrap();
+        assert!(written.get("unjudged_rpms").is_none(), "written: {written}");
+        record.unjudged_rpms = vec!["cannot list built RPMs in /root/RPMS".to_string()];
+        let written = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            written["unjudged_rpms"][0],
+            "cannot list built RPMs in /root/RPMS"
+        );
+        let reread: BuildRecord = serde_json::from_value(written).unwrap();
+        assert_eq!(reread.unjudged_rpms, record.unjudged_rpms);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stock_finish_build_with_an_unjudged_listing_is_not_green() {
+        // Exit 0, the finished line, and a readable RPM would be
+        // green — but the listing is partial (a symlinked
+        // subdirectory may hold more built RPMs), so the verdict
+        // is failed, nothing is kept, and the record on disk
+        // carries why.
+        let dir = TempDir::new();
+        let root = dir.path().join("root");
+        let rpms = root.join(".mount").join(".build.packages").join("RPMS");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&rpms).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(rpms.join("foo-1.0-1.x86_64.rpm"), b"real").unwrap();
+        fs::write(outside.join("bar-1.0-1.x86_64.rpm"), b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, rpms.join("linked")).unwrap();
+        let log_path = root.join(BUILD_LOG);
+        fs::write(&log_path, "build log\nfinished \"build foo.spec\"\n").unwrap();
+        let vertical = LocalBuild::new(None, dir.path().join("cache"));
+        let source = write_source(dir.path(), "foo.spec");
+        let mut req = build_req(source, "testproject", "standard", host_arch());
+        let keep = dir.path().join("keep");
+        req.keep_rpms = Some(keep.clone());
+        let image = ImageInfo { digest: None };
+        let record = vertical
+            .finish_build(
+                &req,
+                "foo",
+                &root,
+                &log_path,
+                &image,
+                &None,
+                false,
+                CacheStats::default(),
+                EvictionReport::default(),
+                None,
+                false,
+                true,
+                Vec::new(),
+                EngineOutcome {
+                    exit_code: 0,
+                    timed_out: false,
+                },
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(record.verdict, "failed");
+        assert_eq!(record.exit_code, 0);
+        assert_eq!(record.rpms.len(), 1, "rpms: {:?}", record.rpms);
+        assert!(
+            record
+                .unjudged_rpms
+                .iter()
+                .any(|reason| reason.contains("linked")),
+            "unjudged: {:?}",
+            record.unjudged_rpms
+        );
+        assert!(record.kept_rpms.is_empty());
+        assert!(!keep.exists(), "nothing kept over a partial listing");
+        let on_disk: BuildRecord =
+            serde_json::from_str(&fs::read_to_string(root.join(BUILD_RECORD)).unwrap()).unwrap();
+        assert_eq!(on_disk.verdict, "failed");
+        assert_eq!(on_disk.unjudged_rpms, record.unjudged_rpms);
     }
 
     #[test]
@@ -35907,12 +36047,30 @@ exit 0
             collect_rpms_under(&packages, &mut collected);
             assert_eq!(collected.rpms.len(), 1, "rpms: {:?}", collected.rpms);
             // The symlinked RPM is unjudged, never followed into
-            // the record and never silently dropped.
+            // the record and never silently dropped; the symlinked
+            // directories (the cycle and the link out) are unjudged
+            // the same way, never silently dropped either.
             assert!(
                 collected
                     .unjudged
                     .iter()
                     .any(|reason| reason.contains("link.rpm")),
+                "unjudged: {:?}",
+                collected.unjudged
+            );
+            assert!(
+                collected
+                    .unjudged
+                    .iter()
+                    .any(|reason| reason.contains("loop")),
+                "unjudged: {:?}",
+                collected.unjudged
+            );
+            assert!(
+                collected
+                    .unjudged
+                    .iter()
+                    .any(|reason| reason.contains("out")),
                 "unjudged: {:?}",
                 collected.unjudged
             );
