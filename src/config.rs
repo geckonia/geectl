@@ -1473,6 +1473,25 @@ fn ensure_parent_writable(path: &Path) -> Result<(), GeectlError> {
         };
         match fs::metadata(ancestor) {
             Ok(metadata) => {
+                // A `..` in the missing suffix resolves only
+                // after the live write creates the missing
+                // components, and can land outside the probed
+                // ancestor: the lexical walk cannot judge where
+                // the create would really go, so it refuses
+                // instead of promising on the wrong directory.
+                if let Ok(suffix) = parent.strip_prefix(ancestor)
+                    && suffix
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::ConfigError,
+                        format!(
+                            "{}: parent path contains '..' through a missing directory; cannot judge where the config file would be created",
+                            path.display()
+                        ),
+                    ));
+                }
                 if !metadata.is_dir() {
                     return Err(GeectlError::new(
                         ErrorKind::ConfigError,
@@ -1527,8 +1546,11 @@ fn ensure_parent_writable(path: &Path) -> Result<(), GeectlError> {
 /// `unsafe_code`, so no direct libc call), which judges the
 /// real credentials, ACLs, and a read-only mount — the
 /// permission bits alone would promise a create on a read-only
-/// filesystem. Elsewhere the readonly flag is the available
-/// signal.
+/// filesystem. Elsewhere there is no safe probe: a Windows
+/// directory's readonly attribute does not block creating a
+/// file inside it, and ACLs are not judged here, so the plan
+/// makes no writability promise either way and the live write
+/// is the judge.
 fn check_dir_writable(path: &Path, dir: &Path, metadata: &fs::Metadata) -> Result<(), GeectlError> {
     #[cfg(unix)]
     {
@@ -1546,16 +1568,7 @@ fn check_dir_writable(path: &Path, dir: &Path, metadata: &fs::Metadata) -> Resul
     }
     #[cfg(not(unix))]
     {
-        if metadata.permissions().readonly() {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "{}: {} is not writable: directory is read-only",
-                    path.display(),
-                    dir.display()
-                ),
-            ));
-        }
+        let _ = (path, dir, metadata);
         Ok(())
     }
 }
@@ -1844,7 +1857,12 @@ pub fn check_add_instance(
 /// the live run writes the first before refusing the second, a
 /// partial write. The batch plan refuses the pair (and every
 /// other planned-vs-planned collision: same alias, same URL)
-/// before the first write lands. The plan also simulates each
+/// before the first write lands. A plan that would write also
+/// probes parent writability (see [`ensure_parent_writable`]):
+/// an import planned into a read-only directory refuses at
+/// plan time, dry-run and live alike, while an
+/// already-present-only plan writes nothing and still plans.
+/// The plan also simulates each
 /// splice against the file text and re-parses it: a table the
 /// splice cannot edit (inline or dotted `[instances]`, an entry
 /// that is not a plain line, a header-shaped line inside a
@@ -1895,6 +1913,12 @@ pub fn check_add_instances(
             simulated_text = new_text;
         }
         outcomes.push(outcome);
+    }
+    if outcomes
+        .iter()
+        .any(|outcome| *outcome != AddInstance::AlreadyPresent)
+    {
+        ensure_parent_writable(path)?;
     }
     Ok(outcomes)
 }
@@ -3317,6 +3341,64 @@ mod tests {
         let path = dir.0.join("geectl").join("config.toml");
         ensure_config_absent(&path).unwrap();
         assert!(!dir.0.join("geectl").exists(), "probe must not write");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn config_absent_check_refuses_parent_dir_through_a_missing_component() {
+        // `..` past a missing component resolves only once the
+        // live write creates it, landing outside the probed
+        // writable ancestor: refuse instead of promising.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let ro = dir.0.join("ro");
+        let sub = ro.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
+        let path = sub
+            .join("a")
+            .join("..")
+            .join("..")
+            .join("geectl")
+            .join("config.toml");
+        let err = ensure_config_absent(&path).unwrap_err();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("'..'"), "{}", err.context);
+        assert!(!sub.join("a").exists(), "probe must not write");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_add_instances_refuses_a_read_only_parent_when_a_write_is_planned() {
+        // Same plan contract as config init: an import that
+        // would write into a read-only directory refuses at
+        // plan time; an already-present-only plan writes
+        // nothing and still plans there.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let parent = dir.0.join("geectl");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("config.toml");
+        fs::write(&path, "[instances]\na = \"https://api.one.example\"\n").unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let err =
+            check_add_instances(&path, &[("b", "https://api.two.example")], false).unwrap_err();
+        let present =
+            check_add_instances(&path, &[("a", "https://api.one.example")], false).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("not writable"), "{}", err.context);
+        assert_eq!(present, vec![AddInstance::AlreadyPresent]);
+        // A missing config under a read-only ancestor refuses
+        // the same way.
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o500)).unwrap();
+        let missing = dir.0.join("other").join("config.toml");
+        let err =
+            check_add_instances(&missing, &[("b", "https://api.two.example")], false).unwrap_err();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(err.context.contains("not writable"), "{}", err.context);
+        assert!(!dir.0.join("other").exists());
     }
 
     #[test]
