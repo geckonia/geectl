@@ -1332,7 +1332,7 @@ pub fn validate_basic(
 /// no OBS login carries one, and `home:<user>` would read it as
 /// the project separator, mapping the name onto a subproject of
 /// another user's home.
-pub(crate) fn validate_signature_username(username: &str) -> Result<String, GeectlError> {
+pub fn validate_signature_username(username: &str) -> Result<String, GeectlError> {
     let username = username.trim_end_matches(['\r', '\n']);
     if username.trim().is_empty() {
         return Err(GeectlError::new(
