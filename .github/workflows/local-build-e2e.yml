@@ -228,6 +228,10 @@ jobs:
           # would silently pass the job with no build run, so the
           # marker is the job's own proof it ran.
           GEECTL_LOCAL_BUILD_E2E: "1"
+          # The shapes job is a required check: with the required
+          # marker set, a missing or mistyped marker or shape
+          # panics instead of skipping both shapes green.
+          GEECTL_LOCAL_BUILD_E2E_REQUIRED: "true"
           GEECTL_LOCAL_BUILD_E2E_SHAPE: rootless
           # The test builds against the provisioned local instance:
           # a missing URL with the marker set fails the test instead
@@ -238,6 +242,7 @@ jobs:
         if: ${{ !cancelled() && (steps.rootless-e2e.outcome == 'success' || steps.rootless-e2e.outcome == 'failure') }}
         env:
           GEECTL_LOCAL_BUILD_E2E: "1"
+          GEECTL_LOCAL_BUILD_E2E_REQUIRED: "true"
           GEECTL_LOCAL_BUILD_E2E_SHAPE: privileged
           GEECTL_LIVE_URL: http://127.0.0.1:3000
         run: cargo test --locked --test local_build_e2e
