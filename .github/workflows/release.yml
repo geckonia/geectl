@@ -176,13 +176,23 @@ jobs:
           cp LICENSE README.md \
             crates/opensuse-source-validator/man/opensuse-source-check.1 \
             "$stage/"
-          # The checked-in, drift-guarded geectl assets ship
-          # beside the binary on every leg. The man glob fails
-          # the step when the directory is empty or missing,
-          # and the completions are a closed set named file by
-          # file, so a missing completion fails the step and a
-          # stray file never ships: a tarball without the full
-          # set cannot publish silently.
+          # The checked-in geectl assets ship beside the binary
+          # on every leg, verified complete before packaging:
+          # regenerate the man pages and completions from the
+          # clap command with geectl-gen, the generator the
+          # assets-drift CI job uses, and diff the checked-in
+          # set against the generated one, so a missing, stray
+          # or drifted page or completion fails this step
+          # instead of publishing a partial tarball. The
+          # completions are then named file by file, the closed
+          # set the generator emits.
+          gen_tmp="gen-assets-$target"
+          rm -rf "$gen_tmp"
+          cargo run --release --locked --quiet --features gen \
+            --bin geectl-gen -- "$gen_tmp"
+          diff -r man "$gen_tmp/man"
+          diff -r completions "$gen_tmp/completions"
+          rm -rf "$gen_tmp"
           mkdir -p "$stage/man" "$stage/completions"
           cp man/*.1 "$stage/man/"
           cp completions/geectl.bash completions/geectl.fish \
