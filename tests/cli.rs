@@ -1474,6 +1474,37 @@ fn config_init_is_dry_run_by_default_and_live_creates_the_template_0600() {
 }
 
 #[test]
+fn config_init_dry_run_refuses_when_the_config_path_cannot_be_stated() {
+    // A regular file where the config directory belongs: stat of
+    // the config path fails with ENOTDIR, not NotFound. The
+    // dry-run must refuse (ConfigError) instead of promising a
+    // create the live run cannot perform. `--format` is explicit
+    // so format resolution returns before reading the config
+    // file: the payload's own stat check is the guard under test,
+    // not the config load.
+    let dir = TempDir::new();
+    fs::write(dir.0.join("geectl"), "not a directory").unwrap();
+    let path = dir.0.join("geectl").join("config.toml");
+    let out = geectl_isolated(&dir)
+        .args(["--format", "json", "config", "init"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "dry-run promised a create under a file"
+    );
+    assert_eq!(out.status.code(), Some(9));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    let context = value["error"]["context"].as_str().unwrap();
+    assert!(context.contains(&path.display().to_string()), "{stderr}");
+    assert!(context.contains("cannot check"), "{stderr}");
+    assert!(!context.contains("already exists"), "{stderr}");
+}
+
+#[test]
 fn config_show_text_format_renders_urls_and_sources() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)

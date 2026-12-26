@@ -1379,19 +1379,39 @@ gitea_url = "https://src.opensuse.org"
 # buildcrab_distro_release = "16.0"
 "#;
 
-/// Write the template to `path`, refusing if the file already exists
-/// (never clobber a user's config).
-pub fn write_config_template(path: &Path) -> Result<(), GeectlError> {
-    if path.exists() {
-        return Err(GeectlError::new(
+/// Refuse when anything already sits at `path`, or when the path
+/// cannot be stat'ed at all. Only `NotFound` means absent: a
+/// parent-as-file (`ENOTDIR`), a permission wall (`EACCES`), or a
+/// symlink loop (`ELOOP`) must refuse with the stat error named,
+/// never read as absent — a dry-run plan built on that reading
+/// would promise a create the live write cannot perform.
+/// `symlink_metadata`, not `exists`, so a dangling symlink at
+/// `path` also refuses instead of slipping past to the write.
+pub(crate) fn ensure_config_absent(path: &Path) -> Result<(), GeectlError> {
+    match path.symlink_metadata() {
+        Ok(_) => Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
                 "{} already exists; refusing to overwrite it",
                 path.display()
             ),
-        ));
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "{}: cannot check whether the config file exists: {e}",
+                path.display()
+            ),
+        )),
     }
-    // The exists check is the clear error for the common case;
+}
+
+/// Write the template to `path`, refusing if the file already exists
+/// (never clobber a user's config).
+pub fn write_config_template(path: &Path) -> Result<(), GeectlError> {
+    ensure_config_absent(path)?;
+    // The absence check is the clear error for the common case;
     // the hard link inside `secure_write_new` is the atomic guarantee
     // against a concurrent creator in between.
     secure_write_new(path, CONFIG_TEMPLATE.as_bytes())
@@ -2820,6 +2840,26 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         // The existing file is untouched.
         assert!(fs::read_to_string(&path).unwrap().contains("obs_url"));
+    }
+
+    #[test]
+    fn config_template_refuses_when_the_path_cannot_be_stated() {
+        // A regular file where the config directory belongs: stat
+        // fails ENOTDIR, not NotFound, so the refusal names the
+        // stat error instead of reading the path as absent (or as
+        // already existing).
+        let dir = TempDir::new();
+        fs::write(dir.0.join("geectl"), "not a directory").unwrap();
+        let path = dir.0.join("geectl").join("config.toml");
+        let err = write_config_template(&path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("cannot check"), "{}", err.context);
+        assert!(
+            err.context.contains(&path.display().to_string()),
+            "{}",
+            err.context
+        );
+        assert!(!err.context.contains("already exists"), "{}", err.context);
     }
 
     #[test]
