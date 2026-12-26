@@ -3878,7 +3878,12 @@ pub struct SrFiling<'a> {
 /// The change-devel coordinates: the proposed devel project and
 /// package, and the package whose devel changes. The command that
 /// records the devel is rendered from these by
-/// [`change_devel_command`].
+/// [`change_devel_command`]. The target package is `None` when
+/// no record proves which Factory package the devel package
+/// belongs to — a renamed devel package whose Factory name no
+/// current record verifies: the remediation then names
+/// recording the devel for the intended Factory package, never
+/// a guessed `openSUSE:Factory/<devel-name>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoRecordedDevel {
     /// The project the submit came from.
@@ -3887,8 +3892,17 @@ pub struct NoRecordedDevel {
     pub source_package: String,
     /// The project the submit targets.
     pub target_project: String,
-    /// The package the submit targets.
-    pub target_package: String,
+    /// The package the submit targets, when a record or the
+    /// caller proves it. `None` when the intended Factory
+    /// package is unknown.
+    pub target_package: Option<String>,
+    /// Factory packages a recorded submit hop names for the
+    /// source pair that no current Factory record verifies:
+    /// plausible renamed candidates, named in the remediation
+    /// so the intended package can be confirmed, never
+    /// presented as proven coordinates. Empty when no hop
+    /// names one, and on proven coordinates.
+    pub unresolved_factory_candidates: Vec<String>,
     /// The source package is git-backed (scmsync): its devel
     /// record lives in the Factory git file, so a change_devel
     /// request cannot record it. None when the git-backed
@@ -3898,10 +3912,12 @@ pub struct NoRecordedDevel {
 }
 
 impl NoRecordedDevel {
-    /// The coordinates of a no-recorded-devel outcome. The
-    /// git-backed status starts unknown: a site that probes it
-    /// records the answer, and until it does the remediation
-    /// names neither the command nor the file.
+    /// The coordinates of a no-recorded-devel outcome with a
+    /// proven target package: the caller named it, or a
+    /// record read it. The git-backed status starts unknown:
+    /// a site that probes it records the answer, and until it
+    /// does the remediation names neither the command nor
+    /// the file.
     pub fn new(
         source_project: &str,
         source_package: &str,
@@ -3912,7 +3928,30 @@ impl NoRecordedDevel {
             source_project: source_project.to_string(),
             source_package: source_package.to_string(),
             target_project: target_project.to_string(),
-            target_package: target_package.to_string(),
+            target_package: Some(target_package.to_string()),
+            unresolved_factory_candidates: Vec::new(),
+            source_git_backed: None,
+        }
+    }
+
+    /// The coordinates when the intended Factory package is
+    /// unknown: no record verifies which Factory package the
+    /// source pair is the devel of, so no package is named —
+    /// the devel name is never guessed into
+    /// `openSUSE:Factory/<devel-name>`. `candidates` are the
+    /// Factory packages a recorded submit hop names for the
+    /// pair that no current record verifies.
+    pub fn unknown_factory_package(
+        source_project: &str,
+        source_package: &str,
+        candidates: Vec<String>,
+    ) -> Self {
+        NoRecordedDevel {
+            source_project: source_project.to_string(),
+            source_package: source_package.to_string(),
+            target_project: FACTORY_PROJECT.to_string(),
+            target_package: None,
+            unresolved_factory_candidates: candidates,
             source_git_backed: None,
         }
     }
@@ -4018,17 +4057,25 @@ pub(crate) fn shell_quote(word: &str) -> String {
 /// devel: complete and shell-safe, with the description the leaf
 /// requires and `--live` so it files. The proposed devel is the
 /// source project, or the `<devel-project>` placeholder when the
-/// source is a home/branch project and proposes none.
+/// source is a home/branch project and proposes none. An
+/// unknown target package renders the `<factory-package>`
+/// placeholder, never a guessed name; the remediation paths
+/// name the intended package in words instead of rendering
+/// the command at all.
 pub(crate) fn change_devel_command(data: &NoRecordedDevel) -> String {
     let source_project = data.proposed_devel_project().unwrap_or("<devel-project>");
+    let target_package = data
+        .target_package
+        .as_deref()
+        .unwrap_or("<factory-package>");
     let description = match data.proposed_devel_project() {
         Some(proposed) => format!(
             "Record {proposed} as the devel project of {}/{}",
-            data.target_project, data.target_package
+            data.target_project, target_package
         ),
         None => format!(
             "Record the devel project of {}/{}",
-            data.target_project, data.target_package
+            data.target_project, target_package
         ),
     };
     format!(
@@ -4036,8 +4083,43 @@ pub(crate) fn change_devel_command(data: &NoRecordedDevel) -> String {
         shell_quote(source_project),
         shell_quote(&data.source_package),
         shell_quote(&data.target_project),
-        shell_quote(&data.target_package),
+        shell_quote(target_package),
         shell_quote(&description),
+    )
+}
+
+/// The clause naming the Factory packages a recorded submit
+/// hop names for the source pair that no current record
+/// verifies, or empty when the hop names none: the intended
+/// package can be confirmed from the candidates, which are
+/// plausible, never proven coordinates.
+fn unresolved_candidates_clause(data: &NoRecordedDevel) -> String {
+    if data.unresolved_factory_candidates.is_empty() {
+        return String::new();
+    }
+    let candidates = data
+        .unresolved_factory_candidates
+        .iter()
+        .map(|package| format!("openSUSE:Factory/{package}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "; request history names {candidates} for {}/{}, but no current Factory record verifies the pair",
+        data.source_project, data.source_package
+    )
+}
+
+/// The remediation when the intended Factory package is
+/// unknown: name it explicitly, or record the source pair
+/// as its devel project first — the submit-target refusal's
+/// wording. No command is rendered: its target package
+/// would be a guess.
+fn unknown_factory_package_remediation(data: &NoRecordedDevel) -> String {
+    format!(
+        "name the intended openSUSE:Factory package explicitly, or record {}/{} as its devel project first{}",
+        data.source_project,
+        data.source_package,
+        unresolved_candidates_clause(data)
     )
 }
 
@@ -4050,6 +4132,7 @@ pub(crate) fn change_devel_command(data: &NoRecordedDevel) -> String {
 pub(crate) fn change_devel_remediation(data: &NoRecordedDevel, lead: &str) -> String {
     match data.source_git_backed {
         Some(true) => git_devel_remediation(data),
+        Some(false) if data.target_package.is_none() => unknown_factory_package_remediation(data),
         Some(false) => format!("{lead} {}", change_devel_command(data)),
         None => unknown_git_backed_remediation(data),
     }
@@ -4061,21 +4144,35 @@ pub(crate) fn change_devel_remediation(data: &NoRecordedDevel, lead: &str) -> St
 /// source, and the file is wrong for one that is not.
 pub(crate) fn unknown_git_backed_remediation(data: &NoRecordedDevel) -> String {
     format!(
-        "the git-backed status of {}/{} could not be determined; check whether the source is git-backed before recording its devel project",
-        data.source_project, data.source_package
+        "the git-backed status of {}/{} could not be determined; check whether the source is git-backed before recording its devel project{}",
+        data.source_project,
+        data.source_package,
+        unresolved_candidates_clause(data)
     )
 }
 
 /// The remediation when the devel record lives in the Factory git
 /// file: the record is maintained in `pkgs/_meta/devel_packages`,
 /// never by a change_devel request. The sentence names the
-/// Factory package whose devel the file records, and no
-/// registration procedure — none is known.
+/// Factory package whose devel the file records — or, when
+/// that package is unknown, the intended Factory package for
+/// the source pair, with any recorded-hop candidates named —
+/// and no registration procedure: none is known.
 pub(crate) fn git_devel_remediation(data: &NoRecordedDevel) -> String {
-    format!(
-        "the devel project of {}/{} is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request",
-        data.target_project, data.target_package
-    )
+    match &data.target_package {
+        Some(target_package) => format!(
+            "the devel project of {}/{} is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request",
+            data.target_project, target_package
+        ),
+        None => format!(
+            "the devel project of the intended openSUSE:Factory package for {}/{} is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request; record {}/{} for the intended package there{}",
+            data.source_project,
+            data.source_package,
+            data.source_project,
+            data.source_package,
+            unresolved_candidates_clause(data)
+        ),
+    }
 }
 
 /// The outcome of the target devel-record check: the target
@@ -4100,6 +4197,14 @@ enum TargetDevelCheck {
     /// under its Factory name, so the by-name Factory read
     /// cannot name the verified packages.
     FactoryRecordMatches(Vec<String>),
+    /// A recorded submit hop names Factory packages for the
+    /// target pair that no current Factory record verifies:
+    /// the filing proceeds — nothing recorded contradicts
+    /// the target — but never as a proven first submission,
+    /// and the recorded coordinates name no guessed Factory
+    /// package. The candidates ride the outcome so the
+    /// dry-run plan and the remediation name them.
+    FactoryRecordUnresolved(Vec<String>),
     /// The record names another devel project and package:
     /// the refusal, carried as an outcome so the
     /// Factory-record check can resolve a renamed target
@@ -5326,10 +5431,11 @@ impl<'a> SrFiling<'a> {
         // Factory target names the command: any other target with
         // no recorded devel proceeds with nothing to record.
         // A Factory target names the source as the proposed
-        // devel; a non-Factory target with no Factory record
-        // names the target — the command records the target as
-        // the devel of the Factory package, the same coordinates
-        // the refusal names. When the proposed devel is
+        // devel with the caller-named Factory package proven;
+        // a non-Factory target with no verifying Factory
+        // record records unknown Factory coordinates — the
+        // intended package is named in words, never guessed
+        // from the devel name. When the proposed devel is
         // git-backed the coordinates name the git file instead:
         // a change_devel request cannot record it, and the
         // check that reads the git state must not lose the
@@ -5356,28 +5462,8 @@ impl<'a> SrFiling<'a> {
                         .unwrap_or(None),
                 ),
             )
-        } else if matches!(
-            factory_record_check,
-            Some(TargetDevelCheck::NoRecordedDevel)
-        ) {
-            Some(
-                NoRecordedDevel::new(
-                    &payload.target_project,
-                    &payload.target_package,
-                    FACTORY_PROJECT,
-                    &payload.target_package,
-                )
-                .with_source_git_backed(
-                    self.obs
-                        .package_git_backed_or_unknown(
-                            &payload.target_project,
-                            &payload.target_package,
-                        )
-                        .unwrap_or(None),
-                ),
-            )
         } else {
-            None
+            self.no_recorded_devel_for_factory_check(payload, &factory_record_check)
         };
         *self.no_recorded_devel.borrow_mut() = no_recorded_devel.clone();
         // The new-dependency check also runs on the dry-run path: a
@@ -5463,6 +5549,7 @@ impl<'a> SrFiling<'a> {
                 // refused before the dry-run branch.
                 TargetDevelCheck::SkippedNonDevelTarget
                 | TargetDevelCheck::FactoryRecordMatches(_)
+                | TargetDevelCheck::FactoryRecordUnresolved(_)
                 | TargetDevelCheck::RecordedDevelMismatch(_) => {}
             }
             match factory_record_check {
@@ -5474,9 +5561,18 @@ impl<'a> SrFiling<'a> {
                         payload.target_package
                     ));
                 }
-                Some(TargetDevelCheck::NoTargetPackage) => {
+                Some(TargetDevelCheck::NoTargetPackage)
+                | Some(TargetDevelCheck::NoRecordedDevel) => {
+                    // No Factory record verifies the target
+                    // pair, and no recorded hop names a
+                    // renamed candidate: the submission
+                    // proceeds without Factory-record
+                    // verification, naming no guessed
+                    // `openSUSE:Factory/<devel-name>` package
+                    // and claiming no proven first submission.
                     self.dry_run.note(&format!(
-                        "openSUSE:Factory/{} has no package yet: first submission from {}/{} to {}/{} proceeds",
+                        "no openSUSE:Factory package records devel {}/{}: submission from {}/{} to {}/{} proceeds without Factory-record verification",
+                        payload.target_project,
                         payload.target_package,
                         payload.source_project,
                         payload.source_package,
@@ -5484,10 +5580,20 @@ impl<'a> SrFiling<'a> {
                         payload.target_package
                     ));
                 }
-                Some(TargetDevelCheck::NoRecordedDevel) => {
+                Some(TargetDevelCheck::FactoryRecordUnresolved(candidates)) => {
+                    let candidates = candidates
+                        .iter()
+                        .map(|package| format!("openSUSE:Factory/{package}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     self.dry_run.note(&format!(
-                        "openSUSE:Factory/{} records no devel project for {}/{}",
-                        payload.target_package, payload.target_project, payload.target_package
+                        "request history names {candidates} for {}/{}, but no current Factory record verifies the pair: submission from {}/{} to {}/{} proceeds without Factory-record verification",
+                        payload.target_project,
+                        payload.target_package,
+                        payload.source_project,
+                        payload.source_package,
+                        payload.target_project,
+                        payload.target_package
                     ));
                 }
                 Some(TargetDevelCheck::SkippedNonDevelTarget) => {
@@ -6294,6 +6400,41 @@ impl<'a> SrFiling<'a> {
         err
     }
 
+    /// The no-recorded-devel coordinates a Factory-record
+    /// check outcome records for the caller, or None when
+    /// the check verified the target, skipped it, or found
+    /// no Factory package yet (nothing to record the devel
+    /// on). No verifying record — and an unresolved
+    /// recorded-hop candidate alike — records unknown
+    /// Factory coordinates: the intended package is named
+    /// in words, never guessed from the devel name. The
+    /// git-backed probe only chooses the remediation
+    /// wording, so a status that cannot be determined reads
+    /// as unknown and loses no coordinates.
+    fn no_recorded_devel_for_factory_check(
+        &self,
+        payload: &SrPayload,
+        check: &Option<TargetDevelCheck>,
+    ) -> Option<NoRecordedDevel> {
+        let candidates = match check {
+            Some(TargetDevelCheck::NoRecordedDevel) => Vec::new(),
+            Some(TargetDevelCheck::FactoryRecordUnresolved(candidates)) => candidates.clone(),
+            _ => return None,
+        };
+        Some(
+            NoRecordedDevel::unknown_factory_package(
+                &payload.target_project,
+                &payload.target_package,
+                candidates,
+            )
+            .with_source_git_backed(
+                self.obs
+                    .package_git_backed_or_unknown(&payload.target_project, &payload.target_package)
+                    .unwrap_or(None),
+            ),
+        )
+    }
+
     /// Verify a non-Factory target against the Factory record: the
     /// Factory package must record the target as its devel project and
     /// package when it records one — the same devel-record check the
@@ -6319,8 +6460,17 @@ impl<'a> SrFiling<'a> {
     /// target resolves through the reverse lookup
     /// ([`ObsClient::factory_packages_developed_in`]) when the
     /// by-name read does not verify it: verified Factory
-    /// dependents match, and none leaves the by-name outcome
-    /// — the mismatch refusal included — standing.
+    /// dependents match. A git-backed renamed target, whose
+    /// Factory meta records no devel, resolves through the
+    /// recorded submit hop verified against the current
+    /// index line
+    /// ([`ObsClient::factory_candidates_from_request_history`]):
+    /// a verified candidate matches, a candidate recording
+    /// another devel refuses, and a candidate no current
+    /// record verifies proceeds unresolved, never as a
+    /// proven first submission. No candidate leaves the
+    /// by-name outcome — the mismatch refusal included —
+    /// standing.
     fn check_factory_record(&self, payload: &SrPayload) -> Result<TargetDevelCheck, GeectlError> {
         if !is_plausible_devel_target(&payload.target_project)
             || payload.target_project == "openSUSE:Factory:ARM"
@@ -6339,13 +6489,20 @@ impl<'a> SrFiling<'a> {
                 target: &target,
                 mismatch_target: &target,
                 expected_desc: &target,
+                // The by-name Factory package recording
+                // another devel does not prove it is the
+                // intended package — a renamed target's
+                // Factory package carries another name — so
+                // the remediation names the intended
+                // package, never a guessed
+                // `openSUSE:Factory/<devel-name>` command.
                 meta_mismatch_remediation: Some(change_devel_remediation(
-                    &NoRecordedDevel::new(
+                    &NoRecordedDevel::unknown_factory_package(
                         &payload.target_project,
                         &payload.target_package,
-                        FACTORY_PROJECT,
-                        &payload.target_package,
-                    ),
+                        Vec::new(),
+                    )
+                    .with_source_git_backed(Some(false)),
                     "change the devel project:",
                 )),
                 consult_git_index: true,
@@ -6375,13 +6532,65 @@ impl<'a> SrFiling<'a> {
                     &payload.target_package,
                     false,
                 )?;
-                if dependents.is_empty() {
-                    match outcome {
-                        TargetDevelCheck::RecordedDevelMismatch(err) => Err(err),
-                        outcome => Ok(outcome),
-                    }
-                } else {
-                    Ok(TargetDevelCheck::FactoryRecordMatches(dependents))
+                if !dependents.is_empty() {
+                    return Ok(TargetDevelCheck::FactoryRecordMatches(dependents));
+                }
+                // No meta records the pair: a git-backed
+                // renamed target is invisible to the reverse
+                // lookup, so the recorded submit hop
+                // decides. A candidate the current record
+                // verifies is the match. A candidate whose
+                // current record names another devel refuses
+                // naming that proven package and record. A
+                // candidate no current record verifies
+                // proceeds unresolved — never as a proven
+                // first submission, and the by-name mismatch
+                // refusal, which keys on a guessed same-name
+                // package, does not stand against it. No
+                // candidate leaves the by-name outcome
+                // standing, mismatch refusal included.
+                let candidates = self.obs.factory_candidates_from_request_history(
+                    &payload.target_project,
+                    &payload.target_package,
+                )?;
+                if !candidates.verified.is_empty() {
+                    return Ok(TargetDevelCheck::FactoryRecordMatches(candidates.verified));
+                }
+                if let Some((candidate, recorded_project, recorded_package)) =
+                    candidates.mismatched.first()
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to submit {source} to {target}: openSUSE:Factory/{candidate} records devel {recorded_project}/{recorded_package}, not {target}"
+                        ),
+                    )
+                    .with_remediation(change_devel_remediation(
+                        &NoRecordedDevel::new(
+                            &payload.target_project,
+                            &payload.target_package,
+                            FACTORY_PROJECT,
+                            candidate,
+                        )
+                        .with_source_git_backed(
+                            self.obs
+                                .package_git_backed_or_unknown(
+                                    &payload.target_project,
+                                    &payload.target_package,
+                                )
+                                .unwrap_or(None),
+                        ),
+                        "change the devel project:",
+                    )));
+                }
+                if !candidates.unverified.is_empty() {
+                    return Ok(TargetDevelCheck::FactoryRecordUnresolved(
+                        candidates.unverified,
+                    ));
+                }
+                match outcome {
+                    TargetDevelCheck::RecordedDevelMismatch(err) => Err(err),
+                    outcome => Ok(outcome),
                 }
             }
         }
@@ -8601,28 +8810,8 @@ impl<'a> SrFiling<'a> {
                                     .unwrap_or(None),
                             ),
                         )
-                    } else if matches!(
-                        factory_record_check,
-                        Some(TargetDevelCheck::NoRecordedDevel)
-                    ) {
-                        Some(
-                            NoRecordedDevel::new(
-                                &sr.target_project,
-                                &sr.target_package,
-                                FACTORY_PROJECT,
-                                &sr.target_package,
-                            )
-                            .with_source_git_backed(
-                                self.obs
-                                    .package_git_backed_or_unknown(
-                                        &sr.target_project,
-                                        &sr.target_package,
-                                    )
-                                    .unwrap_or(None),
-                            ),
-                        )
                     } else {
-                        None
+                        self.no_recorded_devel_for_factory_check(sr, &factory_record_check)
                     };
                     if let Some(recorded) = recorded {
                         no_recorded_devel.push(recorded);
@@ -9273,8 +9462,9 @@ mod tests {
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
         FILING_CHANGES_BASE, FILING_CHANGES_NEW, FILING_CHANGES_NEW_DEP, FakeHttp,
-        basic_credentials, payload, run_test_in_subprocess, warnings_search_url,
-        with_allowing_osrt_config, with_factory_meta_recording_target, with_filing_spec_versions,
+        basic_credentials, history_search_url, payload, run_test_in_subprocess,
+        warnings_search_url, with_allowing_osrt_config, with_factory_meta_recording_target,
+        with_filing_spec_versions,
     };
     use crate::url::build_url;
     use std::cell::Cell;
@@ -12686,6 +12876,11 @@ mod tests {
             &FakeHttp::devel_package_search_url("https://api.opensuse.org", project, package),
             "<collection matches=\"0\"></collection>",
         )
+        // No recorded hop names a renamed candidate either.
+        .with_get(
+            &history_search_url(project, package),
+            "<collection matches=\"0\"></collection>",
+        )
     }
 
     /// A filing to the renamed devel target
@@ -12804,6 +12999,10 @@ mod tests {
                     "devel:languages:python",
                     "python-foo",
                 ),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
                 "<collection matches=\"0\"></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();

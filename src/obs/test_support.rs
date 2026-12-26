@@ -1,5 +1,5 @@
-use super::RequestSearch;
 use super::SrPayload;
+use super::{RequestSearch, RequestState};
 use crate::auth::Credentials;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -2236,6 +2236,33 @@ pub(crate) fn warnings_search_url(project: &str, package: &str) -> String {
             &search
                 .match_expr()
                 .expect("the open-submissions search builds a match expression"),
+        )],
+    )
+}
+
+/// The recorded-hop history search URL for a devel pair: the
+/// accepted/open submit search
+/// `factory_candidates_from_request_history` runs — never
+/// hardcoded.
+pub(crate) fn history_search_url(project: &str, package: &str) -> String {
+    let search = RequestSearch::new()
+        .source_projects(vec![project.to_string()])
+        .source_packages(vec![package.to_string()])
+        .target_projects(vec!["openSUSE:Factory".to_string()])
+        .states(vec![
+            RequestState::Accepted,
+            RequestState::New,
+            RequestState::Review,
+        ])
+        .types(vec!["submit".to_string()]);
+    build_url(
+        "https://api.opensuse.org",
+        &["search", "request"],
+        &[(
+            "match",
+            &search
+                .match_expr()
+                .expect("the history search builds a match expression"),
         )],
     )
 }

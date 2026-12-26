@@ -243,6 +243,12 @@ struct Checker<'a> {
     /// Every Factory-side read keys on this name; devel-side
     /// reads keep `package`.
     factory_package: String,
+    /// Whether the Factory devel record read proved the
+    /// devel pair exactly (meta pair, or the git index
+    /// mapping the Factory name to this project for a
+    /// same-name package): the recorded-hop read is skipped
+    /// for a proven name.
+    factory_record_exact: bool,
     /// The devel package's tree at each source revision asked
     /// about, so a forward's revision is read at most once.
     rev_trees: HashMap<String, Option<ExpandedTree>>,
@@ -324,6 +330,7 @@ impl<'a> ObsClient<'a> {
             project,
             package,
             factory_package: package.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted,
             missing_historical_listing_fails_closed: false,
@@ -368,6 +375,7 @@ impl<'a> ObsClient<'a> {
             project,
             package,
             factory_package: package.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &interrupted,
             missing_historical_listing_fails_closed: true,
@@ -778,9 +786,12 @@ impl<'a> Checker<'a> {
         let dependents =
             self.obs
                 .factory_packages_developed_in(self.project, self.package, false)?;
-        match dependents.as_slice() {
-            [] => {}
-            [factory_package] => self.factory_package = factory_package.clone(),
+        let renamed_resolved = match dependents.as_slice() {
+            [] => false,
+            [factory_package] => {
+                self.factory_package = factory_package.clone();
+                true
+            }
             several => {
                 return Ok(self.result(
                     ForwardCheckVerdict::Unknown,
@@ -793,7 +804,7 @@ impl<'a> Checker<'a> {
                     None,
                 ));
             }
-        }
+        };
         // The Factory devel record is read once here, and a wrong
         // devel returns before the role step: the role step never
         // re-reads it, so it can never name a wrong devel this
@@ -801,7 +812,64 @@ impl<'a> Checker<'a> {
         if let Some(result) = self.cut_off_if_interrupted() {
             return Ok(result);
         }
-        let wrong_devel = self.factory_devel()?;
+        let mut wrong_devel = self.factory_devel()?;
+        if !renamed_resolved && !self.factory_record_exact {
+            // No meta records the pair and the by-name record
+            // does not prove it either — a same-name git-index
+            // record would. A git-backed renamed devel
+            // package is invisible to the reverse lookup, so
+            // the recorded submit hop decides: one candidate
+            // the current record verifies is the Factory
+            // name, and the devel record is re-read under
+            // it; several verified, or a candidate no
+            // current record verifies, read UNKNOWN naming
+            // them — never NEW-IN-FACTORY past a plausible
+            // renamed Factory package, and never WRONG-DEVEL
+            // from a same-name package the renamed candidate
+            // supersedes. No candidate keeps the by-name
+            // outcome: the new-package path, or the wrong
+            // devel the record named.
+            if let Some(result) = self.cut_off_if_interrupted() {
+                return Ok(result);
+            }
+            let candidates = self
+                .obs
+                .factory_candidates_from_request_history(self.project, self.package)?;
+            match candidates.verified.as_slice() {
+                [factory_package] => {
+                    self.factory_package = factory_package.clone();
+                    if let Some(result) = self.cut_off_if_interrupted() {
+                        return Ok(result);
+                    }
+                    wrong_devel = self.factory_devel()?;
+                }
+                [] if candidates.is_empty() => {}
+                [] => {
+                    return Ok(self.result(
+                        ForwardCheckVerdict::Unknown,
+                        format!(
+                            "request history names openSUSE:Factory package(s) {} for devel {}/{}, but no current Factory record verifies the pair",
+                            candidates.names().join(", "),
+                            self.project,
+                            self.package
+                        ),
+                        None,
+                    ));
+                }
+                several => {
+                    return Ok(self.result(
+                        ForwardCheckVerdict::Unknown,
+                        format!(
+                            "several openSUSE:Factory packages record devel {}/{}: {}",
+                            self.project,
+                            self.package,
+                            several.join(", ")
+                        ),
+                        None,
+                    ));
+                }
+            }
+        }
         if let Some(wrong) = wrong_devel {
             return Ok(self.result(ForwardCheckVerdict::WrongDevel, wrong, None));
         }
@@ -1153,7 +1221,7 @@ impl<'a> Checker<'a> {
     /// devel project than this one (whose package is no `_link`
     /// to this one), or the package under another spelling — else
     /// `None`.
-    fn factory_devel(&self) -> Result<Option<String>, GeectlError> {
+    fn factory_devel(&mut self) -> Result<Option<String>, GeectlError> {
         let meta = match self
             .obs
             .package_meta(FACTORY_PROJECT, &self.factory_package)
@@ -1242,6 +1310,7 @@ impl<'a> Checker<'a> {
             }
         };
         if devel_project == self.project && devel_package == self.package {
+            self.factory_record_exact = true;
             return Ok(None);
         }
         // The recorded pair decides, not the project alone: a
@@ -2198,12 +2267,34 @@ mod tests {
     /// Factory reads are added per test: a canned 404 shadows a
     /// body for the same URL in the fake, so the base registers
     /// no Factory 404 that a test would override with a body.
+    /// The request-history search for the devel pair,
+    /// answering no recorded hop by default.
+    fn history_search_url() -> String {
+        history_search_url_for(PACKAGE)
+    }
+
+    fn history_search_url_for(package: &str) -> String {
+        search_url(
+            &RequestSearch::new()
+                .source_projects(vec![PROJECT.to_string()])
+                .source_packages(vec![package.to_string()])
+                .target_projects(vec![FACTORY_PROJECT.to_string()])
+                .states(vec![
+                    RequestState::Accepted,
+                    RequestState::New,
+                    RequestState::Review,
+                ])
+                .types(vec!["submit".to_string()]),
+        )
+    }
+
     fn base_http() -> FakeHttp {
         // The reverse devel lookup resolves no Factory
         // dependent by default: the Factory name is the devel
         // name. The git index stub serves the Factory devel
         // read's by-name fallback, never the reverse lookup,
-        // which must not fetch it.
+        // which must not fetch it. No recorded hop names a
+        // renamed candidate either.
         devel_search(FakeHttp::new(), "<collection matches=\"0\"></collection>")
             .with_get(&one_search_url(), &collection(&[]))
             .with_get(
@@ -2716,6 +2807,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -2792,6 +2884,9 @@ mod tests {
             crate::obs::devel_packages::DEVEL_PACKAGES_URL,
             "bar devel:tools\n",
         )
+        // No recorded hop names a renamed candidate by
+        // default.
+        .with_get(&history_search_url_for(package), &collection(&[]))
     }
 
     #[test]
@@ -3667,6 +3762,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -3847,6 +3943,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -3889,6 +3986,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -3921,6 +4019,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -3940,13 +4039,14 @@ mod tests {
             410,
         );
         let client = obs_client(&http);
-        let checker = Checker {
+        let mut checker = Checker {
             obs: &client,
             reader: None,
             user: USER,
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -4432,6 +4532,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -4500,6 +4601,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -4556,6 +4658,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -4606,6 +4709,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -4651,6 +4755,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             factory_package: PACKAGE.to_string(),
+            factory_record_exact: false,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,

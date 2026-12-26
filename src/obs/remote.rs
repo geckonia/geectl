@@ -69,7 +69,7 @@ use super::parse_search_matches;
 use super::parse_status_invoked;
 use super::parse_status_ok;
 use super::quoted_attr_value;
-use super::request::{RequestState, xpath_string_literal};
+use super::request::{RequestAction, RequestSearch, RequestState, xpath_string_literal};
 use super::resolve_general_ref;
 use super::single_element_text;
 use super::strip_xml_comments;
@@ -4043,6 +4043,49 @@ enum ObsinfoRead {
     Unusable,
 }
 
+/// The Factory candidates a recorded submit hop names for
+/// a devel pair, split by what the current Factory record
+/// proves (see
+/// [`ObsClient::factory_candidates_from_request_history`]).
+/// Every list is sorted; a candidate sits in exactly one.
+#[derive(Debug, Default)]
+pub(crate) struct RenamedFactoryCandidates {
+    /// Candidates the current record verifies as developed
+    /// in the devel pair: the meta names the pair, or the
+    /// git index maps the candidate to the devel project.
+    pub(crate) verified: Vec<String>,
+    /// Candidates with no current record verifying them:
+    /// gone from Factory, or carrying no meta devel and no
+    /// index line. Plausible from the recorded hop, never
+    /// proven current.
+    pub(crate) unverified: Vec<String>,
+    /// Candidates whose current record names another devel
+    /// pair: `(candidate, recorded project, recorded
+    /// package)`.
+    pub(crate) mismatched: Vec<(String, String, String)>,
+}
+
+impl RenamedFactoryCandidates {
+    /// Whether no recorded hop names a renamed candidate.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.verified.is_empty() && self.unverified.is_empty() && self.mismatched.is_empty()
+    }
+
+    /// Every candidate name, verified or not, sorted: the
+    /// names an UNKNOWN or refusal names.
+    pub(crate) fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .verified
+            .iter()
+            .chain(self.unverified.iter())
+            .chain(self.mismatched.iter().map(|(name, _, _)| name))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+}
+
 impl<'a> ObsClient<'a> {
     /// Return the recorded devel project and package for `package`
     /// in project `project`, with the index that answered, or None
@@ -4137,7 +4180,14 @@ impl<'a> ObsClient<'a> {
     /// dependent under another name leaves the by-name
     /// record standing and an explicit name with no record
     /// resolves to none, never silently to a new Factory
-    /// package under that name. None when no record
+    /// package under that name. A git-backed renamed devel
+    /// package, whose Factory meta records no devel and
+    /// whose index line names no devel package, resolves
+    /// through the recorded submit hop verified against
+    /// the current index line
+    /// ([`ObsClient::factory_candidates_from_request_history`]);
+    /// a hop candidate no current record verifies refuses
+    /// naming it. None when no record
     /// resolves: the caller names the target explicitly
     /// instead.
     pub fn default_submit_target(
@@ -4172,7 +4222,49 @@ impl<'a> ObsClient<'a> {
             let dependents =
                 self.factory_packages_developed_in(source_project, source_package, false)?;
             match dependents.as_slice() {
-                [] => {}
+                [] => {
+                    // No meta records the pair: a git-backed
+                    // renamed devel package is invisible to
+                    // the reverse lookup, so the recorded
+                    // submit hop decides. One candidate the
+                    // current record verifies is the target;
+                    // several verified, or a candidate no
+                    // current record verifies, refuse naming
+                    // them — the by-name record (missing, or
+                    // naming another devel) must not default
+                    // the filing past a plausible renamed
+                    // Factory package. No candidate leaves
+                    // the by-name record standing.
+                    let candidates = self
+                        .factory_candidates_from_request_history(source_project, source_package)?;
+                    match candidates.verified.as_slice() {
+                        [factory_package] => {
+                            return Ok(Some((
+                                FACTORY_PROJECT.to_string(),
+                                factory_package.clone(),
+                            )));
+                        }
+                        [] if candidates.is_empty() => {}
+                        [] => {
+                            return Err(GeectlError::new(
+                                ErrorKind::InvalidInput,
+                                format!(
+                                    "request history names openSUSE:Factory package(s) {} for devel {source_project}/{source_package}, but no current Factory record verifies the pair; {explicit_target_hint}",
+                                    candidates.names().join(", ")
+                                ),
+                            ));
+                        }
+                        several => {
+                            return Err(GeectlError::new(
+                                ErrorKind::InvalidInput,
+                                format!(
+                                    "several openSUSE:Factory packages record devel {source_project}/{source_package}: {}; {explicit_target_hint}",
+                                    several.join(", ")
+                                ),
+                            ));
+                        }
+                    }
+                }
                 [factory_package] => {
                     return Ok(Some((FACTORY_PROJECT.to_string(), factory_package.clone())));
                 }
@@ -7312,6 +7404,129 @@ impl<'a> ObsClient<'a> {
             }
         }
         Ok(verified)
+    }
+
+    /// The Factory packages a recorded submit hop names for
+    /// the devel pair `project`/`package`, split by what the
+    /// current Factory record proves: a git-backed renamed
+    /// devel package (`devel:languages:python/python-foo`
+    /// developed as git-backed `openSUSE:Factory/foo`) is
+    /// invisible to the reverse devel lookup — the Factory
+    /// meta carries no `<devel>` and the
+    /// `pkgs/_meta/devel_packages` index keys the Factory
+    /// name to a devel project only, with no devel package
+    /// name. The request history carries the missing half
+    /// exactly: an accepted or open submit action from the
+    /// devel pair to a differently named Factory package is
+    /// a recorded hop, never a name guess. Each distinct
+    /// target is then verified against the current record:
+    /// a meta naming the devel pair, or — the git-backed
+    /// shape — an index line mapping the candidate to the
+    /// devel project, verifies it (the hop supplies the
+    /// devel package the index omits, the index supplies
+    /// the current devel project the hop cannot). A
+    /// candidate whose current record names another devel
+    /// is mismatched; one with no current record (gone, or
+    /// no index line yet) is unverified — plausible, never
+    /// proven. The same-name target is not a candidate:
+    /// the by-name reads cover it. Declined, revoked and
+    /// superseded hops name nothing: the change never
+    /// landed and no forward is pending. A search or
+    /// verification failure is an error, never an empty
+    /// candidate set.
+    pub(crate) fn factory_candidates_from_request_history(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<RenamedFactoryCandidates, GeectlError> {
+        validate_project_package(project, package)?;
+        let search = RequestSearch::new()
+            .source_projects(vec![project.to_string()])
+            .source_packages(vec![package.to_string()])
+            .target_projects(vec![FACTORY_PROJECT.to_string()])
+            .states(vec![
+                RequestState::Accepted,
+                RequestState::New,
+                RequestState::Review,
+            ])
+            .types(vec!["submit".to_string()]);
+        let requests = self.search_requests(&search)?;
+        let mut names: Vec<String> = Vec::new();
+        for request in &requests {
+            if !matches!(
+                request.state.name,
+                RequestState::Accepted | RequestState::New | RequestState::Review
+            ) {
+                continue;
+            }
+            for action in &request.actions {
+                let RequestAction::Submit {
+                    source_project,
+                    source_package,
+                    target_project,
+                    target_package,
+                    ..
+                } = action
+                else {
+                    continue;
+                };
+                if source_project != project || source_package != package {
+                    continue;
+                }
+                if target_project.as_deref() != Some(FACTORY_PROJECT) {
+                    continue;
+                }
+                let Some(target_package) = target_package else {
+                    continue;
+                };
+                if target_package == package || !valid_obs_name(target_package) {
+                    continue;
+                }
+                if !names.contains(target_package) {
+                    names.push(target_package.clone());
+                }
+            }
+        }
+        names.sort();
+        let mut candidates = RenamedFactoryCandidates::default();
+        for name in names {
+            let meta = match self.package_meta(FACTORY_PROJECT, &name) {
+                Ok(meta) => meta,
+                Err(err) if err.status() == Some(404) => {
+                    candidates.unverified.push(name);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            match meta.devel {
+                Some((recorded_project, recorded_package))
+                    if recorded_project == project && recorded_package == package =>
+                {
+                    candidates.verified.push(name);
+                }
+                Some((recorded_project, recorded_package)) => {
+                    candidates
+                        .mismatched
+                        .push((name, recorded_project, recorded_package));
+                }
+                None => match self.devel_packages_lookup(&name)? {
+                    // The index keys the candidate to this
+                    // devel project; the recorded hop keys
+                    // it to this devel package. Together
+                    // they prove the pair.
+                    Some((recorded_project, _)) if recorded_project == project => {
+                        candidates.verified.push(name);
+                    }
+                    Some((recorded_project, recorded_package)) => {
+                        candidates
+                            .mismatched
+                            .push((name, recorded_project, recorded_package));
+                    }
+                    None => candidates.unverified.push(name),
+                },
+            }
+        }
+        Ok(candidates)
     }
 
     /// List the packages devel project `project` develops, as
