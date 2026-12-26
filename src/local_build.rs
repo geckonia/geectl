@@ -575,6 +575,14 @@ pub struct BuildRecord {
     /// The built RPMs copied to the `--keep-rpms` directory on a
     /// green build (empty otherwise).
     pub kept_rpms: Vec<PathBuf>,
+    /// Why the built-RPM listing is incomplete, when it is: a
+    /// directory that could not be listed, a symlinked RPM that
+    /// was not followed, an output tree that could not be
+    /// verified. Non-empty is unjudged — `rpms` is the partial
+    /// set that could be read and the verdict is never green
+    /// over it. Empty on a complete listing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unjudged_rpms: Vec<String>,
     pub rpmlint: RpmlintSummary,
     pub checks: Option<CheckSummary>,
     /// The resolved image digest, when podman answered.
@@ -2279,6 +2287,7 @@ impl<'a> LocalBuild<'a> {
                 log_path,
                 rpms: Vec::new(),
                 kept_rpms: Vec::new(),
+                unjudged_rpms: Vec::new(),
                 rpmlint: RpmlintSummary::default(),
                 checks: None,
                 image_digest: None,
@@ -6064,7 +6073,9 @@ impl<'a> LocalBuild<'a> {
         // strict read would empty the log and fail a good build on
         // its verdict). Only the tail is read (see `read_log_tail`).
         let log_text = read_log_tail(log_path, false);
-        let rpms = collect_rpms(root);
+        let collected = collect_rpms(root);
+        let rpms = collected.rpms;
+        let unjudged_rpms = collected.unjudged;
         let rpmlint = parse_rpmlint_summary(&log_text);
         let checks = parse_check_summary(&log_text);
         let sccache_hits = parse_sccache_hits(&log_text);
@@ -6097,8 +6108,14 @@ impl<'a> LocalBuild<'a> {
             // record (and so the render and the failure message)
             // and in the host verdict file.
             let mismatch = verify_manifest(&verdict.manifest, &rpms).err();
-            manifest_reconciled = mismatch.is_none();
+            manifest_reconciled = mismatch.is_none() && unjudged_rpms.is_empty();
             let mut contradictions = Vec::new();
+            if !unjudged_rpms.is_empty() {
+                contradictions.push(format!(
+                    "the built RPM listing is unjudged: {}",
+                    unjudged_rpms.join("; ")
+                ));
+            }
             if let Some(detail) = mismatch {
                 self.debug.emit(&format!(
                     "local-build buildcrab: manifest does not reconcile: {detail}"
@@ -6119,9 +6136,13 @@ impl<'a> LocalBuild<'a> {
                 buildcrab_verdict = Some(synthesized);
             }
         }
+        // An incomplete RPM listing is unjudged: the readable
+        // subset never carries a green verdict, whatever the
+        // engine reported.
         let green = !outcome.timed_out
             && outcome.exit_code == 0
             && !rpms.is_empty()
+            && unjudged_rpms.is_empty()
             && manifest_reconciled
             && match req.engine {
                 BuildEngine::Stock => finished,
@@ -6144,6 +6165,7 @@ impl<'a> LocalBuild<'a> {
             log_path: log_path.to_path_buf(),
             rpms,
             kept_rpms,
+            unjudged_rpms,
             rpmlint,
             checks,
             image_digest: image.digest.clone(),
@@ -8993,6 +9015,14 @@ fn rpmlist_names_dep(rpmlist: &str, name: &str) -> bool {
     })
 }
 
+/// The built RPMs a listing read, and why the listing is
+/// incomplete when it is. A non-empty `unjudged` means `rpms` is
+/// a partial set: the verdict over it is never green.
+struct CollectedRpms {
+    rpms: Vec<PathBuf>,
+    unjudged: Vec<String>,
+}
+
 /// The RPMs a build produced: `*.rpm` files under the root's
 /// `.mount/.build.packages`, recursing into `RPMS/` and `SRPMS/` —
 /// the engine puts its output there, not at the top level (the
@@ -9002,8 +9032,20 @@ fn rpmlist_names_dep(rpmlist: &str, name: &str) -> bool {
 /// reported as fresh outputs of every later build. A source RPM
 /// counts as a built RPM: it is output the build produced. The list
 /// is sorted for a stable record.
-fn collect_rpms(root: &Path) -> Vec<PathBuf> {
-    let mut rpms: Vec<PathBuf> = Vec::new();
+///
+/// The listing is complete or unjudged, never a silent subset: a
+/// directory that cannot be listed, an entry that cannot be read,
+/// a symlinked or non-regular `*.rpm` entry (never followed into
+/// the record), a tree deeper than the bound, and an output tree
+/// that cannot be verified contained each record why, and the
+/// caller keeps the verdict off green over the partial set. An
+/// absent `.mount` or `.build.packages` is a judged empty listing:
+/// the build produced no RPMs there.
+fn collect_rpms(root: &Path) -> CollectedRpms {
+    let mut collected = CollectedRpms {
+        rpms: Vec::new(),
+        unjudged: Vec::new(),
+    };
     let mount = root.join(".mount");
     let packages = mount.join(".build.packages");
     // `.mount` itself must be the root's real directory: a
@@ -9011,41 +9053,81 @@ fn collect_rpms(root: &Path) -> Vec<PathBuf> {
     // target's `.build.packages` looks.
     let mount_canonical = match verified_mount(root) {
         Ok(Some(canonical)) => canonical,
-        _ => return rpms,
+        Ok(None) => return collected,
+        Err(()) => {
+            collected.unjudged.push(format!(
+                "cannot verify {} as the build root's real mount directory; the built RPM listing is unjudged",
+                mount.display()
+            ));
+            return collected;
+        }
     };
     // The engine links `.build.packages` to its topdir inside
     // `.mount`: that one top link is followed, but only when its
     // canonical target stays inside `.mount` — a link escaping
-    // the root collects nothing. Links below it are never
-    // followed (see `collect_rpms_under`).
-    if fs::symlink_metadata(&packages)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        let Ok(target) = fs::canonicalize(&packages) else {
-            return rpms;
-        };
-        if target == mount_canonical || !target.starts_with(&mount_canonical) {
-            return rpms;
+    // the root collects nothing and is unjudged, never a judged
+    // empty listing.
+    match fs::symlink_metadata(&packages) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = match fs::canonicalize(&packages) {
+                Ok(target) => target,
+                Err(e) => {
+                    collected.unjudged.push(format!(
+                        "cannot resolve {}: {e}; the built RPM listing is unjudged",
+                        packages.display()
+                    ));
+                    return collected;
+                }
+            };
+            if target == mount_canonical || !target.starts_with(&mount_canonical) {
+                collected.unjudged.push(format!(
+                    "{} links outside the build root mount; the built RPM listing is unjudged",
+                    packages.display()
+                ));
+                return collected;
+            }
+        }
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            collected.unjudged.push(format!(
+                "{} is not a directory; the built RPM listing is unjudged",
+                packages.display()
+            ));
+            return collected;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return collected,
+        Err(e) => {
+            collected.unjudged.push(format!(
+                "cannot inspect {}: {e}; the built RPM listing is unjudged",
+                packages.display()
+            ));
+            return collected;
         }
     }
-    collect_rpms_under(&packages, &mut rpms);
-    rpms.sort();
-    rpms
+    collect_rpms_under(&packages, &mut collected);
+    collected.rpms.sort();
+    collected
 }
 
 /// Recurse `dir` for `*.rpm` files, deduplicating by path.
 /// Symlinks below `dir` are never followed — a link inside the output tree
 /// (planted, or left by the engine) must not pull RPMs from
 /// outside the root into the record, and a link cycle must not
-/// recurse until the path length gives out. Depth is bounded:
-/// the engine's output layout is a few levels deep.
-fn collect_rpms_under(dir: &Path, out: &mut Vec<PathBuf>) {
-    collect_rpms_bounded(dir, out, 0);
+/// recurse until the path length gives out. A symlinked `*.rpm`
+/// entry is unjudged for the same reason: it names an RPM the
+/// listing cannot judge without following it. Depth is bounded:
+/// the engine's output layout is a few levels deep, and a tree
+/// past the bound is unjudged rather than silently truncated.
+fn collect_rpms_under(dir: &Path, collected: &mut CollectedRpms) {
+    collect_rpms_bounded(dir, collected, 0);
 }
 
-fn collect_rpms_bounded(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+fn collect_rpms_bounded(dir: &Path, collected: &mut CollectedRpms, depth: usize) {
     if depth > 8 {
+        collected.unjudged.push(format!(
+            "built RPM listing deeper than 8 levels under {} is unjudged",
+            dir.display()
+        ));
         return;
     }
     // Depth 0 is the `.build.packages` entry `collect_rpms`
@@ -9059,23 +9141,54 @@ fn collect_rpms_bounded(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
             .unwrap_or(false)
     };
     if !is_dir {
+        collected.unjudged.push(format!(
+            "{} is not a readable directory; the built RPM listing is unjudged",
+            dir.display()
+        ));
         return;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            collected
+                .unjudged
+                .push(format!("cannot list built RPMs in {}: {e}", dir.display()));
+            return;
+        }
     };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                collected
+                    .unjudged
+                    .push(format!("cannot list built RPMs in {}: {e}", dir.display()));
+                continue;
+            }
         };
         let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(e) => {
+                collected.unjudged.push(format!(
+                    "cannot inspect {} while listing built RPMs: {e}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let is_rpm = path.extension().is_some_and(|e| e == "rpm");
         if file_type.is_dir() {
-            collect_rpms_bounded(&path, out, depth + 1);
-        } else if file_type.is_file()
-            && path.extension().is_some_and(|e| e == "rpm")
-            && !out.contains(&path)
-        {
-            out.push(path);
+            collect_rpms_bounded(&path, collected, depth + 1);
+        } else if file_type.is_file() && is_rpm {
+            if !collected.rpms.contains(&path) {
+                collected.rpms.push(path);
+            }
+        } else if is_rpm {
+            collected.unjudged.push(format!(
+                "{} is not a regular file and is not followed; the built RPM listing is unjudged",
+                path.display()
+            ));
         }
     }
 }
@@ -16162,7 +16275,46 @@ mod tests {
             .join("RPMS")
             .join("foo-1.0-1.x86_64.rpm");
         fs::write(&real, b"real").unwrap();
-        assert_eq!(collect_rpms(root), vec![real]);
+        let collected = collect_rpms(root);
+        assert!(collected.unjudged.is_empty(), "{:?}", collected.unjudged);
+        assert_eq!(collected.rpms, vec![real]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn collect_rpms_reports_an_unreadable_subdirectory_as_unjudged() {
+        // A subdirectory that cannot be listed may hold built
+        // RPMs: the readable RPMs are a partial set and the
+        // listing records why, so no green verdict rides on it.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let root = dir.path();
+        let rpms = root.join(".mount").join(".build.packages").join("RPMS");
+        let hidden = rpms.join("hidden");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(rpms.join("foo-1.0-1.x86_64.rpm"), b"real").unwrap();
+        fs::write(hidden.join("bar-1.0-1.x86_64.rpm"), b"hidden").unwrap();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root bypasses the mode: only assert the unjudged listing
+        // when the fixture is actually denied.
+        let denied = fs::read_dir(&hidden).is_err();
+        let collected = collect_rpms(root);
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+        if denied {
+            assert_eq!(collected.rpms.len(), 1, "rpms: {:?}", collected.rpms);
+            assert!(
+                collected
+                    .unjudged
+                    .iter()
+                    .any(|reason| reason.contains("cannot list built RPMs")
+                        && reason.contains("hidden")),
+                "unjudged: {:?}",
+                collected.unjudged
+            );
+        } else {
+            assert_eq!(collected.rpms.len(), 2);
+            assert!(collected.unjudged.is_empty());
+        }
     }
 
     #[test]
@@ -22005,6 +22157,7 @@ exit 0
                 log_path: root.join(BUILD_LOG),
                 rpms: vec![],
                 kept_rpms: vec![],
+                unjudged_rpms: vec![],
                 rpmlint: RpmlintSummary::default(),
                 checks: None,
                 image_digest: None,
@@ -35708,9 +35861,22 @@ exit 0
                 packages.join("link.rpm"),
             )
             .unwrap();
-            let mut rpms = Vec::new();
-            collect_rpms_under(&packages, &mut rpms);
-            assert_eq!(rpms.len(), 1, "rpms: {rpms:?}");
+            let mut collected = CollectedRpms {
+                rpms: Vec::new(),
+                unjudged: Vec::new(),
+            };
+            collect_rpms_under(&packages, &mut collected);
+            assert_eq!(collected.rpms.len(), 1, "rpms: {:?}", collected.rpms);
+            // The symlinked RPM is unjudged, never followed into
+            // the record and never silently dropped.
+            assert!(
+                collected
+                    .unjudged
+                    .iter()
+                    .any(|reason| reason.contains("link.rpm")),
+                "unjudged: {:?}",
+                collected.unjudged
+            );
             // The engine's `.build.packages -> topdir` link inside
             // `.mount` is followed; a link escaping `.mount` is not.
             let root = dir.path().join("root");
@@ -35719,11 +35885,16 @@ exit 0
             fs::write(topdir.join("foo-1-1.x86_64.rpm"), b"x").unwrap();
             std::os::unix::fs::symlink("topdir", root.join(".mount").join(".build.packages"))
                 .unwrap();
-            assert_eq!(collect_rpms(&root).len(), 1);
+            assert_eq!(collect_rpms(&root).rpms.len(), 1);
             fs::remove_file(root.join(".mount").join(".build.packages")).unwrap();
             std::os::unix::fs::symlink(&outside, root.join(".mount").join(".build.packages"))
                 .unwrap();
-            assert!(collect_rpms(&root).is_empty());
+            let collected = collect_rpms(&root);
+            assert!(collected.rpms.is_empty());
+            assert!(
+                !collected.unjudged.is_empty(),
+                "an escaping .build.packages link is unjudged, not a judged empty listing"
+            );
             // collect_pkg_files: symlinked dir and file are skipped.
             let pkg = dir.path().join("pkg");
             let arch_dir = pkg.join("testproject").join("standard").join(host_arch());
@@ -35893,7 +36064,12 @@ exit 0
             let root = dir.path().join("root");
             fs::create_dir_all(&root).unwrap();
             std::os::unix::fs::symlink(&outside, root.join(".mount")).unwrap();
-            assert!(collect_rpms(&root).is_empty());
+            let collected = collect_rpms(&root);
+            assert!(collected.rpms.is_empty());
+            assert!(
+                !collected.unjudged.is_empty(),
+                "a symlinked .mount is unjudged, not a judged empty listing"
+            );
             // Full build: replace a green root's `.mount` with a
             // link to an outside tree carrying a real
             // `.build.packages`; the next build's sync refuses.

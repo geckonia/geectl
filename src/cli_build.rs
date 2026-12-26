@@ -530,7 +530,10 @@ pub enum BuildCommand {
     /// Audit built RPMs for the cross-version soname trap: a
     /// versioned symlink whose name is not the SONAME. With
     /// `--against`, also report paths owned by packages in both
-    /// sets: the actual install conflict.
+    /// sets: the actual install conflict. An input that cannot be
+    /// read, or a directory listing that cannot be read whole, is
+    /// unjudged and fails the audit: a partial set never passes
+    /// clean.
     CheckSonames {
         /// RPM files to audit. Without `--build-root`, the newest
         /// local-build root's built RPMs are audited instead.
@@ -1542,7 +1545,7 @@ fn check_sonames(
     header: &str,
 ) -> Result<CommandOutput, GeectlError> {
     let (candidate_paths, source) = resolve_soname_inputs(&rpms, build_root.as_deref())?;
-    let against_paths = resolve_soname_against(&against);
+    let against_paths = resolve_soname_against(&against)?;
     if !against.is_empty() && against_paths.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -1598,20 +1601,26 @@ fn check_sonames(
         // the success output: a skipped RPM may have held
         // further findings, and a skipped --against input
         // leaves the comparison partial.
-        let detail = skipped_reasons(&audit.skipped, &candidate_paths);
-        let against_detail = skipped_reasons(&audit.skipped, &against_paths);
-        if !detail.is_empty() || !against_detail.is_empty() {
+        let detail = skipped_detail(&audit, &candidate_paths, &against_paths);
+        if !detail.is_empty() {
             message.push_str("\nskipped inputs:\n");
-            let mut parts = Vec::new();
-            if !detail.is_empty() {
-                parts.push(detail);
-            }
-            if !against_detail.is_empty() {
-                parts.push(against_detail);
-            }
-            message.push_str(&parts.join("\n"));
+            message.push_str(&detail);
         }
         return Err(GeectlError::new(ErrorKind::ValidationFailed, message));
+    }
+    if audit.has_unjudged() {
+        // No findings over the readable subset is not a clean
+        // verdict: the skipped inputs are unjudged, and one of
+        // them may hold the defect the audit exists to find.
+        let detail = skipped_detail(&audit, &candidate_paths, &against_paths);
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "soname audit unjudged: {} skipped input(s); the {} checked package(s) are a partial set, not a clean verdict:\nskipped inputs:\n{detail}",
+                audit.skipped.len(),
+                audit.checked()
+            ),
+        ));
     }
     let payload = check_sonames_payload(&audit, &source, against_display.as_deref());
     let text = check_sonames_text(&audit, &source);
@@ -1628,11 +1637,11 @@ fn resolve_soname_inputs(
 ) -> Result<(Vec<PathBuf>, String), GeectlError> {
     if let Some(root) = build_root {
         let dir = if rpm::is_build_root(root) {
-            rpm::rpmdir_of_or_root(root)
+            rpm::rpmdir_of_or_root(root)?
         } else {
             root.to_path_buf()
         };
-        return Ok((rpm::rpms_in_dir(&dir), dir.display().to_string()));
+        return Ok((rpm::rpms_in_dir(&dir)?, dir.display().to_string()));
     }
     if !rpms.is_empty() {
         return Ok((
@@ -1654,10 +1663,10 @@ fn resolve_soname_inputs(
         Some(dir) => PathBuf::from(dir),
         None => default_cache_dir()?,
     };
-    match rpm::newest_build_root(&cache_dir) {
+    match rpm::newest_build_root(&cache_dir)? {
         Some(dir) => {
             let display = dir.display().to_string();
-            Ok((rpm::rpms_in_dir(&dir), display))
+            Ok((rpm::rpms_in_dir(&dir)?, display))
         }
         None => Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -1667,17 +1676,19 @@ fn resolve_soname_inputs(
 }
 
 /// Resolve the compared-against set: each entry is an RPM file or a
-/// directory scanned like a build root.
-fn resolve_soname_against(against: &[PathBuf]) -> Vec<PathBuf> {
+/// directory scanned like a build root. A directory listing that
+/// cannot be read whole is an error: comparing against the subset
+/// that could be listed would leave the comparison partial.
+fn resolve_soname_against(against: &[PathBuf]) -> Result<Vec<PathBuf>, GeectlError> {
     let mut out = Vec::new();
     for entry in against {
         if entry.is_dir() {
-            out.extend(rpm::rpms_in_build_root(entry));
+            out.extend(rpm::rpms_in_build_root(entry)?);
         } else {
             out.push(entry.clone());
         }
     }
-    out
+    Ok(out)
 }
 
 /// The `check-sonames` payload: the checked packages with their
@@ -1728,6 +1739,25 @@ fn skipped_reasons(skipped: &[rpm::SkippedInput], paths: &[PathBuf]) -> String {
         .map(|entry| entry.reason.clone())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The skipped reasons for both sets, candidate first: the detail
+/// a failed or unjudged audit names its skipped inputs with.
+fn skipped_detail(
+    audit: &rpm::SonameAudit,
+    candidate_paths: &[PathBuf],
+    against_paths: &[PathBuf],
+) -> String {
+    let mut parts = Vec::new();
+    let detail = skipped_reasons(&audit.skipped, candidate_paths);
+    if !detail.is_empty() {
+        parts.push(detail);
+    }
+    let against_detail = skipped_reasons(&audit.skipped, against_paths);
+    if !against_detail.is_empty() {
+        parts.push(against_detail);
+    }
+    parts.join("\n")
 }
 
 /// The `check-sonames` text: the resolved source, the advisories and
@@ -4574,6 +4604,129 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("CONFLICT-HAZARD"), "{message}");
         assert!(message.contains("not an RPM file"), "{message}");
+    }
+
+    #[test]
+    fn check_sonames_run_refuses_a_skipped_input_without_findings() {
+        // A clean readable subset beside a skipped input is
+        // unjudged, never a clean verdict over the subset.
+        let dir = crate::env::temp_dir().join(format!(
+            "geectl-check-sonames-skipped-clean-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clean = dir.join("libmupdf28_1.rpm");
+        std::fs::write(
+            &clean,
+            crate::rpm::build_rpm(
+                "libmupdf28_1",
+                &["libmupdf.so.28.1()(64bit)"],
+                &[(
+                    "/usr/lib64/libmupdf.so.28.1",
+                    0o120777,
+                    "libmupdf.so.28.1.0",
+                )],
+            ),
+        )
+        .unwrap();
+        let bad = dir.join("bad.rpm");
+        std::fs::write(&bad, [0u8; 100]).unwrap();
+        let error = run_build(
+            BuildCommand::CheckSonames {
+                rpms: vec![clean.clone()],
+                build_root: None,
+                against: vec![],
+            },
+            &Debug::disabled(),
+            false,
+            None,
+        );
+        assert!(error.is_ok(), "the clean RPM alone passes: {error:?}");
+        let error = run_build(
+            BuildCommand::CheckSonames {
+                rpms: vec![clean.clone(), bad],
+                build_root: None,
+                against: vec![],
+            },
+            &Debug::disabled(),
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(message.contains("unjudged"), "{message}");
+        assert!(message.contains("bad.rpm"), "{message}");
+        // The same partial evidence on the --against side: one
+        // readable comparison package beside a skipped one leaves
+        // the comparison partial, not clean.
+        let bad_against = dir.join("bad-against.rpm");
+        std::fs::write(&bad_against, [0u8; 100]).unwrap();
+        let error = run_build(
+            BuildCommand::CheckSonames {
+                rpms: vec![clean.clone()],
+                build_root: None,
+                against: vec![clean, bad_against],
+            },
+            &Debug::disabled(),
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(message.contains("unjudged"), "{message}");
+        assert!(message.contains("bad-against.rpm"), "{message}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_sonames_run_refuses_a_partial_build_root_listing() {
+        // An unreadable subdirectory of the build root may hold
+        // RPMs the audit never sees: the run is unjudged, never a
+        // clean verdict over the readable subset.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::env::temp_dir().join(format!(
+            "geectl-check-sonames-partial-root-{}",
+            std::process::id()
+        ));
+        let hidden = dir.join("hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(
+            dir.join("libmupdf28_1.rpm"),
+            crate::rpm::build_rpm(
+                "libmupdf28_1",
+                &["libmupdf.so.28.1()(64bit)"],
+                &[(
+                    "/usr/lib64/libmupdf.so.28.1",
+                    0o120777,
+                    "libmupdf.so.28.1.0",
+                )],
+            ),
+        )
+        .unwrap();
+        std::fs::write(hidden.join("libfoo1.rpm"), b"x").unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root bypasses the mode: only assert the refusal when the
+        // fixture is actually denied.
+        let denied = std::fs::read_dir(&hidden).is_err();
+        let result = run_build(
+            BuildCommand::CheckSonames {
+                rpms: vec![],
+                build_root: Some(dir.clone()),
+                against: vec![],
+            },
+            &Debug::disabled(),
+            false,
+            None,
+        );
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if denied {
+            let error = result.unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("cannot list RPMs"), "{message}");
+            assert!(message.contains("hidden"), "{message}");
+        }
     }
 
     #[test]

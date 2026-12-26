@@ -1163,6 +1163,9 @@ fn render_build(record: &BuildRecord) -> String {
         for rpm in &record.kept_rpms {
             lines.push(format!("kept-rpm: {}", rpm.display()));
         }
+        for reason in &record.unjudged_rpms {
+            lines.push(format!("unjudged-rpms: {reason}"));
+        }
         lines.push(format!(
             "rpmlint: {} errors, {} warnings (badness {})",
             record.rpmlint.errors, record.rpmlint.warnings, record.rpmlint.badness
@@ -2669,6 +2672,7 @@ mod tests {
             log_path: PathBuf::from("/tmp/root/.build.log"),
             rpms: vec![PathBuf::from("/tmp/root/RPMS/foo-1.0-1.x86_64.rpm")],
             kept_rpms: vec![PathBuf::from("/tmp/keep/foo-1.0-1.x86_64.rpm")],
+            unjudged_rpms: vec![],
             rpmlint: RpmlintSummary {
                 errors: 0,
                 warnings: 1,
@@ -2710,6 +2714,7 @@ mod tests {
             log_path: PathBuf::from("/tmp/root/.build.log"),
             rpms: vec![],
             kept_rpms: vec![],
+            unjudged_rpms: vec![],
             rpmlint: RpmlintSummary::default(),
             checks: None,
             image_digest: None,
