@@ -4646,6 +4646,7 @@ fn request_add_comment_diff_anchor_dry_run_carries_the_anchor() {
     assert_eq!(value["anchor"]["target_package"], "vim");
     assert_eq!(value["anchor"]["filename"], "vim.spec");
     assert_eq!(value["anchor"]["diff_line_number"], 42);
+    assert_eq!(value["anchor_verified"], false);
     assert_eq!(value["dry_run"], true);
     assert_plan_non_empty(&value);
 }
@@ -4669,6 +4670,56 @@ fn request_add_comment_partial_diff_anchor_fails_closed() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_add_comment_target_and_action_id_together_fails_closed() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "request",
+            "add-comment",
+            "42",
+            "--body",
+            "please fix",
+            "--target-project",
+            "openSUSE:Factory",
+            "--action-id",
+            "7",
+        ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_add_comment_bad_action_id_error_names_the_action_id() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "request",
+            "add-comment",
+            "42",
+            "--body",
+            "please fix",
+            "--action-id",
+            "x",
+        ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let error = error_of(&out);
+    assert_eq!(error["error"]["code"], "invalid_input");
+    let message = error["error"]["context"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("action id"),
+        "the error labels the action id: {message}"
+    );
 }
 
 #[test]

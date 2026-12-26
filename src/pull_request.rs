@@ -21,8 +21,8 @@ use crate::gitea_name::{valid_gitea_name, valid_scmsync_owner_name};
 use crate::gitea_tree::GiteaTreeView;
 use crate::obs::payload::MAX_GITEA_FORWARD_NAME_CHARS;
 use crate::obs::request::{
-    AcceptCleanup, AcceptCleanupOutcome, CommentAnchor, DiffFile, ForwardActionResult,
-    ForwardResult, Request, RequestAction, RequestSearch, RequestState, ReviewState, ReviewTarget,
+    AcceptCleanup, AcceptCleanupOutcome, CommentAnchor, ForwardActionResult, ForwardResult,
+    Request, RequestAction, RequestSearch, RequestState, ReviewState, ReviewTarget,
     validate_comment_body_and_parent, validate_request_id,
 };
 use crate::obs::{
@@ -2386,39 +2386,22 @@ impl<'a> PullRequestClient<'a> {
     }
 
     /// Whether a re-read comment carries the anchor the post
-    /// asked for. A diff anchor matches on the line, on the file
-    /// when the caller named it, and on the target when the
-    /// caller named both halves; a server without diff-comment
-    /// create ignores the parameters and the plain comment it
-    /// creates matches nothing, so the post fails instead of
-    /// reporting an anchored comment that is not anchored. An
-    /// anchor without a diff position, and no anchor, match any
-    /// comment: the list carries no action placement to check.
+    /// asked for. A diff anchor matches through
+    /// `CommentAnchor::diff_anchor_matches` (and `add_comment`
+    /// has already verified it by its own re-read, so a plain
+    /// landing fails there first). An anchor without a diff
+    /// position, and no anchor, match any comment: the list
+    /// carries no action placement to check, so an action-only
+    /// anchor's landing is unverified and the caller reports
+    /// it so.
     fn anchor_matches(
         anchor: Option<&CommentAnchor>,
         diff: Option<&crate::obs::request::DiffAnchor>,
     ) -> bool {
-        let Some(position) = anchor.and_then(|anchor| anchor.diff.as_ref()) else {
-            return true;
-        };
-        let Some(diff) = diff else {
-            return false;
-        };
-        if diff.line != position.line {
-            return false;
+        match anchor {
+            Some(anchor) if anchor.diff.is_some() => anchor.diff_anchor_matches(diff),
+            _ => true,
         }
-        if let DiffFile::Name(filename) = &position.file
-            && diff.file != *filename
-        {
-            return false;
-        }
-        if let Some(anchor) = anchor
-            && let (Some(project), Some(package)) = (&anchor.target_project, &anchor.target_package)
-            && diff.target != format!("{project}/{package}")
-        {
-            return false;
-        }
-        true
     }
 
     /// Comment on a pull request. `parent` threads the reply
@@ -2426,8 +2409,14 @@ impl<'a> PullRequestClient<'a> {
     /// issue comments do not thread. `anchor` selects the OBS
     /// request action the comment is created on and the diff
     /// position it is anchored to, and is refused on a Gitea ref:
-    /// issue comments carry no diff position. Returns the created
-    /// comment, or `None` in dry-run.
+    /// issue comments carry no diff position. A diff anchor is
+    /// verified by re-read (`ObsClient::add_comment`): a server
+    /// without diff-comment create ignores the anchor parameters
+    /// and creates a plain request comment, and the post fails
+    /// instead of reporting an anchored comment. An action-only
+    /// anchor cannot be verified from the comment list and
+    /// posts unverified. Returns the created comment, or `None`
+    /// in dry-run.
     pub fn comment(
         &self,
         reference: &PullRequestRef,
@@ -9349,6 +9338,10 @@ mod tests {
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
                     "<comments></comments>",
+                    "<comments></comments>",
+                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 42:
+
+please fix</comment></comments>"#,
                     r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 42:
 
 please fix</comment></comments>"#,
@@ -9387,6 +9380,7 @@ please fix</comment></comments>"#,
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
                     "<comments></comments>",
+                    "<comments></comments>",
                     r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">please fix</comment></comments>"#,
                 ],
             );
@@ -9402,6 +9396,36 @@ please fix</comment></comments>"#,
             )
             .expect_err("a plain re-read must not pass as a diff comment");
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn comment_obs_target_only_anchor_posts_unverified() {
+        // No diff position: the list carries no action
+        // placement, so the re-read matches the plain comment
+        // and the landing is unverified (the CLI reports it
+        // so); a server without diff-comment create creates
+        // exactly this plain comment.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/1398977?target_project=openSUSE%3AFactory&target_package=vim",
+                "<status code=\"ok\" />",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/comments/request/1398977",
+                &[
+                    "<comments></comments>",
+                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">note</comment></comments>"#,
+                ],
+            );
+        let obs = obs_client(&http);
+        let anchor = CommentAnchor::new(Some("openSUSE:Factory"), Some("vim"), None, None)
+            .expect("anchor validates");
+        let comment = act_client(Some(&obs), None)
+            .comment(&obs_ref(), "note", None, Some(&anchor), &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(comment.id, 9);
+        assert_eq!(comment.diff_target, None);
     }
 
     #[test]

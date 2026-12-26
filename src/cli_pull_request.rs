@@ -44,7 +44,10 @@
 //! `show` call away.
 
 use crate::auth::{Credentials, EnvGiteaAuth, SecretValue, dispatch_for_call};
-use crate::cli_request::{CommentAnchorArgs, comment_anchor_json};
+use crate::cli_request::{
+    CommentAnchorArgs, comment_anchor_json, comment_anchor_unverified_note,
+    comment_anchor_verified_json,
+};
 use crate::config;
 use crate::debug::{
     Debug, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
@@ -2141,8 +2144,9 @@ fn level_act_text(
 }
 
 /// The payload for a comment: the reference, the created comment
-/// (`null` in dry-run), the anchor it was created with, and
-/// `dry_run`, plus the plan in dry-run.
+/// (`null` in dry-run), the anchor it was created with, whether
+/// its landing was verified by the re-read, and `dry_run`, plus
+/// the plan in dry-run.
 fn comment_payload(
     reference: &PullRequestRef,
     comment: &Option<ReviewComment>,
@@ -2156,6 +2160,7 @@ fn comment_payload(
             None => Value::Null,
         },
         "anchor": comment_anchor_json(anchor),
+        "anchor_verified": comment_anchor_verified_json(anchor, dry_run),
         "dry_run": dry_run.enabled(),
     });
     add_plan(&mut payload, dry_run);
@@ -2163,8 +2168,9 @@ fn comment_payload(
 }
 
 /// The text for a comment: the reference first, the anchor when
-/// the comment carries one, then the created comment's id and
-/// body in live mode.
+/// the comment carries one (with the unverified note for a live
+/// action-only anchor), then the created comment's id and body
+/// in live mode.
 fn comment_text(
     reference: &PullRequestRef,
     comment: &Option<ReviewComment>,
@@ -2176,15 +2182,16 @@ fn comment_text(
         Some(anchor) => format!(" on {}", anchor.describe()),
         None => String::new(),
     };
+    let unverified = comment_anchor_unverified_note(anchor, dry_run);
     if dry_run.enabled() {
         format!("dry-run: would comment on {reference}{anchored}: {body}")
     } else {
         match comment {
             Some(comment) => format!(
-                "commented on {reference}{anchored} (comment {} by {}): {}",
+                "commented on {reference}{anchored}{unverified} (comment {} by {}): {}",
                 comment.id, comment.author, comment.body
             ),
-            None => format!("commented on {reference}{anchored}: {body}"),
+            None => format!("commented on {reference}{anchored}{unverified}: {body}"),
         }
     }
 }
@@ -4537,6 +4544,39 @@ mod tests {
             text,
             "dry-run: would comment on gitea:openSUSE/geectl#122: One nit."
         );
+    }
+
+    #[test]
+    fn comment_anchor_verified_and_unverified_reporting() {
+        // A live action-only anchor reports unverified in text
+        // and payload; a live diff anchor reports verified with
+        // no note; dry-run verifies nothing.
+        let reference = PullRequestRef::Obs(42);
+        let comment = Some(fixture_comment());
+        let live = DryRun::new(false);
+        let action_only = CommentAnchor::new(Some("openSUSE:Factory"), Some("vim"), None, None)
+            .expect("anchor validates");
+        let payload = comment_payload(&reference, &comment, Some(&action_only), &live).unwrap();
+        assert_eq!(payload["anchor_verified"], false);
+        let text = comment_text(&reference, &comment, "note", Some(&action_only), &live);
+        assert!(text.contains("anchor unverified"), "text: {text}");
+
+        let diff = crate::obs::DiffPosition::new(None, Some("vim.spec"), Some(42), None, None)
+            .expect("diff position validates")
+            .expect("diff position present");
+        let diff_anchor =
+            CommentAnchor::new(Some("openSUSE:Factory"), Some("vim"), None, Some(diff))
+                .expect("anchor validates");
+        let payload = comment_payload(&reference, &comment, Some(&diff_anchor), &live).unwrap();
+        assert_eq!(payload["anchor_verified"], true);
+        let text = comment_text(&reference, &comment, "note", Some(&diff_anchor), &live);
+        assert!(!text.contains("unverified"), "text: {text}");
+
+        let dry = DryRun::new(true);
+        let payload = comment_payload(&reference, &None, Some(&diff_anchor), &dry).unwrap();
+        assert_eq!(payload["anchor_verified"], false);
+        let payload = comment_payload(&reference, &comment, None, &live).unwrap();
+        assert_eq!(payload["anchor_verified"], serde_json::Value::Null);
     }
 
     #[test]
