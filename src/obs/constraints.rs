@@ -195,6 +195,7 @@ fn parse_node(body: &str) -> Result<Node, GeectlError> {
     reader.config_mut().check_end_names = true;
     let mut stack: Vec<Node> = Vec::new();
     let mut root: Option<Node> = None;
+    let mut seen_decl = false;
     loop {
         match reader.read_event() {
             Ok(Event::Start(start)) => stack.push(node_from(&start)?),
@@ -213,7 +214,15 @@ fn parse_node(body: &str) -> Result<Node, GeectlError> {
                     None => return Err(invalid("text outside the root element".to_string())),
                 }
             }
-            Ok(Event::Decl(_)) | Ok(Event::Comment(_)) => {}
+            Ok(Event::Decl(_)) => {
+                if seen_decl || !stack.is_empty() || root.is_some() {
+                    return Err(invalid(
+                        "XML declaration outside the document start".to_string(),
+                    ));
+                }
+                seen_decl = true;
+            }
+            Ok(Event::Comment(_)) => {}
             Ok(Event::Eof) => break,
             Ok(_) => return Err(invalid("unsupported XML construct".to_string())),
             Err(err) => return Err(invalid(format!("malformed XML: {err}"))),
@@ -317,6 +326,9 @@ fn size(node: &Node) -> Result<ConstraintSize, GeectlError> {
         )));
     }
     leaf.check_attrs(&["unit"])?;
+    if !leaf.children.is_empty() {
+        return Err(invalid("<size> carries child elements".to_string()));
+    }
     let unit = match leaf.attr("unit") {
         Some("B") => ConstraintSizeUnit::Bytes,
         Some("K") => ConstraintSizeUnit::Kilobytes,
@@ -350,9 +362,14 @@ fn hardware(node: &Node) -> Result<HardwareConstraints, GeectlError> {
     node.check_attrs(&[])?;
     node.no_text()?;
     let mut out = HardwareConstraints::default();
+    let mut seen_cpu = false;
     for child in &node.children {
         match child.name.as_str() {
             "cpu" => {
+                if seen_cpu {
+                    return Err(invalid("duplicate <cpu>".to_string()));
+                }
+                seen_cpu = true;
                 child.check_attrs(&[])?;
                 child.no_text()?;
                 if child.children.is_empty() {
@@ -393,9 +410,14 @@ fn linux(node: &Node) -> Result<LinuxConstraints, GeectlError> {
     node.check_attrs(&[])?;
     node.no_text()?;
     let mut out = LinuxConstraints::default();
+    let mut seen_version = false;
     for child in &node.children {
         match child.name.as_str() {
             "version" => {
+                if seen_version {
+                    return Err(invalid("duplicate <version>".to_string()));
+                }
+                seen_version = true;
                 child.check_attrs(&[])?;
                 child.no_text()?;
                 if child.children.is_empty() {
@@ -530,11 +552,27 @@ impl BuildConstraints {
             .iter()
             .map(|child| block(child, false))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { exclude, blocks })
+        let doc = Self { exclude, blocks };
+        doc.validate()?;
+        Ok(doc)
     }
 
-    /// Render the document as `_constraints` XML.
-    pub fn to_xml(&self) -> String {
+    /// Judge a constructed document against the same invariants
+    /// [`BuildConstraints::parse`] enforces: non-empty blocks, no
+    /// duplicate singleton blocks, positive counts and sizes,
+    /// whitespace-free tokens, no contradictory CPU flags, kernel
+    /// version bounds in order, overwrite only at the top level
+    /// with non-empty conditions and blocks. A value that fails
+    /// here is never rendered or posted.
+    pub fn validate(&self) -> Result<(), GeectlError> {
+        validate_blocks(&self.blocks, false)
+    }
+
+    /// Render the document as `_constraints` XML, refusing a
+    /// constructed value that [`BuildConstraints::validate`]
+    /// rejects.
+    pub fn to_xml(&self) -> Result<String, GeectlError> {
+        self.validate()?;
         let mut out = String::from("<constraints");
         if let Some(exclude) = self.exclude {
             out.push_str(&format!(" exclude=\"{exclude}\""));
@@ -544,8 +582,134 @@ impl BuildConstraints {
             render_block(block, &mut out);
         }
         out.push_str("</constraints>");
-        out
+        Ok(out)
     }
+}
+
+fn valid_token(value: &str, what: &str) -> Result<(), GeectlError> {
+    if value.is_empty() || value.chars().any(char::is_whitespace) {
+        return Err(invalid(format!("{what} is not a token: {value:?}")));
+    }
+    Ok(())
+}
+
+fn version_parts(value: &str) -> Result<Vec<u64>, GeectlError> {
+    value
+        .split('.')
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid(format!(
+                    "kernel version is not dotted numeric: {value:?}"
+                )));
+            }
+            part.parse::<u64>()
+                .map_err(|_| invalid(format!("kernel version component too large: {value:?}")))
+        })
+        .collect()
+}
+
+fn validate_blocks(blocks: &[ConstraintBlock], in_overwrite: bool) -> Result<(), GeectlError> {
+    if blocks.is_empty() {
+        return Err(invalid("<constraints> is empty".to_string()));
+    }
+    let mut seen_hardware = false;
+    let mut seen_linux = false;
+    for block in blocks {
+        match block {
+            ConstraintBlock::Hardware(hw) => {
+                if seen_hardware {
+                    return Err(invalid("duplicate <hardware>".to_string()));
+                }
+                seen_hardware = true;
+                if *hw == HardwareConstraints::default() {
+                    return Err(invalid("<hardware> is empty".to_string()));
+                }
+                for flag in &hw.cpu_flags {
+                    valid_token(&flag.flag, "<flag> value")?;
+                    if hw
+                        .cpu_flags
+                        .iter()
+                        .filter(|other| other.flag == flag.flag)
+                        .count()
+                        > 1
+                    {
+                        return Err(invalid(format!(
+                            "duplicate or contradictory <flag> {:?}",
+                            flag.flag
+                        )));
+                    }
+                }
+                for (what, count) in [("processors", hw.processors), ("jobs", hw.jobs)] {
+                    if count == Some(0) {
+                        return Err(invalid(format!("<{what}> is not a positive count")));
+                    }
+                }
+                for (what, size) in [
+                    ("disk", hw.disk),
+                    ("memory", hw.memory),
+                    ("physicalmemory", hw.physical_memory),
+                ] {
+                    if size.is_some_and(|size| size.amount == 0) {
+                        return Err(invalid(format!("<{what}> size is not positive")));
+                    }
+                }
+            }
+            ConstraintBlock::HostLabel { label, .. } => valid_token(label, "<hostlabel> value")?,
+            ConstraintBlock::Sandbox { sandbox, .. } => valid_token(sandbox, "<sandbox> value")?,
+            ConstraintBlock::Linux(linux) => {
+                if seen_linux {
+                    return Err(invalid("duplicate <linux>".to_string()));
+                }
+                seen_linux = true;
+                if *linux == LinuxConstraints::default() {
+                    return Err(invalid("<linux> is empty".to_string()));
+                }
+                if let Some(flavor) = &linux.flavor {
+                    valid_token(flavor, "<flavor> value")?;
+                }
+                let min = linux
+                    .version_min
+                    .as_deref()
+                    .map(version_parts)
+                    .transpose()?;
+                let max = linux
+                    .version_max
+                    .as_deref()
+                    .map(version_parts)
+                    .transpose()?;
+                if let (Some(min), Some(max)) = (min, max) {
+                    let width = min.len().max(max.len());
+                    let pad = |parts: &[u64]| {
+                        let mut parts = parts.to_vec();
+                        parts.resize(width, 0);
+                        parts
+                    };
+                    if pad(&min) > pad(&max) {
+                        return Err(invalid("kernel version <min> exceeds <max>".to_string()));
+                    }
+                }
+            }
+            ConstraintBlock::Overwrite { conditions, blocks } => {
+                if in_overwrite {
+                    return Err(invalid("nested <overwrite>".to_string()));
+                }
+                if *conditions == ConstraintConditions::default() {
+                    return Err(invalid("<conditions> is empty".to_string()));
+                }
+                for (what, values) in [
+                    ("<arch> value", &conditions.arch),
+                    ("<package> value", &conditions.package),
+                    ("<repository> value", &conditions.repository),
+                ] {
+                    for value in values {
+                        valid_token(value, what)?;
+                    }
+                }
+                validate_blocks(blocks, true)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn render_size(name: &str, size: ConstraintSize, out: &mut String) {
@@ -662,9 +826,52 @@ mod tests {
              <hardware><disk><size unit=\"G\">35</size></disk></hardware></overwrite></constraints>",
         )
         .unwrap();
-        let rendered = doc.to_xml();
+        let rendered = doc.to_xml().unwrap();
         assert_eq!(BuildConstraints::parse(&rendered).unwrap(), doc);
         assert!(rendered.contains("<size unit=\"G\">25</size>"));
+    }
+
+    #[test]
+    fn constructed_invalid_documents_never_render() {
+        for doc in [
+            BuildConstraints {
+                exclude: None,
+                blocks: Vec::new(),
+            },
+            BuildConstraints {
+                exclude: None,
+                blocks: vec![ConstraintBlock::Hardware(HardwareConstraints {
+                    processors: Some(0),
+                    ..HardwareConstraints::default()
+                })],
+            },
+            BuildConstraints {
+                exclude: None,
+                blocks: vec![ConstraintBlock::HostLabel {
+                    label: "a b".to_string(),
+                    exclude: false,
+                }],
+            },
+            BuildConstraints {
+                exclude: None,
+                blocks: vec![ConstraintBlock::Overwrite {
+                    conditions: ConstraintConditions::default(),
+                    blocks: vec![ConstraintBlock::Overwrite {
+                        conditions: ConstraintConditions {
+                            arch: vec!["x86_64".to_string()],
+                            ..ConstraintConditions::default()
+                        },
+                        blocks: vec![ConstraintBlock::Sandbox {
+                            sandbox: "kvm".to_string(),
+                            exclude: false,
+                        }],
+                    }],
+                }],
+            },
+        ] {
+            assert!(doc.validate().is_err(), "{doc:?}");
+            assert!(doc.to_xml().is_err(), "{doc:?}");
+        }
     }
 
     #[test]
@@ -684,6 +891,15 @@ mod tests {
             "<other><hardware><jobs>2</jobs></hardware></other>",
             "<constraints><hardware><jobs>2</jobs></hardware>",
             "<constraints a=\"1\"><hardware><jobs>2</jobs></hardware></constraints>",
+            "<constraints><hardware><disk><size unit=\"G\">25<bogus/></size></disk></hardware></constraints>",
+            "<constraints><hardware><?xml version=\"1.0\"?></hardware></constraints>",
+            "<constraints><hardware><jobs>2</jobs></hardware></constraints><?xml version=\"1.0\"?>",
+            "<constraints><hardware><cpu><flag>a</flag></cpu><cpu><flag>b</flag></cpu></hardware></constraints>",
+            "<constraints><hardware><jobs>2</jobs></hardware><hardware><jobs>4</jobs></hardware></constraints>",
+            "<constraints><linux><version><min>3.0</min></version><version><max>4.0</max></version></linux></constraints>",
+            "<constraints><linux><flavor>a</flavor></linux><linux><flavor>b</flavor></linux></constraints>",
+            "<constraints><hardware><cpu><flag>sse2</flag><flag exclude=\"true\">sse2</flag></cpu></hardware></constraints>",
+            "<constraints><linux><version><min>4.0</min><max>3.0</max></version></linux></constraints>",
         ] {
             assert!(BuildConstraints::parse(body).is_err(), "{body}");
         }

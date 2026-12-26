@@ -5273,9 +5273,9 @@ impl<'a> SrFiling<'a> {
         }
         // A target files from the recorded devel project and
         // package when one is recorded; with no devel recorded a
-        // Factory filing proceeds and the output names the
-        // change-devel command, any other target proceeds with
-        // nothing to verify against. A home/branch source files
+        // Factory filing proceeds only from a known devel
+        // project, any other target proceeds with nothing to
+        // verify against. A home/branch source files
         // to a non-Factory target without verification — it can
         // never equal a recorded devel. The check runs here,
         // before the dry-run
@@ -5283,8 +5283,9 @@ impl<'a> SrFiling<'a> {
         // for a submission the check refuses; the outcome is
         // recorded in the plan.
         let target_check = self.check_target(payload)?;
-        // A Factory filing's source project must carry the
-        // required maintainer group. The check reads the source
+        // A reviewed target's configured required maintainer
+        // group must be explicit on the source project. The
+        // check reads the target config and the source
         // meta here, before the dry-run branch, like the target
         // check above; a live filing that lacks the group holds
         // the remediation pending until every remaining guard
@@ -5948,118 +5949,93 @@ impl<'a> SrFiling<'a> {
             },
         )?;
         // No recorded devel (or no target package yet) authorizes
-        // a Factory filing only from a project that could be a
-        // devel project. A home, branch, staging, release, or
-        // maintenance source is not a devel project: upstream
-        // check_source declines it ("submit the package to a
-        // devel project first"), so the filing refuses here
-        // instead of proceeding with a remediation note the
-        // decline would repeat. A plausible devel source with no
-        // record still proceeds and names the change-devel
-        // command, like before.
+        // a Factory filing only from a known devel project: a
+        // value in the Factory devel mapping, or the target
+        // config's devel-whitelist. Upstream check_source
+        // declines the rest, plausible-shaped or not, so the
+        // filing refuses here. With devel-project-enforce off in
+        // the target config, upstream ignores devel membership
+        // and so does this guard.
         if is_factory
             && matches!(
                 outcome,
                 TargetDevelCheck::NoRecordedDevel | TargetDevelCheck::NoTargetPackage
             )
-            && is_plausible_devel_target(&payload.source_project)
         {
-            // Strict membership: a plausible shape is not enough.
-            // Upstream check_source accepts only a source already
-            // known as a devel project — a value in the Factory
-            // devel mapping, or the target config's
-            // devel-whitelist — and declines the rest.
             let config = self.check_source_config(&payload.target_project)?;
-            if config.devel_project_enforce
-                && !config.devel_whitelist.contains(&payload.source_project)
-                && !self
+            let member = config.devel_whitelist.contains(&payload.source_project)
+                || self
                     .obs
                     .devel_packages_index()?
                     .values()
-                    .any(|devel| devel.as_deref() == Some(payload.source_project.as_str()))
-            {
+                    .any(|devel| devel.as_deref() == Some(payload.source_project.as_str()));
+            if config.devel_project_enforce && !member {
+                if is_plausible_devel_target(&payload.source_project) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to submit {source} to {target}: {} is not a known devel project of {}",
+                            payload.source_project, payload.target_project
+                        ),
+                    )
+                    .with_remediation(format!(
+                        "submit {} to a known devel project first, or have {} added to the devel-whitelist in {} OSRT:Config",
+                        payload.source_package, payload.source_project, payload.target_project
+                    )));
+                }
+                // The two outcomes name different facts: an
+                // existing target package recording no devel, or
+                // no target package yet at all.
+                let fact = match outcome {
+                    TargetDevelCheck::NoTargetPackage => format!(
+                        "{} has no package {} yet",
+                        payload.target_project, payload.target_package
+                    ),
+                    _ => format!(
+                        "{} records no devel project for {}",
+                        payload.target_project, payload.target_package
+                    ),
+                };
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
                     format!(
-                        "refusing to submit {source} to {target}: {} is not a known devel project of {}",
-                        payload.source_project, payload.target_project
+                        "refusing to submit {source} to {target}: {fact}, and {} is not a devel project",
+                        payload.source_project
                     ),
                 )
                 .with_remediation(format!(
-                    "submit {} to a known devel project first, or have {} added to the devel-whitelist in {} OSRT:Config",
-                    payload.source_package, payload.source_project, payload.target_project
+                    "submit {} to a devel project first and file to {} from there",
+                    payload.source_package, payload.target_project
                 )));
             }
-        }
-        if is_factory
-            && matches!(
-                outcome,
-                TargetDevelCheck::NoRecordedDevel | TargetDevelCheck::NoTargetPackage
-            )
-            && !is_plausible_devel_target(&payload.source_project)
-        {
-            // The two outcomes name different facts: an existing
-            // target package recording no devel, or no target
-            // package yet at all.
-            let fact = match outcome {
-                TargetDevelCheck::NoTargetPackage => format!(
-                    "{} has no package {} yet",
-                    payload.target_project, payload.target_package
-                ),
-                _ => format!(
-                    "{} records no devel project for {}",
-                    payload.target_project, payload.target_package
-                ),
-            };
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "refusing to submit {source} to {target}: {fact}, and {} is not a devel project",
-                    payload.source_project
-                ),
-            )
-            .with_remediation(format!(
-                "submit {} to a devel project first and file to {} from there",
-                payload.source_package, payload.target_project
-            )));
         }
         Ok(outcome)
     }
 
     /// The check_source routing config of a distribution
-    /// target (Factory, Leap, Backports, and the Factory ARM
-    /// port): the targets check_source reviews, whose
+    /// target: the targets check_source reviews, whose
     /// `OSRT:Config` may carry `required-source-maintainer`,
-    /// `devel-whitelist`, and `devel-project-enforce`. A
-    /// transport failure reading the config proceeds on the
-    /// defaults, logged — check_source remains the backstop,
-    /// as with the SLE guard; a malformed config refuses.
+    /// `devel-whitelist`, and `devel-project-enforce`. A config
+    /// that cannot be read refuses fail-closed: the configured
+    /// requirements are unproven, and proceeding on defaults
+    /// would silently skip a configured required maintainer.
     fn check_source_config(&self, target_project: &str) -> Result<SleRoutingConfig, GeectlError> {
-        match self.obs.sle_routing_config(target_project) {
-            Ok(config) => Ok(config),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::NetworkError | ErrorKind::Timeout | ErrorKind::TlsError
-                ) =>
-            {
-                self.debug.emit(&format!(
-                    "decision: proceeding on check-source config defaults for {target_project}: the config read failed: {err}"
-                ));
-                super::sle::routing_config(None, target_project)
-            }
-            Err(err) => Err(err),
-        }
+        self.obs.sle_routing_config(target_project)
     }
 
     /// Whether check_source reviews filings to this target, so
-    /// its config carries routing requirements: Factory, Leap,
-    /// Backports, and the Factory ARM port.
+    /// its config carries routing requirements: the Factory
+    /// and its ports, Leap, Backports, and SUSE
+    /// targets, with or without a version suffix.
     fn check_source_reviewed_target(target_project: &str) -> bool {
         target_project == FACTORY_PROJECT
-            || target_project == "openSUSE:Factory:ARM"
-            || target_project.starts_with("openSUSE:Leap:")
-            || target_project.starts_with("openSUSE:Backports:")
+            || target_project.starts_with("openSUSE:Factory:ARM")
+            || target_project.starts_with("openSUSE:Factory:PowerPC")
+            || target_project.starts_with("openSUSE:Factory:zSystems")
+            || target_project.starts_with("openSUSE:Factory:RISCV")
+            || target_project.starts_with("openSUSE:Leap")
+            || target_project.starts_with("openSUSE:Backports")
+            || target_project.starts_with("SUSE:")
     }
 
     /// Check a filing's source project carries the target
@@ -6149,8 +6125,8 @@ impl<'a> SrFiling<'a> {
     /// is the one request this filing creates, and the submit
     /// itself is refused until the group is a maintainer. An
     /// already-open add_role request dedupes only on the exact
-    /// grant — group `factory-maintainers` as maintainer of
-    /// the source project itself
+    /// grant — the configured group as maintainer of the
+    /// source project itself
     /// ([`ActionShape::AddRoleGrantee`]): an unrelated open
     /// add-role (another grantee, another role, or the grant
     /// scoped to one package) neither satisfies the requirement
@@ -8484,9 +8460,10 @@ impl<'a> SrFiling<'a> {
                     }
                     let target_check = self.check_target(sr)?;
                     if let Some(remediation) = self.check_required_source_maintainer(sr)?
-                        && !required_maintainer_remediations
-                            .iter()
-                            .any(|held| held.source_project == remediation.source_project)
+                        && !required_maintainer_remediations.iter().any(|held| {
+                            held.source_project == remediation.source_project
+                                && held.group == remediation.group
+                        })
                     {
                         required_maintainer_remediations.push(remediation);
                     }
@@ -9392,6 +9369,7 @@ mod tests {
             &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Backports:SLE-16.0");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -9721,11 +9699,10 @@ mod tests {
     }
 
     #[test]
-    fn sle_guard_transport_failure_proceeds_with_a_decision_line() {
-        // A transport failure reading the membership proceeds,
-        // logged on the debug channel: check_source remains the
-        // backstop, and an unreadable config never blocks a filing
-        // the server would accept.
+    fn sle_guard_config_transport_failure_refuses() {
+        // A transport failure reading the target config refuses
+        // fail-closed: the configured routing requirements are
+        // unproven, so the filing never proceeds unchecked.
         let payload = SrPayload::new(
             "home:alice:branches:devel:tools",
             "foo",
@@ -9768,21 +9745,12 @@ mod tests {
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
-        let (debug, lines) = Debug::captured(true, false);
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new()).with_debug(debug);
-        assert_eq!(
-            filing.file(&payload).unwrap().map(|filed| filed.id),
-            Some("1400001".to_string())
-        );
-        let got: Vec<String> = lines.lock().unwrap().clone();
-        assert!(
-            got.iter().any(|line| line.starts_with(
-                "decision: proceeding without the SLE/SLFO guard for openSUSE:Leap:16.0/foo: the membership read failed: network_error"
-            )),
-            "decision line names the transport failure: {got:?}"
-        );
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError, "{}", err.context);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -9811,6 +9779,7 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo",
                 ErrorKind::NotFound,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Leap:16.0");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -9856,6 +9825,7 @@ mod tests {
             &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Backports:SLE-16.0");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -9895,6 +9865,7 @@ mod tests {
             "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo",
             ErrorKind::NotFound,
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Backports:SLE-16.0");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -9968,6 +9939,7 @@ mod tests {
             &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Backports:SLE-16.0");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -10303,6 +10275,7 @@ mod tests {
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "bar devel:other\n",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -10318,7 +10291,10 @@ mod tests {
     #[test]
     fn factory_no_record_whitelisted_or_mapped_source_proceeds() {
         for (index, config) in [
-            ("bar devel:languages:python\n", None),
+            (
+                "bar devel:languages:python\n",
+                Some("check-source-allow-source-in-sle = True\n"),
+            ),
             (
                 "bar devel:other\n",
                 Some("devel-whitelist = devel:languages:python\n"),
@@ -10343,6 +10319,51 @@ mod tests {
             let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
             assert!(matches!(
                 filing.check_target(&factory_payload()).unwrap(),
+                TargetDevelCheck::NoRecordedDevel
+            ));
+        }
+    }
+
+    #[test]
+    fn factory_no_record_membership_precedes_shape_and_enforce() {
+        // A whitelisted source proceeds whatever its shape, and
+        // devel-project-enforce=false lifts the membership guard
+        // for a non-member home source.
+        for (config, source) in [
+            ("devel-whitelist = home:alice\n", "home:alice"),
+            ("devel-project-enforce = False\n", "home:alice"),
+        ] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                    "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo</title></package>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/_attribute/OSRT:Config",
+                    &format!(
+                        "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>{config}</value></attribute></attributes>"
+                    ),
+                )
+                .with_get(
+                    crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                    "bar devel:other\n",
+                );
+            let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::default();
+            let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+            let payload = SrPayload::new(
+                source,
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+                "Update foo to 2.0",
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .unwrap()
+            .without_cleanup();
+            assert!(matches!(
+                filing.check_target(&payload).unwrap(),
                 TargetDevelCheck::NoRecordedDevel
             ));
         }
@@ -10424,6 +10445,7 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -10451,6 +10473,7 @@ mod tests {
     #[test]
     fn factory_filing_without_required_maintainer_dry_run_refuses_without_filing() {
         let http = factory_filing_without_required_maintainer_http();
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -10472,6 +10495,7 @@ mod tests {
             &search_url,
             "<collection matches=\"1\"><request id=\"1399002\" creator=\"alice\"><action type=\"add_role\"><target project=\"devel:languages:python\" /><group name=\"factory-maintainers\" role=\"maintainer\" /></action><state name=\"review\" /></request></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -10505,6 +10529,7 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -10528,6 +10553,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/_meta",
             "<project name=\"openSUSE:Factory\"><title>Factory</title><scmsync>https://src.opensuse.org/pool/factory</scmsync></project>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -10564,6 +10590,7 @@ mod tests {
             ADD_ROLE_SEARCH_URL,
             "<collection matches=\"1\"><request id=\"1399002\" creator=\"alice\"><action type=\"add_role\"><target project=\"openSUSE:Factory\" package=\"foo\" /><person name=\"bob\" role=\"reviewer\" /></action><state name=\"review\" /></request></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -10585,6 +10612,7 @@ mod tests {
                 "https://api.opensuse.org/source/devel:languages:python/_meta",
                 ErrorKind::NetworkError,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -14293,6 +14321,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRelease: 1\n%changelog\n",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let registry = ValidatorRegistry::new();
@@ -19661,6 +19690,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -19858,6 +19888,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -19891,7 +19922,12 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
             )
-            .with_project_meta("openSUSE:Factory");
+            .with_project_meta("openSUSE:Factory")
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:other\n",
+            );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -19937,6 +19973,7 @@ mod tests {
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "bar devel:tools\n",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20002,6 +20039,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20131,6 +20169,7 @@ mod tests {
             "<linkinfo project=\"openSUSE:Factory\" package=\"foo\"/>",
             false,
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20155,6 +20194,7 @@ mod tests {
         // The source links to another project: the plan names the
         // real target and the filing records it.
         let http = link_status_http("<linkinfo project=\"home:other\" package=\"foo\"/>", false);
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20182,6 +20222,7 @@ mod tests {
         // No linkinfo, no `_link` entry: the plan names the
         // missing link and the filing records it.
         let http = link_status_http("", false);
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20208,6 +20249,7 @@ mod tests {
             "<linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed: target not found\"/>",
             true,
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20234,6 +20276,7 @@ mod tests {
         // resolve the link, so the filing reports it broken with
         // no error text.
         let http = link_status_http("", true);
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20258,6 +20301,7 @@ mod tests {
         // A `<linkinfo>` naming no target is still a link: the
         // filing reports it broken, never as no link.
         let http = link_status_http("<linkinfo/>", false);
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20291,6 +20335,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20342,6 +20387,7 @@ mod tests {
                 "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
                 "<collection matches=\"0\"></collection>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20443,6 +20489,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20512,6 +20559,7 @@ mod tests {
                 "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
                 "<collection matches=\"0\"></collection>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20578,6 +20626,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new())
@@ -20636,6 +20685,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -20996,6 +21046,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -21098,6 +21149,7 @@ mod tests {
 
     fn home_branch_search_url() -> String {
         let http = FakeHttp::new();
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         obs.search_url_for_target(
             "home:scarabeus_iv:branches:devel:other",
@@ -22386,6 +22438,7 @@ mod tests {
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
@@ -22446,6 +22499,7 @@ mod tests {
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();

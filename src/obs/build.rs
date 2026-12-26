@@ -4812,7 +4812,7 @@ impl<'a> ObsClient<'a> {
         constraints: Option<&BuildConstraints>,
     ) -> Result<Vec<String>, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
-        let rendered = constraints.map(BuildConstraints::to_xml);
+        let rendered = constraints.map(BuildConstraints::to_xml).transpose()?;
         let url = build_url(
             &self.base,
             &["worker"],
@@ -15771,7 +15771,7 @@ mod tests {
             vec![(
                 "https://api.opensuse.org/worker?cmd=checkconstraints&project=testproject&package=foo&repository=standard&arch=x86_64"
                     .to_string(),
-                constraints.to_xml(),
+                constraints.to_xml().unwrap(),
                 true
             )]
         );

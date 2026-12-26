@@ -7930,6 +7930,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -8011,6 +8012,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         client
@@ -8205,6 +8207,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -8303,6 +8306,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -8382,6 +8386,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -8834,6 +8839,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -9118,6 +9124,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 FILING_CHANGES_BASE,
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let action = client
