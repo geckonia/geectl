@@ -292,8 +292,8 @@ variables when the run opts in with `GEECTL_DOTENV=1` — a real
 environment variable wins over the same key in the file — and reports
 its source as `environment`. A `config show` command
 prints the effective configuration
-with the source of each value; `config init` writes the template and
-refuses to overwrite. Two config files found is an error.
+with the source of each value; `config init` writes the template under
+`--live` (dry-run by default) and refuses to overwrite. Two config files found is an error.
 
 Rationale: one config file gives one effective configuration with a
 stated source per value.

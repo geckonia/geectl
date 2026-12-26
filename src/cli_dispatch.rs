@@ -78,7 +78,7 @@ fn run(
                 CommandOutput::new(payload, text)
             }
             ConfigCommand::Init => {
-                let payload = config_init_payload()?;
+                let payload = config_init_payload(cli.live)?;
                 let text = render_config_init_text(&payload);
                 CommandOutput::new(payload, text)
             }
@@ -701,15 +701,37 @@ fn credentials_status(credentials: Result<Credentials, GeectlError>) -> serde_js
     }
 }
 
-/// The `config init` payload: the path created. The file itself is
-/// written by `write_config_template`, which refuses to overwrite.
-fn config_init_payload() -> Result<serde_json::Value, GeectlError> {
+/// The `config init` payload: the config path and whether the
+/// template was written. Dry-run is the default, like every
+/// mutation: without `--live` only the plan is reported and
+/// nothing is written. An existing file refuses in both modes —
+/// the dry-run plan must not promise a write the live run would
+/// refuse — and the live write itself is `write_config_template`,
+/// which refuses to overwrite atomically.
+fn config_init_payload(live: bool) -> Result<serde_json::Value, GeectlError> {
     let path = config::config_path()?;
-    config::write_config_template(&path)?;
+    if path.symlink_metadata().is_ok() {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "{} already exists; refusing to overwrite it",
+                path.display()
+            ),
+        ));
+    }
+    if live {
+        config::write_config_template(&path)?;
+    }
     Ok(json!({
         "config_file": path.to_string_lossy(),
-        "created": true,
-        "note": "Edit the endpoint URLs as needed. Credentials are never stored here — use the GEECTL_* environment variables.",
+        "created": live,
+        "live": live,
+        "written": live,
+        "note": if live {
+            "Edit the endpoint URLs as needed. Credentials are never stored here — use the GEECTL_* environment variables."
+        } else {
+            "Dry-run: pass --live to write the template. Credentials are never stored here — use the GEECTL_* environment variables."
+        },
     }))
 }
 
@@ -842,7 +864,12 @@ fn render_auth_text(auth: &serde_json::Value) -> String {
 }
 
 fn render_config_init_text(payload: &serde_json::Value) -> String {
-    format!("created {}", payload["config_file"].as_str().unwrap_or(""))
+    let path = payload["config_file"].as_str().unwrap_or("");
+    if payload["written"].as_bool().unwrap_or(false) {
+        format!("created {path}")
+    } else {
+        format!("dry-run: would create {path} (pass --live to write)")
+    }
 }
 
 /// The `config import-oscrc` payload: the oscrc sections found
