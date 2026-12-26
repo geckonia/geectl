@@ -845,7 +845,9 @@ fn write_file_locked(path: &Path, content: &str) -> Result<(), GeectlError> {
 /// Install the schedule for `os`: write the files, then run the
 /// enable commands. Every file is written atomically under an
 /// exclusive lock, so concurrent installs never leave a torn file.
-/// A dry run writes nothing and runs nothing, but
+/// A dry run writes nothing and runs nothing, but probes each
+/// unit file's parent writability first, so the plan never
+/// promises a write into a read-only directory; it also
 /// lists the full plan: on macOS a live run skips the unload step
 /// when `launchctl list` reports nothing loaded. An enable failure
 /// leaves the files written and reports it, so a retry only
@@ -872,6 +874,12 @@ fn install_with_scheduler(
 ) -> Result<PeriodicOutcome, GeectlError> {
     let plan = install_plan(os, exe, home, xdg_config_home)?;
     let files: Vec<PathBuf> = plan.files.iter().map(|f| f.path.clone()).collect();
+    // The plan must not promise a write the live run refuses:
+    // probe each unit file's parent writability without
+    // writing, dry-run and live alike.
+    for file in &plan.files {
+        config::ensure_parent_writable(&file.path)?;
+    }
     if dry_run {
         // The Windows import XML is transient: the dry run names
         // no file the live run would keep, so it reports none.
@@ -969,6 +977,22 @@ fn uninstall_with_scheduler(
 ) -> Result<PeriodicOutcome, GeectlError> {
     let plan = uninstall_plan(os, home, xdg_config_home)?;
     let files: Vec<PathBuf> = plan.files.iter().map(|f| f.path.clone()).collect();
+    // Removing a file needs a writable parent; a missing file
+    // removes cleanly anywhere. Probe the existing files'
+    // parents without writing, so the dry-run plan never
+    // promises a removal the live run refuses.
+    for file in &plan.files {
+        match fs::symlink_metadata(&file.path) {
+            Ok(_) => config::ensure_parent_writable(&file.path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!("cannot remove {}: {e}", file.path.display()),
+                ));
+            }
+        }
+    }
     if dry_run {
         return Ok(PeriodicOutcome {
             platform: os,
@@ -1861,6 +1885,45 @@ mod tests {
         assert!(outcome.files.is_empty());
         assert_eq!(outcome.commands.len(), 1);
         assert!(!home.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dry_run_install_and_uninstall_refuse_a_read_only_unit_dir() {
+        // The plan must not promise a write (or a removal) the
+        // live run refuses: a read-only unit directory refuses
+        // dry-run and live alike, and nothing is touched. A
+        // missing file under the same directory uninstalls
+        // cleanly, so that plan still passes.
+        use std::os::unix::fs::PermissionsExt;
+        let home = crate::env::temp_dir().join(format!(
+            "geectl-periodic-ro-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let unit_dir = home.join(".config/systemd/user");
+        fs::create_dir_all(&unit_dir).unwrap();
+        fs::set_permissions(&unit_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        for dry_run in [true, false] {
+            let err = install(PeriodicOs::Linux, &exe(), &home, None, dry_run).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "dry_run={dry_run}");
+            assert!(err.context.contains("not writable"), "{}", err.context);
+        }
+        // Nothing installed: uninstall plan passes (removal of
+        // missing files needs no writability).
+        let outcome = uninstall(PeriodicOs::Linux, &home, None, true).unwrap();
+        assert!(outcome.dry_run);
+        fs::set_permissions(&unit_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(unit_dir.join(format!("{TASK_NAME}.timer")), "x").unwrap();
+        fs::set_permissions(&unit_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        for dry_run in [true, false] {
+            let err = uninstall(PeriodicOs::Linux, &home, None, dry_run).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "dry_run={dry_run}");
+            assert!(err.context.contains("not writable"), "{}", err.context);
+        }
+        fs::set_permissions(&unit_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(unit_dir.join(format!("{TASK_NAME}.timer")).exists());
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
