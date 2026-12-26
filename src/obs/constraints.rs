@@ -195,11 +195,17 @@ fn parse_node(body: &str) -> Result<Node, GeectlError> {
     reader.config_mut().check_end_names = true;
     let mut stack: Vec<Node> = Vec::new();
     let mut root: Option<Node> = None;
-    let mut seen_decl = false;
+    let mut seen_any_event = false;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(start)) => stack.push(node_from(&start)?),
-            Ok(Event::Empty(start)) => push_node(&mut stack, &mut root, node_from(&start)?)?,
+            Ok(Event::Start(start)) => {
+                seen_any_event = true;
+                stack.push(node_from(&start)?);
+            }
+            Ok(Event::Empty(start)) => {
+                seen_any_event = true;
+                push_node(&mut stack, &mut root, node_from(&start)?)?;
+            }
             Ok(Event::End(_)) => {
                 let node = stack
                     .pop()
@@ -207,6 +213,7 @@ fn parse_node(body: &str) -> Result<Node, GeectlError> {
                 push_node(&mut stack, &mut root, node)?;
             }
             Ok(Event::Text(text)) => {
+                seen_any_event = true;
                 let unescaped = text.xml10_content();
                 match stack.last_mut() {
                     Some(node) => node.text.push_str(&unescaped),
@@ -215,14 +222,14 @@ fn parse_node(body: &str) -> Result<Node, GeectlError> {
                 }
             }
             Ok(Event::Decl(_)) => {
-                if seen_decl || !stack.is_empty() || root.is_some() {
+                if seen_any_event || !stack.is_empty() || root.is_some() {
                     return Err(invalid(
                         "XML declaration outside the document start".to_string(),
                     ));
                 }
-                seen_decl = true;
+                seen_any_event = true;
             }
-            Ok(Event::Comment(_)) => {}
+            Ok(Event::Comment(_)) => seen_any_event = true,
             Ok(Event::Eof) => break,
             Ok(_) => return Err(invalid("unsupported XML construct".to_string())),
             Err(err) => return Err(invalid(format!("malformed XML: {err}"))),
@@ -587,7 +594,11 @@ impl BuildConstraints {
 }
 
 fn valid_token(value: &str, what: &str) -> Result<(), GeectlError> {
-    if value.is_empty() || value.chars().any(char::is_whitespace) {
+    if value.is_empty()
+        || value.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '&' | '<' | '>' | '"' | '\'')
+        })
+    {
         return Err(invalid(format!("{what} is not a token: {value:?}")));
     }
     Ok(())
@@ -614,6 +625,8 @@ fn validate_blocks(blocks: &[ConstraintBlock], in_overwrite: bool) -> Result<(),
     }
     let mut seen_hardware = false;
     let mut seen_linux = false;
+    let mut seen_hostlabels: Vec<&str> = Vec::new();
+    let mut seen_sandboxes: Vec<&str> = Vec::new();
     for block in blocks {
         match block {
             ConstraintBlock::Hardware(hw) => {
@@ -654,8 +667,24 @@ fn validate_blocks(blocks: &[ConstraintBlock], in_overwrite: bool) -> Result<(),
                     }
                 }
             }
-            ConstraintBlock::HostLabel { label, .. } => valid_token(label, "<hostlabel> value")?,
-            ConstraintBlock::Sandbox { sandbox, .. } => valid_token(sandbox, "<sandbox> value")?,
+            ConstraintBlock::HostLabel { label, .. } => {
+                valid_token(label, "<hostlabel> value")?;
+                if seen_hostlabels.contains(&label.as_str()) {
+                    return Err(invalid(format!(
+                        "duplicate or contradictory <hostlabel> {label:?}"
+                    )));
+                }
+                seen_hostlabels.push(label);
+            }
+            ConstraintBlock::Sandbox { sandbox, .. } => {
+                valid_token(sandbox, "<sandbox> value")?;
+                if seen_sandboxes.contains(&sandbox.as_str()) {
+                    return Err(invalid(format!(
+                        "duplicate or contradictory <sandbox> {sandbox:?}"
+                    )));
+                }
+                seen_sandboxes.push(sandbox);
+            }
             ConstraintBlock::Linux(linux) => {
                 if seen_linux {
                     return Err(invalid("duplicate <linux>".to_string()));
@@ -854,6 +883,13 @@ mod tests {
             },
             BuildConstraints {
                 exclude: None,
+                blocks: vec![ConstraintBlock::HostLabel {
+                    label: "a&b\u{1}".to_string(),
+                    exclude: false,
+                }],
+            },
+            BuildConstraints {
+                exclude: None,
                 blocks: vec![ConstraintBlock::Overwrite {
                     conditions: ConstraintConditions::default(),
                     blocks: vec![ConstraintBlock::Overwrite {
@@ -900,6 +936,10 @@ mod tests {
             "<constraints><linux><flavor>a</flavor></linux><linux><flavor>b</flavor></linux></constraints>",
             "<constraints><hardware><cpu><flag>sse2</flag><flag exclude=\"true\">sse2</flag></cpu></hardware></constraints>",
             "<constraints><linux><version><min>4.0</min><max>3.0</max></version></linux></constraints>",
+            "<!--c--><?xml version=\"1.0\"?><constraints><sandbox>kvm</sandbox></constraints>",
+            " <?xml version=\"1.0\"?><constraints><sandbox>kvm</sandbox></constraints>",
+            "<constraints><hostlabel>x</hostlabel><hostlabel exclude=\"true\">x</hostlabel></constraints>",
+            "<constraints><sandbox>kvm</sandbox><sandbox exclude=\"true\">kvm</sandbox></constraints>",
         ] {
             assert!(BuildConstraints::parse(body).is_err(), "{body}");
         }

@@ -5963,13 +5963,14 @@ impl<'a> SrFiling<'a> {
             )
         {
             let config = self.check_source_config(&payload.target_project)?;
-            let member = config.devel_whitelist.contains(&payload.source_project)
+            let member = !config.devel_project_enforce
+                || config.devel_whitelist.contains(&payload.source_project)
                 || self
                     .obs
                     .devel_packages_index()?
                     .values()
                     .any(|devel| devel.as_deref() == Some(payload.source_project.as_str()));
-            if config.devel_project_enforce && !member {
+            if !member {
                 if is_plausible_devel_target(&payload.source_project) {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
