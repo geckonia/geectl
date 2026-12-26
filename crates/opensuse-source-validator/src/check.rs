@@ -55,7 +55,9 @@ impl From<String> for CheckError {
 /// view via the crate's hardened snapshot load: bounded,
 /// symlink-safe `.spec`/`.changes` content reads with the shared decode policy
 /// (`.changes` normalized, `.spec` UTF-8-lossy), the byte-judged
-/// files' raw bytes beside them, every other file present by
+/// files' raw bytes beside them (`baselibs.conf` and `_service`
+/// included, so their checks judge content, not presence),
+/// every other file present by
 /// name only. How the listing binds to the reads is
 /// the loader's platform guarantee (see
 /// `PackageSnapshot::from_dir`): only Linux binds both to the

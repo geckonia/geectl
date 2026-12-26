@@ -37,6 +37,10 @@ serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 percent-encoding = "2.3"
 time = { version = "0.3.55", default-features = false }
+# XML tokenizing for the rust-service check's `_service` read:
+# the same dedicated library (and version) geectl's own
+# `_service` parser uses, never a hand-rolled scan.
+quick-xml = "0.43"
 # Zip central-directory reading for the byte-content checks:
 # metadata only, so default features (decompression, AES) stay
 # off; encryption is judged from entry flags, never extracted.

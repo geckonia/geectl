@@ -233,11 +233,12 @@ pub mod url;
 /// The doc-hidden seam items stay crate-internal.
 pub mod validators {
     pub use opensuse_source_validator::validators::{
-        ByteContentValidator, ChangelogInputs, ChangelogValidator, CommittedFiles,
-        CopyrightHolderValidator, EffectivePackage, Finding, PatchesAppliedValidator, Severity,
-        SourceFilesValidator, SourceUrlValidator, SourceValidator, SpecIdentity,
-        SpecShapeValidator, TargetKind, ValidationCtx, ValidatorRegistry, ValidatorReport,
-        VersionDowngradeValidator, partition_findings, target_kind_for,
+        BaselibsValidator, ByteContentValidator, ChangelogInputs, ChangelogValidator,
+        CommittedFiles, CopyrightHolderValidator, EffectivePackage, Finding,
+        PatchesAppliedValidator, RustServiceValidator, Severity, SourceFilesValidator,
+        SourceUrlValidator, SourceValidator, SpecIdentity, SpecShapeValidator, TargetKind,
+        ValidationCtx, ValidatorRegistry, ValidatorReport, VersionDowngradeValidator,
+        partition_findings, target_kind_for,
     };
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::validators::{
