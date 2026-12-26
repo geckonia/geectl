@@ -2,7 +2,10 @@
 //!
 //! Runs only when `GEECTL_LOCAL_BUILD_E2E` is `1` (the local-build-e2e CI
 //! job sets it). Without the marker the test skips, so `cargo test` stays
-//! green without podman or a local OBS instance.
+//! green without podman or a local OBS instance. With
+//! `GEECTL_LOCAL_BUILD_E2E_REQUIRED` set, a missing marker or shape
+//! panics instead of skipping: the shapes job is a required check,
+//! and a dropped marker must not go green with both shapes skipped.
 //!
 //! With the marker set, the test builds the fixture package
 //! (`tests/local_build_e2e/geectl-e2e-hello.spec`) against the local OBS instance
@@ -36,29 +39,100 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Marker enabling the test.
+/// Whether the required-check marker is set:
+/// `GEECTL_LOCAL_BUILD_E2E_REQUIRED` present in the environment.
+/// The marker (not `CI` or `GITHUB_ACTIONS`) is the signal: the
+/// per-PR `test` job also runs under CI, but with no local OBS
+/// instance, so the tests must skip there.
+fn required() -> bool {
+    std::env::var_os("GEECTL_LOCAL_BUILD_E2E_REQUIRED").is_some()
+}
+
+/// Marker enabling the test: `GEECTL_LOCAL_BUILD_E2E=1`. When the
+/// required marker is set, any other value panics instead: the
+/// shapes job is a required check, so its absence means the
+/// wiring broke, and a silent skip would go green while hiding
+/// drift.
 fn enabled() -> bool {
-    std::env::var("GEECTL_LOCAL_BUILD_E2E").as_deref() == Ok("1")
+    enabled_from(
+        std::env::var("GEECTL_LOCAL_BUILD_E2E").ok().as_deref(),
+        required(),
+    )
+}
+
+fn enabled_from(marker: Option<&str>, required: bool) -> bool {
+    match marker {
+        Some("1") => true,
+        _ if required => panic!(
+            "GEECTL_LOCAL_BUILD_E2E is not set to 1: the local-build-e2e workflow must wire it"
+        ),
+        _ => false,
+    }
 }
 
 /// The container shape the build runs in, from
 /// `GEECTL_LOCAL_BUILD_E2E_SHAPE`: `rootless` (the default) or
 /// `privileged`. An unknown value fails fast: a typo must not
-/// silently run the rootless shape.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// silently run the rootless shape. When the required marker is
+/// set, a missing shape fails fast too: the privileged step
+/// silently running rootless would report both shapes green
+/// with only one shape built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
     Rootless,
     Privileged,
 }
 
 fn shape() -> Shape {
-    match std::env::var("GEECTL_LOCAL_BUILD_E2E_SHAPE").as_deref() {
-        Ok("privileged") => Shape::Privileged,
-        Ok("rootless") | Err(_) => Shape::Rootless,
-        Ok(other) => {
+    shape_from(
+        std::env::var("GEECTL_LOCAL_BUILD_E2E_SHAPE")
+            .ok()
+            .as_deref(),
+        required(),
+    )
+}
+
+fn shape_from(shape: Option<&str>, required: bool) -> Shape {
+    match shape {
+        Some("privileged") => Shape::Privileged,
+        Some("rootless") => Shape::Rootless,
+        None if !required => Shape::Rootless,
+        None => panic!(
+            "GEECTL_LOCAL_BUILD_E2E_SHAPE is not set: the local-build-e2e workflow must wire it"
+        ),
+        Some(other) => {
             panic!("GEECTL_LOCAL_BUILD_E2E_SHAPE must be 'rootless' or 'privileged'; got '{other}'")
         }
     }
+}
+
+#[test]
+fn required_marker_turns_a_missing_e2e_marker_into_a_failure() {
+    assert!(enabled_from(Some("1"), true));
+    assert!(enabled_from(Some("1"), false));
+    assert!(!enabled_from(None, false));
+    assert!(!enabled_from(Some("true"), false));
+    assert_eq!(shape_from(Some("privileged"), true), Shape::Privileged);
+    assert_eq!(shape_from(Some("rootless"), true), Shape::Rootless);
+    assert_eq!(shape_from(None, false), Shape::Rootless);
+}
+
+#[test]
+#[should_panic(expected = "GEECTL_LOCAL_BUILD_E2E is not set to 1")]
+fn required_marker_panics_without_the_e2e_marker() {
+    enabled_from(None, true);
+}
+
+#[test]
+#[should_panic(expected = "GEECTL_LOCAL_BUILD_E2E is not set to 1")]
+fn required_marker_panics_on_a_mistyped_e2e_marker() {
+    enabled_from(Some("true"), true);
+}
+
+#[test]
+#[should_panic(expected = "GEECTL_LOCAL_BUILD_E2E_SHAPE is not set")]
+fn required_marker_panics_without_a_shape() {
+    shape_from(None, true);
 }
 
 /// Validate a live-instance base URL: `http://`, bare (no path, query,
