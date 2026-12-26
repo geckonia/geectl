@@ -12209,6 +12209,23 @@ fn serve_gitea_merge_forward() -> (
     (addr, seen)
 }
 
+/// Project-meta body for a stub request target, when the target is
+/// a project meta read, as opposed to a
+/// package meta read with one more segment: a plain project with
+/// the factory-maintainers group as maintainer and no scmsync.
+fn project_meta_stub_body(target: &str) -> Option<String> {
+    let path = target.split("?").next().unwrap_or(target);
+    let segments: Vec<&str> = path.split("/").collect();
+    if segments.len() == 4 && segments[1] == "source" && segments[3] == "_meta" {
+        let project = segments[2];
+        Some(format!(
+            "<project name=\"{project}\"><title>{project}</title><group groupid=\"factory-maintainers\" role=\"maintainer\"/></project>"
+        ))
+    } else {
+        None
+    }
+}
+
 /// A routing stub OBS server for the live Gitea merge-then-forward:
 /// the scmsync package search, the candidate meta, the target
 /// package's directory listing, the link parent's meta, the
@@ -12254,6 +12271,8 @@ fn serve_obs_gitea_merge_forward(
                     200,
                     "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
                 )
+            } else if let Some(body) = project_meta_stub_body(target) {
+                (200, body)
             } else if target.contains("/_meta") && target.contains("openSUSE:Factory") {
                 (200, parent_meta.to_string())
             } else if target.contains("/_meta") {
@@ -12329,6 +12348,8 @@ fn serve_obs_gitea_merge_forward_ambiguous(
                     200,
                     "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
                 )
+            } else if let Some(body) = project_meta_stub_body(target) {
+                (200, body)
             } else if target.contains("/_meta") && target.contains("openSUSE:Factory") {
                 (200, parent_meta.to_string())
             } else if target.contains("/_meta") {
@@ -12411,6 +12432,8 @@ fn serve_obs_aliased_filing(
                     "<package name=\"gsl\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"gsl\"/></package>"
                         .to_string(),
                 )
+            } else if let Some(body) = project_meta_stub_body(target) {
+                (200, body)
             } else if target.contains("/_meta") {
                 (200, source_meta.clone())
             } else if target.contains("search/request") {
@@ -12625,6 +12648,8 @@ fn serve_obs_aliased_submit(
                 )
             } else if target.contains("/_scmsync.obsinfo") {
                 (200, obsinfo.clone())
+            } else if let Some(body) = project_meta_stub_body(target) {
+                (200, body)
             } else if target.contains("/_meta") {
                 (200, source_meta.clone())
             } else if target.contains("search/request") {
@@ -13013,6 +13038,8 @@ fn serve_obs_gitea_merge_cleanup(
                 && target.contains("/source/home:alice:branches:pool")
             {
                 (200, home_project_meta.clone())
+            } else if let Some(body) = project_meta_stub_body(target) {
+                (200, body)
             } else if target.contains("/_meta") && target.contains("openSUSE:Factory") {
                 (200, parent_meta.to_string())
             } else if target.contains("/_meta") {
@@ -13467,6 +13494,8 @@ fn serve_obs_gitea_merge_forward_outcomes(
                         "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
                     )
                 }
+            } else if let Some(body) = project_meta_stub_body(target) {
+                (200, body)
             } else if target.contains("/_meta") && target.contains("openSUSE:Factory") {
                 (200, parent_meta.to_string())
             } else if target.contains("/_meta") {

@@ -1278,7 +1278,19 @@ fn serve_routes(
             let body = routes
                 .iter()
                 .find(|(needle, _)| target.contains(needle.as_str()))
-                .map(|(_, body)| body.clone());
+                .map(|(_, body)| body.clone())
+                .or_else(|| {
+                    // Project-meta reads the routes do not name: a
+                    // plain project with the factory-maintainers
+                    // group as maintainer and no scmsync.
+                    let project = target
+                        .strip_prefix("/source/")
+                        .and_then(|rest| rest.strip_suffix("/_meta"))
+                        .filter(|middle| !middle.contains('/'))?;
+                    Some(format!(
+                        "<project name=\"{project}\"><title>{project}</title><group groupid=\"factory-maintainers\" role=\"maintainer\"/></project>"
+                    ))
+                });
             let (status, body) = match body {
                 Some(body) => ("200 OK", body),
                 None => ("404 Not Found", "<status code=\"not_found\" />".to_string()),
@@ -2841,7 +2853,7 @@ fn request_supersede_live_shape_carries_ids_and_dry_run_false() {
 /// makes the accept-time cleanup read a package document as a
 /// project and report a failure; the project carries no branch
 /// marker, so the cleanup skips it.
-const PROJECT_META_XML: &str = "<project name=\"home:scarabeus_iv\"><description>Test project for the master branch of home:scarabeus_iv/foo</description></project>";
+const PROJECT_META_XML: &str = "<project name=\"home:scarabeus_iv\"><description>Test project for the master branch of home:scarabeus_iv/foo</description><group groupid=\"factory-maintainers\" role=\"maintainer\"/></project>";
 
 /// A project-meta URL carries one path segment between `/source/`
 /// and `/_meta`; a package-meta URL carries two.
@@ -3964,12 +3976,12 @@ fn request_file_live_factory_target_without_recorded_devel_names_the_command() {
     );
 }
 
-/// A live `request file` from a home/branch source names the
-/// change-devel command with the devel placeholder quoted, so the
-/// printed command cannot parse as a redirection.
+/// A live `request file` from a home/branch source to a Factory
+/// target that records no devel project refuses: the source is not
+/// a devel project, and nothing is filed.
 #[test]
-fn request_file_live_factory_target_without_recorded_devel_from_home_names_a_quoted_placeholder() {
-    let (obs_addr, _) = serve_routes(vec![
+fn request_file_live_factory_target_without_recorded_devel_from_home_refuses() {
+    let (obs_addr, obs_seen) = serve_routes(vec![
         (
             "/source/home:alice:branches:openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"home:alice:branches:openSUSE:Factory\"></package>"
@@ -4006,16 +4018,27 @@ fn request_file_live_factory_target_without_recorded_devel_from_home_names_a_quo
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        !out.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
     );
-    let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["id"], json!(1400001));
-    assert_eq!(
-        value["no_recorded_devel_remediation"],
-        "record the devel project: geectl request file-change-devel --source-project '<devel-project>' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record the devel project of openSUSE:Factory/foo' --live"
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("records no devel project for foo"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("submit foo to a devel project first"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !obs_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.contains("cmd=create")),
+        "obs requests: {:?}",
+        obs_seen.lock().unwrap()
     );
 }
 
