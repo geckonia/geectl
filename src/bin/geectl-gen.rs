@@ -15,9 +15,8 @@
 //! Two rpmcrab patterns are deliberately not mirrored here. There is no
 //! hidden-arg filter: completions carry hidden flags and clap_mangen
 //! strips them from man pages, so there is nothing to filter here.
-//! There is no appended
-//! `EXIT STATUS` section: geectl has no frozen exit-code contract, so there
-//! is no frozen table to document.
+//! There is no appended `EXIT STATUS` section: geectl has no frozen
+//! exit-code contract, so there is no frozen table to document.
 //!
 //! Usage: `cargo run --features gen --bin geectl-gen -- <out-dir>`
 //! (defaults to `.` when run from the repo root).

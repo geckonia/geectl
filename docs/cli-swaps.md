@@ -2,7 +2,7 @@
 
 Deliberate deviations from osc's command/flag shape, with the
 consistency reason. Rows cover deviations only. The
-scheme-level rows apply across all twelve groups and are listed once;
+scheme-level rows apply across all groups and are listed once;
 the per-group sections list only what is specific to that group.
 
 ## Scheme-level (all groups)
