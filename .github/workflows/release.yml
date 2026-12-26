@@ -177,12 +177,16 @@ jobs:
             crates/opensuse-source-validator/man/opensuse-source-check.1 \
             "$stage/"
           # The checked-in, drift-guarded geectl assets ship
-          # beside the binary on every leg. The globs fail the
-          # step when a directory is empty or missing, so a
-          # tarball without them cannot publish silently.
+          # beside the binary on every leg. The man glob fails
+          # the step when the directory is empty or missing,
+          # and the completions are a closed set named file by
+          # file, so a missing completion fails the step and a
+          # stray file never ships: a tarball without the full
+          # set cannot publish silently.
           mkdir -p "$stage/man" "$stage/completions"
           cp man/*.1 "$stage/man/"
-          cp completions/geectl.* "$stage/completions/"
+          cp completions/geectl.bash completions/geectl.fish \
+            completions/geectl.zsh "$stage/completions/"
           out="geectl-${version}-${target}.tar.gz"
           tar -czf "$out" -C "$stage" "$bin" "$check_bin" \
             opensuse-source-check.1 LICENSE README.md \

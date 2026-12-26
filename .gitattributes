@@ -3,3 +3,10 @@
 # or a Windows checkout turns them CRLF and the plist tests pinning
 # `\n` fail.
 packaging/** text eol=lf
+# The checked-in man pages and shell completions ship in every
+# release tarball, the Windows leg included. Keep them LF on
+# every checkout: a CRLF bash completion is a syntax error, and
+# CRLF man pages render with carriage returns.
+man/** text eol=lf
+completions/** text eol=lf
+crates/opensuse-source-validator/man/** text eol=lf
