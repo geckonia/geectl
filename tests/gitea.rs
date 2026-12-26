@@ -2000,6 +2000,10 @@ fn gitea_pull_request_read_round_trip() {
     assert_eq!(reviews[0].state, "COMMENT");
     assert_eq!(reviews[0].body.as_deref(), Some("Looks good to me."));
     assert!(!reviews[0].dismissed);
+    // The review is recorded against the head commit it was
+    // posted on: the read-back pin a head-aware consumer judges
+    // current or stale.
+    assert_eq!(reviews[0].commit_id.as_deref(), Some(feature_sha.as_str()));
     // A PR that was never created maps to NotFound, like a missing
     // repo: the status→error mapping is exercised against a real
     // server, not a fixture.
@@ -2291,7 +2295,7 @@ fn gitea_pull_request_approve_round_trip() {
     let client = typed_client(&http, &base);
     let repo = unique_repo_name();
     let _guard = LiveRepo::new(&client, &gitea_user(), &repo);
-    let (_, _, number) = setup_pull_request(&http, &client, &base, &repo);
+    let (_, feature_sha, number) = setup_pull_request(&http, &client, &base, &repo);
     let (reviewer, reviewer_client) = reviewer_client(&http, &base);
     let user = gitea_user();
     let reference = PullRequestRef::Gitea {
@@ -2312,6 +2316,10 @@ fn gitea_pull_request_approve_round_trip() {
     assert_eq!(opinion.reviewer, reviewer);
     assert_eq!(opinion.state, OpinionState::Approved);
     assert_eq!(opinion.comment, "Looks good.");
+    // The verdict is recorded against the head commit: the
+    // created review and the read-back both carry the pin, so
+    // a head-aware consumer can judge it current.
+    assert_eq!(opinion.commit_id.as_deref(), Some(feature_sha.as_str()));
     // The review reads back on the owner's client, as an
     // APPROVED review by the reviewer.
     let reviews = client
@@ -2319,6 +2327,7 @@ fn gitea_pull_request_approve_round_trip() {
         .expect("typed pr_reviews reads the reviews");
     assert_eq!(reviews.len(), 1);
     assert_eq!(reviews[0].state, "APPROVED");
+    assert_eq!(reviews[0].commit_id.as_deref(), Some(feature_sha.as_str()));
     assert_eq!(
         reviews[0]
             .user
@@ -2339,7 +2348,7 @@ fn gitea_pull_request_request_changes_round_trip() {
     let client = typed_client(&http, &base);
     let repo = unique_repo_name();
     let _guard = LiveRepo::new(&client, &gitea_user(), &repo);
-    let (_, _, number) = setup_pull_request(&http, &client, &base, &repo);
+    let (_, feature_sha, number) = setup_pull_request(&http, &client, &base, &repo);
     let (reviewer, reviewer_client) = reviewer_client(&http, &base);
     let user = gitea_user();
     let reference = PullRequestRef::Gitea {
@@ -2360,11 +2369,15 @@ fn gitea_pull_request_request_changes_round_trip() {
     assert_eq!(opinion.reviewer, reviewer);
     assert_eq!(opinion.state, OpinionState::ChangesRequested);
     assert_eq!(opinion.comment, "Needs work.");
+    // The verdict is recorded against the head commit, on the
+    // created review and on the read-back alike.
+    assert_eq!(opinion.commit_id.as_deref(), Some(feature_sha.as_str()));
     let reviews = client
         .pr_reviews(&user, &repo, number)
         .expect("typed pr_reviews reads the reviews");
     assert_eq!(reviews.len(), 1);
     assert_eq!(reviews[0].state, "REQUEST_CHANGES");
+    assert_eq!(reviews[0].commit_id.as_deref(), Some(feature_sha.as_str()));
     assert_eq!(
         reviews[0]
             .user
@@ -2710,6 +2723,9 @@ fn gitea_pull_request_review_request_round_trip() {
             .login,
         reviewer
     );
+    // An outstanding ask carries no recorded commit: there is
+    // no verdict to pin to a head yet.
+    assert_eq!(pending[0].commit_id, None);
     // A dry run asks nobody: the pending set is unchanged.
     let dry = pr
         .request_review(
