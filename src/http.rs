@@ -167,9 +167,10 @@ pub const MAX_BODY_BYTES: usize =
 pub const MAX_MIRROR_REDIRECTS: usize = 5;
 /// Maximum streamed mirror RPM accepted: 1 GiB. A dep RPM over this
 /// is not downloaded from the mirror at all — the mirror attempt
-/// fails and the caller falls back to the API, which streams
-/// uncapped — so the cap never breaks a build, it only bounds what
-/// a hostile mirror can make geectl write to disk. 1 GiB is far
+/// fails and the caller falls back to the API, whose streamed dep
+/// download is capped at the cache bound (floored at this bound)
+/// — so the cap never breaks a build, it only bounds what a
+/// hostile mirror can make geectl write to disk. 1 GiB is far
 /// above any published dep RPM and far below the cache volume.
 pub const MAX_MIRROR_RPM_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -3064,7 +3065,15 @@ impl UreqClient {
                     }
                     if !resp.status().is_success() {
                         let retry_after = parse_retry_after(resp.headers());
-                        let body = read_error_body(resp.into_body().into_reader());
+                        // The mirror stream is a capped read, so its
+                        // error diagnosis is bounded like the other
+                        // capped paths: a hostile mirror's error
+                        // body is inspected for a short diagnosis,
+                        // never buffered to the transport limit.
+                        let body = read_error_body_capped(
+                            resp.into_body().into_reader(),
+                            ERROR_BODY_DIAGNOSTIC_CAP,
+                        );
                         let safe_url = sanitize_url_for_error(url);
                         return match status_action_with_body(status, &safe_url, &body) {
                             StatusAction::Return(err) | StatusAction::Retry(err) => {
@@ -9275,6 +9284,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn auth_breaker_capped_recovery_downloads_run_past_the_bound() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::remove("XDG_STATE_HOME");
+        // The capped twins carry the same recovery designation
+        // as the uncapped downloads: bound-exhausted plain
+        // capped reads are refused locally, the capped recovery
+        // reads run. Without the designation the warmed dep
+        // download and its streamed completion would fail at
+        // the bound the warm already recovered past.
+        let server = SessionServer::serve(vec![
+            session_response(200, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(200, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(200, None),
+        ]);
+        let url = server.url();
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        client.get_with(&url, &basic("alice")).unwrap();
+        for _ in 0..3 {
+            let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        }
+        let err = client
+            .get_bytes_capped(&url, &basic("alice"), 16)
+            .unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        assert_eq!(
+            client
+                .get_bytes_capped_recovery(&url, &basic("alice"), 16)
+                .unwrap(),
+            b"ok"
+        );
+        for _ in 0..3 {
+            let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        }
+        let dir = crate::obs::test_support::TestTempDir::new("auth-breaker-capped-recovery-file");
+        let path = dir.0.join("download.bin");
+        let err = client
+            .get_to_file_capped(&url, &basic("alice"), &path, 16)
+            .unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        assert_eq!(
+            client
+                .get_to_file_capped_recovery(&url, &basic("alice"), &path, 16)
+                .unwrap(),
+            2
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"ok");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 9, "{requests:?}");
+    }
+
+    #[test]
     fn corrupt_auth_breaker_state_fails_closed_before_any_request() {
         let state = crate::obs::test_support::TestTempDir::new("auth-breaker-corrupt");
         let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
@@ -10840,6 +10906,48 @@ pub(crate) mod tests {
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(!path.exists());
         assert_eq!(server.hits(), 1);
+    }
+
+    #[test]
+    fn mirror_error_body_is_bounded_for_diagnostics() {
+        // The mirror stream is a capped read, so a non-2xx
+        // response must not buffer the shared 100 MiB
+        // error-body limit for its diagnosis: the diagnosis
+        // read is bounded at the diagnostic cap, and a summary
+        // past the bound is simply absent — the code-only
+        // mapping still applies. The body is valid XML with
+        // the summary past the bound, so it is the bound — not
+        // a parse failure — that suppresses the summary.
+        let mut body = b"<status code=\"not_found\">".to_vec();
+        body.extend_from_slice(&vec![b'x'; ERROR_BODY_DIAGNOSTIC_CAP + 1]);
+        body.extend_from_slice(b"<summary>mirror gone</summary></status>");
+        let response = raw_response(
+            "404 Not Found",
+            &[("Content-Length", &body.len().to_string())],
+            &body,
+        );
+        let server = LoopbackServer::serve_raw(response);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let path = crate::env::temp_dir().join(format!(
+            "geectl-mirror-error-body-{}.rpm",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let err = client
+            .get_to_file_mirror(
+                &server.url(),
+                &Credentials::None,
+                &path,
+                MAX_MIRROR_RPM_BYTES,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(
+            !err.to_string().contains("mirror gone"),
+            "a summary past the diagnostic bound must not appear: {err}"
+        );
+        assert!(!path.exists());
+        let _ = server.request();
     }
 
     #[test]
