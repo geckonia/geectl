@@ -1187,12 +1187,12 @@ mod tests {
 
     #[test]
     fn memberships_payload_carries_the_backend_and_kind_scoped_skipped() {
-        // An OBS-only list with no matches: the group directory is
+        // An OBS-only list with no matches: the per-login group list is
         // empty, so the searches match the login alone and find
         // nothing.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/group",
+                "https://api.opensuse.org/group?login=alice",
                 "<directory count=\"0\"></directory>",
             )
             .with_get(

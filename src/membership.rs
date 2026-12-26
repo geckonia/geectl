@@ -9,8 +9,8 @@
 //! roles from it. The two searches run first, then the meta reads,
 //! so a login with no matches costs two requests and nothing more.
 //! The search matches direct `<person>` entries only, so the
-//! login's groups are resolved first — one read of the group
-//! directory plus one members read per group — and the searches
+//! login's groups are resolved first — one per-login group-list
+//! read (`GET /group?login=...`) — and the searches
 //! match the person or any of those groups, so a login who holds a
 //! role only through a group still appears. The meta's group
 //! entries resolve through the same group set: a group the login
@@ -554,25 +554,12 @@ impl<'a> MembershipClient<'a> {
     }
 }
 
-/// The groups `login` belongs to: every group in the directory
-/// whose members name the login. A group that vanishes — or is
-/// hidden from this caller — between the directory read and the
-/// members read contributes nothing; any other members failure
-/// fails the list.
+/// The groups `login` belongs to, from the server's own
+/// per-login group list (`GET /group?login=...`): one request,
+/// where scanning the whole group directory and reading every
+/// group's members costs one request per group on the instance.
 fn groups_for_user(obs: &ObsClient, login: &str) -> Result<Vec<String>, GeectlError> {
-    let mut member = Vec::new();
-    for group in obs.group_list()? {
-        match obs.group_members(&group) {
-            Ok(members) => {
-                if members.iter().any(|name| name == login) {
-                    member.push(group);
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(member)
+    obs.groups_for_login(login)
 }
 
 /// The login's roles from a meta's persons and groups, in meta
@@ -676,22 +663,11 @@ mod tests {
 
     const NO_MATCHES_FIXTURE: &str = "<collection matches=\"0\"></collection>";
 
-    const GROUP_LIST_FIXTURE: &str = "<directory count=\"2\">\
+    const ALICE_GROUPS_FIXTURE: &str = "<directory count=\"1\">\
         <entry name=\"factory-maintainers\"/>\
-        <entry name=\"python-maintainers\"/>\
         </directory>";
 
     const EMPTY_GROUP_LIST_FIXTURE: &str = "<directory count=\"0\"></directory>";
-
-    const FACTORY_GROUP_FIXTURE: &str = "<group>\
-        <title>Factory maintainers</title>\
-        <person userid=\"alice\"/><person userid=\"carol\"/>\
-        </group>";
-
-    const PYTHON_GROUP_FIXTURE: &str = "<group>\
-        <title>Python maintainers</title>\
-        <person userid=\"bob\"/>\
-        </group>";
 
     const HARDWARE_META_FIXTURE: &str = "<project name=\"hardware\">\
         <title>Hardware</title>\
@@ -752,18 +728,13 @@ mod tests {
         .unwrap()
     }
 
-    /// The group discovery every OBS list runs: the directory
-    /// plus one members read per group.
+    /// The group discovery every OBS list runs: the per-login
+    /// group list, alice in factory-maintainers only.
     fn with_groups(http: FakeHttp) -> FakeHttp {
-        http.with_get("https://api.opensuse.org/group", GROUP_LIST_FIXTURE)
-            .with_get(
-                "https://api.opensuse.org/group/factory-maintainers",
-                FACTORY_GROUP_FIXTURE,
-            )
-            .with_get(
-                "https://api.opensuse.org/group/python-maintainers",
-                PYTHON_GROUP_FIXTURE,
-            )
+        http.with_get(
+            "https://api.opensuse.org/group?login=alice",
+            ALICE_GROUPS_FIXTURE,
+        )
     }
 
     /// The searches with alice in factory-maintainers only: the
@@ -917,9 +888,9 @@ mod tests {
         assert_eq!(rows[2].title.as_deref(), Some("Howdy"));
         assert!(list.skipped_items.is_empty());
         assert_eq!(list.matched, 3);
-        // Group discovery (3 calls) plus the two searches plus
+        // Group discovery (1 call) plus the two searches plus
         // one meta read per match.
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 6);
     }
 
     #[test]
@@ -1063,7 +1034,7 @@ mod tests {
     fn list_with_no_matches_returns_empty_without_meta_reads() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/group",
+                "https://api.opensuse.org/group?login=alice",
                 EMPTY_GROUP_LIST_FIXTURE,
             )
             .with_get(
@@ -1182,7 +1153,11 @@ mod tests {
             </collection>";
         // carol is in factory-maintainers only: no direct person
         // match anywhere, so the group term is the only match.
-        let http = with_groups(FakeHttp::new())
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/group?login=carol",
+                ALICE_GROUPS_FIXTURE,
+            )
             .with_get(
                 "https://api.opensuse.org/search/project?match=person%2F%40userid%3D%27carol%27%20or%20group%2F%40groupid%3D%27factory-maintainers%27&limit=1000&offset=0",
                 group_only_search,

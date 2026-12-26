@@ -112,14 +112,14 @@ use crate::obs::{
     AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag,
     CreatePackageOptions, CreateTokenOptions, CreatedToken, DeletePackageOptions,
     DeleteProjectOptions, DevelGuardBypass, DevelRecord, DirectoryListing, DownloadMaster, DryRun,
-    ExpandedLink, FACTORY_PROJECT, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient,
-    Owner, PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
-    ProjectMatch, ProjectMeta, PublishedVersion, ReleaseOptions, ReleaseTarget, Repository,
-    RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
-    SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
-    parse_package_meta, parse_project_meta, validate_maintainer_change,
-    validate_meta_devel_package, validate_meta_devel_project, validate_meta_file_grantees,
-    validate_meta_scmsync, validate_meta_url, validate_role,
+    ExpandedLink, FACTORY_PROJECT, FilePatch, FilePatchStatus, HistoryEntry, NamedRole,
+    Notification, NotificationQuery, ObsClient, Owner, PackageDiff, PackageDiffStatus,
+    PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch, ProjectMeta, PublishedVersion,
+    ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, RevisionPatch, RevisionRange,
+    RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile, StagedRequest, StagingProject,
+    StagingReadOptions, TokenEntry, TokenOperation, parse_package_meta, parse_project_meta,
+    validate_maintainer_change, validate_meta_devel_package, validate_meta_devel_project,
+    validate_meta_file_grantees, validate_meta_scmsync, validate_meta_url, validate_role,
 };
 use crate::obs_name::{RoleKind, valid_obs_login, valid_obs_name, valid_role_name};
 use crate::output::CommandOutput;
@@ -795,6 +795,27 @@ pub enum RemoteCommand {
     GroupMembers {
         /// The group to list the members of.
         group: String,
+    },
+    /// List the authenticated user's OBS notifications, newest
+    /// first: the queue behind the web UI's notification count.
+    /// Unread by default; read-only, nothing is marked read.
+    Notifications {
+        /// Only this kind: all, comments, requests,
+        /// incoming_requests, outgoing_requests,
+        /// relationships_created, relationships_deleted,
+        /// build_failures, reports, reviews, workflow_runs,
+        /// appealed_decisions, decisions, member_on_groups.
+        #[arg(long)]
+        kind: Option<String>,
+        /// List read notifications instead of unread ones.
+        #[arg(long)]
+        read: bool,
+        /// Only notifications for this project.
+        #[arg(long)]
+        project: Option<String>,
+        /// Only notifications for this group.
+        #[arg(long)]
+        group: Option<String>,
     },
     /// Show the link target of a package, when it is a link.
     LinkTarget {
@@ -2115,6 +2136,27 @@ pub fn run_remote(
         RemoteCommand::GroupMembers { group } => {
             let members = client.group_members(&group)?;
             Ok(group_members_result(&group, &members))
+        }
+        RemoteCommand::Notifications {
+            kind,
+            read,
+            project,
+            group,
+        } => {
+            let query = NotificationQuery {
+                kind: kind.clone(),
+                read,
+                project: project.clone(),
+                group: group.clone(),
+            };
+            let notifications = client.notifications(&query)?;
+            Ok(notifications_result(
+                kind.as_deref(),
+                read,
+                project.as_deref(),
+                group.as_deref(),
+                &notifications,
+            ))
         }
         RemoteCommand::LinkTarget { project, package } => {
             let target = client.link_target(&project, &package)?;
@@ -6631,6 +6673,74 @@ fn group_members_result(group: &str, members: &[String]) -> CommandOutput {
     CommandOutput::new(payload, text)
 }
 
+/// The `notifications` result: the filters echoed, the count,
+/// and one line per notification (id, event type, request when
+/// named, title). Titles are server free text: flattened to one
+/// line so a title cannot inject a line or an escape sequence
+/// (terminal controls were stripped at parse).
+fn notifications_result(
+    kind: Option<&str>,
+    read: bool,
+    project: Option<&str>,
+    group: Option<&str>,
+    notifications: &[Notification],
+) -> CommandOutput {
+    let payload = json!({
+        "kind": kind,
+        "state": if read { "read" } else { "unread" },
+        "project": project,
+        "group": group,
+        "count": notifications.len(),
+        "notifications": notifications.iter().map(|notification| json!({
+            "id": notification.id,
+            "title": notification.title,
+            "event_type": notification.event_type,
+            "comment": notification.comment,
+            "description": notification.description,
+            "state": notification.state,
+            "when": notification.when,
+            "who": notification.who,
+            "request_number": notification.request_number,
+        })).collect::<Vec<_>>(),
+    });
+    let mut header = format!(
+        "notifications state={} count={}",
+        if read { "read" } else { "unread" },
+        notifications.len()
+    );
+    if let Some(kind) = kind {
+        header.push_str(&format!(" kind={kind}"));
+    }
+    if let Some(project) = project {
+        header.push_str(&format!(" project={project}"));
+    }
+    if let Some(group) = group {
+        header.push_str(&format!(" group={group}"));
+    }
+    let text = if notifications.is_empty() {
+        format!("{header}\nno notifications")
+    } else {
+        let lines: Vec<String> = notifications
+            .iter()
+            .map(|notification| {
+                let request = notification
+                    .request_number
+                    .map(|number| format!(" request {number}"))
+                    .unwrap_or_default();
+                format!(
+                    "{} {}{} {}",
+                    notification.id,
+                    flatten_one_line(&notification.event_type),
+                    request,
+                    flatten_one_line(&notification.title)
+                )
+            })
+            .collect();
+        format!("{header}\n{}", lines.join("\n"))
+    };
+    CommandOutput::new(payload, text)
+}
+
 fn file_patch_status(status: FilePatchStatus) -> &'static str {
     match status {
         FilePatchStatus::Added => "added",
@@ -9485,6 +9595,27 @@ mod tests {
             RemoteCommand::GroupMembers { group } => assert_eq!(group, "reviewers"),
             _ => panic!("wrong variant"),
         }
+        match parse(&[
+            "geectl",
+            "remote",
+            "notifications",
+            "--kind",
+            "comments",
+            "--read",
+        ]) {
+            RemoteCommand::Notifications {
+                kind,
+                read,
+                project,
+                group,
+            } => {
+                assert_eq!(kind.as_deref(), Some("comments"));
+                assert!(read);
+                assert_eq!(project, None);
+                assert_eq!(group, None);
+            }
+            _ => panic!("wrong variant"),
+        }
         assert!(matches!(
             parse(&["geectl", "remote", "link-target", "P", "K"]),
             RemoteCommand::LinkTarget { .. }
@@ -9570,6 +9701,31 @@ mod tests {
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert_eq!(text, "group: reviewers\na…lice…\nb…ob forged\nc d e f");
+    }
+
+    #[test]
+    fn notifications_result_renders_count_and_lines() {
+        let notifications = vec![Notification {
+            id: 42,
+            title: "Request 7 commented by bob".to_string(),
+            event_type: "comment_for_request".to_string(),
+            comment: Some("please fix".to_string()),
+            description: None,
+            state: None,
+            when: None,
+            who: Some("bob".to_string()),
+            request_number: Some(7),
+        }];
+        let CommandOutput { payload, text, .. } =
+            notifications_result(None, false, None, None, &notifications);
+        assert_eq!(payload["count"], 1);
+        assert_eq!(payload["notifications"][0]["request_number"], 7);
+        assert_eq!(
+            text,
+            "notifications state=unread count=1\n42 comment_for_request request 7 Request 7 commented by bob"
+        );
+        let CommandOutput { text, .. } = notifications_result(None, false, None, None, &[]);
+        assert_eq!(text, "notifications state=unread count=0\nno notifications");
     }
 
     #[test]

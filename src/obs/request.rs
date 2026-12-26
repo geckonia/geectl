@@ -3103,6 +3103,45 @@ const KNOWN_ACTION_TYPES: &[&str] = &[
     "release",
 ];
 
+/// A login's incoming-request queue, in the OBS UI's task
+/// buckets (`User#tasks`): the requests awaiting that login's
+/// action, split by why they await it. The buckets are
+/// state-disjoint — declined, new, review — so [`Self::total`]
+/// is the UI's open-request count with no double counting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingRequests {
+    /// The login the queue was enumerated for.
+    pub login: String,
+    /// The groups the login belongs to, whose group-asked
+    /// reviews and group-held maintainer roles count as the
+    /// login's own.
+    pub groups: Vec<String>,
+    /// Projects the login maintains, directly or through a
+    /// group: the implicit-review targets.
+    pub maintained_projects: Vec<String>,
+    /// `(project, package)` pairs the login maintains outside
+    /// its maintained projects.
+    pub maintained_packages: Vec<(String, String)>,
+    /// Own requests in `declined` state: back with the creator.
+    pub declined: Vec<Request>,
+    /// Requests in `new` state targeting a maintained project
+    /// or package: awaiting a maintainer decision, whoever
+    /// filed them.
+    pub incoming: Vec<Request>,
+    /// Requests in `review` state with an open review addressed
+    /// to the login, one of its groups, a maintained project,
+    /// or a maintained package — excluding the login's own
+    /// creations, as the UI does.
+    pub reviews: Vec<Request>,
+}
+
+impl IncomingRequests {
+    /// The UI task count: every bucket's requests.
+    pub fn total(&self) -> usize {
+        self.declined.len() + self.incoming.len() + self.reviews.len()
+    }
+}
+
 /// A typed request search: the filters for `GET /search/request`,
 /// built into the `match=` expression the server evaluates. Every
 /// filter is a list, and a list matches when any of its values
@@ -3175,6 +3214,18 @@ pub struct RequestSearch {
     /// Match requests with an open review addressed to one of these
     /// groups (`by_group`, state `new`).
     reviewer_groups: Vec<String>,
+    /// Match requests with an open review addressed to one of
+    /// these projects (`by_project`, state `new`): any maintainer
+    /// of the project is asked. A review addressed to a package
+    /// of the project also carries `by_project`, so this matches
+    /// those too, as the OBS UI's involved-reviews queue does.
+    reviewer_projects: Vec<String>,
+    /// Match requests with an open review addressed to exactly
+    /// one of these `(project, package)` pairs (`by_project` and
+    /// `by_package` on the same review, state `new`): any
+    /// maintainer of the package is asked. Pairs never
+    /// cross-admit, unlike separate project/package lists.
+    reviewer_pairs: Vec<(String, String)>,
     /// Match requests in one of these states. `None` is the default
     /// open states; `Some(vec![])` is no state filter.
     states: Option<Vec<RequestState>>,
@@ -3280,6 +3331,42 @@ impl RequestSearch {
         self
     }
 
+    /// Match requests with an open review addressed to one of
+    /// these projects.
+    pub fn reviewer_projects(mut self, reviewer_projects: Vec<String>) -> Self {
+        self.reviewer_projects = reviewer_projects;
+        self
+    }
+
+    /// Match requests with an open review addressed to exactly
+    /// one of these `(project, package)` pairs, never a cross
+    /// product of the projects and packages named.
+    pub fn reviewer_pairs(mut self, reviewer_pairs: Vec<(String, String)>) -> Self {
+        self.reviewer_pairs = reviewer_pairs;
+        self
+    }
+
+    /// Whether any reviewer filter is set: user, group, project,
+    /// or package pair. The default state set narrows when one
+    /// is, and the incoming queue builds on the same rule.
+    fn has_reviewer_filter(&self) -> bool {
+        !self.reviewers.is_empty()
+            || !self.reviewer_groups.is_empty()
+            || !self.reviewer_projects.is_empty()
+            || !self.reviewer_pairs.is_empty()
+    }
+
+    /// The states this search will ask for: the explicit list, or
+    /// the default for its filters (open states with a reviewer
+    /// filter, open-or-declined without).
+    fn resolved_states(&self) -> Vec<RequestState> {
+        match &self.states {
+            Some(states) => states.clone(),
+            None if self.has_reviewer_filter() => RequestState::OPEN_STATES.to_vec(),
+            None => RequestState::open_or_declined_states(),
+        }
+    }
+
     /// Match requests in one of these states. An empty list means no
     /// state filter at all.
     pub fn states(mut self, states: Vec<RequestState>) -> Self {
@@ -3376,6 +3463,24 @@ impl RequestSearch {
         }
         for (project, package) in &self.target_pairs {
             for (label, value) in [("target project", project), ("target package", package)] {
+                if !valid_obs_name(value) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("invalid OBS {label} name: {value:?}"),
+                    ));
+                }
+            }
+        }
+        for project in &self.reviewer_projects {
+            if !valid_obs_name(project) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS reviewer project name: {project:?}"),
+                ));
+            }
+        }
+        for (project, package) in &self.reviewer_pairs {
+            for (label, value) in [("reviewer project", project), ("reviewer package", package)] {
                 if !valid_obs_name(value) {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
@@ -3493,35 +3598,40 @@ impl RequestSearch {
                 )),
             ));
         }
-        if !self.reviewers.is_empty() || !self.reviewer_groups.is_empty() {
-            // An open review addressed to the user or to one of
-            // their groups: `by_user` names who the review is
-            // addressed to, `by_group` which group, and `new` is
-            // the open review state. The parties or-join in the
-            // one predicate: a request matches when any of its open
-            // reviews is addressed to a listed user or group.
+        if self.has_reviewer_filter() {
+            // An open review addressed to the user, one of their
+            // groups, a project they maintain, or a package they
+            // maintain: `by_user`/`by_group`/`by_project`/
+            // `by_package` name who the review is addressed to,
+            // and `new` is the open review state. The parties
+            // or-join in the one predicate: a request matches when
+            // any of its open reviews is addressed to a listed
+            // party. A package pair pins both attributes on the
+            // same review element, so pairs never cross-admit.
+            let mut parties = vec![
+                XpathQuery::eq_list("@by_user", &self.reviewers),
+                XpathQuery::eq_list("@by_group", &self.reviewer_groups),
+                XpathQuery::eq_list("@by_project", &self.reviewer_projects),
+            ];
+            for (project, package) in &self.reviewer_pairs {
+                parties.push(XpathQuery::and_all(vec![
+                    XpathQuery::Eq("@by_project".to_string(), project.clone()),
+                    XpathQuery::Eq("@by_package".to_string(), package.clone()),
+                ]));
+            }
             clauses.push(XpathQuery::Pred(
                 "review".to_string(),
                 Box::new(XpathQuery::and_all(vec![
-                    XpathQuery::or_all(vec![
-                        XpathQuery::eq_list("@by_user", &self.reviewers),
-                        XpathQuery::eq_list("@by_group", &self.reviewer_groups),
-                    ]),
+                    XpathQuery::or_all(parties),
                     XpathQuery::Eq("@state".to_string(), "new".to_string()),
                 ])),
             ));
         }
-        let states = match &self.states {
-            Some(states) => states.clone(),
-            // With a reviewer or reviewer-group filter the
-            // default narrows to the states a request can still be
-            // reviewed in: a declined or accepted request keeps its
-            // open reviews, so it is not awaiting review.
-            None if !self.reviewers.is_empty() || !self.reviewer_groups.is_empty() => {
-                RequestState::OPEN_STATES.to_vec()
-            }
-            None => RequestState::open_or_declined_states(),
-        };
+        // With a reviewer filter the default narrows to the
+        // states a request can still be reviewed in: a declined
+        // or accepted request keeps its open reviews, so it is
+        // not awaiting review.
+        let states = self.resolved_states();
         if !states.is_empty() {
             let values: Vec<String> = states
                 .iter()
@@ -6707,7 +6817,57 @@ impl<'a> ObsClient<'a> {
     /// limit the re-read is bounded by [`Self::SEARCH_PAGE_CAP`] pages
     /// and fails naming the match to narrow instead of reading
     /// unboundedly.
+    ///
+    /// A `who` search over several states is split into one
+    /// search per state and merged: the single-query form —
+    /// `(state[@who=...] or history[@who=...])` joined against a
+    /// multi-state predicate — times out server-side on the
+    /// production instance (the default new/review/declined
+    /// who-search never completes, while each single-state form
+    /// answers), so the split is what makes the default queue
+    /// query usable at all. The merge deduplicates by request
+    /// id, keeps each state's server order grouped by state,
+    /// and applies a caller-set limit to the merged list (and
+    /// to each state's read, which bounds it the same way).
     pub fn search_requests(&self, search: &RequestSearch) -> Result<Vec<Request>, GeectlError> {
+        if search.limit_value() == Some(0) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a request search limit must be at least 1",
+            ));
+        }
+        let states = search.resolved_states();
+        if !search.who.is_empty() && states.len() > 1 {
+            let mut merged: Vec<Request> = Vec::new();
+            let mut seen: Vec<u64> = Vec::new();
+            for state in states {
+                let mut narrowed = search.clone();
+                narrowed.states = Some(vec![state]);
+                // The caller limit stays on each state's read:
+                // the merged list is state-grouped and truncated
+                // to the limit, so rows past the limit within
+                // one state could never enter it, and dropping
+                // the limit would read every state unbounded
+                // (up to the page cap) for a bounded ask.
+                for request in self.search_requests_single(&narrowed)? {
+                    if !seen.contains(&request.id) {
+                        seen.push(request.id);
+                        merged.push(request);
+                    }
+                }
+            }
+            if let Some(limit) = search.limit_value() {
+                merged.truncate(limit);
+            }
+            return Ok(merged);
+        }
+        self.search_requests_single(search)
+    }
+
+    /// One server search, exactly as `search` spells it: the
+    /// single-query read [`ObsClient::search_requests`] splits
+    /// a multi-state `who` search into.
+    fn search_requests_single(&self, search: &RequestSearch) -> Result<Vec<Request>, GeectlError> {
         let match_expr = search.match_expr()?;
         if let Some(limit) = search.limit_value()
             && limit == 0
@@ -6874,6 +7034,131 @@ impl<'a> ObsClient<'a> {
             )
         })?;
         Ok((requests, matches))
+    }
+
+    /// Enumerate a login's incoming-request queue with the OBS
+    /// UI's task semantics (`User#tasks`): own declined
+    /// requests, plus `new` requests targeting a project or
+    /// package the login maintains (directly or through a
+    /// group), plus `review` requests with an open review
+    /// addressed to the login, one of its groups, a maintained
+    /// project, or a maintained package (own creations
+    /// excluded). This is the enumeration behind the UI's
+    /// open-request count, which no single search filter
+    /// reproduces: explicit-reviewer search misses the
+    /// implicit maintainer targets, and creator search is the
+    /// outgoing queue, not this one.
+    ///
+    /// The maintained set resolves through the per-login group
+    /// list and the maintainer-role project/package searches;
+    /// the request searches then run in chunks of maintained
+    /// targets, so a login maintaining many projects costs
+    /// several bounded searches rather than one match expression
+    /// naming them all. Buckets deduplicate by request id and
+    /// sort by id, so the record is deterministic. Read-only:
+    /// nothing is accepted, declined, or cleared.
+    pub fn incoming_requests(&self, login: &str) -> Result<IncomingRequests, GeectlError> {
+        const CHUNK: usize = 50;
+        fn dedupe_sorted(requests: Vec<Request>) -> Vec<Request> {
+            let mut seen: Vec<u64> = Vec::new();
+            let mut out: Vec<Request> = Vec::new();
+            for request in requests {
+                if !seen.contains(&request.id) {
+                    seen.push(request.id);
+                    out.push(request);
+                }
+            }
+            out.sort_by_key(|request| request.id);
+            out
+        }
+
+        let groups = self.groups_for_login(login)?;
+        let mut maintained_projects: Vec<String> = Vec::new();
+        for match_ in self.search_projects_maintained_by_person_or_groups(login, &groups)? {
+            if !maintained_projects.contains(&match_.name) {
+                maintained_projects.push(match_.name);
+            }
+        }
+        // Packages inside a maintained project are already
+        // covered by the project target; the UI's involved
+        // packages exclude them for the same reason.
+        let mut maintained_packages: Vec<(String, String)> = Vec::new();
+        for match_ in self.search_packages_maintained_by_person_or_groups(login, &groups)? {
+            let pair = (match_.project, match_.name);
+            if !maintained_projects.contains(&pair.0) && !maintained_packages.contains(&pair) {
+                maintained_packages.push(pair);
+            }
+        }
+
+        let declined = dedupe_sorted(
+            self.search_requests(
+                &RequestSearch::new()
+                    .creators(vec![login.to_string()])
+                    .states(vec![RequestState::Declined]),
+            )?,
+        );
+
+        let mut incoming = Vec::new();
+        for chunk in maintained_projects.chunks(CHUNK) {
+            incoming.extend(
+                self.search_requests(
+                    &RequestSearch::new()
+                        .target_projects(chunk.to_vec())
+                        .states(vec![RequestState::New]),
+                )?,
+            );
+        }
+        for chunk in maintained_packages.chunks(CHUNK) {
+            incoming.extend(
+                self.search_requests(
+                    &RequestSearch::new()
+                        .target_pairs(chunk.to_vec())
+                        .states(vec![RequestState::New]),
+                )?,
+            );
+        }
+        let incoming = dedupe_sorted(incoming);
+
+        let mut reviews = self.search_requests(
+            &RequestSearch::new()
+                .reviewers(vec![login.to_string()])
+                .reviewer_groups(groups.clone())
+                .states(vec![RequestState::Review]),
+        )?;
+        for chunk in maintained_projects.chunks(CHUNK) {
+            reviews.extend(
+                self.search_requests(
+                    &RequestSearch::new()
+                        .reviewer_projects(chunk.to_vec())
+                        .states(vec![RequestState::Review]),
+                )?,
+            );
+        }
+        for chunk in maintained_packages.chunks(CHUNK) {
+            reviews.extend(
+                self.search_requests(
+                    &RequestSearch::new()
+                        .reviewer_pairs(chunk.to_vec())
+                        .states(vec![RequestState::Review]),
+                )?,
+            );
+        }
+        let reviews = dedupe_sorted(
+            reviews
+                .into_iter()
+                .filter(|request| request.creator != login)
+                .collect(),
+        );
+
+        Ok(IncomingRequests {
+            login: login.to_string(),
+            groups,
+            maintained_projects,
+            maintained_packages,
+            declined,
+            incoming,
+            reviews,
+        })
     }
 }
 
@@ -13586,6 +13871,17 @@ description</description>
     }
 
     #[test]
+    fn search_reviewer_projects_and_pairs_match_open_reviews() {
+        let search = search_without_states()
+            .reviewer_projects(vec!["hardware".to_string()])
+            .reviewer_pairs(vec![("devel:tools".to_string(), "geectl".to_string())]);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "review[(@by_project='hardware' or (@by_project='devel:tools' and @by_package='geectl')) and @state='new']"
+        );
+    }
+
+    #[test]
     fn search_target_pairs_match_exact_targets_never_cross_product() {
         let search = search_without_states().target_pairs(vec![
             ("openSUSE:Factory".to_string(), "geectl".to_string()),
@@ -16115,6 +16411,224 @@ description</description>
             .expect("reviewer search parses");
         assert!(requests.is_empty());
         assert_eq!(http.get_calls()[0].0, url);
+    }
+
+    #[test]
+    fn search_requests_who_default_states_split_per_state() {
+        // The single-query multi-state who-search times out
+        // server-side; the library splits it into one search
+        // per state and merges, deduplicating by id.
+        fn request_xml(id: u64, state: &str) -> String {
+            format!(
+                "<collection matches=\"1\"><request creator=\"alice\" id=\"{id}\">\
+                 <action type=\"submit\"><source project=\"home:alice\" package=\"foo\"/>\
+                 <target project=\"hardware\" package=\"foo\"/></action>\
+                 <state name=\"{state}\" when=\"2026-12-26T09:00:00\" who=\"alice\"/>\
+                 </request></collection>"
+            )
+        }
+        let mut http = FakeHttp::new();
+        for (state, id) in [("new", 1), ("review", 2), ("declined", 1)] {
+            let search = RequestSearch::new()
+                .who(vec!["alice".to_string()])
+                .states(vec![match state {
+                    "new" => RequestState::New,
+                    "review" => RequestState::Review,
+                    _ => RequestState::Declined,
+                }]);
+            let url = build_url(
+                "https://api.opensuse.org",
+                &["search", "request"],
+                &[("match", &search.match_expr().unwrap())],
+            );
+            http = http.with_get(&url, &request_xml(id, state));
+        }
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let requests = obs
+            .search_requests(&RequestSearch::new().who(vec!["alice".to_string()]))
+            .expect("split who search parses");
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "merged across states, deduplicated by id"
+        );
+        assert_eq!(http.get_calls().len(), 3, "one search per default state");
+    }
+
+    #[test]
+    fn search_requests_who_split_keeps_the_caller_limit_per_state() {
+        // The caller limit bounds each state's read as well as
+        // the merged list: dropping it per state would read
+        // every state unbounded for a bounded ask. The fake
+        // URLs carry limit=2, so an unbounded read matches no
+        // fixture and fails.
+        fn request_xml(id: u64, state: &str) -> String {
+            format!(
+                "<collection matches=\"1\"><request creator=\"alice\" id=\"{id}\">\
+                 <action type=\"submit\"><source project=\"home:alice\" package=\"foo\"/>\
+                 <target project=\"hardware\" package=\"foo\"/></action>\
+                 <state name=\"{state}\" when=\"2026-12-26T09:00:00\" who=\"alice\"/>\
+                 </request></collection>"
+            )
+        }
+        let mut http = FakeHttp::new();
+        for (state, id) in [("new", 1), ("review", 2), ("declined", 3)] {
+            let search = RequestSearch::new()
+                .who(vec!["alice".to_string()])
+                .states(vec![match state {
+                    "new" => RequestState::New,
+                    "review" => RequestState::Review,
+                    _ => RequestState::Declined,
+                }]);
+            let url = build_url(
+                "https://api.opensuse.org",
+                &["search", "request"],
+                &[("match", &search.match_expr().unwrap()), ("limit", "2")],
+            );
+            http = http.with_get(&url, &request_xml(id, state));
+        }
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let requests = obs
+            .search_requests(&RequestSearch::new().who(vec!["alice".to_string()]).limit(2))
+            .expect("split who search with limit parses");
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "merged list truncated to the caller limit"
+        );
+        assert_eq!(http.get_calls().len(), 3, "one bounded search per state");
+    }
+
+    #[test]
+    fn incoming_requests_enumerates_the_ui_task_buckets() {
+        fn collection(requests: &[(u64, &str, &str)]) -> String {
+            let mut body = format!("<collection matches=\"{}\">", requests.len());
+            for (id, creator, state) in requests {
+                body.push_str(&format!(
+                    "<request creator=\"{creator}\" id=\"{id}\">\
+                     <action type=\"submit\"><source project=\"home:{creator}\" package=\"foo\"/>\
+                     <target project=\"hardware\" package=\"foo\"/></action>\
+                     <state name=\"{state}\" when=\"2026-12-26T09:00:00\" who=\"{creator}\"/>\
+                     </request>"
+                ));
+            }
+            body.push_str("</collection>");
+            body
+        }
+        fn search_url(search: &RequestSearch) -> String {
+            build_url(
+                "https://api.opensuse.org",
+                &["search", "request"],
+                &[("match", &search.match_expr().unwrap())],
+            )
+        }
+        let maintained_match = "person[@userid='alice' and @role='maintainer'] or group[@groupid='editors' and @role='maintainer']";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/group?login=alice",
+                "<directory count=\"1\"><entry name=\"editors\"/></directory>",
+            )
+            .with_get(
+                &build_url(
+                    "https://api.opensuse.org",
+                    &["search", "project"],
+                    &[("match", maintained_match), ("limit", "1000"), ("offset", "0")],
+                ),
+                "<collection matches=\"1\"><project name=\"hardware\"><title>Hardware</title></project></collection>",
+            )
+            .with_get(
+                &build_url(
+                    "https://api.opensuse.org",
+                    &["search", "package"],
+                    &[("match", maintained_match), ("limit", "1000"), ("offset", "0")],
+                ),
+                "<collection matches=\"2\">\
+                 <package name=\"geectl\" project=\"devel:tools\"><title>geectl</title></package>\
+                 <package name=\"howdy\" project=\"hardware\"><title>howdy</title></package>\
+                 </collection>",
+            )
+            .with_get(
+                &search_url(
+                    &RequestSearch::new()
+                        .creators(vec!["alice".to_string()])
+                        .states(vec![RequestState::Declined]),
+                ),
+                &collection(&[(1, "alice", "declined")]),
+            )
+            .with_get(
+                &search_url(
+                    &RequestSearch::new()
+                        .target_projects(vec!["hardware".to_string()])
+                        .states(vec![RequestState::New]),
+                ),
+                &collection(&[(2, "bob", "new")]),
+            )
+            .with_get(
+                &search_url(
+                    &RequestSearch::new()
+                        .target_pairs(vec![("devel:tools".to_string(), "geectl".to_string())])
+                        .states(vec![RequestState::New]),
+                ),
+                &collection(&[(3, "alice", "new")]),
+            )
+            .with_get(
+                &search_url(
+                    &RequestSearch::new()
+                        .reviewers(vec!["alice".to_string()])
+                        .reviewer_groups(vec!["editors".to_string()])
+                        .states(vec![RequestState::Review]),
+                ),
+                &collection(&[(4, "bob", "review"), (5, "alice", "review")]),
+            )
+            .with_get(
+                &search_url(
+                    &RequestSearch::new()
+                        .reviewer_projects(vec!["hardware".to_string()])
+                        .states(vec![RequestState::Review]),
+                ),
+                &collection(&[(6, "carol", "review")]),
+            )
+            .with_get(
+                &search_url(
+                    &RequestSearch::new()
+                        .reviewer_pairs(vec![("devel:tools".to_string(), "geectl".to_string())])
+                        .states(vec![RequestState::Review]),
+                ),
+                &collection(&[(4, "bob", "review"), (7, "dave", "review")]),
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let queue = obs.incoming_requests("alice").expect("queue enumerates");
+        assert_eq!(queue.groups, vec!["editors".to_string()]);
+        assert_eq!(queue.maintained_projects, vec!["hardware".to_string()]);
+        assert_eq!(
+            queue.maintained_packages,
+            vec![("devel:tools".to_string(), "geectl".to_string())],
+            "packages inside a maintained project are covered by the project"
+        );
+        let ids = |requests: &[Request]| {
+            requests
+                .iter()
+                .map(|request| request.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&queue.declined), vec![1]);
+        assert_eq!(
+            ids(&queue.incoming),
+            vec![2, 3],
+            "own creations count as incoming"
+        );
+        assert_eq!(
+            ids(&queue.reviews),
+            vec![4, 6, 7],
+            "own creations excluded, duplicates merged"
+        );
+        assert_eq!(queue.total(), 6);
     }
 
     #[test]

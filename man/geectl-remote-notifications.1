@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-notifications 1  "geectl-remote-notifications 0.5.3" 
+.SH NAME
+geectl\-remote\-notifications \- List the authenticated user\*(Aqs OBS notifications, newest first: the queue behind the web UI\*(Aqs notification count. Unread by default; read\-only, nothing is marked read
+.SH SYNOPSIS
+\fBgeectl remote notifications\fR [\fB\-\-kind\fR] [\fB\-\-read\fR] [\fB\-\-project\fR] [\fB\-\-group\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+List the authenticated user\*(Aqs OBS notifications, newest first: the queue behind the web UI\*(Aqs notification count. Unread by default; read\-only, nothing is marked read
+.SH OPTIONS
+.TP
+\fB\-\-kind\fR \fI<KIND>\fR
+Only this kind: all, comments, requests, incoming_requests, outgoing_requests, relationships_created, relationships_deleted, build_failures, reports, reviews, workflow_runs, appealed_decisions, decisions, member_on_groups
+.TP
+\fB\-\-read\fR
+List read notifications instead of unread ones
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+Only notifications for this project
+.TP
+\fB\-\-group\fR \fI<GROUP>\fR
+Only notifications for this group
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.5.3

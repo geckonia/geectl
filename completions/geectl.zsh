@@ -658,6 +658,21 @@ _arguments "${_arguments_options[@]}" : \
 ':group -- The group to list the members of:_default' \
 && ret=0
 ;;
+(notifications)
+_arguments "${_arguments_options[@]}" : \
+'--kind=[Only this kind\: all, comments, requests, incoming_requests, outgoing_requests, relationships_created, relationships_deleted, build_failures, reports, reviews, workflow_runs, appealed_decisions, decisions, member_on_groups]:KIND:_default' \
+'--project=[Only notifications for this project]:PROJECT:_default' \
+'--group=[Only notifications for this group]:GROUP:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--read[List read notifications instead of unread ones]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (link-target)
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -1252,6 +1267,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(notifications)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (link-target)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -1450,6 +1469,18 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--with-history[Include the history of each request]' \
 '--with-full-history[Include the full history of each request]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(incoming)
+_arguments "${_arguments_options[@]}" : \
+'--user=[The login whose queue to enumerate. Defaults to the authenticated user]:USER:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
@@ -1968,6 +1999,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (search)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(incoming)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5309,6 +5344,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(notifications)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (link-target)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -5454,6 +5493,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (search)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(incoming)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -8248,6 +8291,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'set-bugowner:Set the bugowner of a project, or of a package when one is named, replacing every bugowner entry with the one person or group named. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the write. Replacing bugowners other than the one named also needs \`--force\`; setting the bugowner already held, or one where none is held, needs no force' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
+'notifications:List the authenticated user'\''s OBS notifications, newest first\: the queue behind the web UI'\''s notification count. Unread by default; read-only, nothing is marked read' \
 'link-target:Show the link target of a package, when it is a link' \
 'expand-link:Expand a link three ways against its baserev\: the merged file listing OBS holds for the package. A branch link (a \`<branch/>\` patch and a baserev) merges as OBS does\: a file the branch changed, added or removed against the target at baserev is the branch'\''s; any other is the target'\''s as it is now, or at the link'\''s rev. A plain link overlays the package'\''s own files on the target'\''s. A package that is not a link lists its own files' \
 'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests; a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
@@ -8441,6 +8485,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__maintainers-union_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote maintainers-union commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__notifications_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__notifications_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote notifications commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__owners_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__owners_commands() {
     local commands; commands=()
@@ -8607,6 +8656,7 @@ _geectl__subcmd__help__subcmd__request_commands() {
 'show:Show one submit request\: source/target/message, reviews, history' \
 'log:Show one submit request'\''s history\: creation, then each state change' \
 'search:List the submit requests matching the filters\: a typed search' \
+'incoming:List a login'\''s incoming-request queue with the OBS UI'\''s task semantics\: own declined requests, \`new\` requests targeting a maintained project/package (directly or through a group), and \`review\` requests with an open review addressed to the login, its groups, or its maintained projects/packages. The total is the UI'\''s open-request count. Read-only' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
 'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
 'open-submissions:Answer what is open to and from this package\: the open OBS submit requests naming the package as target or source, plus the open pull requests on the repo its scmsync names (the package meta'\''s, else the project'\''s), each marked as the caller'\''s or someone else'\''s. A backend that could not be read fails the answer; it never reads as "none"' \
@@ -8740,6 +8790,11 @@ _geectl__subcmd__help__subcmd__request__subcmd__file-set-bugowner_commands() {
 _geectl__subcmd__help__subcmd__request__subcmd__forward-check_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request forward-check commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__incoming_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__incoming_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request incoming commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__list_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__list_commands() {
@@ -9586,6 +9641,7 @@ _geectl__subcmd__remote_commands() {
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'whoami:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
+'notifications:List the authenticated user'\''s OBS notifications, newest first\: the queue behind the web UI'\''s notification count. Unread by default; read-only, nothing is marked read' \
 'link-target:Show the link target of a package, when it is a link' \
 'expand-link:Expand a link three ways against its baserev\: the merged file listing OBS holds for the package. A branch link (a \`<branch/>\` patch and a baserev) merges as OBS does\: a file the branch changed, added or removed against the target at baserev is the branch'\''s; any other is the target'\''s as it is now, or at the link'\''s rev. A plain link overlays the package'\''s own files on the target'\''s. A package that is not a link lists its own files' \
 'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests; a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
@@ -9757,6 +9813,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'set-bugowner:Set the bugowner of a project, or of a package when one is named, replacing every bugowner entry with the one person or group named. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the write. Replacing bugowners other than the one named also needs \`--force\`; setting the bugowner already held, or one where none is held, needs no force' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
+'notifications:List the authenticated user'\''s OBS notifications, newest first\: the queue behind the web UI'\''s notification count. Unread by default; read-only, nothing is marked read' \
 'link-target:Show the link target of a package, when it is a link' \
 'expand-link:Expand a link three ways against its baserev\: the merged file listing OBS holds for the package. A branch link (a \`<branch/>\` patch and a baserev) merges as OBS does\: a file the branch changed, added or removed against the target at baserev is the branch'\''s; any other is the target'\''s as it is now, or at the link'\''s rev. A plain link overlays the package'\''s own files on the target'\''s. A package that is not a link lists its own files' \
 'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests; a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
@@ -9955,6 +10012,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__maintainers_commands() {
 _geectl__subcmd__remote__subcmd__help__subcmd__maintainers-union_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help maintainers-union commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__notifications_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__notifications_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help notifications commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__owners_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__owners_commands() {
@@ -10176,6 +10238,11 @@ _geectl__subcmd__remote__subcmd__maintainers-union_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote maintainers-union commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__notifications_commands] )) ||
+_geectl__subcmd__remote__subcmd__notifications_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote notifications commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__owners_commands] )) ||
 _geectl__subcmd__remote__subcmd__owners_commands() {
     local commands; commands=()
@@ -10342,6 +10409,7 @@ _geectl__subcmd__request_commands() {
 'show:Show one submit request\: source/target/message, reviews, history' \
 'log:Show one submit request'\''s history\: creation, then each state change' \
 'search:List the submit requests matching the filters\: a typed search' \
+'incoming:List a login'\''s incoming-request queue with the OBS UI'\''s task semantics\: own declined requests, \`new\` requests targeting a maintained project/package (directly or through a group), and \`review\` requests with an open review addressed to the login, its groups, or its maintained projects/packages. The total is the UI'\''s open-request count. Read-only' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
 'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
 'open-submissions:Answer what is open to and from this package\: the open OBS submit requests naming the package as target or source, plus the open pull requests on the repo its scmsync names (the package meta'\''s, else the project'\''s), each marked as the caller'\''s or someone else'\''s. A backend that could not be read fails the answer; it never reads as "none"' \
@@ -10483,6 +10551,7 @@ _geectl__subcmd__request__subcmd__help_commands() {
 'show:Show one submit request\: source/target/message, reviews, history' \
 'log:Show one submit request'\''s history\: creation, then each state change' \
 'search:List the submit requests matching the filters\: a typed search' \
+'incoming:List a login'\''s incoming-request queue with the OBS UI'\''s task semantics\: own declined requests, \`new\` requests targeting a maintained project/package (directly or through a group), and \`review\` requests with an open review addressed to the login, its groups, or its maintained projects/packages. The total is the UI'\''s open-request count. Read-only' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
 'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
 'open-submissions:Answer what is open to and from this package\: the open OBS submit requests naming the package as target or source, plus the open pull requests on the repo its scmsync names (the package meta'\''s, else the project'\''s), each marked as the caller'\''s or someone else'\''s. A backend that could not be read fails the answer; it never reads as "none"' \
@@ -10623,6 +10692,11 @@ _geectl__subcmd__request__subcmd__help__subcmd__help_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help help commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__incoming_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__incoming_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help incoming commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__list_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__list_commands() {
     local commands; commands=()
@@ -10692,6 +10766,11 @@ _geectl__subcmd__request__subcmd__help__subcmd__try-change-state_commands() {
 _geectl__subcmd__request__subcmd__help__subcmd__wipe_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help wipe commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__incoming_commands] )) ||
+_geectl__subcmd__request__subcmd__incoming_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request incoming commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__request__subcmd__list_commands] )) ||
 _geectl__subcmd__request__subcmd__list_commands() {

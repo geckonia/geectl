@@ -3853,14 +3853,42 @@ pub(crate) fn validate_equality_search_term(term: &str) -> Result<&str, GeectlEr
 /// plus one `group/@groupid` term per group. With no groups it is
 /// exactly the direct-person term.
 fn person_or_groups_match(userid: &str, groups: &[String]) -> Result<String, GeectlError> {
+    person_or_groups_match_role(userid, groups, None)
+}
+
+/// The person-or-groups match, optionally narrowed to one role:
+/// `person[@userid='...' and @role='maintainer'] or
+/// group[@groupid='...' and @role='maintainer']`. The predicate
+/// form keeps the role on the same element as the name, so a
+/// login holding some other role on an item never matches a
+/// maintainer search through a different element's role.
+fn person_or_groups_match_role(
+    userid: &str,
+    groups: &[String],
+    role: Option<&str>,
+) -> Result<String, GeectlError> {
     let userid = validate_equality_search_term(userid)?;
-    let mut match_expr = format!("person/@userid={}", xpath_string_literal(userid));
+    let mut match_expr = match role {
+        Some(role) => format!(
+            "person[@userid={} and @role={}]",
+            xpath_string_literal(userid),
+            xpath_string_literal(role)
+        ),
+        None => format!("person/@userid={}", xpath_string_literal(userid)),
+    };
     for group in groups {
         let group = validate_equality_search_term(group)?;
-        match_expr.push_str(&format!(
-            " or group/@groupid={}",
-            xpath_string_literal(group)
-        ));
+        match role {
+            Some(role) => match_expr.push_str(&format!(
+                " or group[@groupid={} and @role={}]",
+                xpath_string_literal(group),
+                xpath_string_literal(role)
+            )),
+            None => match_expr.push_str(&format!(
+                " or group/@groupid={}",
+                xpath_string_literal(group)
+            )),
+        }
     }
     Ok(match_expr)
 }
@@ -4038,26 +4066,44 @@ pub(crate) fn parse_person(body: &str) -> Option<Person> {
     })
 }
 
-/// Parse a group read (`<group>` with `<person userid/>`
-/// members). None when the response is not a group document: an
-/// unexpected response is an error, never an empty list. A
-/// `<person>` without a userid is skipped, not an error: only the
-/// group envelope itself is validated here. A group with no
+/// Parse a group read: the members of a `<group>` document. The
+/// server nests the member list in a wrapper element —
+/// `<person><person userid="alice"/></person>` — with group
+/// maintainers as sibling `<maintainer userid/>` elements, which
+/// are not members and never read as such. A flat
+/// `<person userid/>` child reads the same. None when the
+/// response is not a group document: an unexpected response is
+/// an error, never an empty list. A `<person>` without a userid
+/// and without nested members is skipped, not an error: only
+/// the group envelope itself is validated here. A group with no
 /// members reads as an empty list.
 pub(crate) fn parse_group_members(body: &str) -> Option<Vec<String>> {
     let (_, inner) = meta_envelope(body, "group").ok()?;
-    let mut members = Vec::new();
-    for (element, _) in elements(inner, "person").ok()? {
-        if tag_has_duplicate_attr(&element) {
-            return None;
-        }
-        if let Some(userid) = tag_attr(&element, "userid") {
-            if !valid_entity_refs(&userid) {
+    fn collect(block: &str, depth: usize, members: &mut Vec<String>) -> Option<()> {
+        for (element, element_inner) in elements(block, "person").ok()? {
+            if tag_has_duplicate_attr(&element) {
                 return None;
             }
-            members.push(xml_unescape(&userid).trim().to_string());
+            match tag_attr(&element, "userid") {
+                Some(userid) => {
+                    if !valid_entity_refs(&userid) {
+                        return None;
+                    }
+                    members.push(xml_unescape(&userid).trim().to_string());
+                }
+                // The wrapper level only: members never nest
+                // deeper, and a hostile document must not recurse
+                // through wrappers without bound.
+                None if depth == 0 && !element_inner.trim().is_empty() => {
+                    collect(&element_inner, depth + 1, members)?;
+                }
+                None => {}
+            }
         }
+        Some(())
     }
+    let mut members = Vec::new();
+    collect(inner, 0, &mut members)?;
     Some(members)
 }
 
@@ -6747,6 +6793,34 @@ impl<'a> ObsClient<'a> {
         self.search_packages_paged(&match_expr, &format!("person {userid:?}"))
     }
 
+    /// Search projects a person maintains, directly or through
+    /// one of the given groups: the maintainer-role narrowing of
+    /// [`ObsClient::search_projects_by_person_or_groups`]. This
+    /// is the involved-projects set the OBS UI's incoming-request
+    /// queue is built from. Paginates like the unfiltered form.
+    pub fn search_projects_maintained_by_person_or_groups(
+        &self,
+        userid: &str,
+        groups: &[String],
+    ) -> Result<Vec<ProjectMatch>, GeectlError> {
+        let match_expr = person_or_groups_match_role(userid, groups, Some("maintainer"))?;
+        self.search_projects_paged(&match_expr, userid)
+    }
+
+    /// Search packages a person maintains, directly or through
+    /// one of the given groups: the maintainer-role narrowing of
+    /// [`ObsClient::search_packages_by_person_or_groups`], the
+    /// involved-packages set of the incoming-request queue.
+    /// Paginates like the unfiltered form.
+    pub fn search_packages_maintained_by_person_or_groups(
+        &self,
+        userid: &str,
+        groups: &[String],
+    ) -> Result<Vec<PackageMatch>, GeectlError> {
+        let match_expr = person_or_groups_match_role(userid, groups, Some("maintainer"))?;
+        self.search_packages_paged(&match_expr, &format!("person {userid:?}"))
+    }
+
     /// Read every page of a project search (`limit=1000` pages): a
     /// page that comes back full may hide a next page, so the read
     /// continues until a short page — a total that lands exactly
@@ -7562,6 +7636,23 @@ impl<'a> ObsClient<'a> {
     /// the group names first.
     pub fn group_list(&self) -> Result<Vec<String>, GeectlError> {
         let url = build_url(&self.base, &["group"], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        crate::obs::build::parse_directory_entry_names(&body)
+    }
+
+    /// List the groups `login` belongs to (`GET
+    /// /group?login=<login>`): the directory of group names the
+    /// server records for that user, in server order. This is the
+    /// membership read a consumer uses to resolve group-mediated
+    /// roles and group-asked reviews for a login — one request,
+    /// where scanning the whole group directory and reading every
+    /// group's members costs one request per group on the
+    /// instance and silently breaks when a members read is
+    /// misparsed. Requires credentials; an unknown login is an
+    /// error, never an empty list.
+    pub fn groups_for_login(&self, login: &str) -> Result<Vec<String>, GeectlError> {
+        let login = validate_equality_search_term(login)?;
+        let url = build_url(&self.base, &["group"], &[("login", login)]);
         let body = self.http.get_with(&url, &self.credentials)?;
         crate::obs::build::parse_directory_entry_names(&body)
     }
@@ -24017,8 +24108,11 @@ mod tests {
 
     const GROUP_FIXTURE: &str = "<group>\
         <title>Reviewers</title>\
+        <maintainer userid=\"carol\"/>\
+        <person>\
         <person userid=\"alice\"/>\
         <person userid=\"bob\"/>\
+        </person>\
         </group>";
 
     const PERSON_SCARABEUS_FIXTURE: &str = "<person>\
@@ -24711,6 +24805,29 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.group_members("reviewers").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn groups_for_login_reads_the_per_login_directory() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/group?login=alice",
+            "<directory count=\"2\"><entry name=\"editors\"/><entry name=\"factory-maintainers\"/></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.groups_for_login("alice").unwrap(),
+            vec!["editors".to_string(), "factory-maintainers".to_string()]
+        );
+        assert!(client.groups_for_login("").is_err());
+    }
+
+    #[test]
+    fn person_or_groups_match_role_pins_the_role_on_the_same_element() {
+        assert_eq!(
+            person_or_groups_match_role("alice", &["editors".to_string()], Some("maintainer"))
+                .unwrap(),
+            "person[@userid='alice' and @role='maintainer'] or group[@groupid='editors' and @role='maintainer']"
+        );
     }
 
     #[test]

@@ -81,11 +81,11 @@ use crate::obs::{
     CreateRequestAction, CreateRequestOutcome, CreateRequestPayload, CveId, DeletePayload,
     DeleteTarget, DryRun, FACTORY_PROJECT, FiledMaintenanceIncident, FiledRequest,
     ForwardActionResult, ForwardCheckResult, ForwardCheckVerdict, ForwardResult, FreshnessOutcome,
-    MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel,
-    ObsClient, ReleasePayload, Request, RequestAction, RequestComment, RequestHistory,
-    RequestPriority, RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict,
-    RequestState, RequestStateInfo, ReviewState, ReviewTarget, RevisionSpec, SetBugownerPayload,
-    SourceLinkStatus, SrFiling, SrPayload,
+    IncomingRequests, MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload,
+    NoRecordedDevel, ObsClient, ReleasePayload, Request, RequestAction, RequestComment,
+    RequestHistory, RequestPriority, RequestReview, RequestSearch, RequestStaleness,
+    RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState, ReviewTarget,
+    RevisionSpec, SetBugownerPayload, SourceLinkStatus, SrFiling, SrPayload,
 };
 use crate::obs_name::valid_obs_name;
 use crate::output::CommandOutput;
@@ -183,6 +183,19 @@ pub enum RequestCommand {
         /// Ask the server for at most this many matches.
         #[arg(long)]
         limit: Option<usize>,
+    },
+    /// List a login's incoming-request queue with the OBS UI's
+    /// task semantics: own declined requests, `new` requests
+    /// targeting a maintained project/package (directly or
+    /// through a group), and `review` requests with an open
+    /// review addressed to the login, its groups, or its
+    /// maintained projects/packages. The total is the UI's
+    /// open-request count. Read-only.
+    Incoming {
+        /// The login whose queue to enumerate. Defaults to the
+        /// authenticated user.
+        #[arg(long)]
+        user: Option<String>,
     },
     /// Deprecated: use `request search`. List submit requests: the
     /// same search, with the states still awaiting action (new,
@@ -1055,6 +1068,40 @@ pub fn run_request(
                 ))
             })
         }
+        RequestCommand::Incoming { user } => with_client(debug, instance, |client| {
+            let login = match user {
+                Some(user) => user,
+                None => client
+                    .credentials()
+                    .username()
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        GeectlError::new(
+                            ErrorKind::MissingCredentials,
+                            "request incoming needs a login: pass --user, or authenticate with a username",
+                        )
+                    })?,
+            };
+            let queue = client.incoming_requests(&login)?;
+            let payload = json!({
+                "login": queue.login,
+                "groups": queue.groups,
+                "maintained_projects": queue.maintained_projects,
+                "maintained_packages": queue.maintained_packages.iter()
+                    .map(|(project, package)| json!({"project": project, "package": package}))
+                    .collect::<Vec<_>>(),
+                "total": queue.total(),
+                "declined": queue.declined.iter().map(request_json).collect::<Vec<_>>(),
+                "incoming": queue.incoming.iter().map(request_json).collect::<Vec<_>>(),
+                "reviews": queue.reviews.iter().map(request_json).collect::<Vec<_>>(),
+                "counts": {
+                    "declined": queue.declined.len(),
+                    "incoming": queue.incoming.len(),
+                    "reviews": queue.reviews.len(),
+                },
+            });
+            Ok(CommandOutput::new(payload, render_incoming_text(&queue)?))
+        }),
         RequestCommand::List {
             project,
             package,
@@ -5316,6 +5363,36 @@ fn search_header(coordinates: &str, count: usize) -> String {
 /// payload only.
 fn render_search_text(coordinates: &str, requests: &[Request]) -> Result<String, GeectlError> {
     render_request_list(&search_header(coordinates, requests.len()), requests)
+}
+
+/// The incoming-queue text: the login and total header (the
+/// UI's open-request count), then one narrow table per bucket
+/// under its own count header, so the total is auditable
+/// bucket by bucket.
+fn render_incoming_text(queue: &IncomingRequests) -> Result<String, GeectlError> {
+    let mut sections = vec![format!(
+        "incoming login={} total={} (declined={} incoming={} reviews={})",
+        queue.login,
+        queue.total(),
+        queue.declined.len(),
+        queue.incoming.len(),
+        queue.reviews.len()
+    )];
+    for (label, requests) in [
+        ("declined", &queue.declined),
+        ("incoming", &queue.incoming),
+        ("reviews", &queue.reviews),
+    ] {
+        sections.push(render_request_list(
+            &format!(
+                "{label} ({} request{})",
+                requests.len(),
+                if requests.len() == 1 { "" } else { "s" }
+            ),
+            requests,
+        )?);
+    }
+    Ok(sections.join("\n"))
 }
 
 /// The list text: the same narrow table as the search text, under a
