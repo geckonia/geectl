@@ -5889,10 +5889,17 @@ impl<'a> ObsClient<'a> {
     /// by-name read alone misses it and the hop would skip a
     /// package Factory does record as developed here. One
     /// Factory dependent is the forward target; several prove
-    /// no single target, so the hop skips naming them; none
-    /// skips and reports the by-name record, as before. A skip
-    /// for no recorded devel names the change-devel command
-    /// that records the source as the devel. The maintenance
+    /// no single target, so the hop skips naming them. A
+    /// git-backed renamed devel package resolves through the
+    /// recorded submit hop verified against the current
+    /// index line
+    /// ([`ObsClient::factory_candidates_from_request_history`]);
+    /// a candidate no current record verifies skips naming
+    /// it. None skips and reports the by-name record, as
+    /// before. A skip for no recorded devel records the
+    /// devel for the intended Factory package — proven
+    /// coordinates only, never a guessed
+    /// `openSUSE:Factory/<devel-name>`. The maintenance
     /// decision runs the same as on the link path: Factory is
     /// unmaintained, so it reads None.
     fn resolve_forward_hop_from_devel(
@@ -5927,41 +5934,118 @@ impl<'a> ObsClient<'a> {
                 target_package: factory_package.clone(),
                 maintenance: None,
             }),
-            [] => match record {
-                Some(record) => Ok(ForwardHop::Skipped {
-                    source,
-                    reason: if record.source == DevelSource::DevelPackages {
-                        format!(
-                            "openSUSE:Factory/{target_package} records devel {}/{} in pkgs/_meta/devel_packages, not {target_project}/{target_package}",
-                            record.project, record.package
-                        )
-                    } else {
-                        format!(
-                            "openSUSE:Factory/{target_package} records devel {}/{}, not {target_project}/{target_package}",
-                            record.project, record.package
-                        )
-                    },
-                    no_recorded_devel: None,
-                }),
-                None => Ok(ForwardHop::Skipped {
-                    source,
-                    reason: format!(
-                        "openSUSE:Factory/{target_package} records no devel for {target_project}/{target_package}"
-                    ),
-                    no_recorded_devel: Some(
-                        NoRecordedDevel::new(
-                            target_project,
-                            target_package,
-                            FACTORY_PROJECT,
-                            target_package,
-                        )
-                        .with_source_git_backed(
-                            self.package_git_backed_or_unknown(target_project, target_package)
-                                .unwrap_or(None),
+            [] => {
+                // No meta records the pair: a git-backed
+                // renamed devel package is invisible to the
+                // reverse lookup, so the recorded submit hop
+                // decides. One candidate the current record
+                // verifies is the forward target. A candidate
+                // recording another devel skips naming that
+                // proven package, with its coordinates. A
+                // candidate no current record verifies skips
+                // naming it, with unknown coordinates — never
+                // a guessed `openSUSE:Factory/<devel-name>`.
+                let candidates =
+                    self.factory_candidates_from_request_history(target_project, target_package)?;
+                match candidates.verified.as_slice() {
+                    [factory_package] => {
+                        return Ok(ForwardHop::Forward {
+                            source_project: target_project.to_string(),
+                            source_package: target_package.to_string(),
+                            target_project: FACTORY_PROJECT.to_string(),
+                            target_package: factory_package.clone(),
+                            maintenance: None,
+                        });
+                    }
+                    [] => {}
+                    several => {
+                        return Ok(ForwardHop::Skipped {
+                            source,
+                            reason: format!(
+                                "several openSUSE:Factory packages record devel {target_project}/{target_package}: {}",
+                                several.join(", ")
+                            ),
+                            no_recorded_devel: None,
+                        });
+                    }
+                }
+                if let Some((candidate, recorded_project, recorded_package)) =
+                    candidates.mismatched.first()
+                {
+                    return Ok(ForwardHop::Skipped {
+                        source,
+                        reason: format!(
+                            "openSUSE:Factory/{candidate} records devel {recorded_project}/{recorded_package}, not {target_project}/{target_package}"
                         ),
-                    ),
-                }),
-            },
+                        no_recorded_devel: Some(
+                            NoRecordedDevel::new(
+                                target_project,
+                                target_package,
+                                FACTORY_PROJECT,
+                                candidate,
+                            )
+                            .with_source_git_backed(
+                                self.package_git_backed_or_unknown(target_project, target_package)
+                                    .unwrap_or(None),
+                            ),
+                        ),
+                    });
+                }
+                if !candidates.unverified.is_empty() {
+                    return Ok(ForwardHop::Skipped {
+                        source,
+                        reason: format!(
+                            "request history names openSUSE:Factory package(s) {} for devel {target_project}/{target_package}, but no current Factory record verifies the pair",
+                            candidates.unverified.join(", ")
+                        ),
+                        no_recorded_devel: Some(
+                            NoRecordedDevel::unknown_factory_package(
+                                target_project,
+                                target_package,
+                                candidates.unverified.clone(),
+                            )
+                            .with_source_git_backed(
+                                self.package_git_backed_or_unknown(target_project, target_package)
+                                    .unwrap_or(None),
+                            ),
+                        ),
+                    });
+                }
+                match record {
+                    Some(record) => Ok(ForwardHop::Skipped {
+                        source,
+                        reason: if record.source == DevelSource::DevelPackages {
+                            format!(
+                                "openSUSE:Factory/{target_package} records devel {}/{} in pkgs/_meta/devel_packages, not {target_project}/{target_package}",
+                                record.project, record.package
+                            )
+                        } else {
+                            format!(
+                                "openSUSE:Factory/{target_package} records devel {}/{}, not {target_project}/{target_package}",
+                                record.project, record.package
+                            )
+                        },
+                        no_recorded_devel: None,
+                    }),
+                    None => Ok(ForwardHop::Skipped {
+                        source,
+                        reason: format!(
+                            "no openSUSE:Factory package records devel for {target_project}/{target_package}"
+                        ),
+                        no_recorded_devel: Some(
+                            NoRecordedDevel::unknown_factory_package(
+                                target_project,
+                                target_package,
+                                Vec::new(),
+                            )
+                            .with_source_git_backed(
+                                self.package_git_backed_or_unknown(target_project, target_package)
+                                    .unwrap_or(None),
+                            ),
+                        ),
+                    }),
+                }
+            }
             several => Ok(ForwardHop::Skipped {
                 source,
                 reason: format!(

@@ -8568,11 +8568,17 @@ mod tests {
             let expected_description = match data.proposed_devel_project() {
                 Some(proposed) => format!(
                     "Record {proposed} as the devel project of {}/{}",
-                    data.target_project, data.target_package
+                    data.target_project,
+                    data.target_package
+                        .as_deref()
+                        .unwrap_or("<factory-package>")
                 ),
                 None => format!(
                     "Record the devel project of {}/{}",
-                    data.target_project, data.target_package
+                    data.target_project,
+                    data.target_package
+                        .as_deref()
+                        .unwrap_or("<factory-package>")
                 ),
             };
             match cli.command {
@@ -8590,7 +8596,7 @@ mod tests {
                         );
                         assert_eq!(source_package, data.source_package);
                         assert_eq!(target_project, data.target_project);
-                        assert_eq!(target_package, data.target_package);
+                        assert_eq!(Some(target_package), data.target_package);
                         assert_eq!(description, expected_description);
                     }
                     other => panic!("unexpected request command: {other:?}"),
@@ -8753,17 +8759,23 @@ mod tests {
                         );
                         assert_eq!(source_package, data.source_package);
                         assert_eq!(target_project, data.target_project);
-                        assert_eq!(target_package, data.target_package);
+                        assert_eq!(Some(target_package), data.target_package);
                         assert_eq!(
                             description,
                             match data.proposed_devel_project() {
                                 Some(proposed) => format!(
                                     "Record {proposed} as the devel project of {}/{}",
-                                    data.target_project, data.target_package
+                                    data.target_project,
+                                    data.target_package
+                                        .as_deref()
+                                        .unwrap_or("<factory-package>")
                                 ),
                                 None => format!(
                                     "Record the devel project of {}/{}",
-                                    data.target_project, data.target_package
+                                    data.target_project,
+                                    data.target_package
+                                        .as_deref()
+                                        .unwrap_or("<factory-package>")
                                 ),
                             }
                         );
