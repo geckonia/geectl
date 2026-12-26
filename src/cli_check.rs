@@ -854,11 +854,12 @@ fn package_file_list(
     arch: &str,
 ) -> Result<PackageFileList, GeectlError> {
     let files = client.list_binaries(project, Some(package), repository, arch)?;
-    let rpms: Vec<&str> = files
+    let rpms: Vec<&crate::obs::BinaryFile> = files
         .iter()
-        .map(|file| file.name.as_str())
-        .filter(|name| {
-            name.ends_with(".rpm") && !name.ends_with(".src.rpm") && !name.ends_with(".nosrc.rpm")
+        .filter(|file| {
+            file.name.ends_with(".rpm")
+                && !file.name.ends_with(".src.rpm")
+                && !file.name.ends_with(".nosrc.rpm")
         })
         .collect();
     if rpms.is_empty() {
@@ -891,17 +892,21 @@ fn package_file_list(
     // escapes the side directory must fail the run before anything
     // downloads, not mid-run after earlier files landed.
     let mut dests = Vec::with_capacity(rpms.len());
-    for name in &rpms {
-        dests.push(contained_dest(&side_dir, &side_canonical, name)?);
+    for file in &rpms {
+        dests.push(contained_dest(&side_dir, &side_canonical, &file.name)?);
     }
     let mut names = Vec::with_capacity(rpms.len());
     let mut entries = Vec::new();
-    for (name, dest) in rpms.iter().zip(dests.iter()) {
+    for (file, dest) in rpms.iter().zip(dests.iter()) {
+        let name = &file.name;
         // The download streams to disk instead of buffering: a
         // single RPM can pass the transport's 100 MiB body cap, and
         // the scratch directory is removed on drop, partial
-        // downloads included.
-        client.download_binary_to_file(project, package, repository, arch, name, dest)?;
+        // downloads included. The stream is capped at the
+        // listed size when the listing carries one, so a body
+        // larger than its listing cannot fill the scratch
+        // volume; a size-less listing streams whole.
+        client.download_listed_binary_to_file(project, package, repository, arch, file, dest)?;
         let package = read_rpm(dest).map_err(|err| {
             if err.kind == ErrorKind::InternalError {
                 err
@@ -1128,7 +1133,11 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/build/testproject/standard/x86_64/foo",
-                "<binarylist><binary filename=\"foo-1.0-1.x86_64.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.src.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.nosrc.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.noarch.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"_buildenv\" size=\"10\" mtime=\"1\"/></binarylist>",
+                &format!(
+                    "<binarylist><binary filename=\"foo-1.0-1.x86_64.rpm\" size=\"{}\" mtime=\"1\"/><binary filename=\"foo-1.0-1.src.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.nosrc.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.noarch.rpm\" size=\"{}\" mtime=\"1\"/><binary filename=\"_buildenv\" size=\"10\" mtime=\"1\"/></binarylist>",
+                    rpm.len(),
+                    noarch.len()
+                ),
             )
             .with_get_to_file(
                 "https://api.opensuse.org/build/testproject/standard/x86_64/foo/foo-1.0-1.x86_64.rpm",
@@ -1193,7 +1202,10 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/build/testproject/standard/x86_64/foo",
-                "<binarylist><binary filename=\"foo-1.0-1.x86_64.rpm\" size=\"10\" mtime=\"1\"/></binarylist>",
+                &format!(
+                    "<binarylist><binary filename=\"foo-1.0-1.x86_64.rpm\" size=\"{}\" mtime=\"1\"/></binarylist>",
+                    rpm.len()
+                ),
             )
             .with_get_to_file(
                 "https://api.opensuse.org/build/testproject/standard/x86_64/foo/foo-1.0-1.x86_64.rpm",
@@ -1293,6 +1305,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn package_file_list_refuses_a_body_over_its_listed_size() {
+        // The listed size caps the stream into scratch: a body
+        // larger than its listing fails with the typed kind
+        // during the download, before any parse, instead of
+        // filling the scratch volume.
+        let rpm = build_rpm_with_flags("foo", &[], &[("/usr/bin/x", 0o100755, 0, "")]);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/standard/x86_64/foo",
+                "<binarylist><binary filename=\"foo-1.0-1.x86_64.rpm\" size=\"10\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/testproject/standard/x86_64/foo/foo-1.0-1.x86_64.rpm",
+                &rpm,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let err = package_file_list(
+            &client,
+            &temp,
+            "a",
+            "testproject",
+            "foo",
+            "standard",
+            "x86_64",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+    }
+
     /// A download failure propagates bare: the error is the
     /// download's own, with no filename rewrap, no parse attempted
     /// after it, and the loop stops: the RPM after the failing one
@@ -1329,12 +1372,12 @@ mod tests {
     }
 
     /// A binary list with the given filenames, in server order.
+    /// No size attribute: a size-less listing streams whole, so
+    /// the canned RPM bodies need no listed size to match.
     fn binary_list(names: &[&str]) -> String {
         let mut xml = String::from("<binarylist>");
         for name in names {
-            xml.push_str(&format!(
-                "<binary filename=\"{name}\" size=\"10\" mtime=\"1\"/>"
-            ));
+            xml.push_str(&format!("<binary filename=\"{name}\" mtime=\"1\"/>"));
         }
         xml.push_str("</binarylist>");
         xml

@@ -674,9 +674,9 @@ fn build_log_header(project: &str, package: &str, repository: &str, arch: &str) 
 }
 
 /// Refuse an existing single-file download destination: the
-/// bytes would be refused by write_downloaded anyway, and the
-/// download is wasted work. The exclusive create in
-/// write_downloaded is still the enforcement.
+/// streamed download's exclusive create would refuse it anyway,
+/// and the download is wasted work. The exclusive create is
+/// still the enforcement.
 fn refuse_existing_download_output(output: &Path) -> Result<(), GeectlError> {
     if output.exists() {
         return Err(GeectlError::new(
@@ -808,7 +808,8 @@ pub fn run_build(
     };
     // A single-file download refuses an existing destination
     // after the client resolves: the destination is local, and
-    // the download would be refused by write_downloaded anyway.
+    // the streamed download's exclusive create would refuse it
+    // anyway.
     // The --all branch keeps its own handling: files already in
     // the output directory are skipped, never refused.
     if let BuildCommand::DownloadBinary { output, all, .. } = &command
@@ -1308,7 +1309,12 @@ pub fn run_build(
         } => {
             if all {
                 // One list call plus one streaming download per
-                // file: the streamed download has no 100 MiB cap.
+                // file: the streamed download has no 100 MiB cap,
+                // and each file streams capped at its listed
+                // size when the listing carries one, so a body
+                // larger than its listing cannot defeat the
+                // disk-space check below; a size-less listing
+                // streams whole.
                 // A file already in the output directory is
                 // skipped and reported, never re-downloaded and
                 // never deleted — a second run into the same
@@ -1359,12 +1365,12 @@ pub fn run_build(
                     for (file, dest) in pending {
                         match download_one_file(
                             |dest| {
-                                client.download_binary_to_file(
+                                client.download_listed_binary_to_file(
                                     &project,
                                     &package,
                                     &repository,
                                     &arch,
-                                    &file.name,
+                                    &file,
                                     dest,
                                 )
                             },
@@ -1432,10 +1438,26 @@ pub fn run_build(
                     }
                 };
                 refuse_existing_download_output(&output)?;
-                let bytes =
-                    client.download_binary(&project, &package, &repository, &arch, &filename)?;
-                write_downloaded(&output, &bytes)?;
-                let size = bytes.len() as u64;
+                // Streamed like `--all`, not buffered: a single
+                // file past the transport's 100 MiB in-memory
+                // limit downloads whole instead of failing. No
+                // listing was read, so no listed size bounds it
+                // — the destination is the caller's own path.
+                // The partial-cleanup shape is `--all`'s: a
+                // failure removes only what this run created.
+                let size = download_one_file(
+                    |dest| {
+                        client.download_binary_to_file(
+                            &project,
+                            &package,
+                            &repository,
+                            &arch,
+                            &filename,
+                            dest,
+                        )
+                    },
+                    &output,
+                )?;
                 let payload = json!({
                     "project": project,
                     "package": package,
@@ -2435,42 +2457,6 @@ fn skipped_text(filename: &str, output: &Path) -> String {
         strip_terminal_controls(filename),
         output.display()
     )
-}
-
-/// Write downloaded bytes to the `--output` path. The file is created
-/// exclusively: an existing destination is refused instead of silently
-/// overwritten, like `remote download`. A write
-/// failure is an internal error naming the path (the download itself
-/// already succeeded, so the failure is on our side, not the
-/// server's). A failed write removes the partial file, so a retry
-/// never hits AlreadyExists on the tool's own corrupt output.
-fn write_downloaded(output: &PathBuf, bytes: &[u8]) -> Result<(), GeectlError> {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)
-        .map_err(|e| {
-            let kind = if e.kind() == std::io::ErrorKind::AlreadyExists {
-                ErrorKind::AlreadyExists
-            } else {
-                ErrorKind::InternalError
-            };
-            GeectlError::new(
-                kind,
-                format!("cannot create download file {}: {e}", output.display()),
-            )
-        })?;
-    file.write_all(bytes).map_err(|e| {
-        // The file was just created exclusively by this call, so
-        // the partial is this run's: remove it, so a retry is not
-        // refused by it.
-        let _ = std::fs::remove_file(output);
-        GeectlError::new(
-            ErrorKind::InternalError,
-            format!("cannot write {}: {e}", output.display()),
-        )
-    })
 }
 
 /// One `label: value` line for a present option, nothing when absent.
@@ -5833,41 +5819,6 @@ mod tests {
             binaries_payload("p", "r", "a", &files)["files"][0]["mtime"],
             1_700_000_000
         );
-    }
-
-    #[test]
-    fn write_downloaded_writes_bytes_and_fails_on_missing_parent() {
-        let dir =
-            crate::env::temp_dir().join(format!("geectl-cli-build-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("foo.rpm");
-        write_downloaded(&path, b"bytes").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
-        std::fs::remove_file(&path).unwrap();
-        let missing_parent = dir.join("no-such-dir").join("foo.rpm");
-        let err = write_downloaded(&missing_parent, b"bytes").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InternalError);
-        assert!(err.context.contains("cannot create download file"));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn write_downloaded_refuses_an_existing_destination() {
-        // The destination is created exclusively: a second write to
-        // the same path is refused and the existing file is left
-        // intact, never silently overwritten.
-        let dir = crate::env::temp_dir().join(format!(
-            "geectl-cli-build-test-refuse-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("foo.rpm");
-        write_downloaded(&path, b"bytes").unwrap();
-        let err = write_downloaded(&path, b"bytes").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
-        assert!(err.context.contains("cannot create download file"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
