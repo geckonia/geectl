@@ -5475,9 +5475,24 @@ impl<'a> ObsClient<'a> {
             query.push(("rev", &rev_text));
         }
         let url = build_url(&self.base, &["source", project, package, file], &query);
+        self.cat_bytes_capped_at(&url, project, package, file, max_bytes)
+    }
+
+    /// The capped byte read at a built source URL: the range
+    /// request and the oversize context `cat_bytes_capped` and
+    /// `cat_expanded_bytes_capped` share, so the plain and
+    /// expanded reads bound and name an oversized file alike.
+    fn cat_bytes_capped_at(
+        &self,
+        url: &str,
+        project: &str,
+        package: &str,
+        file: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
         let range = format!("bytes=0-{max_bytes}");
         self.http
-            .get_bytes_with_headers(&url, &self.credentials, &[("Range", &range)], max_bytes)
+            .get_bytes_with_headers(url, &self.credentials, &[("Range", &range)], max_bytes)
             .map_err(|e| {
                 if e.kind() == ErrorKind::ContentTooLarge {
                     e.with_context(format!(
@@ -5487,6 +5502,51 @@ impl<'a> ObsClient<'a> {
                     e
                 }
             })
+    }
+
+    /// Read file `file` of package `package` in project `project`
+    /// with the link expanded as raw bytes with a `max_bytes`
+    /// byte cap (`GET /source/<project>/<package>/<file>?expand=1
+    /// [&rev=...]` with a `Range:` header): the expanded form of
+    /// [`ObsClient::cat_bytes_capped`], for a byte-judged file of
+    /// the effective file set — a linked package's patch lives in
+    /// its link target, and the plain file routes 404 on the
+    /// link path. Same validation, cap range, and `?rev=` forms
+    /// as `cat_bytes_capped`; a missing file is an error, never
+    /// empty bytes.
+    pub(crate) fn cat_expanded_bytes_capped(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<RevisionSpec>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        validate_project_package(project, package)?;
+        if !valid_obs_filename(file) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS filename: {file:?}"),
+            ));
+        }
+        assert_obs_revision(rev.as_ref())?;
+        if max_bytes == 0 || max_bytes > crate::http::MAX_BODY_BYTES {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "byte cap must be between 1 and {}",
+                    crate::http::MAX_BODY_BYTES
+                ),
+            ));
+        }
+        let mut query: Vec<(&str, &str)> = vec![("expand", "1")];
+        let rev_text;
+        if let Some(rev) = rev {
+            rev_text = rev.to_string();
+            query.push(("rev", &rev_text));
+        }
+        let url = build_url(&self.base, &["source", project, package, file], &query);
+        self.cat_bytes_capped_at(&url, project, package, file, max_bytes)
     }
 
     /// Read file `file` of package `package` in project `project`
@@ -17780,6 +17840,78 @@ mod tests {
                     "foo.spec",
                     None,
                     crate::http::MAX_BODY_BYTES + 1
+                )
+                .is_err()
+        );
+        assert!(http.get_bytes_with_headers_calls().is_empty());
+    }
+
+    #[test]
+    fn cat_expanded_bytes_capped_reads_the_effective_file_with_a_range_header() {
+        // The expanded capped read sends the Range header on the
+        // expand route pinned to the revision, and returns the
+        // raw bytes: a patch's bytes are judged, never decoded.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/devel:languages:python/foo/fix.patch?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            b"--- a/foo.c\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .cat_expanded_bytes_capped(
+                    "devel:languages:python",
+                    "foo",
+                    "fix.patch",
+                    Some(RevisionSpec::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()),
+                    1024,
+                )
+                .unwrap(),
+            b"--- a/foo.c\n"
+        );
+        assert_eq!(
+            http.get_bytes_with_headers_calls(),
+            vec![(
+                "https://api.opensuse.org/source/devel:languages:python/foo/fix.patch?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                vec![("Range".to_string(), "bytes=0-1024".to_string())],
+                1024,
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn cat_expanded_bytes_capped_refuses_a_file_over_the_cap() {
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/devel:languages:python/foo/fix.patch?expand=1",
+            b"123456",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .cat_expanded_bytes_capped("devel:languages:python", "foo", "fix.patch", None, 5)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(err.to_string().contains("fix.patch"), "{err}");
+    }
+
+    #[test]
+    fn cat_expanded_bytes_capped_rejects_bad_inputs() {
+        // Same validation as the plain capped read, before any
+        // request is made.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .cat_expanded_bytes_capped("devel:languages:python", "foo", "fix.patch", None, 0)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat_expanded_bytes_capped(
+                    "devel:languages:python",
+                    "foo",
+                    "fix.patch",
+                    None,
+                    crate::http::MAX_BODY_BYTES + 1,
                 )
                 .is_err()
         );

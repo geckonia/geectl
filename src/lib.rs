@@ -205,6 +205,8 @@ pub mod url;
 /// with the geectl-error form of the mechanism finding kept here.
 /// The doc-hidden seam items stay crate-internal.
 pub mod validators {
+    #[doc(hidden)]
+    pub(crate) use opensuse_source_validator::changelog::validate::MAX_VALIDATOR_FILE_BYTES;
     pub use opensuse_source_validator::validators::{
         ByteContentValidator, ChangelogInputs, ChangelogValidator, CommittedFiles,
         CopyrightHolderValidator, EffectivePackage, Finding, PatchesAppliedValidator, Severity,
@@ -215,8 +217,110 @@ pub mod validators {
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::validators::{
         DirCommitted, ListingCommitted, SourceEntry, UrlSourceReport, UrlSourceStatus,
-        check_url_sources, has_pending_url_downloads,
+        check_url_sources, has_pending_url_downloads, is_byte_judged_file, signed_payload_names,
     };
+
+    /// The byte-file read limit for one remote validator view:
+    /// past this many byte-judged files the view refuses before
+    /// reading any of them. A package root carries patches in
+    /// the tens, occasionally the low hundreds; 512 is far past
+    /// any real package and small enough to bound the work.
+    /// One limit for the filing view and the pull-request tree
+    /// view, so the two remote views bound the same set alike.
+    pub(crate) const MAX_REMOTE_BYTE_FILES: usize = 512;
+
+    /// The total retained-bytes budget for one remote validator
+    /// view: the combined raw bytes of the byte files it
+    /// retains, capped at the validator bound one file may
+    /// reach (`MAX_VALIDATOR_FILE_BYTES`) — the retained byte
+    /// set never exceeds what one judged file may hold, and a
+    /// view whose byte files together pass it refuses instead
+    /// of accumulating. One budget for the filing view and the
+    /// pull-request tree view.
+    pub(crate) const MAX_REMOTE_BYTE_BYTES: usize = MAX_VALIDATOR_FILE_BYTES;
+
+    /// A retained-bytes budget for one remote validator view:
+    /// the combined bytes (and, where bounded, the file count)
+    /// of one file class the view retains — decoded spec/changes
+    /// text, or raw byte files. A single file is already capped
+    /// by the per-file bound, but the combined retained bytes
+    /// are not — a package with many files could otherwise
+    /// retain far more than the validation can handle.
+    pub(crate) struct RetainedByteBudget {
+        files: usize,
+        total: usize,
+        max_files: usize,
+        max_bytes: usize,
+    }
+
+    impl RetainedByteBudget {
+        pub(crate) fn new(max_files: usize, max_bytes: usize) -> Self {
+            Self {
+                files: 0,
+                total: 0,
+                max_files,
+                max_bytes,
+            }
+        }
+
+        /// The bytes still retainable under the budget.
+        pub(crate) fn remaining_bytes(&self) -> usize {
+            self.max_bytes.saturating_sub(self.total)
+        }
+
+        /// The files still retainable under the budget.
+        pub(crate) fn remaining_files(&self) -> usize {
+            self.max_files.saturating_sub(self.files)
+        }
+
+        /// Charge one file's bytes against the budget, before
+        /// the caller retains them: past the budget the read
+        /// refuses instead of accumulating.
+        pub(crate) fn charge(
+            &mut self,
+            name: &str,
+            bytes: usize,
+        ) -> Result<(), crate::error::GeectlError> {
+            if self.files >= self.max_files {
+                return Err(crate::error::GeectlError::new(
+                    crate::error::ErrorKind::ServerError,
+                    format!(
+                        "refusing to validate: retaining {name:?} would push the retained files past the {}-file budget ({} files already retained)",
+                        self.max_files, self.files
+                    ),
+                ));
+            }
+            if self.total.saturating_add(bytes) > self.max_bytes {
+                return Err(crate::error::GeectlError::new(
+                    crate::error::ErrorKind::ServerError,
+                    format!(
+                        "refusing to validate: retaining {name:?} ({bytes} bytes) would push the retained bytes past the {}-byte budget ({} bytes already retained)",
+                        self.max_bytes, self.total
+                    ),
+                ));
+            }
+            self.files += 1;
+            self.total += bytes;
+            Ok(())
+        }
+
+        /// Charge one file's bytes when they fit, for a file
+        /// only signature verification reads: a signed payload
+        /// that does not fit the remaining budget is omitted —
+        /// verification reports it skipped — instead of refusing
+        /// a view whose judged files all fit, the same omission
+        /// the local byte load makes for a payload it cannot
+        /// read under the bound. Returns whether the charge
+        /// landed.
+        pub(crate) fn try_charge(&mut self, bytes: usize) -> bool {
+            if self.files >= self.max_files || self.total.saturating_add(bytes) > self.max_bytes {
+                return false;
+            }
+            self.files += 1;
+            self.total += bytes;
+            true
+        }
+    }
     #[cfg(test)]
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::validators::{

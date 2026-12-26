@@ -1072,12 +1072,13 @@ fn dedupe_findings(findings: Vec<Finding>) -> Vec<Finding> {
 
 /// Whether a file's bytes are judged by [`ByteContentValidator`]:
 /// patches (`.patch`/`.diff`/`.dif`), zip archives, and signature
-/// and keyring files. One predicate for the validator and the
-/// directory loader that supplies the bytes, so the set read from
-/// disk is the set judged — a suffix added to one side alone
+/// and keyring files. One predicate for the validator and every
+/// loader that supplies the bytes — the directory loader, the
+/// remote filing view, and the pull-request tree view — so the
+/// set read is the set judged: a suffix added to one side alone
 /// would read bytes nobody judges, or judge bytes nobody read.
 /// Suffixes match case-insensitively, like the rest of the view.
-pub(crate) fn is_byte_judged_file(name: &str) -> bool {
+pub fn is_byte_judged_file(name: &str) -> bool {
     [
         ".patch", ".diff", ".dif", ".zip", ".sig", ".sign", ".asc", ".minisig", ".keyring",
     ]
@@ -1767,13 +1768,35 @@ fn is_clearsigned(bytes: &[u8]) -> bool {
 
 /// The file a detached signature signs: its name minus the
 /// signature suffix (`.sig`, `.sign`, `.asc`, `.minisig`),
-/// matched case-insensitively like the rest of the view.
-pub(crate) fn signed_file_name(name: &str) -> Option<String> {
+/// matched case-insensitively like the rest of the view. One
+/// derivation for the validator and every loader that supplies
+/// the signed bytes — the directory loader, the remote filing
+/// view, and the pull-request tree view — so the payload a
+/// loader carries is the payload verification judges.
+pub fn signed_file_name(name: &str) -> Option<String> {
     [".minisig", ".sign", ".sig", ".asc"]
         .iter()
         .find(|suffix| has_suffix_ci(name, suffix))
         .map(|suffix| name[..name.len() - suffix.len()].to_string())
         .filter(|base| !base.is_empty())
+}
+
+/// The signed payloads among `names`: every listed file a
+/// detached signature in the same listing signs, derived from
+/// the names alone before any read. A loader carrying file
+/// bytes for [`ByteContentValidator`] carries these beside the
+/// byte-judged files, so signature verification judges the
+/// signed bytes instead of reporting the signed file skipped
+/// for want of them. A signature whose payload is not listed
+/// derives nothing here — the validator refuses that shape
+/// itself.
+pub fn signed_payload_names<'a>(names: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    let names: HashSet<&str> = names.into_iter().collect();
+    names
+        .iter()
+        .filter_map(|name| signed_file_name(name))
+        .filter(|payload| names.contains(payload.as_str()))
+        .collect()
 }
 
 /// The signature/keyring shape rules, judged before
@@ -13544,6 +13567,38 @@ mod byte_content_tests {
                 .collect::<Vec<_>>(),
             ["keyring-multiple"]
         );
+    }
+
+    #[test]
+    fn signed_payload_names_derives_listed_payloads_only() {
+        // Every detached-signature suffix derives its payload
+        // when the payload is listed, case-insensitively, with
+        // the payload's own case kept; a signature whose
+        // payload is absent, a bare suffix, and a keyring
+        // derive nothing.
+        let names = [
+            "src.tar.gz",
+            "src.tar.gz.asc",
+            "src.tar.gz.minisig",
+            "Other.tar.gz.SIG",
+            "Other.tar.gz",
+            "missing.tar.gz.sign",
+            ".asc",
+            "foo.keyring",
+            "foo.spec",
+        ];
+        assert_eq!(
+            signed_payload_names(names),
+            HashSet::from(["src.tar.gz".to_string(), "Other.tar.gz".to_string()])
+        );
+        // The payload name is the signature name minus the
+        // suffix, matched against the listing exactly.
+        assert_eq!(
+            signed_file_name("src.tar.gz.minisig"),
+            Some("src.tar.gz".to_string())
+        );
+        assert_eq!(signed_file_name("foo.keyring"), None);
+        assert_eq!(signed_file_name(".sig"), None);
     }
 
     #[test]

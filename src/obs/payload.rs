@@ -33,8 +33,10 @@ use crate::pull_request::{
 use crate::spec::{SpecInfo, parse_spec};
 use crate::text::has_suffix_ci;
 use crate::validators::{
-    EffectivePackage, Finding, ListingCommitted, ValidationCtx, ValidatorRegistry, ValidatorReport,
-    has_pending_url_downloads, partition_findings, target_kind_for,
+    EffectivePackage, Finding, ListingCommitted, MAX_REMOTE_BYTE_BYTES, MAX_REMOTE_BYTE_FILES,
+    MAX_VALIDATOR_FILE_BYTES, RetainedByteBudget, ValidationCtx, ValidatorRegistry,
+    ValidatorReport, has_pending_url_downloads, is_byte_judged_file, partition_findings,
+    signed_payload_names, target_kind_for,
 };
 use crate::xml::find_tag_end;
 use crate::xml::xml_escape;
@@ -6575,13 +6577,17 @@ impl<'a> SrFiling<'a> {
             &payload.source_package,
             source_listing,
         )?;
-        let source_view = self.package_files(
-            &payload.source_project,
-            &payload.source_package,
-            &source_listing,
-            source_expanded,
-        )?;
-        if !source_view.has_spec() {
+        // The no-spec skip is decided from the listing names
+        // alone, before the view reads any file bytes: a
+        // spec-less source records the skip instead of failing
+        // on an oversized or unreadable byte file nobody would
+        // judge, like the pull-request tree view classifies its
+        // listing before any blob read.
+        if !source_listing
+            .entries
+            .iter()
+            .any(|entry| has_suffix_ci(&entry.name, ".spec"))
+        {
             self.debug.emit(&format!(
                 "decision: no .spec file in {source}; skipping the source-vs-base validator check"
             ));
@@ -6593,6 +6599,13 @@ impl<'a> SrFiling<'a> {
             );
             return Ok(());
         }
+        let source_view = self.package_files(
+            &payload.source_project,
+            &payload.source_package,
+            &source_listing,
+            source_expanded,
+            true,
+        )?;
         let target_view = match self.spec_listing(&payload.target_project, &payload.target_package)
         {
             Ok(listing) => {
@@ -6606,6 +6619,7 @@ impl<'a> SrFiling<'a> {
                     &payload.target_package,
                     &listing,
                     expanded,
+                    false,
                 )?)
             }
             Err(err) if err.status() == Some(404) => None,
@@ -6702,23 +6716,96 @@ impl<'a> SrFiling<'a> {
     /// skipped — read on the authenticated route, expanded when the
     /// listing is one and pinned to the listing's revision; every other
     /// file maps to `""` — present by name only, which is all the
-    /// file-reference checks need, and a source tarball is never read
-    /// over the API. A listed file that cannot be read fails the check
-    /// — a file that disappears between listing and read must not
-    /// silently skip it.
+    /// file-reference checks need, and an unsigned source tarball is
+    /// never read over the API. A listed spec/changes or byte-judged
+    /// file that cannot be read fails the check — a file that
+    /// disappears between listing and read must not silently skip it.
+    ///
+    /// With `carry_bytes` the byte-judged files (patches, zips,
+    /// signatures, keyrings) also carry their raw bytes beside
+    /// the view, and so does every listed file a detached
+    /// signature signs, so signature verification judges the
+    /// signed bytes instead of reporting them skipped. The
+    /// reads carry the local byte load's per-file bound
+    /// (`MAX_VALIDATOR_FILE_BYTES`) and the shared remote-view
+    /// budget (`MAX_REMOTE_BYTE_FILES` / `MAX_REMOTE_BYTE_BYTES`,
+    /// like the pull-request tree view): the advertised sizes
+    /// refuse a byte-judged file past the bound, a judged set
+    /// past the count or total budget, before any read, naming
+    /// the file, and the capped read plus the fetched-length
+    /// charge refuse a file that grew past either — an
+    /// oversized byte-judged file fails the check, never passes
+    /// unjudged. A signed payload only verification reads never
+    /// fails the check: one past the bound, past the remaining
+    /// budget, or unreadable is omitted and verification
+    /// reports it skipped, like the local byte load omits a
+    /// payload it cannot read under the bound. Only the source
+    /// view carries bytes: the byte-content check judges the
+    /// new side, and base bytes nobody judges must not fail the
+    /// filing — an oversized patch that exists only in the
+    /// target is present by name, never read.
     fn package_files(
         &self,
         project: &str,
         package: &str,
         listing: &DirectoryListing,
         expanded: bool,
+        carry_bytes: bool,
     ) -> Result<EffectivePackage, GeectlError> {
-        let mut names: Vec<&str> = listing
+        let mut entries: Vec<(&str, Option<u64>)> = listing
             .entries
             .iter()
-            .map(|entry| entry.name.as_str())
+            .map(|entry| (entry.name.as_str(), entry.size))
             .collect();
-        names.sort_unstable();
+        entries.sort_unstable();
+        // The signed payloads derive from the listing names
+        // alone, before any read, like the local byte load.
+        let signed_payloads = if carry_bytes {
+            signed_payload_names(entries.iter().map(|(name, _)| *name))
+        } else {
+            HashSet::new()
+        };
+        // The advertised sizes bound the byte reads before any
+        // of them runs: a byte-judged set past the count limit,
+        // one file past the validator bound, or the judged set
+        // past the retained-bytes budget refuses without reading
+        // a byte file. A listing that advertises no size is
+        // judged on the fetched length below. Signed payloads
+        // charge nothing here: they are carried only into the
+        // budget the judged files leave.
+        if carry_bytes {
+            let bound = MAX_VALIDATOR_FILE_BYTES;
+            let required = entries
+                .iter()
+                .filter(|(name, _)| is_byte_judged_file(name))
+                .count();
+            if required > MAX_REMOTE_BYTE_FILES {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "refusing to validate {project}/{package}: the package carries {required} byte-judged files, past the {MAX_REMOTE_BYTE_FILES}-file read limit"
+                    ),
+                ));
+            }
+            let mut advertised =
+                RetainedByteBudget::new(MAX_REMOTE_BYTE_FILES, MAX_REMOTE_BYTE_BYTES);
+            for (name, size) in &entries {
+                if !is_byte_judged_file(name) {
+                    continue;
+                }
+                if let Some(size) = size {
+                    if *size > bound as u64 {
+                        return Err(GeectlError::new(
+                            ErrorKind::ContentTooLarge,
+                            format!(
+                                "file {project}/{package}/{name} is {size} bytes, past the {bound}-byte validator bound"
+                            ),
+                        ));
+                    }
+                    advertised.charge(name, *size as usize)?;
+                }
+            }
+        }
         // Expanded reads ride the listing's revision — the same pin
         // spec_info_from_listing uses — so the files the listing
         // advertised are the files the check compares, never a
@@ -6729,8 +6816,21 @@ impl<'a> SrFiling<'a> {
         } else {
             None
         };
+        // One capped byte read, expanded and revision-pinned
+        // when the listing is: the plain and expanded forms of
+        // the same bound.
+        let read_bytes = |name: &str, cap: usize| -> Result<Vec<u8>, GeectlError> {
+            if expanded {
+                self.obs
+                    .cat_expanded_bytes_capped(project, package, name, revision.clone(), cap)
+            } else {
+                self.obs.cat_bytes_capped(project, package, name, None, cap)
+            }
+        };
         let mut files = Vec::new();
-        for name in names {
+        let mut file_bytes = Vec::new();
+        let mut byte_budget = RetainedByteBudget::new(MAX_REMOTE_BYTE_FILES, MAX_REMOTE_BYTE_BYTES);
+        for (name, _) in &entries {
             let text = if has_suffix_ci(name, ".spec") || has_suffix_ci(name, ".changes") {
                 if expanded {
                     self.spec_text_expanded(project, package, name, revision.as_ref())?
@@ -6738,11 +6838,51 @@ impl<'a> SrFiling<'a> {
                     self.spec_text(project, package, name)?
                 }
             } else {
+                if carry_bytes && is_byte_judged_file(name) {
+                    let bytes = read_bytes(name, MAX_VALIDATOR_FILE_BYTES)?;
+                    byte_budget.charge(name, bytes.len())?;
+                    file_bytes.push((name.to_string(), bytes));
+                }
                 String::new()
             };
             files.push((name.to_string(), text));
         }
-        Ok(EffectivePackage::new(files))
+        // The signed payloads ride after the byte-judged files,
+        // into the budget they leave, so a payload can never
+        // push a judged file past the budget. A payload that is
+        // itself byte-judged already rode above under the hard
+        // policy; a spec/changes payload reads its raw bytes
+        // here, beside the decoded content, so verification
+        // judges the exact signed bytes.
+        if carry_bytes {
+            for (name, size) in &entries {
+                if is_byte_judged_file(name) || !signed_payloads.contains(*name) {
+                    continue;
+                }
+                // A payload the listing already sizes past the
+                // bound or the remaining budget is never read,
+                // and neither is one past the file budget or
+                // with no budget left to read into.
+                let remaining = byte_budget.remaining_bytes();
+                if byte_budget.remaining_files() == 0
+                    || remaining == 0
+                    || size.is_some_and(|size| size > remaining as u64)
+                {
+                    continue;
+                }
+                // A payload that cannot be read under the
+                // remaining budget is omitted, not a refusal:
+                // verification reports the signed file skipped,
+                // like the local byte load.
+                let Ok(bytes) = read_bytes(name, remaining) else {
+                    continue;
+                };
+                if byte_budget.try_charge(bytes.len()) {
+                    file_bytes.push((name.to_string(), bytes));
+                }
+            }
+        }
+        Ok(EffectivePackage::new(files).with_file_bytes(file_bytes))
     }
 
     /// The hard deps (`Requires:`, any qualifier) of a package's
@@ -15360,6 +15500,573 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&factory_payload()).unwrap();
         assert!(filing.validator_findings().is_empty());
+    }
+
+    /// A filing whose source and target both carry `fix.patch`:
+    /// the spec defines and applies it, the source patch body is
+    /// stubbed when `source_patch` is given, and the target patch
+    /// body is never stubbed — a read of the base bytes would
+    /// fail the check, so a passing run pins that only the
+    /// source view carries bytes.
+    fn validator_http_patch(source_patch: Option<&str>, source_patch_size: u64) -> FakeHttp {
+        let spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nPatch0: fix.patch\n%prep\n%autosetup -p1\n%changelog\n";
+        let mut http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                &format!("<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"fix.patch\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"{source_patch_size}\" mtime=\"1700000000\"/></directory>"),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"fix.patch\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"0\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
+            );
+        if let Some(patch) = source_patch {
+            http = http.with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/fix.patch",
+                patch.as_bytes(),
+            );
+        }
+        http
+    }
+
+    #[test]
+    fn check_source_validators_judges_a_valid_source_patch() {
+        // The source view carries the patch bytes: a valid diff
+        // passes and no byte-content skip is reported.
+        let patch = "--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-old\n+new\n";
+        let http = validator_http_patch(Some(patch), patch.len() as u64);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        filing.check_source_validators(&factory_payload()).unwrap();
+        assert!(filing.validator_findings().is_empty());
+        assert!(
+            !filing
+                .validator_skipped()
+                .iter()
+                .any(|line| line.contains("byte-content")),
+            "no byte-content skip: {:?}",
+            filing.validator_skipped()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_refuses_an_empty_source_patch() {
+        // An empty patch on the source refuses the filing: the
+        // byte-content check judges the remote source view, it
+        // does not skip for want of bytes.
+        let http = validator_http_patch(Some(""), 0);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("patch-empty"), "{err}");
+        assert!(
+            filing
+                .validator_findings()
+                .iter()
+                .any(|finding| finding.rule == "patch-empty"),
+            "the refusal carries the finding: {:?}",
+            filing.validator_findings()
+        );
+        assert!(
+            !filing
+                .validator_skipped()
+                .iter()
+                .any(|line| line.contains("byte-content")),
+            "no byte-content skip: {:?}",
+            filing.validator_skipped()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_refuses_an_oversized_source_patch() {
+        // A byte-judged source file past the validator bound
+        // refuses before any read of it, naming the file: the
+        // same bound the local byte load applies, never an
+        // unjudged pass.
+        let http = validator_http_patch(
+            None,
+            crate::changelog::validate::MAX_VALIDATOR_FILE_BYTES as u64 + 1,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(err.to_string().contains("fix.patch"), "{err}");
+        assert!(
+            !http
+                .get_bytes_with_headers_calls()
+                .iter()
+                .any(|(url, _, _, _)| url.ends_with("/fix.patch")),
+            "the oversized patch is never read: {:?}",
+            http.get_bytes_with_headers_calls()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_judges_an_expanded_source_patch() {
+        // A linked source reads its effective file set: the
+        // patch bytes ride the expanded route pinned to the
+        // listing revision, and an empty expanded patch refuses.
+        let spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nPatch0: fix.patch\n%prep\n%autosetup -p1\n%changelog\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"fix.patch\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"0\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                CHANGES_NEW,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/fix.patch?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                b"",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("patch-empty"), "{err}");
+        assert!(
+            http.get_bytes_with_headers_calls().iter().any(|(url, _, _, _)| url
+                == "https://api.opensuse.org/source/devel:languages:python/foo/fix.patch?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "the expanded patch read is pinned: {:?}",
+            http.get_bytes_with_headers_calls()
+        );
+    }
+
+    /// The minisign-verify crate's documented test vector: the
+    /// key, and the signature over the payload `test`.
+    const MINISIG_KEY: &[u8] =
+        b"untrusted comment: minisign public key\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n";
+    const MINISIG_SIG: &[u8] = b"untrusted comment: signature from minisign secret key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: timestamp:1633700835\tfile:test\tprehashed\nwLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==\n";
+
+    /// A filing whose source carries a signed tarball: the
+    /// payload body is stubbed when `payload` is given, at the
+    /// advertised `payload_size`. The target carries the
+    /// tarball name only, like the patch fixture.
+    fn validator_http_signed(payload: Option<&[u8]>, payload_size: u64) -> FakeHttp {
+        let spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nSource1: foo-2.0.tar.gz.minisig\n%changelog\n";
+        let mut http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                &format!("<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"{payload_size}\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz.minisig\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"300\" mtime=\"1700000000\"/><entry name=\"foo.keyring\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" size=\"100\" mtime=\"1700000000\"/></directory>"),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_NEW,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo-2.0.tar.gz.minisig",
+                MINISIG_SIG,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.keyring",
+                MINISIG_KEY,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
+            );
+        if let Some(payload) = payload {
+            http = http.with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo-2.0.tar.gz",
+                payload,
+            );
+        }
+        http
+    }
+
+    #[test]
+    fn check_source_validators_verifies_the_signed_payload() {
+        // The signed tarball's bytes ride the source view beside
+        // the signature and keyring, like the local byte load:
+        // verification judges instead of reporting the signed
+        // file skipped — a valid signature passes clean, a
+        // tampered payload refuses the filing.
+        let http = validator_http_signed(Some(b"test"), 4);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        filing.check_source_validators(&factory_payload()).unwrap();
+        assert!(filing.validator_findings().is_empty());
+        assert!(
+            !filing
+                .validator_skipped()
+                .iter()
+                .any(|line| line.contains("byte-content")),
+            "no byte-content skip: {:?}",
+            filing.validator_skipped()
+        );
+        let http = validator_http_signed(Some(b"tampered"), 8);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("signature-invalid"), "{err}");
+    }
+
+    #[test]
+    fn check_source_validators_omits_an_oversized_signed_payload() {
+        // A signed payload past the validator bound is not read
+        // and does not fail the filing — the local byte load
+        // omits it the same way — and verification reports the
+        // signed file skipped, never a silent pass.
+        let http = validator_http_signed(
+            None,
+            crate::changelog::validate::MAX_VALIDATOR_FILE_BYTES as u64 + 1,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        filing.check_source_validators(&factory_payload()).unwrap();
+        assert!(
+            filing
+                .validator_skipped()
+                .iter()
+                .any(|line| line.contains("no bytes for signed file foo-2.0.tar.gz")),
+            "the signed file skip is recorded: {:?}",
+            filing.validator_skipped()
+        );
+        assert!(
+            !http
+                .get_bytes_with_headers_calls()
+                .iter()
+                .any(|(url, _, _, _)| url.ends_with("/foo-2.0.tar.gz")),
+            "the oversized payload is never read: {:?}",
+            http.get_bytes_with_headers_calls()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_refuses_byte_files_past_the_total_budget() {
+        // Two patches each inside the per-file bound but past
+        // the retained-bytes budget together refuse before any
+        // patch is read, like the tree view: the filing view
+        // never accumulates unbounded retained bytes.
+        let each = 60 * 1024 * 1024;
+        let spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nPatch0: a.patch\nPatch1: b.patch\n%prep\n%autosetup -p1\n%changelog\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                &format!("<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"a.patch\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"{each}\" mtime=\"1700000000\"/><entry name=\"b.patch\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" size=\"{each}\" mtime=\"1700000000\"/></directory>"),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_NEW,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+        assert!(
+            http.get_bytes_with_headers_calls().is_empty(),
+            "no byte file is read: {:?}",
+            http.get_bytes_with_headers_calls()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_refuses_too_many_byte_files() {
+        // Past the byte-file read limit the source view refuses
+        // before reading any of them, like the tree view.
+        let mut listing = String::from(
+            "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/>",
+        );
+        for index in 0..513 {
+            listing.push_str(&format!(
+                "<entry name=\"fix-{index}.patch\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"10\" mtime=\"1700000000\"/>"
+            ));
+        }
+        listing.push_str("</directory>");
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:languages:python/foo",
+            &listing,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert!(err.to_string().contains("512"), "{err}");
+        assert!(
+            http.get_bytes_with_headers_calls().is_empty(),
+            "no byte file is read: {:?}",
+            http.get_bytes_with_headers_calls()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_skips_a_spec_less_source_without_byte_reads() {
+        // A spec-less source records the skip from the listing
+        // names alone: an oversized patch in it never reaches a
+        // byte read, so the skip is recorded instead of the
+        // filing failing on bytes nobody would judge.
+        let oversized = crate::changelog::validate::MAX_VALIDATOR_FILE_BYTES as u64 + 1;
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:languages:python/foo",
+            &format!("<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"fix.patch\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"{oversized}\" mtime=\"1700000000\"/></directory>"),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        filing.check_source_validators(&factory_payload()).unwrap();
+        assert_eq!(
+            filing.validator_skipped(),
+            ["skipped: source-vs-base validators: no .spec file in devel:languages:python/foo"]
+        );
+        assert!(
+            http.get_bytes_with_headers_calls().is_empty(),
+            "no byte file is read: {:?}",
+            http.get_bytes_with_headers_calls()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_omits_an_unreadable_signed_payload() {
+        // A signed payload that cannot be read is omitted, not
+        // a refusal — verification reports the signed file
+        // skipped, like the local byte load. The payload body
+        // is not stubbed, so its read fails.
+        let http = validator_http_signed(None, 4);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        filing.check_source_validators(&factory_payload()).unwrap();
+        assert!(
+            filing
+                .validator_skipped()
+                .iter()
+                .any(|line| line.contains("no bytes for signed file foo-2.0.tar.gz")),
+            "the signed file skip is recorded: {:?}",
+            filing.validator_skipped()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_judges_a_signed_spec_payload() {
+        // A signature over the spec itself: the spec's raw bytes
+        // ride beside its decoded content, so verification
+        // judges them — here refusing, since the signature is
+        // over other bytes — instead of reporting the signed
+        // file skipped.
+        let spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nSource1: foo.spec.minisig\n%changelog\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.spec.minisig\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"300\" mtime=\"1700000000\"/><entry name=\"foo.keyring\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                spec,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                spec.as_bytes(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_NEW,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec.minisig",
+                MINISIG_SIG,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.keyring",
+                MINISIG_KEY,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert!(err.to_string().contains("signature-invalid"), "{err}");
+    }
+
+    #[test]
+    fn check_source_validators_verifies_an_expanded_signed_payload() {
+        // A linked source reads its effective file set: the
+        // signed payload rides the expanded route pinned to the
+        // listing revision, beside the signature and keyring,
+        // and verification judges instead of skipping.
+        let spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nSource1: foo-2.0.tar.gz.minisig\n%changelog\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"4\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz.minisig\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"300\" mtime=\"1700000000\"/><entry name=\"foo.keyring\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                CHANGES_NEW,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo-2.0.tar.gz?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                b"test",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo-2.0.tar.gz.minisig?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                MINISIG_SIG,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.keyring?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                MINISIG_KEY,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        filing.check_source_validators(&factory_payload()).unwrap();
+        assert!(
+            !filing
+                .validator_skipped()
+                .iter()
+                .any(|line| line.contains("byte-content")),
+            "no byte-content skip: {:?}",
+            filing.validator_skipped()
+        );
+        assert!(
+            http.get_bytes_with_headers_calls().iter().any(|(url, _, _, _)| url
+                == "https://api.opensuse.org/source/devel:languages:python/foo/foo-2.0.tar.gz?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "the expanded payload read is pinned: {:?}",
+            http.get_bytes_with_headers_calls()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_charges_fetched_lengths_against_the_budget() {
+        // Advertised sizes understate the patches: the fetched
+        // lengths charge the retained-bytes budget, and the set
+        // past it refuses instead of accumulating.
+        let spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nPatch0: a.patch\nPatch1: b.patch\n%prep\n%autosetup -p1\n%changelog\n";
+        let body = vec![b'x'; 51 * 1024 * 1024];
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"a.patch\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"10\" mtime=\"1700000000\"/><entry name=\"b.patch\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" size=\"10\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_NEW,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/a.patch",
+                &body,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/b.patch",
+                &body,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
     }
 
     #[test]

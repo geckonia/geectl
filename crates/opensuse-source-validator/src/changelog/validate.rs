@@ -525,15 +525,11 @@ impl PackageSnapshot {
         // carries the bytes verification judges. Derived from
         // the listing alone, before any read.
         let signed_payloads: std::collections::HashSet<String> = if collect_bytes {
-            let names: std::collections::HashSet<String> = entries
+            let names: Vec<String> = entries
                 .iter()
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .collect();
-            names
-                .iter()
-                .filter_map(|name| crate::validators::signed_file_name(name))
-                .filter(|base| names.contains(base))
-                .collect()
+            crate::validators::signed_payload_names(names.iter().map(String::as_str))
         } else {
             std::collections::HashSet::new()
         };

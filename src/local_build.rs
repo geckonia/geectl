@@ -12253,8 +12253,9 @@ impl<'a> LocalBuild<'a> {
         // names alike, so the registry sees the directory as the
         // package stands. Content rides only for `.spec` and
         // `.changes` files, raw bytes for the byte-judged files
-        // (patch, zip, signature, keyring); every other file is
-        // present by name only, and a source tarball is never
+        // (patch, zip, signature, keyring) and every file a
+        // detached signature signs; every other file is present
+        // by name only, and an unsigned source tarball is never
         // read into memory.
         // The view is the one the filing check reads: the same
         // effective package, so the gate and the filing never
