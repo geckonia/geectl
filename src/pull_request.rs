@@ -3059,8 +3059,12 @@ impl<'a> PullRequestClient<'a> {
         // spec still fetches its changes blob, so the registry
         // compares against the real changelog instead of an
         // empty one — the no-spec skip is head-only.
-        head_view.fetch_blobs(gitea, &head_owner, &head_repo_name)?;
-        base_view.fetch_blobs(gitea, &base_owner, &base_repo_name)?;
+        // Only the head carries byte file bytes (byte-judged
+        // files and signed payloads): the byte-content check
+        // judges the new side, and base bytes nobody judges
+        // must not fail the run.
+        head_view.fetch_blobs(gitea, &head_owner, &head_repo_name, true)?;
+        base_view.fetch_blobs(gitea, &base_owner, &base_repo_name, false)?;
         let registry = ValidatorRegistry::new();
         let ctx = ValidationCtx {
             target_kind: target.as_ref().map(|(project, _)| target_kind_for(project)),
@@ -10181,6 +10185,151 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 .any(|finding| finding.rule == "source-entry-unresolved"),
             "the missing tarball is reported: {:?}",
             validation.report.findings
+        );
+    }
+
+    /// A head/base pair whose specs define and apply
+    /// `fix.patch`: the head patch body is stubbed, the base
+    /// patch body is not — a read of the base bytes would fail
+    /// the run, so a verdict pins that only the head view
+    /// carries bytes.
+    fn tree_validation_patch_http(head_patch: &str) -> FakeHttp {
+        let head_spec = "Name:           foo\nVersion:        2.1\nLicense:        GPL-3.0-only\nSource0:        foo-2.1.tar.gz\nPatch0:         fix.patch\n%prep\n%autosetup -p1\n%changelog\n";
+        let base_spec = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         fix.patch\n%prep\n%autosetup -p1\n%changelog\n";
+        let head_entries: [(&str, &str, &str); 4] = [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ),
+            (
+                "foo-2.1.tar.gz",
+                "blob",
+                "dddddddddddddddddddddddddddddddddddddddd",
+            ),
+            (
+                "fix.patch",
+                "blob",
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            ),
+        ];
+        let base_entries: [(&str, &str, &str); 4] = [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ),
+            (
+                "foo-2.0.tar.gz",
+                "blob",
+                "dddddddddddddddddddddddddddddddddddddddd",
+            ),
+            (
+                "fix.patch",
+                "blob",
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            ),
+        ];
+        tree_validation_http(
+            &tree_json(&head_entries, false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    head_spec,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+                (
+                    "fix.patch",
+                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    head_patch,
+                ),
+            ],
+            &tree_json(&base_entries, false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    base_spec,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn validate_gitea_judges_a_valid_head_patch() {
+        // The head view carries the patch bytes: a valid diff
+        // passes and no byte-content skip is reported.
+        let http =
+            tree_validation_patch_http("--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-old\n+new\n");
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert!(
+            validation.report.findings.is_empty(),
+            "a clean pair has no findings: {:?}",
+            validation.report.findings
+        );
+        assert!(
+            !validation
+                .report
+                .skipped
+                .iter()
+                .any(|line| line.contains("byte-content")),
+            "no byte-content skip: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_fails_an_empty_head_patch() {
+        // An empty patch on the head fails the run: the
+        // byte-content check judges the pull request view, it
+        // does not skip for want of bytes.
+        let http = tree_validation_patch_http("");
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Fail);
+        assert!(
+            validation
+                .report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == "patch-empty"),
+            "the empty patch is reported: {:?}",
+            validation.report.findings
+        );
+        assert!(
+            !validation
+                .report
+                .skipped
+                .iter()
+                .any(|line| line.contains("byte-content")),
+            "no byte-content skip: {:?}",
+            validation.report.skipped
         );
     }
 
