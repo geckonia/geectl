@@ -11,7 +11,7 @@
 //! and base `.changes` files, the source-files cross-check (the
 //! `check source-files` both-directions check, plus the invalid
 //! filename rule), the byte-content check (empty/non-validating
-//! patch, encrypted zip, signature/keyring shape over the bytes
+//! patch, encrypted zip, signature verification over the bytes
 //! the view carries), the patches-applied check (every defined patch
 //! applied, every applied patch defined), the spec-shape check
 //! (`Name:`/`Version:` shape and the deprecated `rust-packaging`
@@ -477,7 +477,7 @@ impl EffectivePackage {
     }
 
     /// Carry raw file bytes beside the name-and-content view:
-    /// the byte-judging rules (patch, zip, signature shape) read
+    /// the byte-judging rules (patch, zip, signature verification) read
     /// these, and a byte-judged file without bytes here reports
     /// itself skipped instead of passing silently. Sorted by
     /// name like the files; a repeated name keeps its last
@@ -1088,18 +1088,26 @@ pub(crate) fn is_byte_judged_file(name: &str) -> bool {
 /// The byte-content check: the upstream source validator's
 /// byte-judging rules (`20-files-present-and-referenced` empty /
 /// non-validating patch and encrypted zip, `25-keyring-validate`
-/// signature shape) as typed checks over the bytes the view
-/// carries. Every finding is an error, matching upstream
-/// severity. The bound is shape, not verification: a patch must
-/// carry a plausible diff (unified, context, normal, or git
-/// binary/mode/rename form), a zip's central directory must show
-/// no encrypted entry, a signature or keyring must be non-empty
-/// and, when armored, carry complete known armor blocks in
-/// order: a partial or unmatched armor prefix refuses, and a
-/// complete block of a type this check does not classify
-/// reports skipped. Full signature verification against the
-/// keyring is not judged here. A byte-judged file whose bytes the view does not carry,
-/// a zip whose central directory cannot be read, and a signature
+/// signature verification) as typed checks over the bytes the
+/// view carries. Every finding is an error, matching upstream
+/// severity, except a signature with no keyring to verify
+/// against, which warns like upstream. A patch must carry a
+/// plausible diff (unified, context, normal, or git
+/// binary/mode/rename form) and a zip's central directory must
+/// show no encrypted entry. Signatures verify in full against
+/// the package keyring: more than one `.keyring` file refuses,
+/// a detached OpenPGP (`.sig`/`.sign`/`.asc`) or minisign
+/// (`.minisig`) signature must verify against a key in the
+/// keyring over the signed file's bytes, a clearsigned `.asc`
+/// must verify over its embedded text, and a signature or
+/// keyring that does not parse, or a signature that does not
+/// verify, refuses — never a silent pass. Verification is
+/// local only: no network, no keyserver, no trust database;
+/// the keyring in the package is the whole trust root, exactly
+/// as upstream `25-keyring-validate` runs gpg against it. A
+/// byte-judged file whose bytes the view does not carry, a
+/// signed file whose bytes the view does not carry, a zip
+/// whose central directory cannot be read, and a signature
 /// shape this check cannot classify report through
 /// [`SourceValidator::skipped`], never as a silent pass.
 pub struct ByteContentValidator;
@@ -1115,6 +1123,7 @@ enum ByteOutcome {
 /// the shared walk behind `validate` and `skipped`, so a file
 /// cannot be both judged and reported unjudged.
 fn byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutcome)> {
+    let signatures = SignatureContext::new(new_files);
     let mut outcomes = Vec::new();
     for name in new_files.names() {
         if !is_byte_judged_file(name) {
@@ -1122,22 +1131,50 @@ fn byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutcome)> {
         }
         let outcome = match new_files.file_bytes(name) {
             None => ByteOutcome::Unjudged("the view carries no bytes for this file".to_string()),
-            Some(bytes) => judge_byte_file(name, bytes),
+            Some(bytes) => judge_byte_file(name, bytes, new_files, &signatures),
         };
         outcomes.push((name.to_string(), outcome));
+    }
+    // More than one keyring refuses even when every keyring
+    // outcome is unjudged (bytes the view does not carry):
+    // the refusal rides on the first keyring outcome.
+    let multiple_reported = outcomes.iter().any(|(_, outcome)| {
+        matches!(outcome, ByteOutcome::Findings(findings)
+            if findings.iter().any(|finding| finding.rule == "keyring-multiple"))
+    });
+    if signatures.keyrings.len() > 1
+        && !multiple_reported
+        && let Some((_, outcome)) = outcomes
+            .iter_mut()
+            .find(|(name, _)| has_suffix_ci(name, ".keyring"))
+    {
+        *outcome = ByteOutcome::Findings(vec![Finding::error(
+            "keyring-multiple",
+            format!(
+                "more than one keyring file present: {}",
+                signatures.keyrings.join(", ")
+            ),
+        )]);
     }
     outcomes
 }
 
 /// Judge one byte-judged file's bytes by its suffix.
-fn judge_byte_file(name: &str, bytes: &[u8]) -> ByteOutcome {
+fn judge_byte_file(
+    name: &str,
+    bytes: &[u8],
+    package: &EffectivePackage,
+    signatures: &SignatureContext,
+) -> ByteOutcome {
     if has_suffix_ci(name, ".patch") || has_suffix_ci(name, ".diff") || has_suffix_ci(name, ".dif")
     {
         judge_patch(name, bytes)
     } else if has_suffix_ci(name, ".zip") {
         judge_zip(name, bytes)
+    } else if has_suffix_ci(name, ".keyring") {
+        signatures.judge_keyring(name, bytes)
     } else {
-        judge_signature(name, bytes)
+        signatures.judge_signature(name, bytes, package)
     }
 }
 
@@ -1292,18 +1329,464 @@ fn judge_zip(name: &str, bytes: &[u8]) -> ByteOutcome {
     ByteOutcome::Findings(Vec::new())
 }
 
-/// The signature/keyring shape rules: empty refuses; every
-/// armored block must close, in order, and any armor prefix
-/// that is not a complete known block closing in order
-/// refuses; a complete block of a type this check does not
-/// classify (a `PGP MESSAGE`, a `PGP PRIVATE KEY BLOCK`) and
-/// a `.asc` carrying no armor at all are unjudged (a binary
-/// signature under an armor name is not a shape this check
-/// classifies). Binary signatures and keyrings pass on
-/// non-emptiness — verification against the keyring is the
-/// unjudged remainder, stated in the PR that added this
-/// check, never claimed here.
-fn judge_signature(name: &str, bytes: &[u8]) -> ByteOutcome {
+/// The package's signature-verification context, built once
+/// per run: the keyring files present, the OpenPGP keys and
+/// minisign key parsed out of them, and the parse failure when
+/// a keyring carries neither. Verification itself is delegated
+/// to maintained libraries — rPGP (`pgp`) for OpenPGP and
+/// `minisign-verify` for minisign — never hand-rolled crypto.
+struct SignatureContext {
+    /// Every `.keyring` file name in the package, in order.
+    keyrings: Vec<String>,
+    /// OpenPGP keys parsed from the keyring bytes (armored
+    /// blocks and binary packets, several keys per file).
+    pgp_keys: Vec<pgp::composed::SignedPublicKey>,
+    /// The minisign public key parsed from the keyring bytes,
+    /// when the keyring carries one instead of OpenPGP keys.
+    minisign_key: Option<minisign_verify::PublicKey>,
+    /// Keyrings present that yielded no usable key, by name.
+    keyring_errors: Vec<(String, String)>,
+}
+
+impl SignatureContext {
+    fn new(package: &EffectivePackage) -> Self {
+        let keyrings: Vec<String> = package
+            .names()
+            .into_iter()
+            .filter(|name| has_suffix_ci(name, ".keyring"))
+            .map(str::to_string)
+            .collect();
+        let mut pgp_keys = Vec::new();
+        let mut minisign_key = None;
+        let mut keyring_errors = Vec::new();
+        for name in &keyrings {
+            let Some(bytes) = package.file_bytes(name) else {
+                continue;
+            };
+            if bytes_blank(bytes) {
+                continue;
+            }
+            // A minisign keyring is comment-plus-base64 text;
+            // try it before the strict OpenPGP parse, which
+            // would refuse it as corrupt packets. Armored or
+            // binary OpenPGP material never decodes as a
+            // minisign key, so the order cannot misclassify.
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                // Exact line shape first: the minisign decoders
+                // ignore trailing lines, and trailing material
+                // behind a valid key refuses like everywhere
+                // else in this check.
+                let lines: Vec<&str> = text
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .collect();
+                let decoded = match lines.as_slice() {
+                    [comment, _key] if comment.starts_with("untrusted comment:") => {
+                        minisign_verify::PublicKey::decode(text.trim()).ok()
+                    }
+                    [key] => minisign_verify::PublicKey::from_base64(key.trim()).ok(),
+                    _ => None,
+                };
+                if let Some(key) = decoded {
+                    minisign_key = Some(key);
+                    continue;
+                }
+            }
+            match parse_pgp_keys(bytes) {
+                Ok(keys) if !keys.is_empty() => pgp_keys.extend(keys),
+                Ok(_) => keyring_errors.push((
+                    name.clone(),
+                    format!(
+                        "keyring file {name} carries no parseable OpenPGP or minisign public key"
+                    ),
+                )),
+                Err(error) => keyring_errors.push((
+                    name.clone(),
+                    format!("keyring file {name} does not parse: {error}"),
+                )),
+            }
+        }
+        SignatureContext {
+            keyrings,
+            pgp_keys,
+            minisign_key,
+            keyring_errors,
+        }
+    }
+
+    /// The keyring rules: empty refuses, more than one keyring
+    /// file refuses (upstream `25-keyring-validate`), and a
+    /// keyring carrying no parseable key refuses. The
+    /// multiple-keyring finding rides on every keyring and
+    /// dedupes to one report, so an unjudged keyring cannot
+    /// suppress the refusal.
+    fn judge_keyring(&self, name: &str, bytes: &[u8]) -> ByteOutcome {
+        match judge_signature_shape(name, bytes) {
+            ByteOutcome::Findings(findings) if findings.is_empty() => {}
+            outcome => return outcome,
+        }
+        let mut findings = Vec::new();
+        if self.keyrings.len() > 1 {
+            findings.push(Finding::error(
+                "keyring-multiple",
+                format!(
+                    "more than one keyring file present: {}",
+                    self.keyrings.join(", ")
+                ),
+            ));
+        }
+        for (keyring, error) in &self.keyring_errors {
+            if keyring == name {
+                findings.push(Finding::error("keyring-unparsable", error.clone()));
+            }
+        }
+        ByteOutcome::Findings(findings)
+    }
+
+    /// The signature rules: shape first (empty and truncated
+    /// armor refuse as before), then full verification against
+    /// the keyring. No keyring warns, like upstream; a
+    /// signature whose signed file is absent refuses; signed
+    /// bytes the view does not carry report skipped; a
+    /// signature that does not parse or does not verify
+    /// refuses.
+    fn judge_signature(&self, name: &str, bytes: &[u8], package: &EffectivePackage) -> ByteOutcome {
+        match judge_signature_shape(name, bytes) {
+            ByteOutcome::Findings(findings) if !findings.is_empty() => {
+                return ByteOutcome::Findings(findings);
+            }
+            ByteOutcome::Unjudged(reason) => return ByteOutcome::Unjudged(reason),
+            _ => {}
+        }
+        if self.keyrings.is_empty() {
+            return ByteOutcome::Findings(vec![Finding::warning(
+                "signature-without-keyring",
+                format!("signature file {name} has no keyring to verify against"),
+            )]);
+        }
+        if has_suffix_ci(name, ".minisig") {
+            return self.judge_minisig(name, bytes, package);
+        }
+        // A clearsigned message carries its payload embedded;
+        // it needs no sibling file.
+        if is_clearsigned(bytes) {
+            return self.judge_clearsigned(name, bytes);
+        }
+        let Some(payload_name) = signed_file_name(name) else {
+            return ByteOutcome::Unjudged(format!("cannot derive the signed file of {name}"));
+        };
+        if !package.names().contains(&payload_name.as_str()) {
+            return ByteOutcome::Findings(vec![Finding::error(
+                "signature-without-file",
+                format!("signature file {name} signs {payload_name}, which is not in the package"),
+            )]);
+        }
+        let Some(payload) = package.file_bytes(&payload_name) else {
+            return ByteOutcome::Unjudged(format!(
+                "the view carries no bytes for signed file {payload_name}"
+            ));
+        };
+        if self.pgp_keys.is_empty() {
+            return ByteOutcome::Unjudged(
+                "the keyring carries no OpenPGP key to verify against".to_string(),
+            );
+        }
+        let signatures = match parse_detached_signatures(bytes) {
+            Ok(signatures) if !signatures.is_empty() => signatures,
+            Ok(_) => {
+                return ByteOutcome::Findings(vec![Finding::error(
+                    "signature-unparsable",
+                    format!("signature file {name} carries no OpenPGP signature"),
+                )]);
+            }
+            Err(error) => {
+                return ByteOutcome::Findings(vec![Finding::error(
+                    "signature-unparsable",
+                    format!(
+                        "signature file {name} does not parse as an OpenPGP signature: {error}"
+                    ),
+                )]);
+            }
+        };
+        // Every signature present must verify: a second,
+        // invalid signature behind a valid first one refuses.
+        if signatures.iter().all(|signature| {
+            self.pgp_keys
+                .iter()
+                .any(|key| verify_detached(signature, key, payload))
+        }) {
+            ByteOutcome::Findings(Vec::new())
+        } else {
+            ByteOutcome::Findings(vec![Finding::error(
+                "signature-invalid",
+                format!(
+                    "signature file {name} does not verify against the keyring for {payload_name}"
+                ),
+            )])
+        }
+    }
+
+    /// A clearsigned `.asc`: verify the embedded text against
+    /// any keyring key (primary or subkey).
+    fn judge_clearsigned(&self, name: &str, bytes: &[u8]) -> ByteOutcome {
+        if self.pgp_keys.is_empty() {
+            return ByteOutcome::Unjudged(
+                "the keyring carries no OpenPGP key to verify against".to_string(),
+            );
+        }
+        let message = match pgp::composed::CleartextSignedMessage::from_armor(bytes) {
+            Ok((message, _headers)) => message,
+            Err(error) => {
+                return ByteOutcome::Findings(vec![Finding::error(
+                    "signature-unparsable",
+                    format!("clearsigned file {name} does not parse: {error}"),
+                )]);
+            }
+        };
+        // Every signature on the message must verify against
+        // some keyring key, not only the first that matches.
+        let verified = message
+            .verify_many(|_index, signature, text| {
+                let ok = self.pgp_keys.iter().any(|key| {
+                    signature.verify(key, text).is_ok()
+                        || key
+                            .public_subkeys
+                            .iter()
+                            .any(|subkey| signature.verify(subkey, text).is_ok())
+                });
+                if ok {
+                    Ok(())
+                } else {
+                    Err(pgp::errors::Error::from(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "no keyring key verifies this signature",
+                    )))
+                }
+            })
+            .is_ok();
+        if verified {
+            ByteOutcome::Findings(Vec::new())
+        } else {
+            ByteOutcome::Findings(vec![Finding::error(
+                "signature-invalid",
+                format!("clearsigned file {name} does not verify against the keyring"),
+            )])
+        }
+    }
+
+    /// A `.minisig`: verify against the minisign key in the
+    /// keyring over the signed file's bytes.
+    fn judge_minisig(&self, name: &str, bytes: &[u8], package: &EffectivePackage) -> ByteOutcome {
+        let Some(payload_name) = signed_file_name(name) else {
+            return ByteOutcome::Unjudged(format!("cannot derive the signed file of {name}"));
+        };
+        if !package.names().contains(&payload_name.as_str()) {
+            return ByteOutcome::Findings(vec![Finding::error(
+                "signature-without-file",
+                format!("signature file {name} signs {payload_name}, which is not in the package"),
+            )]);
+        }
+        let Some(payload) = package.file_bytes(&payload_name) else {
+            return ByteOutcome::Unjudged(format!(
+                "the view carries no bytes for signed file {payload_name}"
+            ));
+        };
+        let Some(key) = &self.minisign_key else {
+            return ByteOutcome::Unjudged(
+                "the keyring carries no minisign key to verify against".to_string(),
+            );
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return ByteOutcome::Findings(vec![Finding::error(
+                "signature-unparsable",
+                format!("minisign signature file {name} is not text"),
+            )]);
+        };
+        // Exact line shape first: the decoder ignores extra
+        // lines, and trailing material behind a valid minisign
+        // signature refuses.
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        let shape_ok = matches!(
+            lines.as_slice(),
+            [untrusted, _sig, trusted, _global]
+                if untrusted.starts_with("untrusted comment:")
+                    && trusted.starts_with("trusted comment:")
+        );
+        if !shape_ok {
+            return ByteOutcome::Findings(vec![Finding::error(
+                "signature-unparsable",
+                format!("minisign signature file {name} does not parse: unexpected line shape"),
+            )]);
+        }
+        let signature = match minisign_verify::Signature::decode(text.trim()) {
+            Ok(signature) => signature,
+            Err(error) => {
+                return ByteOutcome::Findings(vec![Finding::error(
+                    "signature-unparsable",
+                    format!("minisign signature file {name} does not parse: {error}"),
+                )]);
+            }
+        };
+        match key.verify(payload, &signature, false) {
+            Ok(()) => ByteOutcome::Findings(Vec::new()),
+            Err(error) => ByteOutcome::Findings(vec![Finding::error(
+                "signature-invalid",
+                format!(
+                    "minisign signature file {name} does not verify against the keyring for {payload_name}: {error}"
+                ),
+            )]),
+        }
+    }
+}
+
+/// Verify a detached signature against a key's primary key or
+/// any of its subkeys: upstream signers commonly sign with a
+/// subkey, and gpg accepts either.
+fn verify_detached(
+    signature: &pgp::composed::DetachedSignature,
+    key: &pgp::composed::SignedPublicKey,
+    payload: &[u8],
+) -> bool {
+    signature.verify(key, payload).is_ok()
+        || key
+            .public_subkeys
+            .iter()
+            .any(|subkey| signature.verify(subkey, payload).is_ok())
+}
+
+/// Split armored text into its blocks of one label, refusing
+/// any non-blank material outside a block: trailing junk
+/// behind a valid block is unparsable material, never ignored.
+fn armor_blocks(text: &str, label: &str) -> Option<Vec<String>> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let mut blocks = Vec::new();
+    let mut block: Vec<&str> = Vec::new();
+    let mut in_block = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == begin {
+            if in_block {
+                return None;
+            }
+            in_block = true;
+            block.clear();
+        }
+        if in_block {
+            block.push(line);
+            if trimmed == end {
+                in_block = false;
+                blocks.push(block.join("\n"));
+            }
+        } else if !trimmed.is_empty() {
+            return None;
+        }
+    }
+    if in_block {
+        return None;
+    }
+    Some(blocks)
+}
+
+/// Parse every OpenPGP public key in keyring bytes: armored
+/// blocks one by one (a keyring commonly concatenates several
+/// `PGP PUBLIC KEY BLOCK`s, which a single armor read would
+/// stop after the first of), or binary packets in sequence.
+/// Strict: every block and packet must parse and no material
+/// may trail the last one — a corrupt second key refuses the
+/// keyring instead of being silently dropped.
+fn parse_pgp_keys(bytes: &[u8]) -> Result<Vec<pgp::composed::SignedPublicKey>, String> {
+    use pgp::composed::Deserializable as _;
+    let text = String::from_utf8_lossy(bytes);
+    if text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+        let blocks = armor_blocks(&text, "PGP PUBLIC KEY BLOCK")
+            .ok_or_else(|| "material outside the key blocks".to_string())?;
+        let mut keys = Vec::new();
+        for block in &blocks {
+            // One block may carry several keys (the standard
+            //  shape): collect
+            // every item, refuse on any error.
+            let (many, _headers) =
+                pgp::composed::SignedPublicKey::from_armor_many(block.as_bytes())
+                    .map_err(|error| error.to_string())?;
+            for key in many {
+                keys.push(key.map_err(|error| error.to_string())?);
+            }
+        }
+        return Ok(keys);
+    }
+    let many = pgp::composed::SignedPublicKey::from_bytes_many(bytes)
+        .map_err(|error| error.to_string())?;
+    many.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
+/// Parse every detached OpenPGP signature in signature bytes,
+/// armored blocks or binary packets, with the same strictness
+/// as [`parse_pgp_keys`]: trailing or corrupt material
+/// refuses instead of riding behind a valid first signature.
+fn parse_detached_signatures(
+    bytes: &[u8],
+) -> Result<Vec<pgp::composed::DetachedSignature>, String> {
+    use pgp::composed::Deserializable as _;
+    let text = String::from_utf8_lossy(bytes);
+    if text.contains("-----BEGIN PGP SIGNATURE-----") {
+        let blocks = armor_blocks(&text, "PGP SIGNATURE")
+            .ok_or_else(|| "material outside the signature blocks".to_string())?;
+        let mut signatures = Vec::new();
+        for block in &blocks {
+            // One block may carry several signature packets
+            // (the standard gpg multi-signer shape): collect
+            // every item, refuse on any error, so a corrupt
+            // or invalid second packet cannot ride behind a
+            // valid first one.
+            let (many, _headers) =
+                pgp::composed::DetachedSignature::from_armor_many(block.as_bytes())
+                    .map_err(|error| error.to_string())?;
+            for signature in many {
+                signatures.push(signature.map_err(|error| error.to_string())?);
+            }
+        }
+        return Ok(signatures);
+    }
+    let many = pgp::composed::DetachedSignature::from_bytes_many(bytes)
+        .map_err(|error| error.to_string())?;
+    many.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
+/// Whether the bytes are a clearsigned message.
+fn is_clearsigned(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .any(|line| line.trim() == "-----BEGIN PGP SIGNED MESSAGE-----")
+}
+
+/// The file a detached signature signs: its name minus the
+/// signature suffix (`.sig`, `.sign`, `.asc`, `.minisig`),
+/// matched case-insensitively like the rest of the view.
+pub(crate) fn signed_file_name(name: &str) -> Option<String> {
+    [".minisig", ".sign", ".sig", ".asc"]
+        .iter()
+        .find(|suffix| has_suffix_ci(name, suffix))
+        .map(|suffix| name[..name.len() - suffix.len()].to_string())
+        .filter(|base| !base.is_empty())
+}
+
+/// The signature/keyring shape rules, judged before
+/// verification: empty refuses; every armored block must
+/// close, in order, and any armor prefix that is not a
+/// complete known block closing in order refuses; a complete
+/// block of a type this check does not classify (a
+/// `PGP MESSAGE`, a `PGP PRIVATE KEY BLOCK`) and a `.asc`
+/// carrying no armor at all are unjudged (a binary signature
+/// under an armor name is not a shape this check classifies).
+/// A clean shape then goes to full verification against the
+/// keyring in [`SignatureContext`].
+fn judge_signature_shape(name: &str, bytes: &[u8]) -> ByteOutcome {
     let keyring = has_suffix_ci(name, ".keyring");
     if bytes_blank(bytes) {
         let (rule, kind) = if keyring {
@@ -1315,6 +1798,12 @@ fn judge_signature(name: &str, bytes: &[u8]) -> ByteOutcome {
             rule,
             format!("{kind} file {name} is empty"),
         )]);
+    }
+    // Minisign signatures and keys are comment-plus-base64
+    // text, not PGP armor: shape is non-emptiness, and the
+    // minisign parser judges the rest during verification.
+    if has_suffix_ci(name, ".minisig") {
+        return ByteOutcome::Findings(Vec::new());
     }
     let text = String::from_utf8_lossy(bytes);
     match scan_armor_blocks(&text) {
@@ -1584,13 +2073,15 @@ impl SourceValidator for ByteContentValidator {
         _base_files: Option<&EffectivePackage>,
         _ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
-        byte_outcomes(new_files)
-            .into_iter()
-            .flat_map(|(_, outcome)| match outcome {
-                ByteOutcome::Findings(findings) => findings,
-                ByteOutcome::Unjudged(_) => Vec::new(),
-            })
-            .collect()
+        dedupe_findings(
+            byte_outcomes(new_files)
+                .into_iter()
+                .flat_map(|(_, outcome)| match outcome {
+                    ByteOutcome::Findings(findings) => findings,
+                    ByteOutcome::Unjudged(_) => Vec::new(),
+                })
+                .collect(),
+        )
     }
 
     fn skipped(
@@ -12342,10 +12833,8 @@ mod byte_content_tests {
         ByteContentValidator
             .validate(&view(files), None, ValidationCtx::default())
             .iter()
-            .map(|finding| {
-                assert_eq!(finding.severity, Severity::Error);
-                finding.rule
-            })
+            .filter(|finding| finding.severity == Severity::Error)
+            .map(|finding| finding.rule)
             .collect()
     }
 
@@ -12553,7 +13042,10 @@ mod byte_content_tests {
         let armored = b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
         assert!(rules(&[("src.tar.gz.asc", armored)]).is_empty());
         assert!(rules(&[("src.tar.gz.sig", b"\x89\x01\x02binary")]).is_empty());
-        assert!(rules(&[("foo.keyring", b"\x99\x01\x02binary")]).is_empty());
+        assert_eq!(
+            rules(&[("foo.keyring", b"\x99\x01\x02binary")]),
+            ["keyring-unparsable"]
+        );
         // A binary .asc is unjudged, never a silent pass.
         assert_eq!(skipped(&[("src.tar.gz.asc", b"\x89\x01\x02")]).len(), 1);
     }
@@ -12569,13 +13061,13 @@ mod byte_content_tests {
         let sig: &[u8] = b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
         let mut keyring = key.to_vec();
         keyring.extend_from_slice(key);
-        assert!(rules(&[("foo.keyring", &keyring)]).is_empty());
+        assert_eq!(rules(&[("foo.keyring", &keyring)]), ["keyring-unparsable"]);
         let mut sigs = sig.to_vec();
         sigs.extend_from_slice(sig);
         assert!(rules(&[("src.tar.gz.asc", &sigs)]).is_empty());
         let mut mixed = key.to_vec();
         mixed.extend_from_slice(sig);
-        assert!(rules(&[("foo.keyring", &mixed)]).is_empty());
+        assert_eq!(rules(&[("foo.keyring", &mixed)]), ["keyring-unparsable"]);
 
         let append = |complete: &[u8], tail: &[u8]| {
             let mut bytes = complete.to_vec();
@@ -12775,7 +13267,314 @@ mod byte_content_tests {
             bytes.extend_from_slice(sig);
             bytes.extend_from_slice(key);
         }
-        assert!(rules(&[("foo.keyring", &bytes)]).is_empty());
+        assert_eq!(rules(&[("foo.keyring", &bytes)]), ["keyring-unparsable"]);
+    }
+
+    // Real test vectors, generated with gpg 2.5.24 for a
+    // throwaway Ed25519 key (test@example.invalid) and a
+    // throwaway RSA-2048 key (rsa@example.invalid) over the
+    // payload below. No private key material is checked in.
+    const PAYLOAD: &[u8] = b"payload bytes for signature tests\n";
+    const ED_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEay+T/BYJKwYBBAHaRw8BAQdArbqowzxxrqzTQ3qn6qRSH/FV5s1KfSyd1Ove\niqWVgxi0IlRlc3QgU2lnbmVyIDx0ZXN0QGV4YW1wbGUuaW52YWxpZD6IrwQTFgoA\nVxYhBAMw8XtJolzgyqyQ5QV/D9uJChQjBQJrL5P8GxSAAAAAAAQADm1hbnUyLDIu\nNSsxLjEyLDAsMwIbIwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRAFfw/b\niQoUIxL2AQDTfgQJFAFEdW/cUbPV/IF6hMrMHIp1oZwPL6yOLAdbrQEAkVX69dK4\nby9uc0zojKE8/vY5wgmW55CQxrWsrEXM7AM=\n=3e4j\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const ED_SIG_ASC: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQDMPF7SaJc4MqskOUFfw/biQoUIwUCay+T/BsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQBX8P24kKFCNr6AEAxunXbtZ9GMM0d4ye89PX\n75zpF5deReuCPPkdbcxuD+QBAKjTH7QJqNuOqkXLHtyD3VVwMD2KRxpkBGnvqtme\nsIMI\n=Rs19\n-----END PGP SIGNATURE-----\n";
+    const ED_SIG_BIN: &[u8] = b"\x88\x91\x04\x00\x16\x0a\x00\x39\x16\x21\x04\x03\x30\xf1\x7b\x49\xa2\x5c\xe0\xca\xac\x90\xe5\x05\x7f\x0f\xdb\x89\x0a\x14\x23\x05\x02\x6b\x2f\x93\xfc\x1b\x14\x80\x00\x00\x00\x00\x04\x00\x0e\x6d\x61\x6e\x75\x32\x2c\x32\x2e\x35\x2b\x31\x2e\x31\x32\x2c\x30\x2c\x33\x00\x0a\x09\x10\x05\x7f\x0f\xdb\x89\x0a\x14\x23\x6b\xe8\x01\x00\xc6\xe9\xd7\x6e\xd6\x7d\x18\xc3\x34\x77\x8c\x9e\xf3\xd3\xd7\xef\x9c\xe9\x17\x97\x5e\x45\xeb\x82\x3c\xf9\x1d\x6d\xcc\x6e\x0f\xe4\x01\x00\xa8\xd3\x1f\xb4\x09\xa8\xdb\x8e\xaa\x45\xcb\x1e\xdc\x83\xdd\x55\x70\x30\x3d\x8a\x47\x1a\x64\x04\x69\xef\xaa\xd9\x9e\xb0\x83\x08";
+    const RSA_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQENBGsvlAEBCAC1tAOa6TYAFlxmpHK53VP5wlRp4AVwitKlT8AcFeY9nBWicJGz\nnO2PUuVR5cewICtp6gPxiLjhgLFPWP3uFpGBkk+MHzyz/VydF95WFZ/3xmh5gz6r\nT8LfgFzsKdYJl/vXFOoR8UZ883VxycVnDhGrqYtCBeYdk0V99wOtNGTQGEvIee7e\nf3yng6/hpqfSOoLYU2I0oivABT2IN1W45SsxlrxiJ0br7p82mWvFwMgBj9qR8R9y\ni4E6aIohpoluF/+PKoJcqjn2E1BtbS3XrRLQAOUqmKTc666ZLN/7c1c+KoCVcYHX\nUN80MYYM4vz68JxD+dqzHiFcYDeloOxbuQMRABEBAAG0IFJTQSBTaWduZXIgPHJz\nYUBleGFtcGxlLmludmFsaWQ+iQFuBBMBCABYFiEEjgG0lvwZWvIeoY8Nqwm4jrz3\nm7sFAmsvlAEbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMCwzAxsvBAULCQgHAgIi\nAgYVCgkICwIEFgIDAQIeBwIXgAAKCRCrCbiOvPebu/UaB/45YMvTBcK9ko4llCij\nfW/ACQ9IQyszzaFqsfXQ114UuIf8k38Vv1IgmxL6BhvhkoZv6BYOlCw+4glP5XcN\nwp2Cwwafyezrzp7Pf76IEbPBdQ+ZHdYLWenV/m+ZBG8LngaZzlxO7tKZSD3nYhWB\nosQOOni+62bnvkeVQ261HsB0pyN2mRuDYYjCBUPJoolU75yl/GrDMFCXUMeEw/1v\n8gSBAlzHC++PtvJSDUASIXjDnogOxUKqZ/pcZ0pln220DjEepLZoxHKkH3pBJuJP\nlitpuvKggBGSyqqjYotVl44T7z8mogmpTBau92bFYhhUzXuteSjsQYKBKBaaFB7f\nXQxl\n=6GFQ\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const RSA_SIG_ASC: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niQFkBAABCABOFiEEjgG0lvwZWvIeoY8Nqwm4jrz3m7sFAmsvlAEbFIAAAAAABAAO\nbWFudTIsMi41KzEuMTIsMCwzFBxyc2FAZXhhbXBsZS5pbnZhbGlkAAoJEKsJuI68\n95u7i5gH/iBrWACDrU2xwzqzYnvgcGiW/af6z0zktbPbYz7A6z3nl+CXgQBe021O\nEnn6LIKY9exdkSjg/6VU8JzN1pEyVOR8VSuYDGA3YVkVwT+a6V+Mctu2lZ+bOSI0\nTI9CjdYdOioFCylP95WM5L4ecgw7OjcKqY4J85B1KgmoVBLpjR16bSzLp2iBb6OU\nbjemIFPuo8pTCcSFvercF6zV8wEWuecsHE6A//jOaNb1acnG3m2h0RLSQmhPl/tA\nCubT6WV/t6LYMQWj+MA99qf772GOORaMCdlDtJb3HQ5KflJkBQNUmi6zcQGYQc8Q\npXjWTwr96ye1kB/UPMijyZsN3fWPfp0=\n=yQIB\n-----END PGP SIGNATURE-----\n";
+    const CLEARSIGNED: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\npayload bytes for signature tests\n-----BEGIN PGP SIGNATURE-----\n\niJEEARYKADkWIQQDMPF7SaJc4MqskOUFfw/biQoUIwUCay+UARsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQBX8P24kKFCPG7gD8Cj8dhrQBqTZ0i9ysg9Im\nr8QNP1hRjgPg0p6IGzUWFC4BAMXNsaicKvVXIxtXNRrPtXNC3ml9QgS+cVODMDIW\nVSIL\n=gtfs\n-----END PGP SIGNATURE-----\n";
+
+    #[test]
+    fn detached_signatures_verify_against_the_keyring() {
+        // Armored Ed25519, binary Ed25519, and armored RSA
+        // detached signatures over the payload all verify.
+        for (sig_name, sig, keyring) in [
+            ("src.tar.gz.asc", ED_SIG_ASC, ED_KEYRING),
+            ("src.tar.gz.sig", ED_SIG_BIN, ED_KEYRING),
+            ("src.tar.gz.asc", RSA_SIG_ASC, RSA_KEYRING),
+        ] {
+            let files = [
+                ("src.tar.gz", PAYLOAD),
+                (sig_name, sig),
+                ("foo.keyring", keyring),
+            ];
+            assert!(rules(&files).is_empty(), "{sig_name}: {:?}", rules(&files));
+            assert!(skipped(&files).is_empty(), "{sig_name}");
+        }
+        // A keyring concatenating both keys verifies either
+        // signature: every armor block is parsed, not only the
+        // first.
+        let mut multi = ED_KEYRING.to_vec();
+        multi.extend_from_slice(RSA_KEYRING);
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", RSA_SIG_ASC),
+            ("foo.keyring", &multi),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        // A clearsigned message verifies over its embedded
+        // text with no sibling payload file.
+        let files = [("notes.asc", CLEARSIGNED), ("foo.keyring", ED_KEYRING)];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+    }
+
+    #[test]
+    fn tampered_wrong_key_and_truncated_signatures_refuse() {
+        // Tampered payload.
+        let files = [
+            ("src.tar.gz", b"tampered payload\n".as_slice()),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+        // Signature by a key the keyring does not carry.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", RSA_SIG_ASC),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+        // Truncated binary signature does not parse.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.sig", &ED_SIG_BIN[..40]),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        // Armored junk in signature shape does not parse.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            (
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n".as_slice(),
+            ),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        // Tampered clearsigned text.
+        let tampered = String::from_utf8_lossy(CLEARSIGNED)
+            .replace("payload bytes", "tampered bytes")
+            .into_bytes();
+        let files: [(&str, &[u8]); 2] = [("notes.asc", &tampered), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+    }
+
+    #[test]
+    fn keyring_count_and_absence_follow_upstream() {
+        // More than one keyring refuses, reported once.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("a.keyring", ED_KEYRING),
+            ("b.keyring", RSA_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["keyring-multiple"]);
+        // A signature with no keyring warns, never errors.
+        let files = [("src.tar.gz", PAYLOAD), ("src.tar.gz.asc", ED_SIG_ASC)];
+        let findings = ByteContentValidator.validate(&view(&files), None, ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[0].rule, "signature-without-keyring");
+        // A signature for a file not in the package refuses.
+        let files = [("src.tar.gz.asc", ED_SIG_ASC), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(rules(&files), ["signature-without-file"]);
+        // Signed bytes the view does not carry report skipped.
+        let view = EffectivePackage::new(vec![
+            ("src.tar.gz".to_string(), String::new()),
+            ("src.tar.gz.asc".to_string(), String::new()),
+            ("foo.keyring".to_string(), String::new()),
+        ])
+        .with_file_bytes([
+            ("src.tar.gz.asc".to_string(), ED_SIG_ASC.to_vec()),
+            ("foo.keyring".to_string(), ED_KEYRING.to_vec()),
+        ]);
+        let lines = ByteContentValidator.skipped(&view, None, ValidationCtx::default());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("src.tar.gz"), "{lines:?}");
+    }
+
+    #[test]
+    fn minisign_signatures_verify_against_the_keyring() {
+        // The minisign-verify crate's documented test vector:
+        // payload `test`, prehashed Ed25519.
+        const KEY: &[u8] =
+            b"untrusted comment: minisign public key\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n";
+        const SIG: &[u8] = b"untrusted comment: signature from minisign secret key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: timestamp:1633700835\tfile:test\tprehashed\nwLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==\n";
+        let files = [
+            ("src.tar.gz", b"test".as_slice()),
+            ("src.tar.gz.minisig", SIG),
+            ("foo.keyring", KEY),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        let files = [
+            ("src.tar.gz", b"tampered".as_slice()),
+            ("src.tar.gz.minisig", SIG),
+            ("foo.keyring", KEY),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+        let files = [
+            ("src.tar.gz", b"test".as_slice()),
+            ("src.tar.gz.minisig", b"not a minisign signature".as_slice()),
+            ("foo.keyring", KEY),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+    }
+
+    #[test]
+    fn trailing_and_corrupt_material_refuses() {
+        // Junk behind a valid armored signature.
+        let mut sig = ED_SIG_ASC.to_vec();
+        sig.extend_from_slice(b"trailing junk\n");
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", &sig),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        // A second, invalid signature behind a valid first.
+        let mut sig = ED_SIG_ASC.to_vec();
+        sig.extend_from_slice(RSA_SIG_ASC);
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", &sig),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+        // Binary garbage behind a valid binary signature.
+        let mut sig = ED_SIG_BIN.to_vec();
+        sig.extend_from_slice(b"\x89\x01\x02garbage");
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.sig", &sig),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        // A corrupt second key block refuses the keyring.
+        let mut keyring = ED_KEYRING.to_vec();
+        keyring.extend_from_slice(
+            b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----\n",
+        );
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", &keyring),
+        ];
+        assert_eq!(rules(&files), ["keyring-unparsable"]);
+        // The `.sign` suffix verifies like `.sig`.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.sign", ED_SIG_BIN),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+    }
+
+    #[test]
+    fn multiple_keyrings_refuse_even_when_unjudged() {
+        // First keyring carries no bytes in the view: the
+        // multiple-keyring refusal still fires.
+        let view = EffectivePackage::new(vec![
+            ("src.tar.gz".to_string(), String::new()),
+            ("src.tar.gz.asc".to_string(), String::new()),
+            ("a.keyring".to_string(), String::new()),
+            ("b.keyring".to_string(), String::new()),
+        ])
+        .with_file_bytes([
+            ("src.tar.gz".to_string(), PAYLOAD.to_vec()),
+            ("src.tar.gz.asc".to_string(), ED_SIG_ASC.to_vec()),
+            ("b.keyring".to_string(), ED_KEYRING.to_vec()),
+        ]);
+        let findings = ByteContentValidator.validate(&view, None, ValidationCtx::default());
+        assert_eq!(
+            findings
+                .iter()
+                .map(|finding| finding.rule)
+                .collect::<Vec<_>>(),
+            ["keyring-multiple"]
+        );
+    }
+
+    #[test]
+    fn loader_carries_signed_payload_bytes() {
+        // The production path: a package directory loaded with
+        // bytes carries the signed payload beside the signature
+        // and keyring, including a spec payload, so local
+        // verification judges instead of reporting skipped.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foo.spec"), PAYLOAD).unwrap();
+        std::fs::write(dir.path().join("foo.spec.asc"), ED_SIG_ASC).unwrap();
+        std::fs::write(dir.path().join("src.tar.gz"), PAYLOAD).unwrap();
+        std::fs::write(dir.path().join("src.tar.gz.asc"), ED_SIG_ASC).unwrap();
+        std::fs::write(dir.path().join("foo.keyring"), ED_KEYRING).unwrap();
+        let (snapshot, bytes) = PackageSnapshot::from_dir_with_bytes(dir.path()).unwrap();
+        assert_eq!(bytes.get("src.tar.gz").map(Vec::as_slice), Some(PAYLOAD));
+        assert_eq!(bytes.get("foo.spec").map(Vec::as_slice), Some(PAYLOAD));
+        let view =
+            EffectivePackage::new(snapshot.files.into_iter().collect()).with_file_bytes(bytes);
+        assert!(
+            ByteContentValidator
+                .validate(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+        assert!(
+            ByteContentValidator
+                .skipped(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn one_block_carrying_several_keys_and_signatures() {
+        // `gpg --export --armor k1 k2` puts both keys in one
+        // block; a two-signer detached signature puts both
+        // packets in one block. Every item is parsed and
+        // judged, none dropped after the first.
+        const ONE_BLOCK_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEay+T/BYJKwYBBAHaRw8BAQdArbqowzxxrqzTQ3qn6qRSH/FV5s1KfSyd1Ove\niqWVgxi0IlRlc3QgU2lnbmVyIDx0ZXN0QGV4YW1wbGUuaW52YWxpZD6IrwQTFgoA\nVxYhBAMw8XtJolzgyqyQ5QV/D9uJChQjBQJrL5P8GxSAAAAAAAQADm1hbnUyLDIu\nNSsxLjEyLDAsMwIbIwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRAFfw/b\niQoUIxL2AQDTfgQJFAFEdW/cUbPV/IF6hMrMHIp1oZwPL6yOLAdbrQEAkVX69dK4\nby9uc0zojKE8/vY5wgmW55CQxrWsrEXM7AOZAQ0Eay+UAQEIALW0A5rpNgAWXGak\ncrndU/nCVGngBXCK0qVPwBwV5j2cFaJwkbOc7Y9S5VHlx7AgK2nqA/GIuOGAsU9Y\n/e4WkYGST4wfPLP9XJ0X3lYVn/fGaHmDPqtPwt+AXOwp1gmX+9cU6hHxRnzzdXHJ\nxWcOEaupi0IF5h2TRX33A600ZNAYS8h57t5/fKeDr+Gmp9I6gthTYjSiK8AFPYg3\nVbjlKzGWvGInRuvunzaZa8XAyAGP2pHxH3KLgTpoiiGmiW4X/48qglyqOfYTUG1t\nLdetEtAA5SqYpNzrrpks3/tzVz4qgJVxgddQ3zQxhgzi/PrwnEP52rMeIVxgN6Wg\n7Fu5AxEAEQEAAbQgUlNBIFNpZ25lciA8cnNhQGV4YW1wbGUuaW52YWxpZD6JAW4E\nEwEIAFgWIQSOAbSW/Bla8h6hjw2rCbiOvPebuwUCay+UARsUgAAAAAAEAA5tYW51\nMiwyLjUrMS4xMiwwLDMDGy8EBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4HAheAAAoJ\nEKsJuI6895u79RoH/jlgy9MFwr2SjiWUKKN9b8AJD0hDKzPNoWqx9dDXXhS4h/yT\nfxW/UiCbEvoGG+GShm/oFg6ULD7iCU/ldw3CnYLDBp/J7OvOns9/vogRs8F1D5kd\n1gtZ6dX+b5kEbwueBpnOXE7u0plIPediFYGixA46eL7rZue+R5VDbrUewHSnI3aZ\nG4NhiMIFQ8miiVTvnKX8asMwUJdQx4TD/W/yBIECXMcL74+28lINQBIheMOeiA7F\nQqpn+lxnSmWfbbQOMR6ktmjEcqQfekEm4k+WK2m68qCAEZLKqqNii1WXjhPvPyai\nCalMFq73ZsViGFTNe615KOxBgoEoFpoUHt9dDGU=\n=SuK1\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        const BOTH_SIG_ASC: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niKcEABYKAE8WIQQDMPF7SaJc4MqskOUFfw/biQoUIwUCay+a+xsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMVHHRlc3RAZXhhbXBsZS5pbnZhbGlkAAoJEAV/D9uJ\nChQjN0sBAKegx+Ffpf09U0LlPPVcVF8GUoeAnZcGSqg1nkyonFNfAP9uatdG4tuw\nYvH303+WnSdwam4Vam6GI0/648r9oydmB4kBZAQAAQgAThYhBI4BtJb8GVryHqGP\nDasJuI6895u7BQJrL5r7GxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDAsMxQccnNh\nQGV4YW1wbGUuaW52YWxpZAAKCRCrCbiOvPebu156B/9av8AEcx7M37BV5yl20YdE\nmze/Ab3Cilp+G8Cobatx1SNpD12qks6MJpUudzQyWV8rbWYvJja715gskTdx02j/\nOwZr+hDOM+7OeEv6RfuR/JSypvGHU4s70AJNh2olFKKA68Q4m2D7vRsdpUx5/Zcz\nhDmGItpzdnCPpBAgy3rERWGZB7nmDEwyDYSoJVRvcLXO3wzgcjwsiEdPoxS59fHl\nsAQX1n2UL+rsTR7FPybpMt69VoBAKVXyEa6vEoIdnmRX1XgYOhyWJaJGz5uRTmZj\n2iUCaBajHzGDzeGJGVdx6WgOQAx1GdaMJA017HApwxo024Z4jh/mTP9+65kxOerv\n=/hha\n-----END PGP SIGNATURE-----\n";
+        // The second key in the one block verifies.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", RSA_SIG_ASC),
+            ("foo.keyring", ONE_BLOCK_KEYRING),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        // Both packets in the one signature block verify
+        // against the one-block keyring.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", BOTH_SIG_ASC),
+            ("foo.keyring", ONE_BLOCK_KEYRING),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        // Against only the first key, the second packet
+        // refuses instead of being dropped.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", BOTH_SIG_ASC),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+    }
+
+    #[test]
+    fn minisign_trailing_material_refuses() {
+        const KEY: &[u8] =
+            b"untrusted comment: minisign public key\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n";
+        const SIG: &[u8] = b"untrusted comment: signature from minisign secret key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: timestamp:1633700835\tfile:test\tprehashed\nwLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==\n";
+        let mut sig = SIG.to_vec();
+        sig.extend_from_slice(b"trailing junk\n");
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", b"test"),
+            ("src.tar.gz.minisig", &sig),
+            ("foo.keyring", KEY),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        let mut key = KEY.to_vec();
+        key.extend_from_slice(b"trailing junk\n");
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", b"test"),
+            ("src.tar.gz.minisig", SIG),
+            ("foo.keyring", &key),
+        ];
+        assert_eq!(rules(&files), ["keyring-unparsable"]);
     }
 
     #[test]

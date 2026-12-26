@@ -379,7 +379,10 @@ impl PackageSnapshot {
 
     /// Read a directory into a snapshot plus the raw bytes of
     /// its byte-judged files (patches, zips, signatures,
-    /// keyrings — the set `crate::validators` judges by bytes),
+    /// keyrings — the set `crate::validators` judges by bytes)
+    /// and of every file a detached signature in the directory
+    /// signs, so signature verification judges the signed
+    /// bytes and not only the signature,
     /// for [`crate::validators::EffectivePackage::with_file_bytes`].
     /// The byte reads carry the same bound and symlink refusal
     /// as the `.spec`/`.changes` reads
@@ -516,8 +519,25 @@ impl PackageSnapshot {
                     .map_err(|e| named_read_error(file_name, e))
             }
         };
+        let entries: Vec<_> = entries.collect::<std::io::Result<Vec<_>>>()?;
+        // The signed payloads: every file a detached signature
+        // present in the directory signs, so the byte load
+        // carries the bytes verification judges. Derived from
+        // the listing alone, before any read.
+        let signed_payloads: std::collections::HashSet<String> = if collect_bytes {
+            let names: std::collections::HashSet<String> = entries
+                .iter()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names
+                .iter()
+                .filter_map(|name| crate::validators::signed_file_name(name))
+                .filter(|base| names.contains(base))
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         for entry in entries {
-            let entry = entry?;
             // Without a handle-relative open, an entry is only
             // usable while the directory at the path is still the
             // directory the enumeration started from: refuse the
@@ -568,9 +588,15 @@ impl PackageSnapshot {
             // still names the file the spec references.
             let content = if has_suffix_ci(&name, ".changes") {
                 let bytes = read_content(&file_name)?;
+                if collect_bytes && signed_payloads.contains(&name) {
+                    file_bytes.insert(name.clone(), bytes.clone());
+                }
                 normalize_changes_content(&bytes)
             } else if has_suffix_ci(&name, ".spec") {
                 let bytes = read_content(&file_name)?;
+                if collect_bytes && signed_payloads.contains(&name) {
+                    file_bytes.insert(name.clone(), bytes.clone());
+                }
                 String::from_utf8_lossy(&bytes).into_owned()
             } else {
                 // Present by name only when it is a file. A missing
@@ -591,6 +617,17 @@ impl PackageSnapshot {
                 if collect_bytes && crate::validators::is_byte_judged_file(&name) {
                     let bytes = read_content(&file_name)?;
                     file_bytes.insert(name.clone(), bytes);
+                } else if collect_bytes && signed_payloads.contains(&name) {
+                    // A signed payload is carried for verification
+                    // only: a payload that cannot be read under
+                    // the bound (oversized, symlinked, a
+                    // directory a clearsigned sibling names)
+                    // omits its bytes and verification reports
+                    // skipped, instead of failing the whole load
+                    // over a file nothing else judges.
+                    if let Ok(bytes) = read_content(&file_name) {
+                        file_bytes.insert(name.clone(), bytes);
+                    }
                 }
                 String::new()
             };
