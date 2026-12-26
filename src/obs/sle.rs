@@ -64,6 +64,21 @@ pub struct SleRoutingConfig {
     /// blank overrides the default upstream and disables the
     /// SLFO packagelist read.
     pub pseudometa_package: String,
+    /// `required-source-maintainer`: the group that must be an
+    /// explicit maintainer of a source project filed to this
+    /// target. Factory defaults to `factory-maintainers`; other
+    /// targets carry no requirement unless their config names
+    /// one. A blank value overrides the default to none.
+    pub required_source_maintainer: Option<String>,
+    /// `devel-whitelist`: source projects accepted as devel
+    /// projects of this target even when no package records
+    /// them as such.
+    pub devel_whitelist: Vec<String>,
+    /// `devel-project-enforce`: whether a filing with no
+    /// recorded devel must come from a known devel project.
+    /// Factory defaults to true; other targets only when their
+    /// config enables it.
+    pub devel_project_enforce: bool,
 }
 
 /// Which SLE decline applies to a package in a target project.
@@ -289,7 +304,7 @@ fn named_config_value(value: Option<String>) -> Option<String> {
 
 /// Build the routing config from the attribute body (`None` when
 /// the target records no `OSRT:Config`, so the defaults stand).
-fn routing_config(
+pub(crate) fn routing_config(
     body: Option<&str>,
     target_project: &str,
 ) -> Result<SleRoutingConfig, GeectlError> {
@@ -358,12 +373,47 @@ fn routing_config(
             "unexpected OSRT:Config for {target_project}: pseudometa_package is not a project/package pair: {pseudometa_project:?}/{pseudometa_package:?}"
         )));
     }
+    let is_factory = target_project == "openSUSE:Factory";
+    let required_source_maintainer =
+        match config_value(&raw, "required-source-maintainer", target_project)? {
+            None if is_factory => Some("factory-maintainers".to_string()),
+            None => None,
+            Some(value) => named_config_value(Some(value)),
+        };
+    if let Some(group) = &required_source_maintainer
+        && !valid_obs_name(group)
+    {
+        return Err(malformed(format!(
+            "unexpected OSRT:Config for {target_project}: required-source-maintainer is not a group name: {group:?}"
+        )));
+    }
+    let devel_whitelist = match config_value(&raw, "devel-whitelist", target_project)? {
+        None => Vec::new(),
+        Some(value) => value.split_whitespace().map(str::to_string).collect(),
+    };
+    for project in &devel_whitelist {
+        if !valid_obs_name(project) {
+            return Err(malformed(format!(
+                "unexpected OSRT:Config for {target_project}: devel-whitelist entry is not a project name: {project:?}"
+            )));
+        }
+    }
+    let devel_project_enforce = match config_value(&raw, "devel-project-enforce", target_project)? {
+        None => is_factory,
+        Some(value) => matches!(
+            value.to_ascii_lowercase().as_str(),
+            "yes" | "true" | "t" | "1"
+        ),
+    };
     Ok(SleRoutingConfig {
         allow_source_in_sle,
         sle_project,
         slfo_packagelist_file,
         pseudometa_project,
         pseudometa_package,
+        required_source_maintainer,
+        devel_whitelist,
+        devel_project_enforce,
     })
 }
 
@@ -504,6 +554,14 @@ impl ObsClient<'_> {
         target_project: &str,
     ) -> Result<SleRoutingConfig, GeectlError> {
         validate_obs_names(&[("project", target_project)])?;
+        if let Some(config) = self
+            .routing_config_memo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(target_project)
+        {
+            return Ok(config.clone());
+        }
         let url = build_url(
             &self.base,
             &["source", target_project, "_attribute", "OSRT:Config"],
@@ -514,7 +572,12 @@ impl ObsClient<'_> {
             Err(err) if err.status() == Some(404) => None,
             Err(err) => return Err(err),
         };
-        routing_config(body.as_deref(), target_project)
+        let config = routing_config(body.as_deref(), target_project)?;
+        self.routing_config_memo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(target_project.to_string(), config.clone());
+        Ok(config)
     }
 
     /// Whether `package` submitted to `target_project` would be
@@ -1056,5 +1119,62 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn routing_config_reads_required_maintainer_whitelist_and_enforce() {
+        let config = routing_config(
+            Some(
+                "required-source-maintainer = leap-maintainers\n\
+                 devel-whitelist = devel:tools server:monitoring\n\
+                 devel-project-enforce = True\n",
+            ),
+            "openSUSE:Leap:16.0",
+        )
+        .unwrap();
+        assert_eq!(
+            config.required_source_maintainer.as_deref(),
+            Some("leap-maintainers")
+        );
+        assert_eq!(config.devel_whitelist, ["devel:tools", "server:monitoring"]);
+        assert!(config.devel_project_enforce);
+    }
+
+    #[test]
+    fn routing_config_factory_defaults_and_blank_overrides() {
+        let config = routing_config(None, "openSUSE:Factory").unwrap();
+        assert_eq!(
+            config.required_source_maintainer.as_deref(),
+            Some("factory-maintainers")
+        );
+        assert!(config.devel_project_enforce);
+        let config = routing_config(
+            Some("required-source-maintainer =\ndevel-project-enforce = False\n"),
+            "openSUSE:Factory",
+        )
+        .unwrap();
+        assert_eq!(config.required_source_maintainer, None);
+        assert!(!config.devel_project_enforce);
+        let config = routing_config(None, "openSUSE:Leap:16.0").unwrap();
+        assert_eq!(config.required_source_maintainer, None);
+        assert!(!config.devel_project_enforce);
+    }
+
+    #[test]
+    fn routing_config_refuses_bad_group_and_whitelist_names() {
+        assert!(
+            routing_config(
+                Some("required-source-maintainer = not/a/group\n"),
+                "openSUSE:Leap:16.0"
+            )
+            .is_err()
+        );
+        assert!(
+            routing_config(
+                Some("devel-whitelist = not/a/project\n"),
+                "openSUSE:Factory"
+            )
+            .is_err()
+        );
     }
 }

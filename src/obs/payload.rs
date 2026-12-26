@@ -11,6 +11,7 @@ use super::RequestSearch;
 use super::RequestState;
 use super::RevisionSpec;
 use super::SleMembershipKind;
+use super::SleRoutingConfig;
 use super::action_tag_type;
 use super::changelog_names_cve;
 use super::common::parse_obsinfo_commit;
@@ -4089,6 +4090,7 @@ pub(crate) fn git_devel_remediation(data: &NoRecordedDevel) -> String {
 /// that can never be a devel project skips it. A skip is
 /// recorded in the dry-run plan,
 /// not only on the debug channel.
+#[derive(Debug)]
 enum TargetDevelCheck {
     /// The target package records the source as its devel project and package.
     RecordedDevelMatches,
@@ -4533,10 +4535,12 @@ struct SweepReport<'a> {
 /// guard has passed: only then is the add_role remediation
 /// filed and the submit refused, so a filing another guard
 /// refuses files nothing at all.
+#[derive(Debug)]
 struct RequiredMaintainerRemediation {
     source_project: String,
     source_package: String,
     target_project: String,
+    group: String,
 }
 
 impl<'a> SrFiling<'a> {
@@ -5958,6 +5962,40 @@ impl<'a> SrFiling<'a> {
                 outcome,
                 TargetDevelCheck::NoRecordedDevel | TargetDevelCheck::NoTargetPackage
             )
+            && is_plausible_devel_target(&payload.source_project)
+        {
+            // Strict membership: a plausible shape is not enough.
+            // Upstream check_source accepts only a source already
+            // known as a devel project — a value in the Factory
+            // devel mapping, or the target config's
+            // devel-whitelist — and declines the rest.
+            let config = self.check_source_config(&payload.target_project)?;
+            if config.devel_project_enforce
+                && !config.devel_whitelist.contains(&payload.source_project)
+                && !self
+                    .obs
+                    .devel_packages_index()?
+                    .values()
+                    .any(|devel| devel.as_deref() == Some(payload.source_project.as_str()))
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to submit {source} to {target}: {} is not a known devel project of {}",
+                        payload.source_project, payload.target_project
+                    ),
+                )
+                .with_remediation(format!(
+                    "submit {} to a known devel project first, or have {} added to the devel-whitelist in {} OSRT:Config",
+                    payload.source_package, payload.source_project, payload.target_project
+                )));
+            }
+        }
+        if is_factory
+            && matches!(
+                outcome,
+                TargetDevelCheck::NoRecordedDevel | TargetDevelCheck::NoTargetPackage
+            )
             && !is_plausible_devel_target(&payload.source_project)
         {
             // The two outcomes name different facts: an existing
@@ -5988,22 +6026,55 @@ impl<'a> SrFiling<'a> {
         Ok(outcome)
     }
 
-    /// The group Factory requires as an explicit maintainer of
-    /// every source project filed to it (upstream check_source
-    /// `required-source-maintainer` for openSUSE:Factory).
-    const FACTORY_REQUIRED_MAINTAINER_GROUP: &'static str = "factory-maintainers";
+    /// The check_source routing config of a distribution
+    /// target (Factory, Leap, Backports, and the Factory ARM
+    /// port): the targets check_source reviews, whose
+    /// `OSRT:Config` may carry `required-source-maintainer`,
+    /// `devel-whitelist`, and `devel-project-enforce`. A
+    /// transport failure reading the config proceeds on the
+    /// defaults, logged — check_source remains the backstop,
+    /// as with the SLE guard; a malformed config refuses.
+    fn check_source_config(&self, target_project: &str) -> Result<SleRoutingConfig, GeectlError> {
+        match self.obs.sle_routing_config(target_project) {
+            Ok(config) => Ok(config),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NetworkError | ErrorKind::Timeout | ErrorKind::TlsError
+                ) =>
+            {
+                self.debug.emit(&format!(
+                    "decision: proceeding on check-source config defaults for {target_project}: the config read failed: {err}"
+                ));
+                super::sle::routing_config(None, target_project)
+            }
+            Err(err) => Err(err),
+        }
+    }
 
-    /// Check a Factory filing's source project carries the
-    /// required maintainer group explicitly on its project
-    /// meta — upstream check_source declines the submission and
-    /// auto-creates an add_role request, so the refusal here
-    /// carries the same correction instead of a wasted review
-    /// cycle. Inherited maintainership does not count, matching
-    /// upstream: only the source project's own meta is read. A
-    /// non-Factory target carries no configured requirement
-    /// this check knows, so it is not checked. A source meta
-    /// that cannot be read refuses fail-closed: the requirement
-    /// cannot be proven met.
+    /// Whether check_source reviews filings to this target, so
+    /// its config carries routing requirements: Factory, Leap,
+    /// Backports, and the Factory ARM port.
+    fn check_source_reviewed_target(target_project: &str) -> bool {
+        target_project == FACTORY_PROJECT
+            || target_project == "openSUSE:Factory:ARM"
+            || target_project.starts_with("openSUSE:Leap:")
+            || target_project.starts_with("openSUSE:Backports:")
+    }
+
+    /// Check a filing's source project carries the target
+    /// config's required maintainer group explicitly on its
+    /// project meta — upstream check_source declines the
+    /// submission and auto-creates an add_role request, so the
+    /// refusal here carries the same correction instead of a
+    /// wasted review cycle. Factory defaults to
+    /// `factory-maintainers`; a Leap/Backports target is
+    /// checked only when its own config names a group, never
+    /// on a guessed name. Inherited maintainership does not
+    /// count, matching upstream: only the source project's
+    /// own meta is read. A source meta that cannot be read
+    /// refuses fail-closed: the requirement cannot be proven
+    /// met.
     ///
     /// Missing group, dry-run: refuse now, naming the
     /// file-add-role command; nothing is filed. Missing group,
@@ -6017,9 +6088,13 @@ impl<'a> SrFiling<'a> {
         &self,
         payload: &SrPayload,
     ) -> Result<Option<RequiredMaintainerRemediation>, GeectlError> {
-        if payload.target_project != FACTORY_PROJECT {
+        if !Self::check_source_reviewed_target(&payload.target_project) {
             return Ok(None);
         }
+        let config = self.check_source_config(&payload.target_project)?;
+        let Some(group) = config.required_source_maintainer else {
+            return Ok(None);
+        };
         let meta = self.obs.project_meta(&payload.source_project).map_err(|err| {
             GeectlError::new(
                 err.kind(),
@@ -6032,7 +6107,6 @@ impl<'a> SrFiling<'a> {
                 ),
             )
         })?;
-        let group = Self::FACTORY_REQUIRED_MAINTAINER_GROUP;
         if meta
             .groups
             .iter()
@@ -6054,7 +6128,7 @@ impl<'a> SrFiling<'a> {
             .with_remediation(format!(
                 "file the add-role request first: geectl request file-add-role --target-project {} --group {} --group-role maintainer --description {} --live",
                 shell_quote(&payload.source_project),
-                shell_quote(group),
+                shell_quote(&group),
                 shell_quote(&format!(
                     "Add group {group} as maintainer of {}",
                     payload.source_project
@@ -6065,6 +6139,7 @@ impl<'a> SrFiling<'a> {
             source_project: payload.source_project.clone(),
             source_package: payload.source_package.clone(),
             target_project: payload.target_project.clone(),
+            group,
         }))
     }
 
@@ -6086,11 +6161,11 @@ impl<'a> SrFiling<'a> {
         &self,
         pending: &[RequiredMaintainerRemediation],
     ) -> GeectlError {
-        let group = Self::FACTORY_REQUIRED_MAINTAINER_GROUP;
         let mut contexts: Vec<String> = Vec::new();
         let mut remediations: Vec<String> = Vec::new();
         let mut failure_kind: Option<ErrorKind> = None;
         for item in pending {
+            let group = &item.group;
             let refusal = format!(
                 "refusing to submit {}/{} to {}: group {group} is not a maintainer of source project {}",
                 item.source_project, item.source_package, item.target_project, item.source_project
@@ -6104,7 +6179,7 @@ impl<'a> SrFiling<'a> {
                 target_repository: None,
                 shape: ActionShape::AddRoleGrantee {
                     target_project: &item.source_project,
-                    group,
+                    group: group.as_str(),
                     role: "maintainer",
                 },
             });
@@ -6129,7 +6204,7 @@ impl<'a> SrFiling<'a> {
                         &item.source_project,
                         None,
                         None,
-                        Some((group, "maintainer")),
+                        Some((group.as_str(), "maintainer")),
                         &format!(
                             "Add group {group} as maintainer of {} (required for submissions to {})",
                             item.source_project, item.target_project
@@ -10205,6 +10280,126 @@ mod tests {
             "<project name=\"devel:languages:python\"><title>Python</title><person userid=\"alice\" role=\"maintainer\"/></project>",
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
+    }
+
+    #[test]
+    fn factory_no_record_unknown_devel_source_refuses() {
+        // Plausible shape, but neither the devel mapping nor the
+        // whitelist knows the source: strict membership refuses.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo</title></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:other\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.check_target(&factory_payload()).unwrap_err();
+        assert!(
+            err.context.contains("not a known devel project"),
+            "{}",
+            err.context
+        );
+        assert!(err.remediation().contains("devel-whitelist"));
+    }
+
+    #[test]
+    fn factory_no_record_whitelisted_or_mapped_source_proceeds() {
+        for (index, config) in [
+            ("bar devel:languages:python\n", None),
+            (
+                "bar devel:other\n",
+                Some("devel-whitelist = devel:languages:python\n"),
+            ),
+        ] {
+            let mut http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                    "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo</title></package>",
+                )
+                .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, index);
+            if let Some(config) = config {
+                http = http.with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/_attribute/OSRT:Config",
+                    &format!(
+                        "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>{config}</value></attribute></attributes>"
+                    ),
+                );
+            }
+            let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::default();
+            let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+            assert!(matches!(
+                filing.check_target(&factory_payload()).unwrap(),
+                TargetDevelCheck::NoRecordedDevel
+            ));
+        }
+    }
+
+    #[test]
+    fn leap_configured_required_maintainer_is_checked() {
+        // A non-Factory target is checked only on its own
+        // config's group; dry-run refuses naming that group.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/_attribute/OSRT:Config",
+                "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>required-source-maintainer = leap-maintainers\n</value></attribute></attributes>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/_meta",
+                "<project name=\"devel:languages:python\"><title>Python</title></project>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = SrPayload::new(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Leap:16.0",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup();
+        let err = filing
+            .check_required_source_maintainer(&payload)
+            .unwrap_err();
+        assert!(err.context.contains("leap-maintainers"), "{}", err.context);
+        assert!(err.remediation().contains("leap-maintainers"));
+    }
+
+    #[test]
+    fn leap_without_configured_required_maintainer_is_not_checked() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Leap:16.0/_attribute/OSRT:Config",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = False\n</value></attribute></attributes>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = SrPayload::new(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Leap:16.0",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup();
+        assert!(
+            filing
+                .check_required_source_maintainer(&payload)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
