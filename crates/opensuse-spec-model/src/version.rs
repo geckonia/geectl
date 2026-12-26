@@ -238,7 +238,6 @@ impl Ord for VersionKey {
 /// digit, then version characters only. The same predicate the
 /// generator's bullet reader and the validator's update-line reader
 /// use, so a bullet one accepts the other reads too.
-#[doc(hidden)]
 pub fn is_version_token(token: &str) -> bool {
     let token = strip_prose_v(token);
     let mut chars = token.chars();
@@ -253,7 +252,6 @@ pub fn is_version_token(token: &str) -> bool {
 /// names `2.0`, the version the spec carries. Sentence punctuation
 /// (`!`, `?`) trims like a comma: `- Update 2.0!` names `2.0`
 /// too, as the old loose first-token rule read it.
-#[doc(hidden)]
 pub fn normalize_version_token(token: &str) -> String {
     let token = token.trim_end_matches(['.', ',', ':', ';', ')', ']', '!', '?']);
     strip_prose_v(token).to_string()
@@ -275,7 +273,6 @@ pub fn normalize_version_token(token: &str) -> String {
 /// boundary rule never named: a bare `b` or a `c` starting a word
 /// (`1.0-codename`) is not a pre-release. (`preview` at a boundary
 /// is already read by the `pre` prefix.)
-#[doc(hidden)]
 pub fn is_prerelease(version: &str) -> bool {
     let lower = version.to_ascii_lowercase();
     let bytes = lower.as_bytes();

@@ -109,10 +109,13 @@
 //!
 //! # Public-surface bounds
 //!
-//! - Public enums are exhaustive: adding a variant is a
-//!   breaking change for exhaustive matches downstream, and
-//!   lands only as one. Match with a wildcard arm where a
-//!   future variant must not break the build.
+//! - Geectl-native public enums are exhaustive: adding a
+//!   variant is a breaking change for exhaustive matches
+//!   downstream, and lands only as one. Match with a wildcard
+//!   arm where a future variant must not break the build.
+//!   Enums re-exported from the spec model (`spec::document`,
+//!   `SectionKind` and kin) are `#[non_exhaustive]` there and
+//!   stay so through the re-export.
 //! - The auth circuit breaker is internal: a tripped breaker
 //!   surfaces to consumers as the refusal error on the request
 //!   that would have carried the rejected credential. There is
@@ -404,10 +407,11 @@ pub mod validators {
 /// re-exported so `geectl::version` paths compile unchanged. The
 /// doc-hidden seam helpers stay crate-internal.
 pub mod version {
-    pub use opensuse_source_validator::version::{Evr, compare_evr, compare_versions};
     #[doc(hidden)]
-    pub(crate) use opensuse_source_validator::version::{
-        VersionKey, is_prerelease, is_version_token, normalize_version_token,
+    pub(crate) use opensuse_source_validator::version::VersionKey;
+    pub use opensuse_source_validator::version::{
+        Evr, compare_evr, compare_versions, is_prerelease, is_version_token,
+        normalize_version_token,
     };
 }
 pub mod working_copy;
