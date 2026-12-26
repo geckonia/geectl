@@ -7719,6 +7719,8 @@ mod tests {
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
@@ -7783,6 +7785,8 @@ mod tests {
         let sweep_url =
             sweep_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
@@ -7874,6 +7878,8 @@ mod tests {
     #[test]
     fn forward_request_dry_run_resolves_the_hop_without_filing() {
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
                 "<collection matches=\"0\"></collection>",
@@ -7953,6 +7959,8 @@ mod tests {
     #[test]
     fn forward_request_message_override_replaces_the_changes_entry() {
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
                 "<collection matches=\"0\"></collection>",
@@ -8144,6 +8152,8 @@ mod tests {
         // The dry-run new-dependency check reads both specs; those
         // reads are registered below.
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
                 "<collection matches=\"0\"></collection>",
@@ -8230,6 +8240,8 @@ mod tests {
         // proceeds, with the same dry-run plan as a meta-recorded
         // devel.
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
                 "<collection matches=\"0\"></collection>",
@@ -8310,6 +8322,8 @@ mod tests {
         // devel — but the git index maps the package to the source:
         // the forward proceeds.
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
                 "<collection matches=\"0\"></collection>",
@@ -8763,6 +8777,8 @@ mod tests {
     #[test]
     fn forward_request_linkinfo_without_package_defaults_to_the_target_package() {
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
                 "<collection matches=\"0\"></collection>",
@@ -9048,6 +9064,8 @@ mod tests {
     #[test]
     fn forward_package_dry_run_resolves_the_hop_without_filing() {
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
                 "<collection matches=\"0\"></collection>",

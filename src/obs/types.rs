@@ -1735,6 +1735,20 @@ pub(crate) enum ActionShape<'a> {
         target_package: &'a str,
         prefix_family: bool,
     },
+    /// Only add-role actions granting `group` the `role` on
+    /// `target_project` itself — project-level, no target
+    /// package. The required-maintainer remediation dedupes on
+    /// this exact grant: an unrelated open add-role (another
+    /// person or group, another role, or the same grant scoped
+    /// to one package) does not satisfy a project-level
+    /// requirement and must not block filing the remediation.
+    /// The target project is re-checked in the action, not only
+    /// in the search predicates, which are request-level.
+    AddRoleGrantee {
+        target_project: &'a str,
+        group: &'a str,
+        role: &'a str,
+    },
 }
 
 impl<'a> ActionShape<'a> {
@@ -1752,7 +1766,10 @@ impl<'a> ActionShape<'a> {
     /// action that cannot be verified as the hop or the release never
     /// counts, because counting it would supersede a request that is
     /// not the same hop, or refuse a filing that is not the same
-    /// release. For `ReleaseSource` the direction is fail-closed like
+    /// release. `AddRoleGrantee` is exact the same way: only the
+    /// named project-level grant counts, and a malformed
+    /// person/group element fails closed. For `ReleaseSource` the
+    /// direction is fail-closed like
     /// `ReleaseProject`: an action with no `<source>` counts, because
     /// a release action without a source is malformed, and a source
     /// with no package counts for any package, because a
@@ -1908,6 +1925,61 @@ impl<'a> ActionShape<'a> {
                 // filing target `foo_bar`.
                 let prefix = release_prefix(target_package);
                 like_family_match(&open_package, prefix)
+            }
+            ActionShape::AddRoleGrantee {
+                target_project,
+                group,
+                role,
+            } => {
+                // A duplicate person/group element, a duplicate
+                // attribute, or an unknown entity on a grantee
+                // tag would read first-wins or fabricated: the
+                // action is malformed, never a match or a
+                // non-match, like the source/target pre-check.
+                if let Some(inner) = inner {
+                    for element in ["person", "group"] {
+                        let mut occurrences = 0usize;
+                        let mut rest = inner;
+                        while let Some(pos) = rest.find(&format!("<{element}")) {
+                            let after = &rest[pos + element.len() + 1..];
+                            if after
+                                .chars()
+                                .next()
+                                .is_some_and(|ch| ch.is_whitespace() || ch == '/' || ch == '>')
+                            {
+                                occurrences += 1;
+                            }
+                            rest = after;
+                        }
+                        if occurrences > 1 {
+                            return None;
+                        }
+                        if let Some(tag) = find_element_tag(inner, element) {
+                            if tag_has_duplicate_attr(tag) {
+                                return None;
+                            }
+                            for attr in ["name", "role"] {
+                                if tag_attr(tag, attr)
+                                    .is_some_and(|value| !valid_entity_refs(&value))
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+                let target = inner.and_then(|inner| find_element_tag(inner, "target"));
+                let target_matches = target.is_some_and(|tag| {
+                    attr(tag, "project").as_deref() == Some(target_project)
+                        && attr(tag, "package").is_none()
+                });
+                let group_matches = inner
+                    .and_then(|inner| find_element_tag(inner, "group"))
+                    .is_some_and(|tag| {
+                        attr(tag, "name").as_deref() == Some(group)
+                            && attr(tag, "role").as_deref() == Some(role)
+                    });
+                target_matches && group_matches
             }
         })
     }
