@@ -24,9 +24,11 @@ on:
 
 # Weekly + manual: never run two freshness checks at once; do not
 # cancel a running one (it is a long audit, not a PR check).
+# Queued runs wait instead of replacing a pending run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read

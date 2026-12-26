@@ -42,10 +42,12 @@ jobs:
     # cannot report the failure.
     timeout-minutes: 30
     # One bump per pin at a time; different pins run in parallel
-    # and a scheduled run is never cancelled.
+    # and a scheduled run is never cancelled. Queued jobs wait
+    # instead of replacing a pending job.
     concurrency:
       group: ${{ github.workflow }}-${{ matrix.name }}
       cancel-in-progress: false
+      queue: max
     strategy:
       # One pin failing must not cancel the others.
       fail-fast: false
