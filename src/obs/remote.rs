@@ -5667,7 +5667,9 @@ impl<'a> ObsClient<'a> {
     /// ([`RevisionSpec`]), passed verbatim. Requires credentials:
     /// the download sends the client's credentials. The file
     /// is created exclusively, and a failure mid-stream leaves a
-    /// partial file for the caller to delete. Returns the bytes written.
+    /// partial file for the caller to delete. Returns the bytes
+    /// written. This form is unbounded; callers with an expected
+    /// size use [`ObsClient::download_source_to_file_capped`].
     pub fn download_source_to_file(
         &self,
         project: &str,
