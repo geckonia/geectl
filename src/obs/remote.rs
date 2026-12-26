@@ -5618,7 +5618,7 @@ impl<'a> ObsClient<'a> {
     /// the link expanded (`GET
     /// /source/<project>/<package>/<file>?expand=1[&rev=...]`): the
     /// text counterpart of
-    /// [`ObsClient::download_source_expanded_to_file`], for reading a
+    /// [`ObsClient::download_source_routed_to_file`], for reading a
     /// file of the effective file set — a linked package's spec lives
     /// in its link target, and the plain file routes 404 on the link
     /// path. Requires credentials (validated at client construction).
@@ -5676,58 +5676,37 @@ impl<'a> ObsClient<'a> {
         rev: Option<&RevisionSpec>,
         dest: &Path,
     ) -> Result<u64, GeectlError> {
-        validate_project_package(project, package)?;
-        if !valid_obs_filename(file) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS filename: {file:?}"),
-            ));
-        }
-        assert_obs_revision(rev)?;
-        let mut query: Vec<(&str, &str)> = Vec::new();
-        let rev_text;
-        if let Some(rev) = rev {
-            rev_text = rev.to_string();
-            query.push(("rev", &rev_text));
-        }
-        let url = build_url(&self.base, &["source", project, package, file], &query);
-        self.http.get_to_file(&url, &self.credentials, dest)
+        self.download_source_to_file_inner(project, package, file, rev, dest, false, None)
     }
 
-    /// Download file `file` of package `package` in project `project`
-    /// through the link expansion
-    /// (`GET /source/<project>/<package>/<file>?expand=1`), streaming
-    /// the body to `dest` instead of buffering it: the expanded
-    /// counterpart of [`ObsClient::download_source_to_file`]. The
-    /// public file route serves only the package's own files, so a
-    /// pull of a linked package downloads through the authenticated
-    /// source endpoint, which resolves the link for the file read.
-    /// Same validation and `?rev=` forms as
-    /// `download_source_to_file`. Returns the bytes written.
-    pub(crate) fn download_source_expanded_to_file(
+    /// [`ObsClient::download_source_to_file`] with a byte cap
+    /// enforced during the stream (see
+    /// [`crate::http::HttpClient::get_to_file_capped`]): a body
+    /// over `max_bytes` fails with
+    /// [`ErrorKind::ContentTooLarge`] and the partial file
+    /// stays bounded by the cap, whatever size any listing
+    /// reported for the file. The cap may pass the transport's
+    /// 100 MiB in-memory limit: the body streams, so a
+    /// legitimate large source file downloads bounded instead
+    /// of failing the in-memory read or streaming uncapped.
+    pub fn download_source_to_file_capped(
         &self,
         project: &str,
         package: &str,
         file: &str,
         rev: Option<&RevisionSpec>,
         dest: &Path,
+        max_bytes: u64,
     ) -> Result<u64, GeectlError> {
-        validate_project_package(project, package)?;
-        if !valid_obs_filename(file) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS filename: {file:?}"),
-            ));
-        }
-        assert_obs_revision(rev)?;
-        let mut query: Vec<(&str, &str)> = vec![("expand", "1")];
-        let rev_text;
-        if let Some(rev) = rev {
-            rev_text = rev.to_string();
-            query.push(("rev", &rev_text));
-        }
-        let url = build_url(&self.base, &["source", project, package, file], &query);
-        self.http.get_to_file(&url, &self.credentials, dest)
+        self.download_source_to_file_inner(
+            project,
+            package,
+            file,
+            rev,
+            dest,
+            false,
+            Some(max_bytes),
+        )
     }
 
     /// Download file `file` of package `package` in project `project`
@@ -5745,10 +5724,75 @@ impl<'a> ObsClient<'a> {
         dest: &Path,
         expanded: bool,
     ) -> Result<u64, GeectlError> {
+        self.download_source_to_file_inner(project, package, file, rev, dest, expanded, None)
+    }
+
+    /// [`ObsClient::download_source_routed_to_file`] with a
+    /// byte cap enforced during the stream, like
+    /// [`ObsClient::download_source_to_file_capped`]: the
+    /// routed form a checkout bounds by the listing's size.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_source_routed_to_file_capped(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&RevisionSpec>,
+        dest: &Path,
+        expanded: bool,
+        max_bytes: u64,
+    ) -> Result<u64, GeectlError> {
+        self.download_source_to_file_inner(
+            project,
+            package,
+            file,
+            rev,
+            dest,
+            expanded,
+            Some(max_bytes),
+        )
+    }
+
+    /// One streamed source download, plain or expanded, whole
+    /// or capped: the shared body of the
+    /// `download_source_*_to_file` forms. Validation, the
+    /// `?rev=` pin, and the exclusive create are one shape;
+    /// only the route and the cap differ.
+    #[allow(clippy::too_many_arguments)]
+    fn download_source_to_file_inner(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&RevisionSpec>,
+        dest: &Path,
+        expanded: bool,
+        max_bytes: Option<u64>,
+    ) -> Result<u64, GeectlError> {
+        validate_project_package(project, package)?;
+        if !valid_obs_filename(file) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS filename: {file:?}"),
+            ));
+        }
+        assert_obs_revision(rev)?;
+        let mut query: Vec<(&str, &str)> = Vec::new();
         if expanded {
-            self.download_source_expanded_to_file(project, package, file, rev, dest)
-        } else {
-            self.download_source_to_file(project, package, file, rev, dest)
+            query.push(("expand", "1"));
+        }
+        let rev_text;
+        if let Some(rev) = rev {
+            rev_text = rev.to_string();
+            query.push(("rev", &rev_text));
+        }
+        let url = build_url(&self.base, &["source", project, package, file], &query);
+        match max_bytes {
+            Some(max_bytes) => {
+                self.http
+                    .get_to_file_capped(&url, &self.credentials, dest, max_bytes)
+            }
+            None => self.http.get_to_file(&url, &self.credentials, dest),
         }
     }
 
@@ -18406,7 +18450,47 @@ mod tests {
     }
 
     #[test]
-    fn download_source_expanded_to_file_uses_the_authed_route_with_expand() {
+    fn download_source_to_file_capped_bounds_the_stream_by_the_cap() {
+        // The capped streamed source download refuses a body
+        // over the cap with the typed kind and leaves at most
+        // the cap on disk; a body at the cap downloads whole,
+        // past the in-memory limit included.
+        let http = FakeHttp::new().with_get_to_file(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
+            &[7u8; 64],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let path = download_dest("capped");
+        let err = client
+            .download_source_to_file_capped(
+                "openSUSE:Factory",
+                "foo",
+                "foo-1.0.tar.gz",
+                None,
+                &path,
+                16,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 16);
+        let _ = std::fs::remove_file(&path);
+        let written = client
+            .download_source_to_file_capped(
+                "openSUSE:Factory",
+                "foo",
+                "foo-1.0.tar.gz",
+                None,
+                &path,
+                64,
+            )
+            .unwrap();
+        assert_eq!(written, 64);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 64]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn download_source_routed_expanded_uses_the_authed_route_with_expand() {
         // A linked package's files resolve only with `expand=1`,
         // through the authenticated source endpoint — the public
         // route serves the link's own files.
@@ -18418,7 +18502,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let path = download_dest("expanded");
         let written = client
-            .download_source_expanded_to_file("home:alice", "foo-link", "bar.spec", None, &path)
+            .download_source_routed_to_file("home:alice", "foo-link", "bar.spec", None, &path, true)
             .unwrap();
         assert_eq!(written, bytes.len() as u64);
         assert_eq!(std::fs::read(&path).unwrap(), bytes.to_vec());
@@ -18433,7 +18517,7 @@ mod tests {
     }
 
     #[test]
-    fn download_source_expanded_to_file_with_rev_passes_expand_and_rev() {
+    fn download_source_routed_expanded_with_rev_passes_expand_and_rev() {
         // The expanded download composes `?expand=1&rev=...`: the
         // expansion and the revision pin travel together.
         let url_rev = "https://api.opensuse.org/source/home:alice/foo-link/bar.spec?expand=1&rev=2";
@@ -18444,12 +18528,13 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let path = download_dest("expanded-rev");
         let written = client
-            .download_source_expanded_to_file(
+            .download_source_routed_to_file(
                 "home:alice",
                 "foo-link",
                 "bar.spec",
                 Some(&RevisionSpec::Rev(2)),
                 &path,
+                true,
             )
             .unwrap();
         assert_eq!(written, 10);
@@ -18457,12 +18542,13 @@ mod tests {
         let path = download_dest("expanded-md5");
         let md5 = RevisionSpec::parse("AABBCCDDAABBCCDDAABBCCDDAABBCCDD").unwrap();
         let written = client
-            .download_source_expanded_to_file(
+            .download_source_routed_to_file(
                 "home:alice",
                 "foo-link",
                 "bar.spec",
                 Some(&md5),
                 &path,
+                true,
             )
             .unwrap();
         assert_eq!(written, 10);
@@ -18631,12 +18717,13 @@ mod tests {
             );
             assert_eq!(
                 client
-                    .download_source_expanded_to_file(
+                    .download_source_routed_to_file(
                         "openSUSE:Factory",
                         "foo",
                         "foo-1.0.tar.gz",
                         rev,
-                        &path
+                        &path,
+                        true
                     )
                     .unwrap_err()
                     .kind(),
