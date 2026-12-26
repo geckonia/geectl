@@ -2388,12 +2388,13 @@ impl<'a> PullRequestClient<'a> {
     /// Whether a re-read comment carries the anchor the post
     /// asked for. A diff anchor matches through
     /// `CommentAnchor::diff_anchor_matches` (and `add_comment`
-    /// has already verified it by its own re-read, so a plain
-    /// landing fails there first). An anchor without a diff
-    /// position, and no anchor, match any comment: the list
-    /// carries no action placement to check, so an action-only
-    /// anchor's landing is unverified and the caller reports
-    /// it so.
+    /// has already checked it by its own re-read, so a plain
+    /// landing fails there first; an anchor the list cannot
+    /// fully render matches only on the rendered target, file,
+    /// and line). An anchor without a diff position, and no
+    /// anchor, match any comment: the list carries no action
+    /// placement to check, so an action-only anchor's landing
+    /// is unverified and the caller reports it so.
     fn anchor_matches(
         anchor: Option<&CommentAnchor>,
         diff: Option<&crate::obs::request::DiffAnchor>,
