@@ -47,3 +47,10 @@ extend-words = { teh = "teh" }
 [type.changelog-news-dressing]
 extend-glob = ["**/news.rs"]
 extend-words = { nd = "nd", ist = "ist" }
+
+# Base64 fragments of the checked-in OpenPGP test vectors in
+# validators.rs tokenize as words; they are signature bytes,
+# not spelling. Scoped to that file.
+[type.validators-signature-fixture]
+extend-glob = ["**/validators.rs"]
+extend-words = { Ot = "Ot", VOR = "VOR" }

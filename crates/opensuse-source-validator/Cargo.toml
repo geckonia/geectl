@@ -41,6 +41,14 @@ time = { version = "0.3.55", default-features = false }
 # metadata only, so default features (decompression, AES) stay
 # off; encryption is judged from entry flags, never extracted.
 zip = { version = "9.10", default-features = false }
+# Signature verification for the byte-content check: rPGP is a
+# maintained pure-Rust OpenPGP implementation (MIT OR Apache-2.0),
+# so verification needs no system gpg/gpgme and no network or
+# keyserver; default features stay off (no bzip2 payload path).
+# minisign-verify is the zero-dependency verifier from the
+# minisign author for `.minisig` files.
+pgp = { version = "0.23", default-features = false }
+minisign-verify = "0.3"
 
 [dev-dependencies]
 # Changelog tests decode legacy fixtures through the spec-model
