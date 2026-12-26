@@ -2,10 +2,11 @@
 //! against the as-written document model.
 //!
 //! Test-only, no FFI, no new dependency. Skips only when
-//! `rpmspec` is not on PATH — no CI leg installs rpm, so
-//! in CI this skips; it runs where rpm exists (local,
-//! noisynator) and never gates portability. There it
-//! pins the boundary:
+//! `rpmspec` is not on PATH, so environments without rpm
+//! still pass; the `test` CI job installs rpm and sets
+//! `GEECTL_RPMSPEC_EXPECTED`, and there a missing
+//! `rpmspec` fails instead of skipping, so the oracle
+//! cannot silently stop gating. It pins the boundary:
 //!
 //! - rpm evaluates: macros expand, `%if` resolves to the
 //!   taken branch, comments vanish, unknown tags and
@@ -28,8 +29,11 @@ use opensuse_spec_model::document::parse_document;
 
 fn rpmspec_parse(spec: &str) -> Option<(bool, String)> {
     // rpmspec --parse takes a file, not stdin. Only a
-    // missing rpmspec skips; every other failure is a
-    // harness bug and panics, never a silent skip.
+    // missing rpmspec skips, and only where the oracle is
+    // not expected: a leg that installs rpm sets
+    // GEECTL_RPMSPEC_EXPECTED, and there a missing rpmspec
+    // panics instead of silently skipping the oracle.
+    // Every other failure is a harness bug and panics.
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "spec-model-oracle-{}-{}.spec",
@@ -41,7 +45,14 @@ fn rpmspec_parse(spec: &str) -> Option<(bool, String)> {
     let _ = std::fs::remove_file(&path);
     let out = match out {
         Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            assert!(
+                !std::env::var_os("GEECTL_RPMSPEC_EXPECTED").is_some_and(|v| !v.is_empty()),
+                "GEECTL_RPMSPEC_EXPECTED is set but rpmspec is not on PATH: \
+                 the differential oracle must run in this leg, not skip"
+            );
+            return None;
+        }
         Err(e) => panic!("rpmspec present but unusable: {e}"),
     };
     Some((
