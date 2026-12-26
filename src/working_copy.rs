@@ -43,7 +43,10 @@ use crate::config::{Config, Identity};
 use crate::error::{ErrorKind, GeectlError};
 #[cfg(test)]
 use crate::git_runner::classify_git_failure;
-use crate::git_runner::{GIT_TIMEOUT, git_command, git_error, run_git, run_git_inner};
+use crate::git_runner::{
+    GIT_TIMEOUT, HeadBranch, git_command, git_error, head_branch, run_git, run_git_inner,
+    upstream_full_ref, upstream_head, upstream_restorable_by_origin_fetch,
+};
 use crate::gitea::{
     GiteaClient, looks_like_commit_sha, looks_like_full_commit_sha, looks_like_full_sha1,
     scmsync_tracking_branch, validate_gitea_name,
@@ -1241,7 +1244,8 @@ fn parse_origin_repo(url: &str) -> Option<(String, String)> {
 
 /// The checkout's current branch, for the Gitea arm of filing:
 /// the head branch the pull request comes from when the agent
-/// names no `--head`. A detached HEAD has no branch to file from.
+/// names no `--head`. A checkout with no branch checked out
+/// has no branch to file from.
 pub fn current_branch(wc: &WorkingCopy) -> Result<String, GeectlError> {
     match current_branch_name(wc)? {
         Some(branch) => Ok(branch),
@@ -1252,18 +1256,18 @@ pub fn current_branch(wc: &WorkingCopy) -> Result<String, GeectlError> {
     }
 }
 
-/// The checkout's current branch, or `None` when HEAD is detached:
-/// the typed shape of the detached state, so callers that report it
-/// in their own words match on the value instead of on
-/// `current_branch`'s message — a reword there cannot leak another
-/// flag's phrasing into their error.
+/// The checkout's current branch, or `None` when no branch is
+/// checked out — a detached HEAD, or HEAD symref'd to a
+/// non-branch ref, whose abbreviated form reads like a branch
+/// name and must never be taken for one: the typed shape of
+/// that state, so callers that report it in their own words
+/// match on the value instead of on `current_branch`'s message
+/// — a reword there cannot leak another flag's phrasing into
+/// their error.
 fn current_branch_name(wc: &WorkingCopy) -> Result<Option<String>, GeectlError> {
-    let branch = git(&wc.root, "rev-parse", &["--abbrev-ref", "HEAD"], &[])?;
-    let branch = branch.trim();
-    if branch.is_empty() || branch == "HEAD" {
-        Ok(None)
-    } else {
-        Ok(Some(branch.to_string()))
+    match head_branch(&wc.root)? {
+        HeadBranch::Branch(branch) => Ok(Some(branch)),
+        HeadBranch::Detached | HeadBranch::NonBranch(_) => Ok(None),
     }
 }
 
@@ -11169,15 +11173,10 @@ pub fn push(
     // it had before the fetch is the head the checkout last saw,
     // and a fetch that moves it means the remote gained commits
     // the checkout does not have.
-    let upstream_before = match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
-        Ok(sha) => sha.trim().to_string(),
-        Err(_) => {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the working copy has no upstream branch to push to",
-            ));
-        }
-    };
+    // A configured upstream that cannot be resolved refuses
+    // here: the lease below pins this head, and a failed lookup
+    // read as no upstream would leave the push unleased.
+    let upstream_before = require_upstream_head(wc, "push to")?;
     git_network(
         &wc.root,
         "fetch",
@@ -11185,9 +11184,12 @@ pub fn push(
         &env,
         ssh_key_for_live_origin(wc, auth, OriginUrlKind::Fetch)?,
     )?;
-    let upstream_after = git(&wc.root, "rev-parse", &["@{u}"], &[])?
-        .trim()
-        .to_string();
+    let upstream_after = upstream_head(&wc.root)?.ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::WorkingCopyInconsistent,
+            "the working copy's upstream changed during the push: run update, then push again",
+        )
+    })?;
     refuse_when_remote_moved(&upstream_before, &upstream_after)?;
     refuse_on_conflicts(wc)?;
     let upstream_branch = upstream_branch(wc)?;
@@ -11310,9 +11312,7 @@ fn record_push_plan(wc: &WorkingCopy, dry_run: &DryRun) -> Result<(), GeectlErro
     // its upstream is readable from the local refs alone, with
     // no fetch — the same check the live path runs after its
     // fetch, against the head the checkout last synced.
-    let upstream_before = git(&wc.root, "rev-parse", &["@{u}"], &[])?
-        .trim()
-        .to_string();
+    let upstream_before = require_upstream_head(wc, "push to")?;
     let head = git(&wc.root, "rev-parse", &["HEAD"], &[])?
         .trim()
         .to_string();
@@ -11375,10 +11375,11 @@ fn commit_git(
     // lease against the fetched head and guard nothing, so the
     // lease below pins the remote at this pre-fetch head. A
     // checkout with no upstream has no tracking ref to compare:
-    // its push keeps the old shape (see the push below).
-    let upstream_before = git(&wc.root, "rev-parse", &["@{u}"], &[])
-        .ok()
-        .map(|sha| sha.trim().to_string());
+    // its push keeps the old shape (see the push below). A
+    // configured upstream that cannot be resolved is not that
+    // checkout: it refuses here instead of degrading to the
+    // unleased shape.
+    let upstream_before = upstream_head(&wc.root)?;
     // A live commit from a non-PR checkout polls the OBS sync
     // after the push lands: the matched client must exist before
     // the first network operation, or the push lands and the poll
@@ -11396,9 +11397,12 @@ fn commit_git(
         ssh_key_for_live_origin(wc, auth, OriginUrlKind::Fetch)?,
     )?;
     if let Some(before) = &upstream_before {
-        let after = git(&wc.root, "rev-parse", &["@{u}"], &[])?
-            .trim()
-            .to_string();
+        let after = upstream_head(&wc.root)?.ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                "the working copy's upstream changed during the commit: run update, then commit again",
+            )
+        })?;
         refuse_when_remote_moved(before, &after)?;
     }
     refuse_when_remote_ahead(wc)?;
@@ -12276,18 +12280,26 @@ fn record_update_plan(
             }
             match pin {
                 Some(sha) => {
+                    // The live pin resolves the upstream after
+                    // its fetch before it judges the pin, so the
+                    // plan refuses an upstream that fetch cannot
+                    // restore instead of promising the rebase.
+                    // The ancestor judgement itself needs the
+                    // fetched objects and stays live-only.
+                    plan_upstream_head(wc)?;
                     dry_run.note(&format!("would fetch origin and rebase onto {sha}"));
                 }
                 None => {
                     // The plan does not fetch, so the last-fetched
                     // head may not be the head the fetch would
-                    // rebase onto: name it as last fetched.
-                    match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
-                        Ok(sha) => dry_run.note(&format!(
-                            "would fetch origin and rebase onto the upstream head (last fetched: {})",
-                            sha.trim()
+                    // rebase onto: name it as last fetched. A
+                    // gone tracking ref the fetch can restore
+                    // names no last-fetched head.
+                    match plan_upstream_head(wc)? {
+                        Some(sha) => dry_run.note(&format!(
+                            "would fetch origin and rebase onto the upstream head (last fetched: {sha})"
                         )),
-                        Err(_) => dry_run.note(
+                        None => dry_run.note(
                             "would fetch origin and rebase onto the upstream head",
                         ),
                     }
@@ -12658,7 +12670,9 @@ fn refuse_when_outdated_obs(wc: &WorkingCopy, client: &ObsClient) -> Result<(), 
 
 /// Refuse when the remote has commits the checkout does not have,
 /// judged against the last-fetched upstream: `@{u}` when it
-/// resolves, and a checkout with no upstream skips the check.
+/// resolves, and a checkout with no upstream skips the check. A
+/// configured upstream that cannot be resolved refuses instead
+/// of skipping: the check cannot judge a head it cannot read.
 /// `commit_git` fetches first, so its upstream is current; the
 /// dry-run plan does not fetch, so it refuses only when the
 /// checkout is behind what was last fetched.
@@ -12684,7 +12698,7 @@ fn refuse_when_remote_moved(before: &str, after: &str) -> Result<(), GeectlError
 }
 
 fn refuse_when_remote_ahead(wc: &WorkingCopy) -> Result<(), GeectlError> {
-    if let Ok(upstream) = git(&wc.root, "rev-parse", &["@{u}"], &[]) {
+    if let Some(upstream) = upstream_head(&wc.root)? {
         let upstream = upstream.trim();
         let (is_ancestor, code, _, stderr) = git_status(
             &wc.root,
@@ -12705,25 +12719,58 @@ fn refuse_when_remote_ahead(wc: &WorkingCopy) -> Result<(), GeectlError> {
     Ok(())
 }
 
+/// The upstream head a lease or a rebase pins, or the refusal
+/// for a checkout with genuinely no upstream. A configured
+/// upstream that cannot be resolved propagates the lookup
+/// failure: it is never reported as no upstream.
+fn require_upstream_head(wc: &WorkingCopy, purpose: &str) -> Result<String, GeectlError> {
+    upstream_head(&wc.root)?.ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("the working copy has no upstream branch to {purpose}"),
+        )
+    })
+}
+
+/// The upstream head the update plan names: `Some(sha)` for
+/// the last-fetched head, `None` for a gone tracking ref the
+/// live fetch can restore — the plan names no head for it,
+/// and live resolves after the fetch and refuses there if
+/// the restore did not land. A checkout with no upstream
+/// refuses like live, and a configured upstream the fetch
+/// cannot restore (an unknown remote, half of the pair, a
+/// remote the origin fetch does not restore, a malformed
+/// merge ref) refuses with the lookup failure instead of
+/// promising a rebase live would refuse after fetching.
+fn plan_upstream_head(wc: &WorkingCopy) -> Result<Option<String>, GeectlError> {
+    match upstream_head(&wc.root) {
+        Ok(Some(sha)) => Ok(Some(sha)),
+        Ok(None) => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "the working copy has no upstream branch to update from",
+        )),
+        Err(_) if upstream_restorable_by_origin_fetch(&wc.root)? => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// The upstream branch name on origin: the upstream's full name
 /// (`refs/remotes/origin/<branch>`) maps to the remote's branch
 /// of the same name. The push goes to that branch, so the leased
 /// ref is the pushed ref.
 fn upstream_branch(wc: &WorkingCopy) -> Result<String, GeectlError> {
-    let upstream_name = match git(
-        &wc.root,
-        "rev-parse",
-        &["--symbolic-full-name", "@{u}"],
-        &[],
-    ) {
-        Ok(name) => name.trim().to_string(),
-        Err(_) => {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the working copy has no upstream branch to push to",
-            ));
-        }
-    };
+    let upstream_name = upstream_full_ref(&wc.root)?.ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            "the working copy has no upstream branch to push to",
+        )
+    })?;
+    upstream_branch_name(&upstream_name)
+}
+
+/// The branch on origin an upstream full ref names, or the
+/// refusal for an upstream that is not a branch on origin.
+fn upstream_branch_name(upstream_name: &str) -> Result<String, GeectlError> {
     upstream_name
         .strip_prefix("refs/remotes/origin/")
         .map(str::to_string)
@@ -12739,11 +12786,13 @@ fn upstream_branch(wc: &WorkingCopy) -> Result<String, GeectlError> {
 /// origin, or `None` when the checkout has no upstream — a
 /// checkout with no upstream pushes to the same-named branch, the
 /// way `git push origin HEAD` does. A checkout whose upstream is
-/// not a branch on origin has no branch to land on: refuse.
+/// not a branch on origin has no branch to land on: refuse. A
+/// configured upstream that cannot be resolved refuses too:
+/// `None` here is what selects the unleased push shape.
 fn push_upstream_branch(wc: &WorkingCopy) -> Result<Option<String>, GeectlError> {
-    match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
-        Ok(_) => Ok(Some(upstream_branch(wc)?)),
-        Err(_) => Ok(None),
+    match upstream_full_ref(&wc.root)? {
+        Some(upstream_name) => Ok(Some(upstream_branch_name(&upstream_name)?)),
+        None => Ok(None),
     }
 }
 
@@ -13166,15 +13215,7 @@ fn update_git(
                 Some(_) => {
                     pinned_update_target(wc, require_matched_obs_client(client, instance_base)?)?
                 }
-                None => match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
-                    Ok(sha) => sha.trim().to_string(),
-                    Err(_) => {
-                        return Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
-                            "the working copy has no upstream branch to update from",
-                        ));
-                    }
-                },
+                None => require_upstream_head(wc, "update from")?,
             };
             refuse_when_pin_not_ancestor(&wc.root, sha, &upstream)?;
             (sha.clone(), None)
@@ -13319,15 +13360,7 @@ fn update_git(
                     let pin_url = repointed_scmsync_url(wc, &sha);
                     (sha, pin_url)
                 }
-                GitUpdateTarget::Upstream => match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
-                    Ok(sha) => (sha.trim().to_string(), None),
-                    Err(_) => {
-                        return Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
-                            "the working copy has no upstream branch to update from",
-                        ));
-                    }
-                },
+                GitUpdateTarget::Upstream => (require_upstream_head(wc, "update from")?, None),
             }
         }
     };
@@ -29995,6 +30028,60 @@ mod tests {
     }
 
     #[test]
+    fn commit_git_refuses_when_the_upstream_lookup_fails() {
+        // The branch has an upstream configured, but it names a
+        // remote that does not exist, so `@{u}` cannot resolve.
+        // That is a lookup failure, not a checkout with no
+        // upstream: the commit must refuse instead of degrading
+        // to the unleased `push origin HEAD` shape.
+        let dir = TempDirGuard::new("git-upstream-lookup-fails");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &["config", "--local", "branch.main.remote", "nosuchremote"],
+        );
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let err = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            true,
+            false,
+            Some(&auth),
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the checkout's upstream could not be resolved"),
+            "refusal names the lookup failure: {err}"
+        );
+        assert!(
+            !err.to_string().contains("has no upstream"),
+            "lookup failure is not reported as no upstream: {err}"
+        );
+        // Nothing was pushed: the origin still stands at its head.
+        let origin_main = git(&origin.path, "rev-parse", &["main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_main, origin.head);
+        let _ = origin;
+    }
+
+    #[test]
     fn commit_git_refuses_when_the_remote_moved() {
         let dir = TempDirGuard::new("git-outdated");
         let origin = git_origin(&dir.path);
@@ -31634,6 +31721,188 @@ mod tests {
             "plan: {:?}",
             dry_run.plan()
         );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_dry_run_plan_refuses_an_upstream_the_fetch_cannot_restore() {
+        // The plan does not fetch, so a gone tracking ref names
+        // no last-fetched head: the live fetch restores it and
+        // live resolves after the fetch. Every other configured
+        // upstream that cannot be resolved — an unknown remote,
+        // half of the pair, a remote the origin fetch does not
+        // restore, a malformed merge ref, no fetch refspec
+        // mapping the merge ref — stays unresolvable after that
+        // fetch, so the plan refuses it like live instead of
+        // promising a rebase. A checkout with no upstream
+        // refuses too, pinned and unpinned alike: the live pin
+        // resolves the upstream before it judges the pin.
+        let dir = TempDirGuard::new("git-update-plan-upstream");
+        let origin = git_origin(&dir.path);
+        let head = origin.head.clone();
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let plan = |wc: &mut WorkingCopy, rev: Option<&str>| {
+            let dry_run = DryRun::new(true);
+            let result = update_checked(
+                wc,
+                Some(&client),
+                &client.base,
+                rev,
+                Some(&auth),
+                &dry_run,
+                &no_pr_target,
+                None,
+            );
+            (result, dry_run.plan())
+        };
+        let assert_lookup_refusal =
+            |(result, plan): (Result<Option<UpdateReport>, GeectlError>, Vec<String>)| {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("the checkout's upstream could not be resolved"),
+                    "refusal names the lookup failure: {err}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|line| line.contains("would fetch origin and rebase")),
+                    "a refused plan promises no rebase: {plan:?}"
+                );
+            };
+
+        // Both halves configured, the tracking ref gone: the
+        // fetch restores it, so the plan names the rebase
+        // without a last-fetched head, pinned and unpinned.
+        git_ok(&wc.root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let (result, lines) = plan(&mut wc, None);
+        assert!(result.unwrap().is_none());
+        assert!(
+            lines.iter().any(|line| line
+                .contains("would fetch origin and rebase onto the upstream head")
+                && !line.contains("last fetched")),
+            "plan: {lines:?}"
+        );
+        let (result, lines) = plan(&mut wc, Some(head.as_str()));
+        assert!(result.unwrap().is_none());
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&format!("would fetch origin and rebase onto {head}"))),
+            "plan: {lines:?}"
+        );
+
+        // An unknown remote: fetching origin restores nothing.
+        git_ok(
+            &wc.root,
+            &["config", "--local", "branch.main.remote", "nosuchremote"],
+        );
+        assert_lookup_refusal(plan(&mut wc, None));
+        assert_lookup_refusal(plan(&mut wc, Some(head.as_str())));
+
+        // Half of the pair configured, either way.
+        git_ok(
+            &wc.root,
+            &["config", "--local", "branch.main.remote", "origin"],
+        );
+        git_ok(
+            &wc.root,
+            &["config", "--local", "--unset", "branch.main.merge"],
+        );
+        assert_lookup_refusal(plan(&mut wc, None));
+        git_ok(
+            &wc.root,
+            &["config", "--local", "--unset", "branch.main.remote"],
+        );
+        git_ok(
+            &wc.root,
+            &["config", "--local", "branch.main.merge", "refs/heads/main"],
+        );
+        assert_lookup_refusal(plan(&mut wc, None));
+
+        // A known remote that is not origin: the live fetch
+        // fetches origin, so it restores no tracking ref for
+        // this upstream.
+        git_ok(
+            &wc.root,
+            &["remote", "add", "other", origin.path.to_str().unwrap()],
+        );
+        git_ok(
+            &wc.root,
+            &["config", "--local", "branch.main.remote", "other"],
+        );
+        assert_lookup_refusal(plan(&mut wc, None));
+
+        // A malformed merge ref names no branch the fetch can
+        // restore a tracking ref for.
+        git_ok(
+            &wc.root,
+            &["config", "--local", "branch.main.remote", "origin"],
+        );
+        git_ok(
+            &wc.root,
+            &["config", "--local", "branch.main.merge", "main"],
+        );
+        assert_lookup_refusal(plan(&mut wc, None));
+
+        // No fetch refspec maps the merge ref to a tracking
+        // ref: the fetch writes FETCH_HEAD only.
+        git_ok(
+            &wc.root,
+            &["config", "--local", "branch.main.merge", "refs/heads/main"],
+        );
+        git_ok(
+            &wc.root,
+            &["config", "--local", "--unset-all", "remote.origin.fetch"],
+        );
+        assert_lookup_refusal(plan(&mut wc, None));
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        let (result, lines) = plan(&mut wc, None);
+        assert!(result.unwrap().is_none());
+        assert!(
+            lines.iter().any(|line| line
+                .contains("would fetch origin and rebase onto the upstream head")
+                && !line.contains("last fetched")),
+            "plan: {lines:?}"
+        );
+
+        // No upstream at all refuses like live, pinned and
+        // unpinned.
+        git_ok(
+            &wc.root,
+            &["config", "--local", "--unset", "branch.main.remote"],
+        );
+        git_ok(
+            &wc.root,
+            &["config", "--local", "--unset", "branch.main.merge"],
+        );
+        for rev in [None, Some(head.as_str())] {
+            let (result, lines) = plan(&mut wc, rev);
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string()
+                    .contains("has no upstream branch to update from"),
+                "refusal names the missing upstream: {err}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.contains("would fetch origin and rebase")),
+                "a refused plan promises no rebase: {lines:?}"
+            );
+        }
         let _ = origin;
     }
 
@@ -39195,6 +39464,44 @@ mod tests {
     }
 
     #[test]
+    fn push_refuses_when_the_upstream_lookup_fails() {
+        // The branch has an upstream configured, but it names a
+        // remote that does not exist, so `@{u}` cannot resolve:
+        // the push refuses with the lookup failure in live and
+        // dry-run alike, never as a checkout with no upstream,
+        // and nothing is pushed.
+        let dir = TempDirGuard::new("git-push-upstream-lookup-fails");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &["config", "--local", "branch.main.remote", "nosuchremote"],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        for dry_run in [DryRun::new(false), DryRun::new(true)] {
+            let err =
+                push(&mut wc, Some(&client), &client.base, Some(&auth), &dry_run).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("the checkout's upstream could not be resolved"),
+                "refusal names the lookup failure: {err}"
+            );
+            assert!(
+                !err.to_string().contains("has no upstream"),
+                "lookup failure is not reported as no upstream: {err}"
+            );
+        }
+        let origin_main = git(&origin.path, "rev-parse", &["main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_main, origin.head);
+        let _ = origin;
+    }
+
+    #[test]
     fn push_refuses_an_obs_native_checkout() {
         let (dir, mut wc) = obs_checkout_current();
         let http = FakeHttp::new();
@@ -43999,6 +44306,15 @@ esac
         let http = git_checkout_http(&origin.url);
         let wc = do_git_checkout(&http, &dir);
         assert_eq!(current_branch_name(&wc).unwrap(), Some("main".to_string()));
+        // HEAD symref'd to a non-branch ref names no branch: the
+        // remote-tracking ref is not a branch called
+        // `origin/main`.
+        git_ok(
+            &wc.root,
+            &["symbolic-ref", "HEAD", "refs/remotes/origin/main"],
+        );
+        assert_eq!(current_branch_name(&wc).unwrap(), None);
+        git_ok(&wc.root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
         git_ok(&wc.root, &["checkout", "--quiet", "--detach", "HEAD"]);
         assert_eq!(current_branch_name(&wc).unwrap(), None);
         let _ = origin;
