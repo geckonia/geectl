@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-pull\-request\-comment \- Comment on a pull request. Dry\-run by default; mutates only with `\-\-live`
 .SH SYNOPSIS
-\fBgeectl pull\-request comment\fR [\fB\-\-parent\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-comment\fR> <\fIREFERENCE\fR> 
+\fBgeectl pull\-request comment\fR [\fB\-\-parent\fR] [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-action\-id\fR] [\fB\-\-diff\-file\-index\fR] [\fB\-\-filename\fR] [\fB\-\-diff\-line\-number\fR] [\fB\-\-source\-rev\fR] [\fB\-\-target\-rev\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-comment\fR> <\fIREFERENCE\fR> 
 .SH DESCRIPTION
 Comment on a pull request. Dry\-run by default; mutates only with `\-\-live`
 .SH OPTIONS
@@ -14,6 +14,30 @@ The comment text. Values starting with `\-` are taken literally: the body may op
 .TP
 \fB\-\-parent\fR \fI<PARENT>\fR
 The comment being replied to, when this is a reply (OBS only; refused on a Gitea ref)
+.TP
+\fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR
+The target project of the request action the comment is created on. With `\-\-target\-package` it selects the action when the request has more than one
+.TP
+\fB\-\-target\-package\fR \fI<TARGET_PACKAGE>\fR
+The target package of the request action the comment is created on (needs its `\-\-target\-project`)
+.TP
+\fB\-\-action\-id\fR \fI<ACTION_ID>\fR
+The id of the request action the comment is created on, selecting it directly
+.TP
+\fB\-\-diff\-file\-index\fR \fI<DIFF_FILE_INDEX>\fR
+The index of the file in the request diff the comment is on. Needs `\-\-diff\-line\-number`; `\-\-filename` names the file instead
+.TP
+\fB\-\-filename\fR \fI<FILENAME>\fR
+The name of the file in the request diff the comment is on, resolved to its index by the server. Needs `\-\-diff\-line\-number`
+.TP
+\fB\-\-diff\-line\-number\fR \fI<DIFF_LINE_NUMBER>\fR
+The line in the diff file the comment is on, counting from 1. Needs `\-\-diff\-file\-index` or `\-\-filename`
+.TP
+\fB\-\-source\-rev\fR \fI<SOURCE_REV>\fR
+The source revision the diff comment is made against. Without it the server takes the revision from the request action
+.TP
+\fB\-\-target\-rev\fR \fI<TARGET_REV>\fR
+The target revision the diff comment is made against. Without it the server takes the revision from the request action
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

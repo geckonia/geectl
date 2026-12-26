@@ -4613,6 +4613,65 @@ fn request_add_comment_dry_run_text_echoes_the_body() {
 }
 
 #[test]
+fn request_add_comment_diff_anchor_dry_run_carries_the_anchor() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "request",
+            "add-comment",
+            "42",
+            "--body",
+            "please fix",
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "vim",
+            "--filename",
+            "vim.spec",
+            "--diff-line-number",
+            "42",
+        ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["anchor"]["target_project"], "openSUSE:Factory");
+    assert_eq!(value["anchor"]["target_package"], "vim");
+    assert_eq!(value["anchor"]["filename"], "vim.spec");
+    assert_eq!(value["anchor"]["diff_line_number"], 42);
+    assert_eq!(value["dry_run"], true);
+    assert_plan_non_empty(&value);
+}
+
+#[test]
+fn request_add_comment_partial_diff_anchor_fails_closed() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "request",
+            "add-comment",
+            "42",
+            "--body",
+            "please fix",
+            "--diff-line-number",
+            "42",
+        ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
 fn request_search_with_invalid_since_fails_closed_without_credentials() {
     // Auth precedes validation: the date validates while the
     // search builds after the client resolves, so a bad date

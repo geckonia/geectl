@@ -2407,7 +2407,7 @@ fn gitea_pull_request_comment_round_trip() {
         number,
     };
     let comment = PullRequestClient::new(None, Some(&reviewer_client))
-        .comment(&reference, "One nit.", None, &DryRun::new(false))
+        .comment(&reference, "One nit.", None, None, &DryRun::new(false))
         .expect("typed comment comments on the pull request")
         .expect("a live comment returns the comment");
     assert_eq!(comment.author, reviewer);

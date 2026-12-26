@@ -2,18 +2,42 @@
 .el .ds Aq '
 .TH geectl-request-add-comment 1  "geectl-request-add-comment 0.5.3" 
 .SH NAME
-geectl\-request\-add\-comment \- Comment on a submit request, optionally as a reply to another comment
+geectl\-request\-add\-comment \- Comment on a submit request, optionally as a reply to another comment, or anchored to a request action and a diff position with the anchor flags
 .SH SYNOPSIS
-\fBgeectl request add\-comment\fR [\fB\-\-parent\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-comment\fR> <\fIID\fR> 
+\fBgeectl request add\-comment\fR [\fB\-\-parent\fR] [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-action\-id\fR] [\fB\-\-diff\-file\-index\fR] [\fB\-\-filename\fR] [\fB\-\-diff\-line\-number\fR] [\fB\-\-source\-rev\fR] [\fB\-\-target\-rev\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-comment\fR> <\fIID\fR> 
 .SH DESCRIPTION
-Comment on a submit request, optionally as a reply to another comment
+Comment on a submit request, optionally as a reply to another comment, or anchored to a request action and a diff position with the anchor flags
 .SH OPTIONS
 .TP
 \fB\-\-comment\fR \fI<COMMENT>\fR
 The comment text. Values starting with `\-` are taken literally: the body may open with a `\- ` bullet
 .TP
 \fB\-\-parent\fR \fI<PARENT>\fR
-The comment being replied to, when this is a reply
+The comment being replied to, when this is a reply. Refused beside the anchor flags: a reply threads onto its parent\*(Aqs action and anchor
+.TP
+\fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR
+The target project of the request action the comment is created on. With `\-\-target\-package` it selects the action when the request has more than one
+.TP
+\fB\-\-target\-package\fR \fI<TARGET_PACKAGE>\fR
+The target package of the request action the comment is created on (needs its `\-\-target\-project`)
+.TP
+\fB\-\-action\-id\fR \fI<ACTION_ID>\fR
+The id of the request action the comment is created on, selecting it directly
+.TP
+\fB\-\-diff\-file\-index\fR \fI<DIFF_FILE_INDEX>\fR
+The index of the file in the request diff the comment is on. Needs `\-\-diff\-line\-number`; `\-\-filename` names the file instead
+.TP
+\fB\-\-filename\fR \fI<FILENAME>\fR
+The name of the file in the request diff the comment is on, resolved to its index by the server. Needs `\-\-diff\-line\-number`
+.TP
+\fB\-\-diff\-line\-number\fR \fI<DIFF_LINE_NUMBER>\fR
+The line in the diff file the comment is on, counting from 1. Needs `\-\-diff\-file\-index` or `\-\-filename`
+.TP
+\fB\-\-source\-rev\fR \fI<SOURCE_REV>\fR
+The source revision the diff comment is made against. Without it the server takes the revision from the request action
+.TP
+\fB\-\-target\-rev\fR \fI<TARGET_REV>\fR
+The target revision the diff comment is made against. Without it the server takes the revision from the request action
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

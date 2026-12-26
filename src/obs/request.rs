@@ -2741,6 +2741,303 @@ pub struct DiffAnchor {
     pub line: u64,
 }
 
+/// Which file in a request diff a new comment is on: its index in
+/// the diff, or its name, which the server resolves to the index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffFile {
+    /// The file's index in the request diff
+    /// (`diff_file_index`).
+    Index(u64),
+    /// The file's name in the request diff (`filename`).
+    Name(String),
+}
+
+/// Where in a request diff a new comment is anchored: the file,
+/// the line in it, and optionally the source and target revisions
+/// the comment is made against. Built through
+/// [`DiffPosition::new`], so a partial position fails before any
+/// request is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffPosition {
+    /// The file the comment is on.
+    pub file: DiffFile,
+    /// The line in the file the comment is on, counting from 1.
+    pub line: u64,
+    /// The source revision the comment is made against, when the
+    /// caller pins it; otherwise the server takes it from the
+    /// request action.
+    pub source_rev: Option<String>,
+    /// The target revision the comment is made against, when the
+    /// caller pins it; otherwise the server takes it from the
+    /// request action.
+    pub target_rev: Option<String>,
+}
+
+impl DiffPosition {
+    /// Build a diff position from the create parameters. All
+    /// absent reads as no position. A position needs a file — by
+    /// index or by name, not both — and a line; a revision pin
+    /// without a position is refused rather than dropped, since
+    /// the server records revisions only on a diff comment.
+    pub fn new(
+        diff_file_index: Option<u64>,
+        filename: Option<&str>,
+        diff_line_number: Option<u64>,
+        source_rev: Option<&str>,
+        target_rev: Option<&str>,
+    ) -> Result<Option<Self>, GeectlError> {
+        if diff_file_index.is_none()
+            && filename.is_none()
+            && diff_line_number.is_none()
+            && source_rev.is_none()
+            && target_rev.is_none()
+        {
+            return Ok(None);
+        }
+        let file = match (diff_file_index, filename) {
+            (Some(_), Some(_)) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "a diff comment names its file by index or by name, not both",
+                ));
+            }
+            (Some(index), None) => DiffFile::Index(index),
+            (None, Some(filename)) => DiffFile::Name(validate_diff_filename(filename)?),
+            (None, None) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "a diff comment needs its file: --diff-file-index or --filename",
+                ));
+            }
+        };
+        let Some(line) = diff_line_number else {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a diff comment needs its line: --diff-line-number",
+            ));
+        };
+        let position = DiffPosition {
+            file,
+            line,
+            source_rev: validate_diff_rev("source_rev", source_rev)?,
+            target_rev: validate_diff_rev("target_rev", target_rev)?,
+        };
+        position.validate()?;
+        Ok(Some(position))
+    }
+
+    /// Refuse a position whose fields do not form one: a zero
+    /// line, an empty or control-carrying filename, or an empty
+    /// or whitespace-carrying revision pin. [`DiffPosition::new`]
+    /// validates on construction; this re-checks a position built
+    /// field by field.
+    pub fn validate(&self) -> Result<(), GeectlError> {
+        if self.line == 0 {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a diff comment line counts from 1",
+            ));
+        }
+        if let DiffFile::Name(filename) = &self.file {
+            validate_diff_filename(filename)?;
+        }
+        validate_diff_rev("source_rev", self.source_rev.as_deref())?;
+        validate_diff_rev("target_rev", self.target_rev.as_deref())?;
+        Ok(())
+    }
+
+    /// The position as a short phrase for logs and dry-run plans,
+    /// e.g. `vim.spec:42` or `file index 0 line 42`.
+    pub fn describe(&self) -> String {
+        match &self.file {
+            DiffFile::Index(index) => format!("file index {index} line {}", self.line),
+            DiffFile::Name(filename) => format!("{filename}:{}", self.line),
+        }
+    }
+}
+
+/// Validate a diff filename: present and free of control
+/// characters. The name is matched against the request diff by
+/// the server, so its shape is the server's to judge.
+fn validate_diff_filename(filename: &str) -> Result<String, GeectlError> {
+    if filename.is_empty() || filename.chars().any(char::is_control) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid diff filename: {filename:?}"),
+        ));
+    }
+    Ok(filename.to_string())
+}
+
+/// Validate a diff revision pin: absent is fine, present must be
+/// one token. The value is recorded verbatim by the server and
+/// compared against the action's revisions, so its shape is the
+/// server's to judge.
+fn validate_diff_rev(label: &str, rev: Option<&str>) -> Result<Option<String>, GeectlError> {
+    match rev {
+        None => Ok(None),
+        Some(value)
+            if !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            Ok(Some(value.to_string()))
+        }
+        Some(value) => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid {label}: {value:?}"),
+        )),
+    }
+}
+
+/// Where a new request comment lands: the request action it is
+/// created on, selected by target or by action id, and the diff
+/// position it is anchored to, when it is a diff comment. With no
+/// selection the comment lands on the request itself, or on its
+/// only action when a diff position is given. Built through
+/// [`CommentAnchor::new`], so an invalid selection fails before
+/// any request is sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommentAnchor {
+    /// The target project of the action the comment is created
+    /// on, when the target selects it.
+    pub target_project: Option<String>,
+    /// The target package of the action the comment is created
+    /// on; absent for a project-level action.
+    pub target_package: Option<String>,
+    /// The id of the action the comment is created on, when the
+    /// id selects it.
+    pub action_id: Option<u64>,
+    /// The diff position the comment is anchored to, when it is
+    /// a diff comment.
+    pub diff: Option<DiffPosition>,
+}
+
+impl CommentAnchor {
+    /// Build an anchor from its parts. Each part is optional; a
+    /// target package needs its project, since a package name
+    /// alone names nothing, and target names must be valid OBS
+    /// names.
+    pub fn new(
+        target_project: Option<&str>,
+        target_package: Option<&str>,
+        action_id: Option<&str>,
+        diff: Option<DiffPosition>,
+    ) -> Result<Self, GeectlError> {
+        let anchor = CommentAnchor {
+            target_project: target_project.map(str::to_string),
+            target_package: target_package.map(str::to_string),
+            action_id: match action_id {
+                Some(action_id) => Some(validate_request_id(action_id)?),
+                None => None,
+            },
+            diff,
+        };
+        anchor.validate()?;
+        Ok(anchor)
+    }
+
+    /// Refuse an anchor whose parts do not form one: a package
+    /// without its project, an invalid target name, a zero
+    /// action id, or an invalid diff position.
+    /// [`CommentAnchor::new`] validates on construction; this
+    /// re-checks an anchor built field by field.
+    pub fn validate(&self) -> Result<(), GeectlError> {
+        if self.target_package.is_some() && self.target_project.is_none() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a comment anchored to a target package needs its target project",
+            ));
+        }
+        if let Some(project) = &self.target_project
+            && !valid_obs_name(project)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        if let Some(package) = &self.target_package
+            && !valid_obs_name(package)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name: {package:?}"),
+            ));
+        }
+        if self.action_id == Some(0) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a comment action id is a positive number",
+            ));
+        }
+        if let Some(diff) = &self.diff {
+            diff.validate()?;
+        }
+        Ok(())
+    }
+
+    /// True when the anchor selects nothing: the comment lands
+    /// on the request itself.
+    pub fn is_empty(&self) -> bool {
+        self.target_project.is_none()
+            && self.target_package.is_none()
+            && self.action_id.is_none()
+            && self.diff.is_none()
+    }
+
+    /// The anchor as a short phrase for logs and dry-run plans,
+    /// e.g. `openSUSE:Factory/vim vim.spec:42` or
+    /// `action 7 file index 0 line 42`. Empty when the anchor
+    /// selects nothing.
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(project) = &self.target_project {
+            match &self.target_package {
+                Some(package) => parts.push(format!("{project}/{package}")),
+                None => parts.push(project.clone()),
+            }
+        }
+        if let Some(action_id) = self.action_id {
+            parts.push(format!("action {action_id}"));
+        }
+        if let Some(diff) = &self.diff {
+            parts.push(diff.describe());
+        }
+        parts.join(" ")
+    }
+
+    /// The anchor as create query pairs, in parameter order.
+    pub(crate) fn query_pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs: Vec<(&'static str, String)> = Vec::new();
+        if let Some(project) = &self.target_project {
+            pairs.push(("target_project", project.clone()));
+        }
+        if let Some(package) = &self.target_package {
+            pairs.push(("target_package", package.clone()));
+        }
+        if let Some(action_id) = self.action_id {
+            pairs.push(("action_id", action_id.to_string()));
+        }
+        if let Some(diff) = &self.diff {
+            match &diff.file {
+                DiffFile::Index(index) => {
+                    pairs.push(("diff_file_index", index.to_string()));
+                }
+                DiffFile::Name(filename) => {
+                    pairs.push(("filename", filename.clone()));
+                }
+            }
+            pairs.push(("diff_line_number", diff.line.to_string()));
+            if let Some(source_rev) = &diff.source_rev {
+                pairs.push(("source_rev", source_rev.clone()));
+            }
+            if let Some(target_rev) = &diff.target_rev {
+                pairs.push(("target_rev", target_rev.clone()));
+            }
+        }
+        pairs
+    }
+}
+
 /// Split the diff anchor out of a comment body the server rendered
 /// for a comment on a diff: `Inline comment for target: '<target>',
 /// file: '<file>', and line: <line>:\n\n<body>`. The anchor is the
@@ -6727,13 +7024,18 @@ impl<'a> ObsClient<'a> {
 
     /// Comment on submit request `id` (`POST /comments/request/:id`),
     /// with `parent_id` naming the comment being replied to, when this
-    /// is a reply. A new comment cannot be anchored to a diff position:
-    /// the API create takes only the body and `parent_id`, so the diff
-    /// position (`diff_file_index`, `diff_line_number`, `source_rev`,
-    /// `target_rev`) has nowhere to go — anchoring a new comment needs
-    /// the server to accept it (#452). Replying to a diff comment is the only
-    /// anchoring the API offers: the reply's `parent_id` resolves to
-    /// the diff comment's action. An agent comments to discuss a
+    /// is a reply, or `anchor` selecting the request action the
+    /// comment is created on and the diff position it is anchored
+    /// to, when it is a new comment on an action or a diff. The two
+    /// are refused together: a reply threads onto its parent's
+    /// action and anchor, so an anchor beside a parent names two
+    /// landings. The anchor parameters (`target_project`,
+    /// `target_package`, `action_id`, `diff_file_index`,
+    /// `filename`, `diff_line_number`, `source_rev`, `target_rev`)
+    /// are the server's diff-comment create parameters; a server
+    /// without them ignores the parameters and creates a plain
+    /// request comment, so an anchored comment is only as anchored
+    /// as the server it posts to. An agent comments to discuss a
     /// request — asking a question, leaving a note for the reviewer —
     /// without changing its state. The comment text travels as the
     /// request body, as plain text; an empty comment is refused, since
@@ -6747,22 +7049,42 @@ impl<'a> ObsClient<'a> {
         id: &str,
         body: &str,
         parent_id: Option<&str>,
+        anchor: Option<&CommentAnchor>,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
         let id = validate_request_id(id)?;
         let parent = validate_comment_body_and_parent(body, parent_id)?;
+        let anchor = anchor.filter(|anchor| !anchor.is_empty());
+        if let Some(anchor) = anchor {
+            anchor.validate()?;
+            if parent.is_some() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "a reply threads onto its parent comment; an anchor beside --parent names two landings",
+                ));
+            }
+        }
+        let anchored = match anchor {
+            Some(anchor) => format!(" on {}", anchor.describe()),
+            None => String::new(),
+        };
         if !dry_run.allow(&format!(
-            "comment on submit request {id} (comment {})",
+            "comment on submit request {id}{anchored} (comment {})",
             truncate_plan_text(body)
         )) {
             return Ok(());
         }
-        let parent_string;
-        let mut query: Vec<(&str, &str)> = Vec::new();
+        let mut owned_query: Vec<(&str, String)> = Vec::new();
         if let Some(parent) = parent {
-            parent_string = parent.to_string();
-            query.push(("parent_id", &parent_string));
+            owned_query.push(("parent_id", parent.to_string()));
         }
+        if let Some(anchor) = anchor {
+            owned_query.extend(anchor.query_pairs());
+        }
+        let query: Vec<(&str, &str)> = owned_query
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
         let url = build_url(
             &self.base,
             &["comments", "request", &id.to_string()],
@@ -16314,7 +16636,7 @@ description</description>
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        obs.add_comment("42", "looks good to me", None, &dry)
+        obs.add_comment("42", "looks good to me", None, None, &dry)
             .expect("comment posts");
         let calls = http.post_calls();
         assert_eq!(calls.len(), 1);
@@ -16331,7 +16653,7 @@ description</description>
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        obs.add_comment("42", "agreed", Some("1"), &dry)
+        obs.add_comment("42", "agreed", Some("1"), None, &dry)
             .expect("reply posts");
         assert_eq!(
             http.post_calls()[0].0,
@@ -16344,7 +16666,7 @@ description</description>
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        let err = obs.add_comment("42", "", None, &dry).unwrap_err();
+        let err = obs.add_comment("42", "", None, None, &dry).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.post_calls().is_empty());
     }
@@ -16356,7 +16678,9 @@ description</description>
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        let err = obs.add_comment("42", "  \n\t ", None, &dry).unwrap_err();
+        let err = obs
+            .add_comment("42", "  \n\t ", None, None, &dry)
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.post_calls().is_empty());
     }
@@ -16366,7 +16690,7 @@ description</description>
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(true);
-        obs.add_comment("42", "looks good to me", None, &dry)
+        obs.add_comment("42", "looks good to me", None, None, &dry)
             .expect("dry-run comment records");
         assert!(http.post_calls().is_empty());
         assert_eq!(
@@ -16403,9 +16727,141 @@ description</description>
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let err = obs
-            .add_comment("42", "looks good to me", None, &dry)
+            .add_comment("42", "looks good to me", None, None, &dry)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn add_comment_diff_anchor_posts_the_diff_params() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/comments/request/42?target_project=openSUSE%3AFactory&target_package=vim&filename=vim.spec&diff_line_number=42&source_rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&target_rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "<status code=\"ok\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let diff = DiffPosition::new(
+            None,
+            Some("vim.spec"),
+            Some(42),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        )
+        .expect("diff position validates")
+        .expect("diff position present");
+        let anchor = CommentAnchor::new(Some("openSUSE:Factory"), Some("vim"), None, Some(diff))
+            .expect("anchor validates");
+        obs.add_comment("42", "please fix", None, Some(&anchor), &DryRun::new(false))
+            .expect("diff comment posts");
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "please fix");
+    }
+
+    #[test]
+    fn add_comment_action_id_and_file_index_post_the_params() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/comments/request/42?action_id=7&diff_file_index=0&diff_line_number=1",
+            "<status code=\"ok\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let diff = DiffPosition::new(Some(0), None, Some(1), None, None)
+            .expect("diff position validates")
+            .expect("diff position present");
+        let anchor =
+            CommentAnchor::new(None, None, Some("7"), Some(diff)).expect("anchor validates");
+        obs.add_comment("42", "nit", None, Some(&anchor), &DryRun::new(false))
+            .expect("diff comment posts");
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn add_comment_target_without_diff_posts_a_plain_action_comment() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/comments/request/42?target_project=openSUSE%3AFactory&target_package=vim",
+            "<status code=\"ok\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let anchor = CommentAnchor::new(Some("openSUSE:Factory"), Some("vim"), None, None)
+            .expect("anchor validates");
+        obs.add_comment("42", "note", None, Some(&anchor), &DryRun::new(false))
+            .expect("action comment posts");
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn add_comment_refuses_a_parent_with_an_anchor() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let anchor = CommentAnchor::new(Some("openSUSE:Factory"), Some("vim"), None, None)
+            .expect("anchor validates");
+        let err = obs
+            .add_comment("42", "note", Some("1"), Some(&anchor), &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn add_comment_dry_run_plan_names_the_anchor() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let diff = DiffPosition::new(None, Some("vim.spec"), Some(42), None, None)
+            .expect("diff position validates")
+            .expect("diff position present");
+        let anchor = CommentAnchor::new(Some("openSUSE:Factory"), Some("vim"), None, Some(diff))
+            .expect("anchor validates");
+        obs.add_comment("42", "please fix", None, Some(&anchor), &dry)
+            .expect("dry-run diff comment records");
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: comment on submit request 42 on openSUSE:Factory/vim vim.spec:42 (comment please fix)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn diff_position_refuses_partial_and_ambiguous_shapes() {
+        // A line with no file, a file with no line, both file
+        // forms, a zero line, and a revision pin with no diff
+        // position are each refused rather than sent half-formed
+        // or silently dropped.
+        for (index, filename, line, source_rev) in [
+            (None, None, Some(1), None),
+            (Some(0), None, None, None),
+            (None, Some("vim.spec"), None, None),
+            (Some(0), Some("vim.spec"), Some(1), None),
+            (Some(0), None, Some(0), None),
+            (None, None, None, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+            (None, Some(""), Some(1), None),
+        ] {
+            let err = DiffPosition::new(index, filename, line, source_rev, None)
+                .expect_err("partial diff position refuses");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+        assert_eq!(
+            DiffPosition::new(None, None, None, None, None).expect("empty validates"),
+            None
+        );
+    }
+
+    #[test]
+    fn comment_anchor_refuses_a_package_without_its_project_and_bad_names() {
+        for (project, package, action_id) in [
+            (None, Some("vim"), None),
+            (Some(""), None, None),
+            (Some("openSUSE/Factory"), None, None),
+            (Some("openSUSE:Factory"), Some(""), None),
+            (None, None, Some("0")),
+            (None, None, Some("x")),
+        ] {
+            let err = CommentAnchor::new(project, package, action_id, None)
+                .expect_err("bad anchor refuses");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
     }
 
     #[test]

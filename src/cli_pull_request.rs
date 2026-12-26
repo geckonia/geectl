@@ -44,6 +44,7 @@
 //! `show` call away.
 
 use crate::auth::{Credentials, EnvGiteaAuth, SecretValue, dispatch_for_call};
+use crate::cli_request::{CommentAnchorArgs, comment_anchor_json};
 use crate::config;
 use crate::debug::{
     Debug, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
@@ -55,8 +56,8 @@ use crate::gitea::{
 use crate::http::{Timeout, UreqClient};
 use crate::local_build::LocalBuild;
 use crate::obs::{
-    AcceptCleanupOutcome, DryRun, FreshnessOutcome, ObsClient, RequestAction, RequestState,
-    ReviewTarget, VerdictScope,
+    AcceptCleanupOutcome, CommentAnchor, DryRun, FreshnessOutcome, ObsClient, RequestAction,
+    RequestState, ReviewTarget, VerdictScope,
 };
 use crate::output::CommandOutput;
 use crate::plan::add_plan;
@@ -397,6 +398,10 @@ pub struct CommentArgs {
     /// only; refused on a Gitea ref).
     #[arg(long)]
     parent: Option<String>,
+    /// The action and diff anchor for a new comment (OBS only;
+    /// refused on a Gitea ref).
+    #[command(flatten)]
+    anchor: CommentAnchorArgs,
 }
 
 /// Arguments for `pull-request edit`.
@@ -689,26 +694,42 @@ pub fn run_pull_request(
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
                 PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
+                    // Auth precedes validation: the anchor
+                    // validates after the client resolves.
+                    let anchor = args.anchor.anchor()?;
                     let client = PullRequestClient::new(Some(obs), None);
-                    let comment =
-                        client.comment(&reference, &args.body, args.parent.as_deref(), &dry_run)?;
+                    let comment = client.comment(
+                        &reference,
+                        &args.body,
+                        args.parent.as_deref(),
+                        anchor.as_ref(),
+                        &dry_run,
+                    )?;
                     Ok(CommandOutput::new(
-                        comment_payload(&reference, &comment, &dry_run)?,
-                        comment_text(&reference, &comment, &args.body, &dry_run),
+                        comment_payload(&reference, &comment, anchor.as_ref(), &dry_run)?,
+                        comment_text(&reference, &comment, &args.body, anchor.as_ref(), &dry_run),
                     ))
                 }),
                 PullRequestRef::Gitea { .. } => {
                     crate::cli_arms::with_gitea(debug, instance, |gitea| {
+                        let anchor = args.anchor.anchor()?;
                         let client = PullRequestClient::new(None, Some(gitea));
                         let comment = client.comment(
                             &reference,
                             &args.body,
                             args.parent.as_deref(),
+                            anchor.as_ref(),
                             &dry_run,
                         )?;
                         Ok(CommandOutput::new(
-                            comment_payload(&reference, &comment, &dry_run)?,
-                            comment_text(&reference, &comment, &args.body, &dry_run),
+                            comment_payload(&reference, &comment, anchor.as_ref(), &dry_run)?,
+                            comment_text(
+                                &reference,
+                                &comment,
+                                &args.body,
+                                anchor.as_ref(),
+                                &dry_run,
+                            ),
                         ))
                     })
                 }
@@ -2120,10 +2141,12 @@ fn level_act_text(
 }
 
 /// The payload for a comment: the reference, the created comment
-/// (`null` in dry-run), and `dry_run`, plus the plan in dry-run.
+/// (`null` in dry-run), the anchor it was created with, and
+/// `dry_run`, plus the plan in dry-run.
 fn comment_payload(
     reference: &PullRequestRef,
     comment: &Option<ReviewComment>,
+    anchor: Option<&CommentAnchor>,
     dry_run: &DryRun,
 ) -> Result<Value, GeectlError> {
     let mut payload = json!({
@@ -2132,29 +2155,36 @@ fn comment_payload(
             Some(comment) => payload_json(comment)?,
             None => Value::Null,
         },
+        "anchor": comment_anchor_json(anchor),
         "dry_run": dry_run.enabled(),
     });
     add_plan(&mut payload, dry_run);
     Ok(payload)
 }
 
-/// The text for a comment: the reference first, then the created
-/// comment's id and body in live mode.
+/// The text for a comment: the reference first, the anchor when
+/// the comment carries one, then the created comment's id and
+/// body in live mode.
 fn comment_text(
     reference: &PullRequestRef,
     comment: &Option<ReviewComment>,
     body: &str,
+    anchor: Option<&CommentAnchor>,
     dry_run: &DryRun,
 ) -> String {
+    let anchored = match anchor {
+        Some(anchor) => format!(" on {}", anchor.describe()),
+        None => String::new(),
+    };
     if dry_run.enabled() {
-        format!("dry-run: would comment on {reference}: {body}")
+        format!("dry-run: would comment on {reference}{anchored}: {body}")
     } else {
         match comment {
             Some(comment) => format!(
-                "commented on {reference} (comment {} by {}): {}",
+                "commented on {reference}{anchored} (comment {} by {}): {}",
                 comment.id, comment.author, comment.body
             ),
-            None => format!("commented on {reference}: {body}"),
+            None => format!("commented on {reference}{anchored}: {body}"),
         }
     }
 }
@@ -4481,14 +4511,14 @@ mod tests {
         let reference = gitea_reference();
         let comment = Some(fixture_comment());
         let dry_run = DryRun::new(false);
-        let payload = comment_payload(&reference, &comment, &dry_run).unwrap();
+        let payload = comment_payload(&reference, &comment, None, &dry_run).unwrap();
         assert_eq!(payload["reference"], "gitea:openSUSE/geectl#122");
         assert_eq!(payload["comment"]["id"], 7);
         assert_eq!(payload["comment"]["author"], "plusky");
         assert_eq!(payload["comment"]["body"], "One nit.");
         assert_eq!(payload["dry_run"], false);
 
-        let text = comment_text(&reference, &comment, "One nit.", &dry_run);
+        let text = comment_text(&reference, &comment, "One nit.", None, &dry_run);
         for expected in [
             "gitea:openSUSE/geectl#122",
             "comment 7",
@@ -4502,7 +4532,7 @@ mod tests {
         }
 
         let dry_run = DryRun::new(true);
-        let text = comment_text(&reference, &None, "One nit.", &dry_run);
+        let text = comment_text(&reference, &None, "One nit.", None, &dry_run);
         assert_eq!(
             text,
             "dry-run: would comment on gitea:openSUSE/geectl#122: One nit."
