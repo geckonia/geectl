@@ -1456,7 +1456,7 @@ pub(crate) fn ensure_config_absent(path: &Path) -> Result<(), GeectlError> {
 /// dangling symlink in the missing chain, a non-directory
 /// ancestor — refuses, so the dry-run plan never promises a
 /// create on an unproven parent.
-fn ensure_parent_writable(path: &Path) -> Result<(), GeectlError> {
+pub(crate) fn ensure_parent_writable(path: &Path) -> Result<(), GeectlError> {
     let parent = parent_dir(path).ok_or_else(|| {
         GeectlError::new(
             ErrorKind::ConfigError,
@@ -1479,10 +1479,15 @@ fn ensure_parent_writable(path: &Path) -> Result<(), GeectlError> {
                 // ancestor: the lexical walk cannot judge where
                 // the create would really go, so it refuses
                 // instead of promising on the wrong directory.
-                if let Ok(suffix) = parent.strip_prefix(ancestor)
-                    && suffix
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir)
+                // strip_prefix fails only for the relative
+                // chain's '.' ancestor; a '..' anywhere in a
+                // relative parent past a missing component is
+                // judged the same way.
+                let suffix = parent.strip_prefix(ancestor).unwrap_or(parent);
+                if suffix
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                    && parent != ancestor
                 {
                     return Err(GeectlError::new(
                         ErrorKind::ConfigError,
