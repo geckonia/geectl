@@ -6315,6 +6315,135 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
     scan
 }
 
+/// How a `%files` directive binds the entry after it: most
+/// directives (`%attr(...)`, `%config(noreplace)`, `%dir`)
+/// only annotate it, `%doc` / `%license` / `%readme` make it
+/// documentation-relative, and `%exclude` names a path the
+/// package does not ship. One classification serves the
+/// written line and the entries a macro value introduces, so
+/// the two chains cannot drift apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilesDirective {
+    Neutral,
+    Doc,
+    Exclude,
+}
+
+fn files_directive_kind(name: &str) -> Option<FilesDirective> {
+    match name {
+        "attr" | "defattr" | "verify" | "caps" | "lang" | "dir" | "ghost" | "config"
+        | "artifact" | "missingok" => Some(FilesDirective::Neutral),
+        "doc" | "license" | "readme" => Some(FilesDirective::Doc),
+        "exclude" => Some(FilesDirective::Exclude),
+        _ => None,
+    }
+}
+
+/// A `%files` directive chain parsed off the front of one
+/// token: `%exclude%attr(0644,root,root)/usr/man/bar` carries
+/// the exclusion and the entry it binds in one token, while a
+/// spaced chain (`%exclude %attr(...) /usr/man/bar`) arrives
+/// one directive per token and the caller carries the pending
+/// binding across the neutral tokens.
+enum FilesDirectiveChain<'a> {
+    /// The token does not open with a known directive.
+    NotDirective,
+    /// A directive argument does not close.
+    UnclosedArgument,
+    Chain {
+        excluded: bool,
+        doc: bool,
+        remainder: &'a str,
+    },
+}
+
+/// The text after a directive argument's closing paren,
+/// counting nested parens, or `None` when it does not close.
+/// `argument` is the text after the opening paren.
+fn files_directive_argument_tail(argument: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    for (at, ch) in argument.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&argument[at + ch.len_utf8()..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_files_directive_chain(token: &str) -> FilesDirectiveChain<'_> {
+    let mut rest = token;
+    let mut excluded = false;
+    let mut doc = false;
+    let mut saw_directive = false;
+    while let Some(after_percent) = rest.strip_prefix('%') {
+        // A macro expansion opens an entry, not a directive.
+        if after_percent.starts_with(['{', '(']) {
+            break;
+        }
+        let name_len = after_percent
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count();
+        if name_len == 0 {
+            break;
+        }
+        let Some(kind) = files_directive_kind(&after_percent[..name_len]) else {
+            break;
+        };
+        saw_directive = true;
+        match kind {
+            FilesDirective::Neutral => {}
+            FilesDirective::Doc => doc = true,
+            FilesDirective::Exclude => excluded = true,
+        }
+        let mut tail = &after_percent[name_len..];
+        if let Some(paren) = tail.strip_prefix('(') {
+            let Some(after_argument) = files_directive_argument_tail(paren) else {
+                return FilesDirectiveChain::UnclosedArgument;
+            };
+            tail = after_argument;
+        }
+        rest = tail;
+        if !rest.starts_with('%') {
+            break;
+        }
+    }
+    if saw_directive {
+        FilesDirectiveChain::Chain {
+            excluded,
+            doc,
+            remainder: rest,
+        }
+    } else {
+        FilesDirectiveChain::NotDirective
+    }
+}
+
+/// Whether a token is an unknown macro call — bare `%word`, a
+/// parenthesized call `%word(...)`, or a suffixed `%word.txt`
+/// — whose expansion carries entries this scan cannot see. A
+/// `%word/...` token is a path under a macro prefix and
+/// judges by its segments; a known directive token is a
+/// directive, never a call.
+fn is_unknown_files_macro_call(token: &str) -> bool {
+    let Some(word) = token.strip_prefix('%') else {
+        return false;
+    };
+    let name_len = word
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    let (name, tail) = word.split_at(name_len);
+    !name.is_empty() && files_directive_kind(name).is_none() && !tail.starts_with('/')
+}
+
 /// Judge one `%files` entry line: consume the file-directive
 /// chain (`%config(noreplace) %attr(0644,root,root) /path`),
 /// then judge each remaining token as an entry. An unknown
@@ -6346,18 +6475,17 @@ fn judge_files_line(
         let name = &after_percent[..name_len];
         let mut tail = &after_percent[name_len..];
         if let Some(paren) = tail.strip_prefix('(') {
-            let Some(close) = paren.find(')') else {
+            let Some(after_argument) = files_directive_argument_tail(paren) else {
                 scan.add_unjudgeable("a %files directive argument does not close");
                 return;
             };
-            tail = &paren[close + 1..];
+            tail = after_argument;
         }
-        match name {
-            "attr" | "defattr" | "verify" | "caps" | "lang" | "dir" | "ghost" | "config"
-            | "artifact" | "missingok" => {}
-            "doc" | "license" | "readme" => doc_relative = true,
-            "exclude" => excluded = true,
-            _ => {
+        match files_directive_kind(name) {
+            Some(FilesDirective::Neutral) => {}
+            Some(FilesDirective::Doc) => doc_relative = true,
+            Some(FilesDirective::Exclude) => excluded = true,
+            None => {
                 scan.add_unjudgeable("a macro directive inside %files carries entries");
                 return;
             }
@@ -6370,8 +6498,40 @@ fn judge_files_line(
     if excluded {
         return;
     }
+    // A directive chain standing after an entry on the line
+    // binds the entry after it exactly as the leading chain
+    // does: neutral directive tokens preserve a pending
+    // %exclude / %doc binding instead of consuming it.
+    let mut pending_excluded = false;
+    let mut pending_doc = false;
     for entry in split_files_entries(rest) {
-        match judge_files_entry(&entry, doc_relative, redefined, defined) {
+        match parse_files_directive_chain(&entry) {
+            FilesDirectiveChain::Chain {
+                excluded: chain_excluded,
+                doc: chain_doc,
+                remainder: "",
+            } => {
+                pending_excluded |= chain_excluded;
+                pending_doc |= chain_doc;
+                continue;
+            }
+            FilesDirectiveChain::UnclosedArgument => {
+                scan.add_unjudgeable("a %files directive argument does not close");
+                pending_excluded = false;
+                pending_doc = false;
+                continue;
+            }
+            _ => {}
+        }
+        if pending_excluded && !is_unknown_files_macro_call(&entry) && !entry.contains("%(") {
+            pending_excluded = false;
+            pending_doc = false;
+            continue;
+        }
+        let entry_doc_relative = doc_relative || pending_doc;
+        pending_excluded = false;
+        pending_doc = false;
+        match judge_files_entry(&entry, entry_doc_relative, redefined, defined) {
             FilesEntryVerdict::Forbidden => scan.forbidden.push(entry.to_string()),
             FilesEntryVerdict::Clean => {}
             FilesEntryVerdict::Unjudgeable => {
@@ -6386,19 +6546,34 @@ fn judge_files_line(
 /// whole, quotes retained: the expanded entry is split again
 /// with this same function, so a quoted entry a macro value
 /// introduces stays one entry and its quotes are stripped
-/// only when the final entry is judged.
+/// only when the final entry is judged. A known directive's
+/// argument stays one token too, so `%verify(not md5)` and
+/// `%attr(0644, root, root)` do not split into an argument
+/// fragment that could consume a pending binding.
 fn split_files_entries(rest: &str) -> Vec<String> {
     let mut entries = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
     let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut prev = '\0';
     for ch in rest.chars() {
         match ch {
-            '"' if brace_depth == 0 => quoted = !quoted,
+            '"' if brace_depth == 0 && paren_depth == 0 => quoted = !quoted,
             '{' if prev == '%' && !quoted => brace_depth += 1,
             '}' if brace_depth > 0 && !quoted => brace_depth -= 1,
-            ch if ch.is_whitespace() && !quoted && brace_depth == 0 => {
+            '(' if !quoted
+                && brace_depth == 0
+                && (paren_depth > 0
+                    || matches!(
+                        parse_files_directive_chain(&current),
+                        FilesDirectiveChain::Chain { remainder: "", .. }
+                    )) =>
+            {
+                paren_depth += 1;
+            }
+            ')' if !quoted && brace_depth == 0 && paren_depth > 0 => paren_depth -= 1,
+            ch if ch.is_whitespace() && !quoted && brace_depth == 0 && paren_depth == 0 => {
                 if !current.is_empty() {
                     entries.push(std::mem::take(&mut current));
                 }
@@ -6700,7 +6875,6 @@ fn judge_files_entry(
     // same quote handling and judge every entry it carries.
     // A quote that does not wrap a whole entry leaves the
     // boundaries ambiguous and is unjudgeable.
-    let macro_led = entry.trim_start_matches('"').starts_with('%');
     let mut verdict = FilesEntryVerdict::Clean;
     // A macro value can also introduce the directives that
     // prefix an entry (`%exclude /usr/man/...` names a path
@@ -6710,48 +6884,44 @@ fn judge_files_entry(
     let mut excluded_next = false;
     let mut doc_next = false;
     for introduced in split_files_entries(&expanded) {
+        // Every directive form binds exactly as on the
+        // written line: a directive-only token updates the
+        // pending binding and preserves one already pending,
+        // so an argument directive (`%attr(...)`,
+        // `%config(noreplace)`, `%verify(not md5)`,
+        // `%lang(en)`, `%caps(...)`, `%defattr(...)`) between
+        // %exclude / %doc and its entry never consumes the
+        // binding. A glued chain carries its entry as the
+        // remainder (`%exclude%attr(...)/usr/man/bar`).
+        let (token_excluded, token_doc, entry_token) =
+            match parse_files_directive_chain(&introduced) {
+                FilesDirectiveChain::UnclosedArgument => {
+                    return FilesEntryVerdict::Unjudgeable;
+                }
+                FilesDirectiveChain::Chain {
+                    excluded: chain_excluded,
+                    doc: chain_doc,
+                    remainder: "",
+                } => {
+                    excluded_next |= chain_excluded;
+                    doc_next |= chain_doc;
+                    continue;
+                }
+                FilesDirectiveChain::Chain {
+                    excluded: chain_excluded,
+                    doc: chain_doc,
+                    remainder,
+                } => (chain_excluded, chain_doc, remainder),
+                FilesDirectiveChain::NotDirective => (false, false, introduced.as_str()),
+            };
         // A shell expansion carries text this scan cannot
-        // see (`%(echo /usr/man)`).
-        if introduced.contains("%(") {
+        // see (`%(echo /usr/man)`), and an unknown macro call
+        // token carries entries it cannot see, exactly as on
+        // the written line.
+        if entry_token.contains("%(") || is_unknown_files_macro_call(entry_token) {
             return FilesEntryVerdict::Unjudgeable;
         }
-        match introduced.as_str() {
-            "%exclude" => {
-                excluded_next = true;
-                continue;
-            }
-            "%doc" | "%license" | "%readme" => {
-                doc_next = true;
-                continue;
-            }
-            "%dir" | "%ghost" | "%config" | "%artifact" | "%missingok" => continue,
-            _ => {}
-        }
-        // An unknown macro call token — bare `%word`, a
-        // parenthesized call `%word(...)`, or a suffixed
-        // `%word.txt` — carries entries this scan cannot see,
-        // exactly as on the written line. A `%word/...` token
-        // is a path under a macro prefix and judges by its
-        // segments; known file directives with arguments
-        // (`%attr(...)`, `%config(noreplace)`) bind the entry
-        // after them.
-        if let Some(word) = introduced.strip_prefix('%') {
-            let name_len = word
-                .bytes()
-                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                .count();
-            let (name, tail) = word.split_at(name_len);
-            if !name.is_empty()
-                && !tail.starts_with('/')
-                && !matches!(
-                    name,
-                    "attr" | "defattr" | "verify" | "caps" | "lang" | "config"
-                )
-            {
-                return FilesEntryVerdict::Unjudgeable;
-            }
-        }
-        let introduced = if let Some(inner) = introduced
+        let entry_token = if let Some(inner) = entry_token
             .strip_prefix('"')
             .and_then(|rest| rest.strip_suffix('"'))
         {
@@ -6759,19 +6929,19 @@ fn judge_files_entry(
                 return FilesEntryVerdict::Unjudgeable;
             }
             inner
-        } else if introduced.contains('"') {
+        } else if entry_token.contains('"') {
             return FilesEntryVerdict::Unjudgeable;
         } else {
-            introduced.as_str()
+            entry_token
         };
-        if excluded_next {
+        if excluded_next || token_excluded {
             excluded_next = false;
             doc_next = false;
             continue;
         }
-        let entry_doc_relative = doc_relative || doc_next;
+        let entry_doc_relative = doc_relative || doc_next || token_doc;
         doc_next = false;
-        match judge_expanded_files_entry(introduced, entry_doc_relative, macro_led) {
+        match judge_expanded_files_entry(entry_token, entry_doc_relative) {
             FilesEntryVerdict::Forbidden => return FilesEntryVerdict::Forbidden,
             FilesEntryVerdict::Unjudgeable => verdict = FilesEntryVerdict::Unjudgeable,
             FilesEntryVerdict::Clean => {}
@@ -6782,13 +6952,9 @@ fn judge_files_entry(
 
 /// Judge one fully expanded `%files` entry against the
 /// anchored forbidden set, as `judge_files_entry` documents.
-fn judge_expanded_files_entry(
-    expanded: &str,
-    doc_relative: bool,
-    macro_led: bool,
-) -> FilesEntryVerdict {
+fn judge_expanded_files_entry(expanded: &str, doc_relative: bool) -> FilesEntryVerdict {
     let absolute = expanded.starts_with('/');
-    if doc_relative && !absolute && !macro_led {
+    if doc_relative && !absolute {
         return FilesEntryVerdict::Clean;
     }
     let mut segments: Vec<&str> = Vec::new();
@@ -13827,6 +13993,150 @@ mod tests {
             !has_rule(&rules, Severity::Error, "files-forbidden-path"),
             "macro-introduced %exclude passes: {rules:?}"
         );
+        // A macro-introduced directive chain binds exactly as
+        // the written chain: no directive form between
+        // %exclude and its entry consumes the exclusion, and
+        // the same chain without %exclude still errors. Every
+        // directive form the written chain accepts is pinned,
+        // argument forms (including arguments carrying spaces)
+        // and bare forms alike.
+        for directive in [
+            "%attr(0644,root,root)",
+            "%attr(0644, root, root)",
+            "%attr",
+            "%defattr(-,root,root,-)",
+            "%defattr(-, root, root, -)",
+            "%defattr",
+            "%verify(not md5)",
+            "%verify(not size md5 mtime)",
+            "%verify",
+            "%caps(cap_dac_override=ep)",
+            "%caps",
+            "%lang(en)",
+            "%lang",
+            "%config(noreplace)",
+            "%config",
+            "%dir",
+            "%dir(x)",
+            "%ghost",
+            "%ghost(x)",
+            "%artifact",
+            "%artifact(x)",
+            "%missingok",
+            "%missingok(x)",
+            "%doc",
+            "%license",
+            "%readme",
+        ] {
+            let spec = format!(
+                "%define paths %exclude {directive} /usr/man/bar\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                "macro-introduced %exclude {directive} passes: {rules:?}"
+            );
+            let skipped = skipped_lines(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                !skipped
+                    .iter()
+                    .any(|line| line.contains("forbidden-files-paths")),
+                "macro-introduced %exclude {directive} judged, not skipped: {skipped:?}"
+            );
+            // The written chain judges the same way.
+            let spec = format!("{FILES_SPEC_HEAD}%files\n%exclude {directive} /usr/man/bar\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                "written %exclude {directive} passes: {rules:?}"
+            );
+        }
+        // The whole chain at once, and a %doc chain: the
+        // exclusion binds the entry after the chain, and a
+        // documentation entry after argument directives is
+        // judged as documentation.
+        for (define, errors) in [
+            (
+                "%define paths %exclude %attr(0644,root,root) %config(noreplace) \
+                 %verify(not md5) %lang(en) %caps(cap_dac_override=ep) \
+                 %defattr(-,root,root,-) %dir %ghost %artifact %missingok /usr/man/bar",
+                false,
+            ),
+            ("%define paths %doc %attr(0644,root,root) README.md", false),
+            // A documentation-relative entry a macro
+            // introduces binds as the written %doc entry does.
+            (
+                "%define paths %doc %attr(0644,root,root) usr/man/foo.md",
+                false,
+            ),
+            (
+                "%define paths %license %verify(not md5) usr/info/LICENSE",
+                false,
+            ),
+            (
+                "%define paths %exclude %verify(not (md5)) /usr/man/bar",
+                false,
+            ),
+            ("%define paths %license %verify(not md5) LICENSE", false),
+            // Without %exclude the chain exempts nothing.
+            ("%define paths %attr(0644,root,root) /usr/man/bar", true),
+            ("%define paths %config(noreplace) /usr/man/bar", true),
+            ("%define paths %verify(not md5) /usr/man/bar", true),
+            ("%define paths %lang(en) /usr/man/bar", true),
+            (
+                "%define paths %caps(cap_dac_override=ep) /usr/man/bar",
+                true,
+            ),
+            ("%define paths %defattr(-,root,root,-) /usr/man/bar", true),
+            ("%define paths %dir /usr/man/bar", true),
+            // The exclusion binds one entry, not the rest of
+            // the introduced stream.
+            (
+                "%define paths %exclude %attr(0644,root,root) /usr/man/bar /usr/info/bar",
+                true,
+            ),
+            // Glued chains bind as the written chain does.
+            (
+                "%define paths %exclude%attr(0644,root,root)/usr/man/bar",
+                false,
+            ),
+            ("%define paths %exclude/usr/man/bar", false),
+            ("%define paths %exclude %verify(not md5)/usr/man/bar", false),
+            ("%define paths %attr(0644,root,root)/usr/man/bar", true),
+            ("%define paths %dir/usr/man/bar", true),
+            ("%define paths %verify(not md5)/usr/man/bar", true),
+        ] {
+            let spec = format!("{define}\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert_eq!(
+                has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                errors,
+                "{define}: {rules:?}"
+            );
+        }
+        // A directive chain after an entry on the written
+        // line binds the entry after it the same way.
+        for (entry, errors) in [
+            (
+                "/usr/share/foo %exclude %attr(0644,root,root) /usr/man/bar",
+                false,
+            ),
+            (
+                "/usr/share/foo %exclude %verify(not md5) /usr/man/bar",
+                false,
+            ),
+            ("/usr/share/foo %doc usr/man/bar.md", false),
+            ("/usr/share/foo %verify(not md5) /usr/man/bar", true),
+            ("/usr/share/foo %exclude /usr/man/bar /usr/info/bar", true),
+        ] {
+            let spec = format!("{FILES_SPEC_HEAD}%files\n{entry}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert_eq!(
+                has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                errors,
+                "{entry}: {rules:?}"
+            );
+        }
         // A subpackage %files section judges the same way.
         let spec = format!(
             "{FILES_SPEC_HEAD}%package bar\nSummary: bar\n%files bar\n/usr/info/bar.info\n"
@@ -13849,6 +14159,8 @@ mod tests {
             "/usr/share/info/foo.info.gz",
             "/usr/lib/foo/man/bar",
             "%license LICENSE",
+            "%doc %attr(0644,root,root) usr/man/foo.md",
+            "%license %verify(not md5) LICENSE",
             "%doc README.md docs/man/foo.md",
             "%exclude /usr/man/man1/foo.1.gz",
             "%{_datadir}/%{name}/man/foo",
@@ -13990,6 +14302,18 @@ mod tests {
                 "macro-introduced unknown directive",
                 format!(
                     "%define paths %foo_files /usr/share/foo\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n"
+                ),
+            ),
+            (
+                "macro-introduced unclosed directive argument",
+                format!(
+                    "%define paths %exclude %verify(not md5 /usr/man/bar\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n"
+                ),
+            ),
+            (
+                "macro-introduced unknown directive after %exclude",
+                format!(
+                    "%define paths %exclude %foo_files /usr/share/foo\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n"
                 ),
             ),
             (
