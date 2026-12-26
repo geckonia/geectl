@@ -548,18 +548,23 @@ impl ObsClient<'_> {
     /// /source/<target>/_attribute/OSRT:Config`). A 404 means the
     /// target records no config, so the release-tools defaults
     /// stand; any other failure, and any malformed config, is an
-    /// error — never the defaults.
+    /// error — never the defaults. A successful parse, 404
+    /// defaults included, is memoized per target for this
+    /// client's lifetime: every consultation sees the same
+    /// config, and a long-lived consumer picks up a changed
+    /// config only by rebuilding the client.
     pub fn sle_routing_config(
         &self,
         target_project: &str,
     ) -> Result<SleRoutingConfig, GeectlError> {
         validate_obs_names(&[("project", target_project)])?;
-        if let Some(config) = self
+        // The lock is held across the read so concurrent first
+        // consultations cannot observe different configs.
+        let mut memo = self
             .routing_config_memo
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(target_project)
-        {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(config) = memo.get(target_project) {
             return Ok(config.clone());
         }
         let url = build_url(
@@ -573,10 +578,7 @@ impl ObsClient<'_> {
             Err(err) => return Err(err),
         };
         let config = routing_config(body.as_deref(), target_project)?;
-        self.routing_config_memo
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(target_project.to_string(), config.clone());
+        memo.insert(target_project.to_string(), config.clone());
         Ok(config)
     }
 
