@@ -5910,7 +5910,7 @@ enum DowngradeVerdict {
     FiledEpochInvalid,
     BaseEpochInvalid,
     /// The filed EVR is older: epoch or version below the base,
-    /// or a concrete release drop on an epoch+version tie. The
+    /// or a release drop on an epoch+version tie. The
     /// parsed epochs ride along for the EVR spelling.
     Downgrade {
         filed_epoch: u64,
@@ -5919,9 +5919,15 @@ enum DowngradeVerdict {
     /// An epoch+version tie with a missing or empty `Release:`
     /// on either side.
     ReleaseMissing,
-    /// No downgrade: newer, or a tie whose release spellings
-    /// claim no ordering (identical, differing macro, or the
-    /// build-counter placeholder against a concrete release).
+    /// An epoch+version tie whose differing release spellings
+    /// claim no ordering: differing macro skeletons, a macro
+    /// spelling against a concrete release, or a malformed
+    /// spelling. Unjudgeable refuses, like a macro `Version:`.
+    ReleaseUnjudgeable,
+    /// No downgrade: newer, or a tie whose releases order
+    /// equal or newer (identical spellings, the same macro
+    /// skeleton with literal segments not older, or the
+    /// build-counter placeholder).
     Ok,
 }
 
@@ -5944,12 +5950,194 @@ fn parse_epoch(epoch: Option<&str>) -> Option<u64> {
     }
 }
 
+/// Split a release spelling into literal and macro segments.
+/// Only the shallow macro shapes a release carries are
+/// segments: `%{name}` / `%{?name}` and bare `%name`, a name
+/// starting with a letter. Anything else — an unclosed or
+/// empty `%{}`, a parametric or nested macro (`%{lua:...}`,
+/// `%{expand:...}`), `%%`, `%1`, a lone `%` — is malformed,
+/// as is a literal segment carrying characters no EVR
+/// component carries or a release starting with a separator.
+fn release_segments(release: &str) -> Option<Vec<Result<String, String>>> {
+    if !release
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '%')
+    {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut literal = String::new();
+    let mut chars = release.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            literal.push(c);
+            continue;
+        }
+        if !literal.is_empty() {
+            segments.push(Ok(std::mem::take(&mut literal)));
+        }
+        let mac = match chars.peek() {
+            Some('{') => {
+                chars.next();
+                let mut name = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(c);
+                }
+                let bare = name.strip_prefix('?').unwrap_or(&name);
+                if !closed
+                    || !bare.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    || !bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return None;
+                }
+                format!("%{{{name}}}")
+            }
+            Some(c) if c.is_ascii_alphabetic() => {
+                let mut mac = String::from("%");
+                while let Some(c) = chars.peek() {
+                    if c.is_ascii_alphanumeric() || *c == '_' {
+                        mac.push(chars.next().unwrap());
+                    } else {
+                        break;
+                    }
+                }
+                mac
+            }
+            _ => return None,
+        };
+        segments.push(Err(mac));
+    }
+    if !literal.is_empty() {
+        segments.push(Ok(literal));
+    }
+    // Literal segments are EVR text: alphanumerics and the
+    // separators RPM carries, never `-`/`:`/whitespace/`%`.
+    let literal_ok = segments.iter().all(|segment| match segment {
+        Ok(text) => text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^')),
+        Err(_) => true,
+    });
+    literal_ok.then_some(segments)
+}
+
+/// The shape of a literal segment with each digit run folded
+/// to one `#`: `1.10` and `2.0` share `#.#`, `.9` and `1` do
+/// not. Two differing literal segments order soundly only
+/// where both are dotted numerics of one shape — the numeric
+/// difference is decided inside the literals, and the same
+/// macro expansion on both sides cannot flip it. A differing
+/// alphabetic or separator-boundary segment (`1a` against
+/// `1`, `.9` against `1`) is decided at the segment boundary,
+/// where the expansion continues the segment, so it claims
+/// no ordering.
+fn numeric_shape(text: &str) -> Option<String> {
+    if text.is_empty()
+        || !text.chars().all(|c| c.is_ascii_digit() || c == '.')
+        || !text.chars().any(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut shape = String::new();
+    let mut in_digits = false;
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            if !in_digits {
+                shape.push('#');
+            }
+            in_digits = true;
+        } else {
+            shape.push(c);
+            in_digits = false;
+        }
+    }
+    Some(shape)
+}
+
+/// Order two differing release spellings on an epoch+version
+/// tie. Concrete spellings compare as EVR parts. Spellings
+/// sharing one macro skeleton — the same macro segments in
+/// the same places, the standard `0%{?dist}` shape — compare
+/// their differing literal segments where [`numeric_shape`]
+/// allows, so `0%{?dist}` against `1%{?dist}` is the
+/// downgrade it spells; identical literal segments tie. The
+/// OBS build-counter placeholder ties against any well-formed
+/// release: the counter only ever rises. Anything else —
+/// differing macro skeletons, macro against concrete,
+/// boundary-decided literals, malformed — claims no ordering
+/// and refuses in the caller, never passes silently.
+fn release_ordering(filed: &str, current: &str) -> Option<Ordering> {
+    if filed == "<CI_CNT>.<B_CNT>" || current == "<CI_CNT>.<B_CNT>" {
+        let other = if filed == "<CI_CNT>.<B_CNT>" {
+            current
+        } else {
+            filed
+        };
+        let well_formed = is_evr_part(other)
+            || release_segments(other)
+                .is_some_and(|segments| segments.iter().any(|segment| segment.is_err()));
+        return well_formed.then_some(Ordering::Equal);
+    }
+    if is_evr_part(filed) && is_evr_part(current) {
+        return Some(compare_versions(filed, current));
+    }
+    let filed_segments = release_segments(filed)?;
+    let current_segments = release_segments(current)?;
+    if filed_segments.len() != current_segments.len()
+        || !filed_segments.iter().any(|segment| segment.is_err())
+    {
+        return None;
+    }
+    let mut ordering = Ordering::Equal;
+    let mut after_macro = false;
+    for (filed_segment, current_segment) in filed_segments.iter().zip(&current_segments) {
+        match (filed_segment, current_segment) {
+            (Err(filed_macro), Err(current_macro)) if filed_macro == current_macro => {
+                after_macro = true;
+            }
+            (Ok(filed_text), Ok(current_text)) if filed_text == current_text => {
+                after_macro = false;
+            }
+            (Ok(filed_text), Ok(current_text)) => {
+                if numeric_shape(filed_text)? != numeric_shape(current_text)? {
+                    return None;
+                }
+                // A literal right after a macro whose leading
+                // digit runs differ in length (`1` against
+                // `01`) is boundary-decided: a digit-ending
+                // expansion merges into the run and the longer
+                // spelling wins, and an empty conditional
+                // expansion merges the runs either side of the
+                // macro, so no earlier segment decision
+                // survives it either. Refuse regardless.
+                if after_macro {
+                    let leading_digits =
+                        |text: &str| text.chars().take_while(|c| c.is_ascii_digit()).count();
+                    if leading_digits(filed_text) != leading_digits(current_text) {
+                        return None;
+                    }
+                }
+                if ordering == Ordering::Equal {
+                    ordering = compare_versions(filed_text, current_text);
+                }
+                after_macro = false;
+            }
+            _ => return None,
+        }
+    }
+    Some(ordering)
+}
+
 /// Decide the downgrade guard for a matched pair. Epoch and
-/// version decide first; on a tie the release decides only
-/// where both spellings are concrete EVR releases, identical
-/// literal spellings tie, and the OBS build-counter placeholder
-/// ties against a concrete release. A differing macro or
-/// malformed release spelling claims no ordering.
+/// version decide first; on a tie the release decides where
+/// [`release_ordering`] orders the spellings, and a differing
+/// spelling it cannot order refuses unjudgeable.
 fn downgrade_verdict(new_spec: &SpecIdentity, base: &SpecIdentity) -> DowngradeVerdict {
     let Some(filed) = new_spec.version.as_deref() else {
         return DowngradeVerdict::FiledVersionMissing;
@@ -5986,37 +6174,20 @@ fn downgrade_verdict(new_spec: &SpecIdentity, base: &SpecIdentity) -> DowngradeV
             {
                 return DowngradeVerdict::ReleaseMissing;
             }
-            let release_ordering = match (filed_release, current_release) {
-                (Some(filed_release), Some(current_release))
-                    if filed_release == current_release =>
-                {
-                    Some(Ordering::Equal)
-                }
-                (Some(filed_release), Some(current_release))
-                    if is_evr_part(filed_release) && is_evr_part(current_release) =>
-                {
-                    Some(compare_versions(filed_release, current_release))
-                }
-                // The OBS build-counter placeholder carries no
-                // release ordering: against a concrete release
-                // it ties, in either direction.
-                (Some("<CI_CNT>.<B_CNT>"), Some(current_release))
-                    if is_evr_part(current_release) =>
-                {
-                    Some(Ordering::Equal)
-                }
-                (Some(filed_release), Some("<CI_CNT>.<B_CNT>")) if is_evr_part(filed_release) => {
-                    Some(Ordering::Equal)
-                }
-                _ => None,
+            let (Some(filed_release), Some(current_release)) = (filed_release, current_release)
+            else {
+                return DowngradeVerdict::ReleaseMissing;
             };
-            if release_ordering == Some(Ordering::Less) {
-                DowngradeVerdict::Downgrade {
+            if filed_release == current_release {
+                return DowngradeVerdict::Ok;
+            }
+            match release_ordering(filed_release, current_release) {
+                Some(Ordering::Less) => DowngradeVerdict::Downgrade {
                     filed_epoch,
                     current_epoch,
-                }
-            } else {
-                DowngradeVerdict::Ok
+                },
+                Some(_) => DowngradeVerdict::Ok,
+                None => DowngradeVerdict::ReleaseUnjudgeable,
             }
         }
     }
@@ -6076,7 +6247,7 @@ impl SourceValidator for SpecShapeValidator {
         // or release): where it does, the AUTO/dash shape errors
         // stay quiet — one refusal, one voice. Where it does
         // not (a newer dashed version, a tie whose release
-        // spellings claim no ordering), the shape error is the
+        // does not drop), the shape error is the
         // only voice and stands. The verdict is the guard's own
         // decision, shared, so suppression cannot drift from it.
         let downgrade_errors = |identity: &SpecIdentity| {
@@ -7777,18 +7948,20 @@ fn is_boilerplate_word(word: &str, extra: &[&str]) -> bool {
 /// integer refuses the same way (an absent epoch is 0, an epoch
 /// drop is a downgrade even when the version rises, and an
 /// epoch bump covers a version drop). Epoch and version decide
-/// first. On an epoch+version tie the release decides only
-/// where both spellings are concrete EVR releases: identical
-/// literal spellings tie (the standard `0%{?dist}` on both
-/// sides), the OBS build-counter placeholder ties against a
-/// concrete release, and a present-but-empty or absent
-/// `Release:` refuses — no release named is as unreadable as
-/// an empty one, on either side. A differing macro or
-/// malformed release spelling claims no ordering — macro
-/// expansion is not guessed here, and refusing the standard
-/// `0%{?dist}` to `1%{?dist}` bump
-/// would make the guard unusable; the concrete-release
-/// downgrade is the one this rule catches. A spec absent on
+/// first. On an epoch+version tie the release decides:
+/// identical literal spellings tie (the standard `0%{?dist}`
+/// on both sides), spellings sharing one macro skeleton
+/// compare their dotted-numeric literal segments (so
+/// `1%{?dist}` to `0%{?dist}` is
+/// the downgrade it spells, and the bump back passes), the
+/// OBS build-counter placeholder ties, and a present-but-empty
+/// or absent `Release:` refuses — no release named is as
+/// unreadable as an empty one, on either side. A differing
+/// release spelling with no such ordering — differing macro
+/// skeletons, macro against concrete, malformed — refuses
+/// unjudgeable, like a macro `Version:`: macro expansion is
+/// not guessed here, and an unorderable spelling never passes
+/// silently. A spec absent on
 /// either side means no version to compare, so the rule skips
 /// that spec. A first submission has no base, so the rule is
 /// skipped and reported. Every spec the new and base sets
@@ -7886,6 +8059,12 @@ impl SourceValidator for VersionDowngradeValidator {
                         echo_spec_token(&evr_of(matched, current_epoch).to_string())
                     )
                 }
+                DowngradeVerdict::ReleaseUnjudgeable => format!(
+                    "{}: cannot compare versions: the filed Release {:?} and the target Release {:?} claim no ordering, so no downgrade verdict exists",
+                    new_spec.file,
+                    echo_spec_token(new_spec.release.as_deref().unwrap_or_default()),
+                    echo_spec_token(matched.release.as_deref().unwrap_or_default())
+                ),
                 DowngradeVerdict::ReleaseMissing => {
                     let filed_release = new_spec.release.as_deref();
                     let (side, reason) = if matches!(filed_release, None | Some("")) {
@@ -11016,15 +11195,17 @@ mod tests {
             )
             .is_empty()
         );
-        // A concrete release drop on an epoch+version tie is a
+        // A release drop on an epoch+version tie is a
         // downgrade; a release bump is not.
         assert_eq!(
             findings(&spec(None, "2.0", Some("1")), &spec(None, "2.0", Some("2")),).len(),
             1
         );
         assert!(findings(&spec(None, "2.0", Some("2")), &spec(None, "2.0", Some("1")),).is_empty());
-        // Identical macro release spellings tie, and a differing
-        // macro bump claims no ordering rather than refusing.
+        // Identical macro release spellings tie. Spellings
+        // sharing one macro skeleton compare their literal
+        // segments: the standard bump passes and the drop
+        // back is the downgrade it spells.
         assert!(
             findings(
                 &spec(None, "2.0", Some("0%{?dist}")),
@@ -11039,8 +11220,98 @@ mod tests {
             )
             .is_empty()
         );
+        let found = findings(
+            &spec(None, "2.0", Some("0%{?dist}")),
+            &spec(None, "2.0", Some("1%{?dist}")),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].message.contains("is older than"),
+            "{}",
+            found[0].message
+        );
+        // Same-skeleton siblings order the same way: dotted
+        // literals, a leading macro, a bare macro name, and
+        // several macros in one spelling.
+        for (filed, current) in [
+            ("1.0%{?dist}", "1.1%{?dist}"),
+            ("%{?dist}0", "%{?dist}1"),
+            ("0%dist", "1%dist"),
+            ("0%{?dist}.1", "0%{?dist}.2"),
+            ("0%{?a}%{?b}", "1%{?a}%{?b}"),
+        ] {
+            assert_eq!(
+                findings(
+                    &spec(None, "2.0", Some(filed)),
+                    &spec(None, "2.0", Some(current)),
+                )
+                .len(),
+                1,
+                "{filed} vs {current} is a downgrade"
+            );
+            assert!(
+                findings(
+                    &spec(None, "2.0", Some(current)),
+                    &spec(None, "2.0", Some(filed)),
+                )
+                .is_empty(),
+                "{current} vs {filed} is a bump"
+            );
+        }
+        // A differing spelling with no ordering refuses
+        // unjudgeable instead of passing silently: differing
+        // macro skeletons, macro against concrete either way,
+        // and malformed spellings.
+        for (filed, current) in [
+            ("0%{?dist}", "1%{?other}"),
+            ("0%{?dist}", "1"),
+            ("1", "0%{?dist}"),
+            ("0%{?dist", "1%{?dist}"),
+            ("1-2", "2"),
+            // Boundary-decided literals: the macro expansion
+            // continues the segment, so the literal difference
+            // alone orders nothing.
+            ("1a%{?dist}", "1%{?dist}"),
+            ("1%{?dist}", "1a%{?dist}"),
+            ("0%{?dist}.9", "0%{?dist}1"),
+            ("0%{?dist}.1", "0%{?dist}1"),
+            // A post-macro leading digit run differing in
+            // length merges with a digit-ending expansion.
+            ("%{?dist}1", "%{?dist}01"),
+            ("%{?dist}01", "%{?dist}1"),
+            ("0%{?dist}1", "0%{?dist}01"),
+            ("%{?dist}1.10", "%{?dist}01.2"),
+            ("2%{?dist}1", "1%{?dist}01"),
+            ("1%{?dist}01", "2%{?dist}1"),
+            ("10%{?dist}1", "2%{?dist}01"),
+            // Malformed macro and literal shapes.
+            ("1%{}", "0%{}"),
+            ("1%{?}", "0%{?}"),
+            ("1%1", "0%1"),
+            ("1%9abc", "0%9abc"),
+            ("1%_", "0%_"),
+            (".2%{?dist}", ".1%{?dist}"),
+            ("~2%{?dist}", "~1%{?dist}"),
+            ("2%%a%{?dist}", "1%%a%{?dist}"),
+            ("1%{lua:print(1)}", "0%{lua:print(1)}"),
+            ("1%{expand:%{foo}}", "0%{expand:%{foo}}"),
+            // The placeholder does not tie a malformed side.
+            ("<CI_CNT>.<B_CNT>", "0%{?dist"),
+            ("<CI_CNT>.<B_CNT>", "1-2"),
+        ] {
+            let found = findings(
+                &spec(None, "2.0", Some(filed)),
+                &spec(None, "2.0", Some(current)),
+            );
+            assert_eq!(found.len(), 1, "{filed} vs {current}: {found:?}");
+            assert!(
+                found[0].message.contains("claim no ordering"),
+                "{}",
+                found[0].message
+            );
+        }
         // The build-counter placeholder ties against a concrete
-        // release in either direction.
+        // or macro release in either direction.
         assert!(
             findings(
                 &spec(None, "2.0", Some("<CI_CNT>.<B_CNT>")),
@@ -11052,6 +11323,13 @@ mod tests {
             findings(
                 &spec(None, "2.0", Some("1")),
                 &spec(None, "2.0", Some("<CI_CNT>.<B_CNT>")),
+            )
+            .is_empty()
+        );
+        assert!(
+            findings(
+                &spec(None, "2.0", Some("<CI_CNT>.<B_CNT>")),
+                &spec(None, "2.0", Some("1%{?dist}")),
             )
             .is_empty()
         );
@@ -15279,16 +15557,19 @@ mod tests {
         );
         // On an epoch+version tie the release decides the
         // suppression exactly as it decides the guard: a
-        // concrete release drop or a missing release is the
-        // guard's error alone, while identical or differing
-        // macro spellings and the build-counter placeholder
-        // claim no ordering, so the dash voice stands.
+        // concrete or same-skeleton macro release drop, a
+        // missing release, or an unorderable differing
+        // spelling is the guard's error alone, while identical
+        // spellings, a macro bump, and the build-counter
+        // placeholder pass the guard, so the dash voice stands.
         for (new_release, base_release, guard_errors) in [
             (Some("1"), Some("2"), true),
             (None, Some("1"), true),
             (Some(""), Some("1"), true),
             (Some("0%{?dist}"), Some("0%{?dist}"), false),
-            (Some("0%{?dist}"), Some("1%{?dist}"), false),
+            (Some("1%{?dist}"), Some("0%{?dist}"), false),
+            (Some("0%{?dist}"), Some("1%{?dist}"), true),
+            (Some("0%{?dist}"), Some("1"), true),
             (Some("<CI_CNT>.<B_CNT>"), Some("1"), false),
             (Some("1"), Some("<CI_CNT>.<B_CNT>"), false),
             (Some("2"), Some("1"), false),
