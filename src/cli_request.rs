@@ -6251,7 +6251,7 @@ mod tests {
     use crate::auth::Credentials;
     use crate::obs::payload::change_devel_command;
     use crate::obs::request::{SubmitOptions, refile_command, refile_maintenance_incident_command};
-    use crate::obs::test_support::{FakeHttp, RestoreVar, basic_credentials};
+    use crate::obs::test_support::{FakeHttp, RestoreVar, basic_credentials, history_search_url};
     use crate::obs::{ActionStaleness, FreshnessOutcome, parse_comments, parse_request};
     use clap::Parser;
 
@@ -9358,6 +9358,10 @@ mod tests {
                     "devel:languages:python",
                     "python-foo",
                 ),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
                 "<collection matches=\"0\"></collection>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
