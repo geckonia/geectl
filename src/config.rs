@@ -41,7 +41,7 @@ use crate::url::{
     UrlBuilder, authority_has_userinfo, sanitize_authority_for_error, sanitize_url_for_error,
     url_has_credential_pair, url_has_nested_credential_url, url_text_has_userinfo,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Environment variable overriding the OBS endpoint URL.
 pub const OBS_URL_VAR: &str = "GEECTL_OBS_URL";
@@ -1024,7 +1024,7 @@ fn as_instances_table(
             format!("{}: 'instances' must be a table", path.display()),
         )
     })?;
-    let mut seen_upper: HashSet<String> = HashSet::new();
+    let mut seen_upper: HashMap<String, String> = HashMap::new();
     let mut instances = Vec::new();
     for (alias, url) in table {
         validate_alias(alias, &mut seen_upper, path)?;
@@ -1130,12 +1130,16 @@ fn as_instances_table(
 /// (`GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_GITEA_TOKEN_<ALIAS>`,
 /// uppercased), so anything else cannot name a variable. Two
 /// aliases that differ only by case name the same variables and
-/// are refused too. `file` is reserved: it would collide with the
-/// plain `*_FILE` variables (see below). A bad alias is a
-/// `ConfigError` at load time naming the alias.
+/// are refused too, as is a `file_`-prefixed pair (`server` beside
+/// `file_server`): one alias's `*_FILE_<ALIAS>` secret-file
+/// variable is the other's secret variable. `file` is reserved:
+/// it would collide with the plain `*_FILE` variables (see
+/// below). `seen_upper` maps each accepted alias's uppercased
+/// form to the alias as written, for the collision messages. A
+/// bad alias is a `ConfigError` at load time naming the alias.
 fn validate_alias(
     alias: &str,
-    seen_upper: &mut HashSet<String>,
+    seen_upper: &mut HashMap<String, String>,
     path: &Path,
 ) -> Result<(), GeectlError> {
     if alias.is_empty() || !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -1151,9 +1155,10 @@ fn validate_alias(
     // `<ALIAS>` = `FILE` is `GEECTL_GITEA_TOKEN_FILE` — the plain
     // file variable — so one variable would mean two things
     // depending on which URL is called (the same holds for the
-    // OBS password pair). It is the only such collision: the
-    // `_FILE_<ALIAS>` form can never equal a plain variable, and
-    // an empty alias is refused above.
+    // OBS password and API-key pairs). The `_FILE_<ALIAS>` form
+    // can never equal a plain variable, and an empty alias is
+    // refused above; the pair collision below is the other
+    // shape.
     if alias.eq_ignore_ascii_case("file") {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
@@ -1163,7 +1168,29 @@ fn validate_alias(
             ),
         ));
     }
-    if !seen_upper.insert(alias.to_ascii_uppercase()) {
+    let upper = alias.to_ascii_uppercase();
+    // A `file_`-prefixed pair collides across aliases:
+    // `server` reads its secret file from
+    // `GEECTL_GITEA_TOKEN_FILE_SERVER`, and `file_server`
+    // reads its token itself from that same variable (the OBS
+    // password and API-key pairs collide the same way). One
+    // variable would be both a secret and a file path, and a
+    // failed file read would echo the secret as the path.
+    // Either alias alone is fine; the pair is refused.
+    let paired = match upper.strip_prefix("FILE_") {
+        Some(base) => seen_upper.get(base),
+        None => seen_upper.get(&format!("FILE_{upper}")),
+    };
+    if let Some(other) = paired {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "{}: instance aliases {alias:?} and {other:?} collide in credential variables: one alias's secret-file variable (e.g. GEECTL_GITEA_TOKEN_FILE_<ALIAS>) is the other's secret variable; rename one alias",
+                path.display()
+            ),
+        ));
+    }
+    if seen_upper.insert(upper, alias.to_string()).is_some() {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
@@ -1350,7 +1377,9 @@ pub const CONFIG_TEMPLATE: &str = r#"# geectl configuration — endpoint URLs, t
 #   myinstance = "https://gitea.example.org"
 #   GEECTL_GITEA_TOKEN_MYINSTANCE (or GEECTL_GITEA_TOKEN_FILE_MYINSTANCE)
 # 'file' is reserved as an alias (it would collide with the plain
-# GEECTL_GITEA_TOKEN_FILE variable).
+# GEECTL_GITEA_TOKEN_FILE variable), and a 'file_'-prefixed alias
+# cannot sit beside its base alias ('server' + 'file_server'
+# would share credential variables).
 obs_url = "https://api.opensuse.org"
 gitea_url = "https://src.opensuse.org"
 # The output format default: "json" (default) or "text". The
@@ -1646,20 +1675,35 @@ pub enum AddInstance {
 }
 
 /// Check whether an instance can be added: the alias and URL pass the
-/// same validation the loader applies, the alias does not already
-/// name another URL (unless `force`), and no other alias already
-/// names this URL (the loader refuses two aliases for one URL).
-/// Returns what a write would do. No file is touched.
+/// same validation the loader applies (including the
+/// `file_`-prefixed pair collision against the aliases already
+/// configured), the alias does not already name another URL
+/// (unless `force`), and no other alias already names this URL
+/// (the loader refuses two aliases for one URL). Returns what a
+/// write would do. No file is touched.
 pub fn check_add_instance(
     path: &Path,
     alias: &str,
     url: &str,
     force: bool,
 ) -> Result<AddInstance, GeectlError> {
-    let mut seen_upper = HashSet::new();
+    let mut seen_upper = HashMap::new();
     validate_alias(alias, &mut seen_upper, path)?;
     let url = validate_endpoint_url(url, &format!("{}: '[instances] {alias}'", path.display()))?;
     let current = load_config_at(path)?;
+    // The pair collision is against the aliases already
+    // configured: adding `file_server` beside `server` (or the
+    // reverse) splices a file the loader refuses, so the plan
+    // fails here. The alias itself is excluded: replacing or
+    // re-adding it is judged below, not as a collision with
+    // itself.
+    let mut seen_upper: HashMap<String, String> = current
+        .instances
+        .iter()
+        .filter(|(a, _)| !a.eq_ignore_ascii_case(alias))
+        .map(|(a, _)| (a.to_ascii_uppercase(), a.clone()))
+        .collect();
+    validate_alias(alias, &mut seen_upper, path)?;
     if let Some((_, existing_url)) = current
         .instances
         .iter()
@@ -2109,6 +2153,54 @@ mod tests {
                 err.context.contains(&format!("{alias:?}")),
                 "alias {alias:?}"
             );
+        }
+    }
+
+    #[test]
+    fn instances_alias_file_prefixed_pair_collides_in_credential_vars() {
+        // `server` reads its secret file from
+        // `GEECTL_GITEA_TOKEN_FILE_SERVER`; `file_server` reads
+        // its token itself from the same variable. One variable
+        // would be both a secret and a file path, and the
+        // secret would echo as the path in a read error. The
+        // pair is refused at load in either order and any case.
+        for text in [
+            "[instances]\nserver = \"https://api.example.org\"\nfile_server = \"https://gitea.example.org\"\n",
+            "[instances]\nfile_server = \"https://gitea.example.org\"\nserver = \"https://api.example.org\"\n",
+            "[instances]\nSERVER = \"https://api.example.org\"\nFile_Server = \"https://gitea.example.org\"\n",
+        ] {
+            let err = parse_config(text, &config_path()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{text}");
+            assert!(err.context.contains("collide"), "{}", err.context);
+        }
+        // Either alias alone, or beside an unrelated `file_`
+        // alias, names no shared variable and loads.
+        for text in [
+            "[instances]\nfile_server = \"https://gitea.example.org\"\n",
+            "[instances]\nserver = \"https://api.example.org\"\nfile_other = \"https://gitea.example.org\"\n",
+        ] {
+            parse_config(text, &config_path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn add_instance_refuses_a_file_prefixed_alias_pair() {
+        // The plan check refuses the pair in both directions,
+        // before any write: the spliced file would not load.
+        for (existing, added) in [("server", "file_server"), ("file_server", "server")] {
+            let dir = TempDir::new();
+            let path = dir.0.join("config.toml");
+            fs::write(
+                &path,
+                format!("[instances]\n{existing} = \"https://api.example.org\"\n"),
+            )
+            .unwrap();
+            let before = fs::read_to_string(&path).unwrap();
+            let err =
+                check_add_instance(&path, added, "https://gitea.example.org", false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{existing} + {added}");
+            assert!(err.context.contains("collide"), "{}", err.context);
+            assert_eq!(fs::read_to_string(&path).unwrap(), before);
         }
     }
 

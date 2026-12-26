@@ -1640,12 +1640,40 @@ fn ssh_and_basic_refusal(ssh_key_var: &str, basic_var: &str, basic_file_var: &st
     )
 }
 
-/// Refuse an SSH key in one scope beside a password source in
-/// the other when the matching alias URL is also the default
-/// URL: both scopes then name the same instance, so the
-/// same-instance refusal applies across scopes too, in both
-/// directions. Callers invoke this only for that overlap.
-fn refuse_cross_scope_ssh_and_password(
+/// The refusal for a lower-precedence credential source in the
+/// alias scope beside a higher-precedence one in the plain
+/// scope, when both scopes name the same instance: precedence
+/// applies across scopes, so the lower form is refused rather
+/// than silently preferred over the higher one. The message
+/// names the variables to unset, never a value.
+fn cross_scope_precedence_refusal(
+    higher_var: &str,
+    higher_form: &str,
+    lower_var: &str,
+    lower_file_var: &str,
+    lower_form: &str,
+) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::ConfigError,
+        format!(
+            "{higher_var} and a lower-precedence credential source ({lower_var} or {lower_file_var}) are both set for the same OBS instance: {higher_form} outranks {lower_form} across scopes too — unset {lower_var} and {lower_file_var} to use {higher_form}, or unset {higher_var} to use {lower_form}"
+        ),
+    )
+}
+
+/// Refuse a credential pairing across scopes that the
+/// same-instance rules refuse within one scope, when the
+/// matching alias URL is also the default URL: both scopes
+/// then name the same instance. An SSH key in one scope beside
+/// a password source in the other is refused in both
+/// directions, and a lower-precedence alias credential beside
+/// a higher-precedence plain one (alias Bearer beside a plain
+/// SSH key, alias Basic beside a plain Bearer) is refused
+/// rather than silently preferred. A precedence-consistent
+/// pair (alias SSH beside a plain Bearer, alias Bearer beside
+/// a plain password) resolves from the alias scope as before.
+/// Callers invoke this only for that overlap.
+fn refuse_cross_scope_precedence(
     alias_scope: &ObsScopeVars,
     vars: VarLookup<'_>,
 ) -> Result<(), GeectlError> {
@@ -1678,6 +1706,38 @@ fn refuse_cross_scope_ssh_and_password(
             &plain.ssh_key_var,
             &alias_scope.basic_var,
             &alias_scope.basic_file_var,
+        ));
+    }
+    // Precedence across scopes: the alias scope is selected
+    // when it carries any variable, so without this an alias
+    // Bearer would beat a plain SSH key and an alias Basic
+    // pair would beat a plain Bearer, inverting SSH > Bearer
+    // > Basic for the instance both scopes name.
+    let alias_bearer =
+        vars(&alias_scope.bearer_var).is_some() || vars(&alias_scope.bearer_file_var).is_some();
+    if vars(&plain.ssh_key_var).is_some() && alias_bearer {
+        return Err(cross_scope_precedence_refusal(
+            &plain.ssh_key_var,
+            "SSH Signature auth",
+            &alias_scope.bearer_var,
+            &alias_scope.bearer_file_var,
+            "Bearer auth",
+        ));
+    }
+    let plain_bearer = vars(&plain.bearer_var).is_some() || vars(&plain.bearer_file_var).is_some();
+    if plain_bearer && alias_password {
+        // Name the plain Bearer variable actually set.
+        let higher_var = if vars(&plain.bearer_var).is_some() {
+            &plain.bearer_var
+        } else {
+            &plain.bearer_file_var
+        };
+        return Err(cross_scope_precedence_refusal(
+            higher_var,
+            "Bearer auth",
+            &alias_scope.basic_var,
+            &alias_scope.basic_file_var,
+            "Basic auth",
         ));
     }
     Ok(())
@@ -2478,7 +2538,7 @@ enum ObsScopeSelection {
     /// scope is an instance alias's; `also_default` when that
     /// alias's URL is also the configured default, so the
     /// plain scope names the same instance and the
-    /// cross-scope SSH/password refusal applies.
+    /// cross-scope precedence refusal applies.
     Scope {
         scope: ObsScopeVars,
         alias: Option<String>,
@@ -2561,8 +2621,8 @@ fn select_obs_scope(
 impl ObsScopeSelection {
     /// The `--instance` selection: strictly the named alias's
     /// scope, plain variables never borrowed — except the
-    /// same-instance cross-scope refusal when the alias URL
-    /// is also the configured default.
+    /// same-instance cross-scope precedence refusal when the
+    /// alias URL is also the configured default.
     fn for_instance(
         alias: &str,
         default_url: &str,
@@ -2598,7 +2658,7 @@ fn resolve_obs_selection(
             also_default,
         } => {
             if alias.is_some() && also_default {
-                refuse_cross_scope_ssh_and_password(&scope, vars)?;
+                refuse_cross_scope_precedence(&scope, vars)?;
             }
             resolve_obs_scope(&scope, vars, read_file, open_file)
         }
@@ -2720,9 +2780,11 @@ fn resolve_obs_scope(
 /// URL is also the configured default (`default_url`), the
 /// plain and alias scopes name the same instance, so an SSH
 /// key in one beside a password source in the other is
-/// refused in both directions, exactly as on the per-URL
-/// path — `--instance` is not an exception to the
-/// same-instance rule. A missing credential for the named
+/// refused in both directions, and a lower-precedence alias
+/// credential beside a higher-precedence plain one is refused
+/// rather than preferred, exactly as on the per-URL path —
+/// `--instance` is not an exception to the same-instance
+/// rule. A missing credential for the named
 /// instance is a `MissingCredentials` naming the variables to
 /// set — it fails closed even when nothing is configured
 /// anywhere, like [`resolve_obs_for_url`] — both refuse a
@@ -7417,6 +7479,96 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Basic { .. }));
+    }
+
+    #[test]
+    fn obs_cross_scope_lower_form_refused_when_plain_scope_outranks_alias() {
+        // Alias URL = default: both scopes name the same
+        // instance, so precedence (SSH, then Bearer, then
+        // Basic) applies across scopes. An alias Bearer beside
+        // a plain SSH key, and an alias Basic pair beside a
+        // plain Bearer, are refused naming the variables to
+        // unset — the lower form never silently beats the
+        // higher one, on the per-URL and `--instance` paths.
+        let table = instances(&[("example", "https://api.opensuse.org")]);
+        for map in [
+            vars(&[
+                ("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token"),
+                (OBS_USERNAME_VAR, "alice"),
+                (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+            ]),
+            vars(&[
+                ("GEECTL_OBS_APIKEY_FILE_EXAMPLE", "/run/secrets/apikey"),
+                (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+            ]),
+            vars(&[
+                ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                ("GEECTL_OBS_PASSWORD_EXAMPLE", "s3cr3t"),
+                (OBS_APIKEY_VAR, "plain-token"),
+            ]),
+            vars(&[
+                ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                ("GEECTL_OBS_PASSWORD_FILE_EXAMPLE", "/run/secrets/pw"),
+                (OBS_APIKEY_FILE_VAR, "/run/secrets/apikey"),
+            ]),
+        ] {
+            let err = resolve_obs_for_url(
+                "https://api.opensuse.org",
+                "https://api.opensuse.org",
+                &table,
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+            assert!(!err.context.contains("alias-token"), "{}", err.context);
+            assert!(!err.context.contains("plain-token"), "{}", err.context);
+            assert!(!err.context.contains("s3cr3t"), "{}", err.context);
+            let err = resolve_obs_for_instance(
+                "example",
+                "https://api.opensuse.org",
+                &table,
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+        }
+        // Precedence-consistent pairs still resolve from the
+        // alias scope: alias SSH over a plain Bearer, and an
+        // alias Bearer over a plain Basic pair.
+        let map = vars(&[
+            ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+            ("GEECTL_OBS_SSH_KEY_EXAMPLE", TEST_FINGERPRINT),
+            (OBS_APIKEY_VAR, "plain-token"),
+        ]);
+        let creds = resolve_obs_for_url(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Signature { .. }));
+        let map = vars(&[
+            ("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token"),
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_PASSWORD_VAR, "s3cr3t"),
+        ]);
+        let creds = resolve_obs_for_url(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Bearer { .. }));
     }
 
     #[test]

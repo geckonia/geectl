@@ -4765,8 +4765,11 @@ impl<'a> GiteaClient<'a> {
     /// name is refused client-side — the tree pins the blob, so a
     /// ref-resolving read can never substitute another tree's
     /// content for it. The response's own SHA is verified against
-    /// the one asked for, like `pr_get`'s number check: a server
-    /// that answers for another blob is a server error.
+    /// the one asked for, like `pr_get`'s number check, and the
+    /// decoded content is hashed as a git blob and verified
+    /// against that SHA: a server that answers for another blob,
+    /// or with empty or truncated bytes under the pinned SHA, is
+    /// a server error.
     pub fn repo_blob(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
         self.repo_blob_inner(owner, repo, sha, None)
     }
@@ -8802,7 +8805,12 @@ fn blob_transport_cap(max_bytes: usize) -> usize {
 /// When the server supplies a size, the decoded bytes must
 /// match it: a blob above the server's cap answers with omitted
 /// content and a nonzero size, which must never read as an
-/// empty file.
+/// empty file. The decoded bytes are then hashed as a git blob
+/// (`blob <len>\0` plus the content, SHA-1 for a 40-hex SHA and
+/// SHA-256 for a 64-hex one) and must hash to the requested
+/// SHA, so a response echoing the SHA over empty, truncated, or
+/// substituted bytes — with or without an advertised size —
+/// never reads as the pinned blob.
 fn parse_blob(
     body: &str,
     owner: &str,
@@ -8883,7 +8891,177 @@ fn parse_blob(
             ),
         ));
     }
+    let computed = git_blob_hash(sha, &decoded);
+    if !computed.eq_ignore_ascii_case(sha) {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected Gitea blob response for {owner}/{repo}@{sha}: content hash {computed} does not match the requested blob SHA"
+            ),
+        ));
+    }
     Ok(decoded)
+}
+
+/// The git blob hash of `content` in the form `sha` names:
+/// SHA-1 for a 40-hex SHA, SHA-256 for a 64-hex one, over
+/// `blob <len>\0` plus the content. Any other length hashes to
+/// the empty string, which matches no requested SHA; the blob
+/// read validates the length before the response is parsed.
+fn git_blob_hash(sha: &str, content: &[u8]) -> String {
+    let header = format!("blob {}\0", content.len());
+    if sha.len() == 40 {
+        return git_blob_sha1(content);
+    }
+    let digest: Vec<u8> = match sha.len() {
+        64 => {
+            use sha2::Digest as _;
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(header.as_bytes());
+            hasher.update(content);
+            hasher.finalize().to_vec()
+        }
+        _ => return String::new(),
+    };
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The SHA-1 git blob hash of `content`, hex: the 40-hex form
+/// of [`git_blob_hash`], named for the fixture helpers that
+/// build a tree entry and its blob from one content.
+pub(crate) fn git_blob_sha1(content: &[u8]) -> String {
+    let header = format!("blob {}\0", content.len());
+    let mut hasher = Sha1::new();
+    hasher.update(header.as_bytes());
+    hasher.update(content);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// SHA-1 (FIPS 180-1), for verifying a 40-hex git blob SHA
+/// against the content a server answered with. The tree carries
+/// no SHA-1 library — `sha2` covers the 64-hex form — and the
+/// digest here is a content identity check against a pinned
+/// SHA, never a signature. Pinned by the git blob vectors in
+/// the tests, including a multi-block content.
+struct Sha1 {
+    state: [u32; 5],
+    buffered: [u8; 64],
+    buffered_len: usize,
+    total_len: u64,
+}
+
+impl Sha1 {
+    fn new() -> Self {
+        Sha1 {
+            state: [
+                0x6745_2301,
+                0xefcd_ab89,
+                0x98ba_dcfe,
+                0x1032_5476,
+                0xc3d2_e1f0,
+            ],
+            buffered: [0; 64],
+            buffered_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buffered_len > 0 {
+            let take = (64 - self.buffered_len).min(data.len());
+            self.buffered[self.buffered_len..self.buffered_len + take]
+                .copy_from_slice(&data[..take]);
+            self.buffered_len += take;
+            data = &data[take..];
+            if self.buffered_len == 64 {
+                let block = self.buffered;
+                self.compress(&block);
+                self.buffered_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let (block, rest) = data.split_at(64);
+            let mut full = [0u8; 64];
+            full.copy_from_slice(block);
+            self.compress(&full);
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.buffered[..data.len()].copy_from_slice(data);
+            self.buffered_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buffered_len != 56 {
+            self.update(&[0]);
+        }
+        // The length append must not count toward total_len;
+        // update() already ran, so feed the length through the
+        // buffer directly: buffered_len is 56, eight bytes fill
+        // the block exactly.
+        self.buffered[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffered;
+        self.compress(&block);
+        let mut out = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (
+            self.state[0],
+            self.state[1],
+            self.state[2],
+            self.state[3],
+            self.state[4],
+        );
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = next;
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+    }
 }
 
 /// Parse a git-trees response into its typed form. The tree SHA
@@ -12257,7 +12435,7 @@ mod tests {
 
     #[test]
     fn repo_blob_reads_the_pinned_blob_bytes() {
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let sha = "73804e560aa213aade7778337ad0dcb0a7ed6bd1c1cf14272c178cc4729f3ed0";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
             &blob_json(sha, "Name:           foo\n"),
@@ -12268,7 +12446,7 @@ mod tests {
 
     #[test]
     fn repo_blob_refuses_a_response_for_another_blob() {
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let sha = "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60";
         let other = "e876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
@@ -12285,7 +12463,7 @@ mod tests {
         // The response names a blob whose SHA carries a line
         // break: the error text flattens it instead of handing
         // the terminal a second line.
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let sha = "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60";
         let other = "e876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0\\n injected";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
@@ -12301,7 +12479,7 @@ mod tests {
 
     #[test]
     fn repo_blob_refuses_a_non_base64_encoding() {
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let sha = "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
             &format!("{{\"sha\": \"{sha}\", \"size\": 5, \"content\": \"aGVsbG8=\", \"encoding\": \"utf-8\"}}"),
@@ -12317,7 +12495,7 @@ mod tests {
         // Gitea omits the content of a blob above its cap while
         // reporting a nonzero size: the read must refuse instead
         // of becoming an empty file.
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let sha = "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
             &format!(
@@ -12333,7 +12511,7 @@ mod tests {
 
     #[test]
     fn repo_blob_rejects_content_longer_than_the_advertised_size() {
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let sha = "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
             &format!("{{\"sha\": \"{sha}\", \"size\": 3, \"content\": \"aGVsbG8=\", \"encoding\": \"base64\"}}"),
@@ -12347,8 +12525,9 @@ mod tests {
 
     #[test]
     fn repo_blob_accepts_a_blob_without_an_advertised_size() {
-        // No size field: no check runs, the decoded bytes stand.
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        // No size field: the content hash still proves the
+        // bytes are the pinned blob.
+        let sha = "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
             &format!("{{\"sha\": \"{sha}\", \"content\": \"aGVsbG8=\", \"encoding\": \"base64\"}}"),
@@ -12358,11 +12537,90 @@ mod tests {
     }
 
     #[test]
+    fn repo_blob_rejects_content_that_does_not_hash_to_the_sha() {
+        // The response echoes the requested SHA and a matching
+        // size, but the bytes are not that blob: the content
+        // hash is the proof, in both SHA forms.
+        for (sha, content) in [
+            // sha256 blob of "hello", answered with "hellp".
+            (
+                "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60",
+                "hellp",
+            ),
+            // sha1 blob of "hello\n", answered with "hello".
+            ("ce013625030ba8dba906f756967f9e9ca394464a", "hello"),
+        ] {
+            let http = FakeHttp::new().with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
+                &blob_json(sha, content),
+            );
+            let err = client(&http)
+                .repo_blob("openSUSE", "Leap", sha)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{sha}");
+            assert!(err.to_string().contains("hash"), "{err}");
+        }
+        // The sha1 form reads whole when the bytes are the blob.
+        let sha = "ce013625030ba8dba906f756967f9e9ca394464a";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
+            &blob_json(sha, "hello\n"),
+        );
+        let bytes = client(&http).repo_blob("openSUSE", "Leap", sha).unwrap();
+        assert_eq!(bytes, b"hello\n");
+    }
+
+    #[test]
+    fn repo_blob_rejects_empty_content_without_a_size() {
+        // No size field and no content for a non-empty pinned
+        // blob: without the hash this read as an empty file.
+        let sha = "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
+            &format!("{{\"sha\": \"{sha}\", \"content\": \"\", \"encoding\": \"base64\"}}"),
+        );
+        let err = client(&http)
+            .repo_blob("openSUSE", "Leap", sha)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("hash"), "{err}");
+    }
+
+    #[test]
+    fn git_blob_hash_matches_git_vectors() {
+        // The empty blob and a multi-block blob, both forms:
+        // the SHA-1 implementation is pinned against git's own
+        // object hashes, not against itself.
+        assert_eq!(
+            git_blob_hash("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", b""),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert_eq!(
+            git_blob_hash(
+                "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+                b""
+            ),
+            "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+        );
+        assert_eq!(
+            git_blob_hash("a50be72b20f0e3f078d252e8e56b11b4bec67509", &[b'a'; 1000]),
+            "a50be72b20f0e3f078d252e8e56b11b4bec67509"
+        );
+        assert_eq!(
+            git_blob_hash(
+                "fc358af5d918ae5078bf95e047acd8274e3adc0f846e1a11b4ab8d5b5eb92f00",
+                &[b'a'; 1000]
+            ),
+            "fc358af5d918ae5078bf95e047acd8274e3adc0f846e1a11b4ab8d5b5eb92f00"
+        );
+    }
+
+    #[test]
     fn repo_blob_capped_reads_a_blob_at_the_cap() {
         // A blob exactly at the decoded cap reads whole, and
         // the transport cap recorded for the read is the
         // derived JSON bound, not the decoded cap itself.
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let sha = "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60";
         let url = format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}");
         let http = FakeHttp::new().with_get(&url, &blob_json(sha, "hello"));
         let bytes = client(&http)
@@ -12380,7 +12638,7 @@ mod tests {
         // A blob over the decoded cap refuses with the typed
         // kind naming the blob and the cap: the caller's
         // budget verdict, not a server error.
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let sha = "fee53a18d32820613c0527aa79be5cb30173c823a9b448fa4817767cc84c6f03";
         let url = format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}");
         let http = FakeHttp::new().with_get(&url, &blob_json(sha, "hello world"));
         let err = client(&http)
@@ -12396,7 +12654,7 @@ mod tests {
         // carries the advertised size: over the caller's cap
         // it refuses as over-cap, never as an empty blob or a
         // size mismatch.
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let sha = "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60";
         let url = format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}");
         let http = FakeHttp::new().with_get(
             &url,
@@ -12413,7 +12671,7 @@ mod tests {
 
     #[test]
     fn repo_blob_capped_refuses_a_zero_cap_without_http() {
-        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let sha = "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60";
         let http = FakeHttp::new();
         let err = client(&http)
             .repo_blob_capped("openSUSE", "Leap", sha, 0)
