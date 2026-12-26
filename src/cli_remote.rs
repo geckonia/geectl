@@ -8754,6 +8754,7 @@ fn convert_to_gitea(
             Some(&pin),
             &dest,
             file.md5.as_deref(),
+            file.size,
             true,
         )?;
     }

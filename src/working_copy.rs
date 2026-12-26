@@ -4395,7 +4395,12 @@ pub fn checkout_project(
 /// disk, so a revision that landed between the listing and the
 /// download (or a corrupt transfer) is refused before the file is
 /// used. `expected_md5` is `None` when the listing carries no md5:
-/// the download is still pinned, just not verified.
+/// the download is still pinned, just not verified. When the
+/// listing carries a size, the stream is capped at it during
+/// the read: a body past the listed size refuses while it
+/// downloads instead of filling the disk ahead of the md5
+/// verdict. A listing without a size streams whole, bounded
+/// by the md5 check after.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn download_verified(
     client: &ObsClient,
@@ -4405,9 +4410,17 @@ pub(crate) fn download_verified(
     rev: Option<&RevisionSpec>,
     dest: &Path,
     expected_md5: Option<&str>,
+    expected_size: Option<u64>,
     expanded: bool,
 ) -> Result<(), GeectlError> {
-    client.download_source_routed_to_file(project, package, name, rev, dest, expanded)?;
+    match expected_size {
+        Some(size) => client.download_source_routed_to_file_capped(
+            project, package, name, rev, dest, expanded, size,
+        )?,
+        None => {
+            client.download_source_routed_to_file(project, package, name, rev, dest, expanded)?
+        }
+    };
     if let Some(expected) = expected_md5 {
         let actual = md5_of_file(dest)?;
         if actual != expected {
@@ -4431,6 +4444,7 @@ struct CheckoutFile {
     package: String,
     name: String,
     md5: Option<String>,
+    size: Option<u64>,
     pin: RevisionSpec,
 }
 
@@ -4645,6 +4659,7 @@ fn checkout_file_plan(
                 package: level_package.clone(),
                 name: entry.name.clone(),
                 md5: entry.md5.clone(),
+                size: entry.size,
                 pin: level_pin.clone(),
             };
             match positions.get(&entry.name) {
@@ -4696,6 +4711,7 @@ fn checkout_obs(
             Some(&file.pin),
             &target.join(&file.name),
             file.md5.as_deref(),
+            file.size,
             false,
         )?;
     }
@@ -11692,6 +11708,7 @@ fn build_base_tree(
                 rev,
                 &dest,
                 entry.md5.as_deref(),
+                entry.size,
                 expand,
             )?;
         }
@@ -11710,7 +11727,7 @@ fn build_base_tree(
         // unexpanded `_link` read. No md5 to verify against — the
         // expanded listing never carries `_link`.
         download_verified(
-            client, project, package, "_link", link_rev, &dest, None, false,
+            client, project, package, "_link", link_rev, &dest, None, None, false,
         )?;
         let text = std::fs::read_to_string(&dest).map_err(|e| {
             GeectlError::new(
@@ -18144,7 +18161,7 @@ mod tests {
                 &format!(
                     "<directory name=\"foo-link\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
                     <linkinfo project=\"home:alice\" package=\"foo\" />\
-                    <entry md5=\"b1de528edc8454e7bc9ad7aa18bace32\" mtime=\"1282047302\" name=\"_link\" size=\"41\" />\
+                    <entry md5=\"b1de528edc8454e7bc9ad7aa18bace32\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
                     <entry md5=\"8151f31f450ddc9a0288454a4732e2a3\" mtime=\"1282047302\" name=\"local.patch\" size=\"11\" />\
                     </directory>"
                 ),
