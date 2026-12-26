@@ -3013,7 +3013,8 @@ impl CommentAnchor {
 
     /// Whether a re-read comment carries this anchor's diff
     /// position: the line, the file when the anchor named it,
-    /// and the target when the anchor named both halves. False
+    /// and the target when the anchor named it (both halves
+    /// exactly, a project alone as its prefix). False
     /// when the anchor has no diff position or the comment is
     /// plain — a server without diff-comment create ignores the
     /// anchor parameters, and the plain comment it creates
@@ -7122,15 +7123,22 @@ impl<'a> ObsClient<'a> {
     /// are the server's diff-comment create parameters
     /// (openSUSE/open-build-service#20687, still open); a server
     /// without them ignores the parameters and creates a plain
-    /// request comment. A diff anchor is therefore verified: the
+    /// request comment. A diff anchor is therefore checked: the
     /// comment list is read before the post (failing closed, so
     /// the new comment can be told from an older duplicate) and
     /// re-read after it, and success requires a new comment
-    /// carrying the requested diff anchor — a plain landing is a
-    /// server error naming that the comment exists, never an
-    /// anchored success. An action-only anchor (target or action
-    /// id, no diff position) cannot be verified, because the
-    /// list carries no action placement; it posts unverified and
+    /// carrying the rendered target, file, and line — a plain
+    /// landing is a server error naming that the comment
+    /// exists, never an anchored success. The list renders
+    /// those three only, so an anchor it cannot fully render
+    /// (index-named file, revision pins, action-id selection,
+    /// target without its package, or no target) is checked
+    /// only in part: see
+    /// [`CommentAnchor::diff_anchor_fully_verifiable`], and the
+    /// caller reports such a landing unverified. An
+    /// action-only anchor (target or action id, no diff
+    /// position) cannot be verified at all, because the list
+    /// carries no action placement; it posts unverified and
     /// the caller reports the landing so. An agent comments to
     /// discuss a
     /// request — asking a question, leaving a note for the reviewer —

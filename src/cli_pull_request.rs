@@ -2169,8 +2169,8 @@ fn comment_payload(
 
 /// The text for a comment: the reference first, the anchor when
 /// the comment carries one (with the unverified note for a live
-/// action-only anchor), then the created comment's id and body
-/// in live mode.
+/// anchor the comment list cannot fully render), then the
+/// created comment's id and body in live mode.
 fn comment_text(
     reference: &PullRequestRef,
     comment: &Option<ReviewComment>,
