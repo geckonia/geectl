@@ -395,6 +395,21 @@ impl FakeHttp {
     /// maintainer, so the target is allowed. One canned GET per
     /// guarded target; cross-instance tests can the target
     /// instance's URL with `maintenance_search_url` instead.
+    /// The devel-package search URL for `project`/`package` on
+    /// the instance at `base`: the key the reverse devel lookup
+    /// reads. Built through the production URL builder, never
+    /// hand-rolled, like `maintenance_search_url`.
+    pub(crate) fn devel_package_search_url(base: &str, project: &str, package: &str) -> String {
+        build_url(
+            base,
+            &["search", "package"],
+            &[(
+                "match",
+                &format!("devel/@project='{project}' and devel/@package='{package}'"),
+            )],
+        )
+    }
+
     pub(crate) fn with_maintenance_search_empty(self, project: &str) -> Self {
         let url = Self::maintenance_search_url("https://api.opensuse.org", project);
         self.with_get(&url, "<collection matches=\"0\"></collection>")

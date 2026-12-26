@@ -184,13 +184,20 @@ pub(crate) fn devel_write_guard_enabled() -> Result<bool, GeectlError> {
 }
 
 /// Refuse a write into a devel project while the opt-in guard is
-/// on: the target project is the devel project of the package
-/// being written (`devel_project` in Factory names it), and the
-/// target is a plausible devel target — the rule is to branch the
-/// package into the home project first and iterate there. A
-/// package with no devel mapping in Factory has nothing to
-/// protect, so it is allowed; a failed lookup is an error, never
-/// a silent allow. `bypass` is the guard-bypass flag
+/// on: a Factory package records the target project and package
+/// as its devel package, and the target is a plausible devel
+/// target — the rule is to branch the package into the home
+/// project first and iterate there. The record is read by the
+/// target name first, and a record naming this exact pair
+/// refuses; any other record (or none) falls to the reverse
+/// lookup ([`ObsClient::factory_packages_developed_in`]),
+/// because a renamed devel package carries a name no Factory
+/// package carries, so the by-name read alone misses it — and
+/// writing the Factory name into the devel project is a
+/// different package, never refused on the renamed record. A
+/// package no Factory package records as its devel has nothing
+/// to protect, so it is allowed; a failed lookup is an error,
+/// never a silent allow. `bypass` is the guard-bypass flag
 /// ([`DevelGuardBypass::Bypass`]) — `--force` on most operations,
 /// `--bypass-devel-guard` on delete-package, branch-package,
 /// link-package, maintainer-add, maintainer-delete and
@@ -226,33 +233,47 @@ pub(crate) fn refuse_devel_project_target(
     if !devel_write_guard_enabled()? {
         return Ok(());
     }
-    match client.devel_project(FACTORY_PROJECT, package)? {
-        Some(record) if record.project.as_str() == project => {
-            // The bypass flag differs per operation: the leaves
-            // that split server force from the guard bypass take
-            // --bypass-devel-guard; every other operation still
-            // bypasses with --force.
-            let bypass_flag = if matches!(
-                operation,
-                "delete-package"
-                    | "branch-package"
-                    | "link-package"
-                    | "maintainer-add"
-                    | "maintainer-delete"
-                    | "set-bugowner"
-            ) {
-                "--bypass-devel-guard"
-            } else {
-                "--force"
-            };
-            Err(GeectlError::new(
-                ErrorKind::DevelProjectWrite,
-                format!(
-                    "refusing to {operation} into devel project {project} for package {package}: branch the package into your home project first, or pass {bypass_flag}"
-                ),
-            ))
-        }
-        _ => Ok(()),
+    let refusal = || {
+        // The bypass flag differs per operation: the leaves
+        // that split server force from the guard bypass take
+        // --bypass-devel-guard; every other operation still
+        // bypasses with --force.
+        let bypass_flag = if matches!(
+            operation,
+            "delete-package"
+                | "branch-package"
+                | "link-package"
+                | "maintainer-add"
+                | "maintainer-delete"
+                | "set-bugowner"
+        ) {
+            "--bypass-devel-guard"
+        } else {
+            "--force"
+        };
+        Err(GeectlError::new(
+            ErrorKind::DevelProjectWrite,
+            format!(
+                "refusing to {operation} into devel project {project} for package {package}: branch the package into your home project first, or pass {bypass_flag}"
+            ),
+        ))
+    };
+    if let Some(record) = client.devel_project(FACTORY_PROJECT, package)?
+        && record.project.as_str() == project
+        && record.package.as_str() == package
+    {
+        return refusal();
+    }
+    // No exact record under the target name: a renamed devel
+    // package is recorded under its Factory name, so the
+    // reverse lookup decides. Any Factory dependent refuses.
+    if client
+        .factory_packages_developed_in(project, package)?
+        .is_empty()
+    {
+        Ok(())
+    } else {
+        refusal()
     }
 }
 
@@ -2468,7 +2489,7 @@ mod tests {
         ] {
             let http = FakeHttp::new().with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
-                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             );
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             let err = refuse_devel_project_target(
@@ -2563,7 +2584,7 @@ mod tests {
         }
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = refuse_devel_project_target(
@@ -2578,6 +2599,148 @@ mod tests {
         assert!(err.to_string().contains("devel:languages:python"));
         assert!(err.to_string().contains("commit"));
         assert!(err.to_string().contains("--force"));
+    }
+
+    #[test]
+    fn devel_project_target_renamed_devel_package_refused_factory_name_allowed() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_renamed_devel_package_refused_factory_name_allowed_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `devel_project_target_renamed_devel_package_refused_factory_name_allowed`:
+    /// the guard reads its opt-in from the process environment.
+    /// Run directly it does nothing.
+    #[test]
+    fn devel_project_target_renamed_devel_package_refused_factory_name_allowed_subprocess_helper() {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // Factory `foo` records its devel as the renamed
+        // `devel:languages:python/python-foo`: writing the devel
+        // package itself is refused even though no Factory
+        // package carries the devel name, and writing the Factory
+        // name into the devel project is a different package, so
+        // it is allowed.
+        let search_url = FakeHttp::devel_package_search_url(
+            "https://api.opensuse.org",
+            "devel:languages:python",
+            "python-foo",
+        );
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &search_url,
+                "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = refuse_devel_project_target(
+            &client,
+            "devel:languages:python",
+            "python-foo",
+            "commit",
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("python-foo"), "error: {err}");
+
+        let search_url = FakeHttp::devel_package_search_url(
+            "https://api.opensuse.org",
+            "devel:languages:python",
+            "foo",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            refuse_devel_project_target(
+                &client,
+                "devel:languages:python",
+                "foo",
+                "commit",
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn devel_project_target_stale_git_index_entry_does_not_refuse() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_stale_git_index_entry_does_not_refuse_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `devel_project_target_stale_git_index_entry_does_not_refuse`:
+    /// the guard reads its opt-in from the process environment.
+    /// Run directly it does nothing.
+    #[test]
+    fn devel_project_target_stale_git_index_entry_does_not_refuse_subprocess_helper() {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The git index still maps Factory `foo` to
+        // `devel:languages:python`, but the package meta records
+        // `devel:languages:ruby/foo`: the meta-first record
+        // supersedes the stale index entry the reverse search
+        // unions in, so writing `devel:languages:python/foo` is
+        // allowed.
+        let search_url = FakeHttp::devel_package_search_url(
+            "https://api.opensuse.org",
+            "devel:languages:python",
+            "foo",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:ruby\" package=\"foo\"/></package>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            refuse_devel_project_target(
+                &client,
+                "devel:languages:python",
+                "foo",
+                "commit",
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2673,10 +2836,18 @@ mod tests {
         if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
-        );
+        let search_url =
+            FakeHttp::devel_package_search_url("https://api.opensuse.org", "devel:tools", "foo");
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             refuse_devel_project_target(
@@ -2712,11 +2883,17 @@ mod tests {
         }
         // A package with no devel mapping in Factory (or not in
         // Factory at all) has nothing to protect.
+        let search_url = FakeHttp::devel_package_search_url(
+            "https://api.opensuse.org",
+            "devel:languages:python",
+            "foo",
+        );
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
             )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "bar devel:tools\n",
