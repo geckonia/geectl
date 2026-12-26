@@ -2440,8 +2440,9 @@ pub fn run_remote(
             let bypass = DevelGuardBypass::from_flag(force);
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             let rev = if binary {
-                let bytes = read_local_file_bytes(&from)?;
-                client.upload_file_bytes(&project, &package, &file, &bytes, &dry_run, bypass)?
+                // Streamed from disk, never buffered: a tarball
+                // past the in-memory body cap uploads whole.
+                client.upload_file_from_path(&project, &package, &file, &from, &dry_run, bypass)?
             } else {
                 let content = read_local_file_text(&from)?;
                 client.upload_file(&project, &package, &file, &content, &dry_run, bypass)?
@@ -3393,17 +3394,6 @@ fn download_result(
 /// text upload takes text, and the bytes upload takes `--binary`.
 fn read_local_file_text(path: &PathBuf) -> Result<String, GeectlError> {
     std::fs::read_to_string(path).map_err(|e| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("cannot read {}: {e}", path.display()),
-        )
-    })
-}
-
-/// Read a local file as bytes for a binary upload. A missing file is
-/// an input error naming the path.
-fn read_local_file_bytes(path: &PathBuf) -> Result<Vec<u8>, GeectlError> {
-    std::fs::read(path).map_err(|e| {
         GeectlError::new(
             ErrorKind::InvalidInput,
             format!("cannot read {}: {e}", path.display()),
