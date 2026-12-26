@@ -63,6 +63,13 @@ pub struct ObsClient<'a> {
     /// this client: a client for another instance never reads
     /// it, and a foreign base never fetches at all.
     pub(crate) devel_packages_memo: OnceLock<Arc<DevelPackagesIndex>>,
+    /// Parsed `OSRT:Config` routing configs by target project,
+    /// read once per client: one filing consults the config for
+    /// the required-maintainer, devel-membership, and SLE
+    /// guards, and each consultation must see the same config.
+    /// Only successful parses are memoized.
+    pub(crate) routing_config_memo:
+        std::sync::Mutex<std::collections::HashMap<String, super::SleRoutingConfig>>,
     /// Gitea credentials for the Factory devel-packages index,
     /// a Gitea API raw read on src.opensuse.org: injected by a
     /// caller that already resolved them, or `None` to resolve
@@ -175,6 +182,7 @@ impl<'a> ObsClient<'a> {
             debug: Debug::disabled(),
             retry_clock: system_retry_clock(),
             devel_packages_memo: OnceLock::new(),
+            routing_config_memo: std::sync::Mutex::new(std::collections::HashMap::new()),
             devel_packages_credentials: default_devel_packages_credentials(),
         })
     }
@@ -211,6 +219,7 @@ impl<'a> ObsClient<'a> {
             debug: Debug::disabled(),
             retry_clock: system_retry_clock(),
             devel_packages_memo: OnceLock::new(),
+            routing_config_memo: std::sync::Mutex::new(std::collections::HashMap::new()),
             devel_packages_credentials: default_devel_packages_credentials(),
         })
     }

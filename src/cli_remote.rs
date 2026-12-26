@@ -16655,6 +16655,9 @@ mod tests {
                 slfo_packagelist_file: None,
                 pseudometa_project: "openSUSE:Leap:16.0:Staging".to_string(),
                 pseudometa_package: "dashboard".to_string(),
+                required_source_maintainer: None,
+                devel_whitelist: Vec::new(),
+                devel_project_enforce: false,
             },
             kind: SleMembershipKind::SleBase {
                 sle_project: "SUSE:SLE-16:GA".to_string(),
