@@ -7191,6 +7191,47 @@ impl<'a> ObsClient<'a> {
         Ok(matches)
     }
 
+    /// The Factory packages recording `project`/`package` as
+    /// their devel package, sorted: the reverse devel lookup.
+    /// A renamed devel package carries a name no Factory package
+    /// carries (`devel:languages:python/python-foo` for Factory
+    /// `foo`), so reading the record by the devel name misses
+    /// it; searching by the recorded pair finds the Factory
+    /// package whatever its name. Only the Factory matches are
+    /// kept, like [`ObsClient::devel_packages`]: a sibling
+    /// project's package recording the same devel is not a
+    /// Factory dependent. Each candidate is verified against
+    /// its own recorded devel: the search unions the git index
+    /// in, and a stale index entry must not resurrect a devel
+    /// the package meta has superseded — the meta-first record
+    /// ([`ObsClient::devel_project`]) decides. Requires
+    /// credentials; a failed search or verification read is an
+    /// error, never an empty list.
+    pub(crate) fn factory_packages_developed_in(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Vec<String>, GeectlError> {
+        let mut names: Vec<String> = self
+            .search_packages_by_devel_package(project, package)?
+            .into_iter()
+            .filter(|match_| match_.project.as_str() == FACTORY_PROJECT)
+            .map(|match_| match_.name)
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut verified = Vec::new();
+        for name in names {
+            if let Some(record) = self.devel_project(FACTORY_PROJECT, &name)?
+                && record.project == project
+                && record.package == package
+            {
+                verified.push(name);
+            }
+        }
+        Ok(verified)
+    }
+
     /// List the packages devel project `project` develops, as
     /// Factory's devel mapping records them, sorted. Only the
     /// Factory matches are kept: the search attributes packages

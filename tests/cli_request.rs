@@ -3810,7 +3810,10 @@ fn serve_merge_no_link_parent() -> (
                 (200, PROJECT_META_XML.to_string())
             } else if target.contains("/_meta") {
                 (200, meta_xml.to_string())
-            } else if target.contains("search/project/id") || target.contains("search/request") {
+            } else if target.contains("search/project/id")
+                || target.contains("search/request")
+                || target.contains("search/package")
+            {
                 (200, empty_collection.to_string())
             } else if target.contains("_scmsync.obsinfo") {
                 (404, "<status code=\"not_found\" />".to_string())
