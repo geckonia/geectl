@@ -576,22 +576,32 @@ fn ensure_factory_maintainers_maintainer(base: &str, project: &str) {
     let http = Box::leak(Box::new(
         UreqClient::new(Timeout::default()).expect("default timeout is valid"),
     ));
-    let group = format!(
-        "<group><title>factory-maintainers</title><person userid=\"{}\"/></group>",
-        live_username()
-    );
-    let body = http
-        .put(
-            &format!("{base}/group/factory-maintainers"),
-            &group,
-            &live_credentials(),
-        )
-        .map_err(|err| redact_live_username(&format!("{err}")))
-        .expect("PUT factory-maintainers group on the live instance");
-    assert!(
-        response_is_status_ok(&body),
-        "creating the factory-maintainers group did not return <status code=\"ok\"/>; body: {body}"
-    );
+    // Seed the group once per test process: every test thread
+    // reaching here would otherwise PUT the same group
+    // concurrently. The document carries the shape the server
+    // accepts and returns: a maintainer element plus members
+    // nested under a person envelope.
+    static GROUP_SEEDED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    GROUP_SEEDED.get_or_init(|| {
+        let user = live_username();
+        let group = format!(
+            "<group><title>factory-maintainers</title>\
+             <maintainer userid=\"{user}\"/>\
+             <person><person userid=\"{user}\"/></person></group>"
+        );
+        let body = http
+            .put(
+                &format!("{base}/group/factory-maintainers"),
+                &group,
+                &live_credentials(),
+            )
+            .map_err(|err| redact_live_username(&format!("{err}")))
+            .expect("PUT factory-maintainers group on the live instance");
+        assert!(
+            response_is_status_ok(&body),
+            "creating the factory-maintainers group did not return <status code=\"ok\"/>; body: {body}"
+        );
+    });
     let meta = http
         .get_with(
             &format!("{base}/source/{project}/_meta"),
