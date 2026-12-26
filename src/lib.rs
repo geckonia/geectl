@@ -109,13 +109,17 @@
 //!
 //! # Public-surface bounds
 //!
-//! - Geectl-native public enums are exhaustive: adding a
-//!   variant is a breaking change for exhaustive matches
-//!   downstream, and lands only as one. Match with a wildcard
-//!   arm where a future variant must not break the build.
-//!   Enums re-exported from the spec model (`spec::document`,
-//!   `SectionKind` and kin) are `#[non_exhaustive]` there and
-//!   stay so through the re-export.
+//! - Public enums are exhaustive — geectl-native, validator
+//!   and changelog re-exports, and spec-model `TagNumber`
+//!   (a closed shape set) alike: adding a variant is a
+//!   breaking change for exhaustive matches downstream, and
+//!   lands only as one. Match with a wildcard arm where a
+//!   future variant must not break the build. The one
+//!   exception is the spec-model classification/document
+//!   enums (`SectionKind`, `ConditionalKind`,
+//!   `ParserDirectiveKind`, `MacroKind`, `LineKind`,
+//!   `ConditionalIssue`), `#[non_exhaustive]` there and
+//!   through the re-export.
 //! - The auth circuit breaker is internal: a tripped breaker
 //!   surfaces to consumers as the refusal error on the request
 //!   that would have carried the rejected credential. There is
