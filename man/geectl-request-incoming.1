@@ -1,0 +1,18 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-request-incoming 1  "geectl-request-incoming 0.5.3" 
+.SH NAME
+geectl\-request\-incoming \- List a login\*(Aqs incoming\-request queue with the OBS UI\*(Aqs task semantics: own declined requests, `new` requests targeting a maintained project/package (directly or through a group), and `review` requests with an open review addressed to the login, its groups, or its maintained projects/packages. The total is the UI\*(Aqs open\-request count. Read\-only
+.SH SYNOPSIS
+\fBgeectl request incoming\fR [\fB\-\-user\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+List a login\*(Aqs incoming\-request queue with the OBS UI\*(Aqs task semantics: own declined requests, `new` requests targeting a maintained project/package (directly or through a group), and `review` requests with an open review addressed to the login, its groups, or its maintained projects/packages. The total is the UI\*(Aqs open\-request count. Read\-only
+.SH OPTIONS
+.TP
+\fB\-\-user\fR \fI<USER>\fR
+The login whose queue to enumerate. Defaults to the authenticated user
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.5.3
