@@ -690,6 +690,7 @@ mod tests {
             project: project.map(str::to_string),
             roles: roles.iter().map(|role| role.to_string()).collect(),
             title: None,
+            meta: None,
         }
     }
 

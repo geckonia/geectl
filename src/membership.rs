@@ -59,12 +59,18 @@
 //! projects where the authenticated user is a project-level
 //! maintainer, which the role-less search cannot answer. The
 //! Gitea arm answers the same question for repositories.
+//!
+//! OBS rows carry the meta already read for role resolution
+//! ([`Membership::meta`]), so a consumer needing the full meta
+//! does not read it a second time.
 
 use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::backend::Arm;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaAccessMode, GiteaClient, GiteaRepository, GiteaTeam};
-use crate::obs::{ObsClient, PackageMatch, ProjectMatch, validate_equality_search_term};
+use crate::obs::{
+    ObsClient, PackageMatch, PackageMeta, ProjectMatch, ProjectMeta, validate_equality_search_term,
+};
 use crate::person::PersonBackend;
 use crate::pull_request::SkippedItem;
 use std::collections::HashMap;
@@ -137,6 +143,20 @@ pub struct Membership {
     pub roles: Vec<String>,
     /// Title, when the match carries one.
     pub title: Option<String>,
+    /// The meta read for role resolution: the project meta for
+    /// a project row, the package meta for a package row, and
+    /// `None` for a repository row, which reads no meta.
+    pub meta: Option<MembershipMeta>,
+}
+
+/// The meta an OBS membership row carries: the document the
+/// list already read to resolve the login's roles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MembershipMeta {
+    /// A project row's project meta.
+    Project(ProjectMeta),
+    /// A package row's package meta.
+    Package(PackageMeta),
 }
 
 /// A memberships query: the login and the filters on its rows.
@@ -339,12 +359,14 @@ impl<'a> MembershipClient<'a> {
     ) -> Result<(), GeectlError> {
         match obs.project_meta(&match_.name) {
             Ok(meta) => {
+                let roles = roles_for(&meta.persons, &meta.groups, member_groups, login);
                 rows.push(Membership {
                     kind: MembershipKind::Project,
                     name: match_.name.clone(),
                     project: None,
-                    roles: roles_for(&meta.persons, &meta.groups, member_groups, login),
+                    roles,
                     title: match_.title.clone(),
+                    meta: Some(MembershipMeta::Project(meta)),
                 });
                 Ok(())
             }
@@ -375,12 +397,14 @@ impl<'a> MembershipClient<'a> {
     ) -> Result<(), GeectlError> {
         match obs.package_meta(&match_.project, &match_.name) {
             Ok(meta) => {
+                let roles = roles_for(&meta.persons, &meta.groups, member_groups, login);
                 rows.push(Membership {
                     kind: MembershipKind::Package,
                     name: match_.name.clone(),
                     project: Some(match_.project.clone()),
-                    roles: roles_for(&meta.persons, &meta.groups, member_groups, login),
+                    roles,
                     title: match_.title.clone(),
+                    meta: Some(MembershipMeta::Package(meta)),
                 });
                 Ok(())
             }
@@ -549,6 +573,7 @@ impl<'a> MembershipClient<'a> {
                 project: None,
                 roles,
                 title: repo.description.clone(),
+                meta: None,
             });
         }
     }
@@ -601,6 +626,24 @@ fn team_role(team: &GiteaTeam) -> Option<String> {
 }
 
 impl Membership {
+    /// The project meta this row carries, for a project row;
+    /// `None` for package and repository rows.
+    pub fn project_meta(&self) -> Option<&ProjectMeta> {
+        match &self.meta {
+            Some(MembershipMeta::Project(meta)) => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// The package meta this row carries, for a package row;
+    /// `None` for project and repository rows.
+    pub fn package_meta(&self) -> Option<&PackageMeta> {
+        match &self.meta {
+            Some(MembershipMeta::Package(meta)) => Some(meta),
+            _ => None,
+        }
+    }
+
     /// Sort rank: projects before packages before repositories.
     fn kind_rank(&self) -> u8 {
         match self.kind {
@@ -886,6 +929,18 @@ mod tests {
         assert_eq!(rows[2].project.as_deref(), Some("hardware"));
         assert_eq!(rows[2].roles, vec!["maintainer"]);
         assert_eq!(rows[2].title.as_deref(), Some("Howdy"));
+        // Rows carry the meta already read for role resolution:
+        // the full document, every person, not only the login.
+        let python_meta = rows[0].project_meta().expect("project row carries meta");
+        assert_eq!(python_meta.name, "devel:languages:python");
+        assert!(rows[0].package_meta().is_none());
+        let hardware_meta = rows[1].project_meta().expect("project row carries meta");
+        assert_eq!(hardware_meta.persons.len(), 3);
+        assert_eq!(hardware_meta.persons[2].name, "bob");
+        let howdy_meta = rows[2].package_meta().expect("package row carries meta");
+        assert_eq!(howdy_meta.name, "howdy");
+        assert_eq!(howdy_meta.project, "hardware");
+        assert!(rows[2].project_meta().is_none());
         assert!(list.skipped_items.is_empty());
         assert_eq!(list.matched, 3);
         // Group discovery (1 call) plus the two searches plus
@@ -1516,6 +1571,10 @@ mod tests {
         assert_eq!(list.rows[2].kind, MembershipKind::Package);
         assert_eq!(list.rows[3].kind, MembershipKind::Repository);
         assert_eq!(list.rows[5].name, "geckonia/geectl");
+        // Repository rows read no meta and carry none.
+        assert!(list.rows[3].meta.is_none());
+        assert!(list.rows[3].project_meta().is_none());
+        assert!(list.rows[3].package_meta().is_none());
     }
 
     #[test]
