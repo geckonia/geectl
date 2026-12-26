@@ -4698,9 +4698,9 @@ impl<'a> ObsClient<'a> {
     /// `repository`/`arch`: a query, not a build — it creates or
     /// modifies nothing, so it takes no dry-run guard. `constraints`
     /// is the package's constraints XML (`_constraints`), passed
-    /// through as authored: there is no typed constraints model yet,
-    /// so this is the one place a raw XML document crosses the
-    /// public API. None posts an empty body, which the server
+    /// through as authored: there is no typed constraints model yet
+    /// (#1431), so this is the one place a raw XML document crosses
+    /// the public API. None posts an empty body, which the server
     /// accepts. An empty list means no worker satisfies the
     /// constraints (or no worker is registered). Requires OBS
     /// credentials.

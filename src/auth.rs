@@ -2742,7 +2742,7 @@ fn resolve_obs_for_instance(
 
 /// The credential for one named instance paired with its
 /// descriptor, from the one resolution.
-fn resolve_obs_for_instance_with_descriptor(
+pub fn resolve_obs_for_instance_with_descriptor(
     alias: &str,
     default_url: &str,
     instances: &[(String, String)],
@@ -2816,7 +2816,7 @@ fn resolve_obs_for_instance_optional(
 /// [`resolve_obs_for_instance_with_descriptor`]: `None`
 /// when the alias carries nothing, the same fail-closed
 /// refusals otherwise.
-fn resolve_obs_for_instance_optional_with_descriptor(
+pub fn resolve_obs_for_instance_optional_with_descriptor(
     alias: &str,
     default_url: &str,
     instances: &[(String, String)],
@@ -2876,7 +2876,7 @@ pub fn resolve_obs_for_url(
 /// descriptor, from the one resolution: a caller that both
 /// uses the credential and selects or fingerprints it never
 /// resolves twice and cannot see the two disagree.
-fn resolve_obs_for_url_with_descriptor(
+pub fn resolve_obs_for_url_with_descriptor(
     url: &str,
     default_url: &str,
     instances: &[(String, String)],
@@ -2917,7 +2917,7 @@ fn resolve_obs_for_url_optional(
 /// refusals otherwise. A status display reads the
 /// credential and its effective scope from the one
 /// resolution instead of re-deriving the scope.
-fn resolve_obs_for_url_optional_with_descriptor(
+pub fn resolve_obs_for_url_optional_with_descriptor(
     url: &str,
     default_url: &str,
     instances: &[(String, String)],
@@ -2990,7 +2990,7 @@ pub fn resolve_for_call(
 
 /// The credential for one call paired with its descriptor,
 /// from the one resolution.
-fn resolve_for_call_with_descriptor(
+pub fn resolve_for_call_with_descriptor(
     url: &str,
     default_url: &str,
     instance: Option<&str>,
@@ -3073,7 +3073,7 @@ fn resolve_gitea_bearer(
 /// The plain-scope Gitea Bearer credential paired with its
 /// descriptor, from the one resolution; `None` when nothing
 /// is configured, the same refusals otherwise.
-fn resolve_gitea_bearer_with_descriptor(
+pub fn resolve_gitea_bearer_with_descriptor(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
@@ -3140,7 +3140,7 @@ pub fn resolve_scm_token(
 
 /// The SCM token paired with its descriptor, from the one
 /// resolution; both `None` when nothing is configured.
-fn resolve_scm_token_with_descriptor(
+pub fn resolve_scm_token_with_descriptor(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<(Option<SecretValue>, Option<ResolvedCredential>), GeectlError> {
@@ -3201,7 +3201,7 @@ pub fn resolve_gitea_for_instance(
 
 /// The Gitea credential for one named instance paired with
 /// its descriptor, from the one resolution.
-fn resolve_gitea_for_instance_with_descriptor(
+pub fn resolve_gitea_for_instance_with_descriptor(
     alias: &str,
     instances: &[(String, String)],
     vars: VarLookup<'_>,
@@ -3263,7 +3263,7 @@ pub fn resolve_gitea_for_instance_optional(
 /// [`resolve_gitea_for_instance_with_descriptor`]: `None`
 /// when neither alias token variable is set, the same
 /// fail-closed refusals otherwise.
-fn resolve_gitea_for_instance_optional_with_descriptor(
+pub fn resolve_gitea_for_instance_optional_with_descriptor(
     alias: &str,
     instances: &[(String, String)],
     vars: VarLookup<'_>,
@@ -3297,7 +3297,7 @@ pub fn resolve_gitea_bearer_for_url(
 
 /// The Gitea credential for one URL paired with its
 /// descriptor, from the one resolution.
-fn resolve_gitea_bearer_for_url_with_descriptor(
+pub fn resolve_gitea_bearer_for_url_with_descriptor(
     url: &str,
     default_url: &str,
     instances: &[(String, String)],
@@ -3334,7 +3334,7 @@ fn resolve_gitea_bearer_for_url_optional(
 /// [`resolve_gitea_bearer_for_url_with_descriptor`]: `None`
 /// when nothing is configured at all, the same fail-closed
 /// refusals otherwise.
-fn resolve_gitea_bearer_for_url_optional_with_descriptor(
+pub fn resolve_gitea_bearer_for_url_optional_with_descriptor(
     url: &str,
     default_url: &str,
     instances: &[(String, String)],
@@ -3577,7 +3577,7 @@ fn resolve_gitea_ssh_key(
 /// The plain-scope Gitea SSH key paired with its
 /// descriptor, from the one resolution; `None` when the
 /// variable is not set, the same refusals otherwise.
-fn resolve_gitea_ssh_key_with_descriptor(
+pub fn resolve_gitea_ssh_key_with_descriptor(
     vars: VarLookup<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
@@ -3627,7 +3627,7 @@ fn resolve_gitea_ssh_key_for_instance(
 /// its descriptor, from the one resolution; `None` when
 /// neither variable is set, the same fail-closed refusals
 /// otherwise.
-fn resolve_gitea_ssh_key_for_instance_with_descriptor(
+pub fn resolve_gitea_ssh_key_for_instance_with_descriptor(
     alias: &str,
     instances: &[(String, String)],
     vars: VarLookup<'_>,

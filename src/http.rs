@@ -155,7 +155,8 @@ pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// the flag would degrade to plain polling.
 const EVENT_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum response body accepted: 100 MiB. A body over this fails with
-/// `ServerError` instead of growing the process without bound.
+/// `ServerError` instead of growing the process without bound; a
+/// streaming read for larger bodies is tracked in #1465.
 pub const MAX_BODY_BYTES: usize =
     opensuse_source_validator::changelog::validate::MAX_VALIDATOR_FILE_BYTES;
 /// Maximum number of redirects a mirror download follows: the

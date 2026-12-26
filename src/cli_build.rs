@@ -19,7 +19,7 @@
 //! each one. `check-constraints` takes the
 //! constraints document inline (`--constraints`): the one place raw
 //! XML crosses the public API, because there is no typed constraints
-//! model. `buildconfig` returns raw text: the payload carries it as
+//! model (#1431). `buildconfig` returns raw text: the payload carries it as
 //! one string and the text renders it verbatim, like `build-log`.
 //!
 //! Coordinate header (design rule 1):

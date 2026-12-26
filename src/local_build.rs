@@ -204,7 +204,7 @@ const EVICTION_LOCK: &str = "eviction.lock";
 
 /// A build request: a source directory plus an explicit repo and
 /// arch. The project is explicit too: the buildinfo fetch needs it,
-/// and there is no working-copy layer yet to derive it from.
+/// and the request does not derive it from a working copy.
 #[derive(Debug, Clone)]
 pub struct BuildRequest {
     /// The source directory (spec + sources).

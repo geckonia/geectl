@@ -11,7 +11,7 @@
 //! contract range does not match the pin below. A missing binary
 //! fails closed before anything runs. There is no fallback to the
 //! stock engine. For an unclaimed target, the caller receives the
-//! engine's refusal verdict.
+//! engine's refusal verdict; the claim scope is tracked in #1466.
 //!
 //! Pin update path: build the binary from the pinned commit, bump
 //! [`BUILDCRAB_PINNED_SHA`] and [`BUILDCRAB_PINNED_VERSION`]

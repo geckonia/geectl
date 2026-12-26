@@ -1,4 +1,4 @@
-# cargo-deny policy for geectl (cargo-deny 0.21 schema).
+# cargo-deny policy for geectl.
 #
 # Strictness is intentional: only the permissive licenses already in
 # the dependency tree are allowed. A new dependency bringing any other

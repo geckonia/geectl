@@ -2448,7 +2448,7 @@ pass = fake-password-9ZQ4
                 .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
-            err.context.contains("both derive the alias"),
+            err.context.contains("conflicting oscrc values"),
             "{}",
             err.context
         );

@@ -21,8 +21,7 @@
 # reads require authentication, so the job authenticates with SSH
 # Signature auth: GEECTL_OBS_USERNAME plus the dedicated CI key in
 # the GEECTL_OBS_SSH_KEY repository secret (public key registered
-# in SUSE ID). No workflow uses the OBS password secret; it is
-# deleted once this lands.
+# in SUSE ID). No workflow uses an OBS password secret.
 # The host needs podman only: the engine runs inside the build
 # container.
 #

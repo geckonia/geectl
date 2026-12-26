@@ -13,8 +13,9 @@
 //! leaves no orphan page behind.
 //!
 //! Two rpmcrab patterns are deliberately not mirrored here. There is no
-//! hidden-arg filter: geectl has no hidden args (verified by grep over the
-//! CLI definition), so there is nothing to strip. There is no appended
+//! hidden-arg filter: completions carry hidden flags and clap_mangen
+//! strips them from man pages, so there is nothing to filter here.
+//! There is no appended
 //! `EXIT STATUS` section: geectl has no frozen exit-code contract, so there
 //! is no frozen table to document.
 //!
