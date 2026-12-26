@@ -5922,9 +5922,11 @@ impl SourceValidator for SpecShapeValidator {
 /// post-build filelist judgement stays with the binary
 /// checker; this check reads only the literal `%files`
 /// entries the source carries. Directive-prefixed entries
-/// (`%attr(...)`, `%dir`, `%config`, `%ghost`, `%doc`) judge
-/// by the path they name; `%exclude` names a path the package
-/// does not ship and is exempt. Known directory macros expand
+/// (`%attr(...)`, `%defattr(...)`, `%verify(...)`, `%caps(...)`,
+/// `%lang(...)`, `%dir`, `%config`, `%ghost`, `%artifact`,
+/// `%missingok`, `%doc`, `%license`, `%readme`) judge by the
+/// path they name; an `%exclude` binds the one entry after it,
+/// which names a path the package does not ship and is exempt. Known directory macros expand
 /// to their distro values (`%{_prefix}/man/...` is
 /// `/usr/man/...`, `%{_mandir}/...` is `/usr/share/man/...`);
 /// an entry whose remaining macro could complete a forbidden
@@ -5999,12 +6001,6 @@ impl ForbiddenFilesScan {
     }
 }
 
-/// Scan one spec's `%files` sections over the document model:
-/// every entry line in a `%files` section, conditional guards
-/// judged as if they held, comments and parser directives
-/// passed over. A line whose context is inexact is not judged
-/// by its fallback section reading; the scan reports the spec
-/// unjudgeable instead.
 /// The argument of a brace construct: the text up to the
 /// brace closing the construct, counting nested `%{...}`
 /// spans, or `None` when it never closes.
@@ -6113,6 +6109,12 @@ fn record_files_undefinition(
     }
 }
 
+/// Scan one spec's `%files` sections over the document model:
+/// every entry line in a `%files` section, conditional guards
+/// judged as if they held, comments and parser directives
+/// passed over. A line whose context is inexact is not judged
+/// by its fallback section reading; the scan reports the spec
+/// unjudgeable instead.
 fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
     let mut scan = ForbiddenFilesScan {
         forbidden: Vec::new(),
@@ -6448,9 +6450,11 @@ fn is_unknown_files_macro_call(token: &str) -> bool {
 /// chain (`%config(noreplace) %attr(0644,root,root) /path`),
 /// then judge each remaining token as an entry. An unknown
 /// `%word` directive is a macro call whose expansion carries
-/// the entries, so the line is unjudgeable; `%exclude` tokens
-/// name paths the package does not ship and are exempt;
-/// `%doc` / `%license` tokens may be build-directory-relative.
+/// the entries, so the line is unjudgeable; an `%exclude`
+/// binds the one entry after it — leading or mid-line, the
+/// rest of the line still judges — and that entry names a
+/// path the package does not ship and is exempt; `%doc` /
+/// `%license` tokens may be build-directory-relative.
 fn judge_files_line(
     text: &str,
     redefined: &[String],
@@ -6495,14 +6499,14 @@ fn judge_files_line(
             return;
         }
     }
-    if excluded {
-        return;
-    }
-    // A directive chain standing after an entry on the line
-    // binds the entry after it exactly as the leading chain
-    // does: neutral directive tokens preserve a pending
-    // %exclude / %doc binding instead of consuming it.
-    let mut pending_excluded = false;
+    // The leading chain seeds the same pending binding a
+    // directive chain standing after an entry on the line
+    // sets: it binds the one entry after it — a leading
+    // %exclude exempts that entry only, never the rest of
+    // the line — and neutral directive tokens preserve a
+    // pending %exclude / %doc binding instead of consuming
+    // it.
+    let mut pending_excluded = excluded;
     let mut pending_doc = false;
     for entry in split_files_entries(rest) {
         match parse_files_directive_chain(&entry) {
@@ -14137,6 +14141,52 @@ mod tests {
                 "{entry}: {rules:?}"
             );
         }
+        // A leading %exclude binds the one entry after it,
+        // exactly as a mid-line or macro-introduced chain
+        // does: the rest of the written line still judges,
+        // in every chain spelling — spaced, argument-carrying,
+        // and glued.
+        for (entry, errors) in [
+            ("%exclude /usr/man/bar /usr/info/bar", true),
+            (
+                "%exclude %attr(0644,root,root) /usr/man/bar /usr/info/bar",
+                true,
+            ),
+            ("%exclude %verify(not md5) /usr/man/bar /usr/info/bar", true),
+            (
+                "%attr(0644,root,root) %exclude /usr/man/bar /usr/info/bar",
+                true,
+            ),
+            (
+                "%exclude%attr(0644,root,root)/usr/man/bar /usr/info/bar",
+                true,
+            ),
+            ("%exclude/usr/man/bar /usr/info/bar", true),
+            ("%exclude %doc usr/man/bar.md /usr/info/bar", true),
+            ("%exclude /usr/man/bar /usr/share/foo", false),
+            (
+                "%exclude%attr(0644,root,root)/usr/man/bar /usr/share/foo",
+                false,
+            ),
+        ] {
+            let spec = format!("{FILES_SPEC_HEAD}%files\n{entry}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert_eq!(
+                has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                errors,
+                "{entry}: {rules:?}"
+            );
+        }
+        // The entry a leading %exclude binds may itself be a
+        // macro; the written entry after it still judges.
+        let spec = format!(
+            "%define paths /usr/man/bar\n{FILES_SPEC_HEAD}%files\n%exclude %{{paths}} /usr/info/bar\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "files-forbidden-path"),
+            "leading %exclude binds one entry, not the line: {rules:?}"
+        );
         // A subpackage %files section judges the same way.
         let spec = format!(
             "{FILES_SPEC_HEAD}%package bar\nSummary: bar\n%files bar\n/usr/info/bar.info\n"
