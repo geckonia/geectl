@@ -6,11 +6,9 @@ use super::MaintenanceBranchOptions;
 use super::MaintenanceBranchResult;
 use super::MaintenanceIncidentResult;
 use super::ObsClient;
-use super::collection_has_duplicate_attr;
 use super::common::map_maintenance_permission_denied;
 use super::find_element_tag;
 use super::parse_status_ok;
-use super::strip_xml_comments;
 use super::tag_attr;
 use super::tag_has_duplicate_attr;
 use super::valid_attribute_name;
@@ -24,7 +22,9 @@ use crate::obs_name::{
     valid_obs_name,
 };
 use crate::url::build_url;
-use crate::xml::find_tag_end;
+use crate::xml::xml_descendant_spans;
+use crate::xml::xml_has_duplicate_descendant;
+use crate::xml::xml_root_element;
 use crate::xml::xml_unescape;
 
 /// Refuse a write into a maintained product: the target project
@@ -294,84 +294,76 @@ pub(crate) fn refuse_delete_of_devel_package(
 
 /// The maintained instances in a dry-run branch report:
 /// `<collection><package project package><devel project package/>?
-/// <target project package/></package>...</collection>`. None when
-/// the body is not a collection at all, or when a package element is
-/// malformed (missing source names, or no target). An empty
-/// collection reads as an empty list, not None. The report's target
-/// package carries the source project appended, colons intact; the
-/// parser translates `:` to `_`, matching the live branch name. A
-/// network name that is not a valid OBS name is malformed, never
-/// stored: an invalid target would only fail later, when reused.
+/// <target project package/></package>...</collection>`, judged
+/// as the collection root document with its package rows read
+/// through the shared descendant walk: a package hidden in a
+/// comment is not a row, and a nested package reads as the outer
+/// row whole. None when the body is not a collection document,
+/// or when a package element is malformed (a duplicate
+/// attribute, missing source names, or no target). An empty
+/// collection reads as an empty list, not None. The report's
+/// target package carries the source project appended, colons
+/// intact; the parser translates `:` to `_`, matching the live
+/// branch name. A network name that is not a valid OBS name is
+/// malformed, never stored: an invalid target would only fail
+/// later, when reused.
 pub(crate) fn parse_maintained_instances(body: &str) -> Option<Vec<MaintainedInstance>> {
-    let stripped = strip_xml_comments(body);
-    let body = &*stripped;
-    if collection_has_duplicate_attr(body) {
+    let root = xml_root_element(body, "collection")?;
+    if tag_has_duplicate_attr(root.open_tag) {
         return None;
     }
+    let inner = root.inner.unwrap_or_default();
+    let spans = xml_descendant_spans(inner, "package").ok()?;
     let mut instances = Vec::new();
-    let mut rest = body;
-    while let Some(pos) = rest.find("<package") {
-        let after_tag = &rest[pos + "<package".len()..];
-        let first = after_tag.chars().next()?;
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        let end = find_tag_end(after_tag)?;
-        let tag = &after_tag[..end];
-        if tag_has_duplicate_attr(&format!("<package{tag}>")) {
+    for &(start, tag_end, close_start, _, self_closing) in &spans {
+        let tag = &inner[start + 1 + "package".len()..tag_end - 1];
+        if tag_has_duplicate_attr(tag) {
             return None;
         }
         let source_project = tag_attr(tag, "project")?;
         let source_package = tag_attr(tag, "package")?;
-        if tag.trim_end().ends_with('/') {
+        if self_closing {
             // Self-closing: no children, so no target — malformed.
             return None;
         }
-        let after_open = &after_tag[end + 1..];
-        let close = after_open.find("</package>")?;
-        let inner = &after_open[..close];
+        let package_inner = &inner[tag_end..close_start];
         // Optional <devel project package/>: only when the package
-        // has a devel package to copy newer sources from.
-        if find_element_tag(inner, "devel").is_some_and(tag_has_duplicate_attr)
-            || find_element_tag(inner, "target").is_some_and(tag_has_duplicate_attr)
-        {
-            return None;
-        }
-        // A second devel/target element reads first-wins: refuse.
-        for element in ["devel", "target"] {
-            let mut occurrences = 0usize;
-            let mut rest = inner;
-            while let Some(pos) = rest.find(&format!("<{element}")) {
-                let after = &rest[pos + element.len() + 1..];
-                if after
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_whitespace() || ch == '/' || ch == '>')
-                {
-                    occurrences += 1;
-                }
-                rest = after;
-            }
-            if occurrences > 1 {
+        // has a devel package to copy newer sources from. A second
+        // devel/target element reads first-wins: refuse. The count
+        // and the read are the shared descendant walk's, so a
+        // devel or target hidden in a comment neither counts nor
+        // answers.
+        let child_tag = |element: &str| -> Option<Option<String>> {
+            let child_spans = xml_descendant_spans(package_inner, element).ok()?;
+            // A nested second element is a duplicate too.
+            if xml_has_duplicate_descendant(package_inner, element) != Some(false) {
                 return None;
             }
-        }
-        let (devel_project, devel_package) = match find_element_tag(inner, "devel") {
+            let Some(&(child_start, child_tag_end, _, _, _)) = child_spans.first() else {
+                return Some(None);
+            };
+            let child_tag = &package_inner[child_start + 1 + element.len()..child_tag_end - 1];
+            if tag_has_duplicate_attr(child_tag) {
+                return None;
+            }
+            Some(Some(child_tag.to_string()))
+        };
+        let devel_tag = child_tag("devel")?;
+        let target_tag = child_tag("target")??;
+        let (devel_project, devel_package) = match &devel_tag {
             Some(devel_tag) => (
                 Some(tag_attr(devel_tag, "project")?),
                 Some(tag_attr(devel_tag, "package")?),
             ),
             None => (None, None),
         };
-        let target_tag = find_element_tag(inner, "target")?;
-        let target_project = tag_attr(target_tag, "project")?;
+        let target_project = tag_attr(&target_tag, "project")?;
         // The report names the target package with the source project
         // appended, colons intact (`foo.openSUSE:Leap:15.6:Update`);
         // the live branch translates `:` to `_`, so the listing does
         // the same — otherwise it would report a package name that
         // never lands.
-        let target_package = tag_attr(target_tag, "package")?;
+        let target_package = tag_attr(&target_tag, "package")?;
         // Every network name is validated before it is stored: an
         // invalid name from the server is a malformed report, not a
         // listing to hand back.
@@ -407,9 +399,42 @@ pub(crate) fn parse_maintained_instances(body: &str) -> Option<Vec<MaintainedIns
             target_project,
             target_package,
         });
-        rest = &after_open[close + "</package>".len()..];
     }
     Some(instances)
+}
+
+/// The `<data name="...">value</data>` rows of a status document,
+/// as `(name, value)` in document order, through the shared
+/// descendant walk inside the status root: a data element hidden
+/// in a comment or CDATA section is not a row, and a nested data
+/// element reads as the outer row whole. A nameless or
+/// self-closing `<data>` element is skipped — the parsers
+/// anticipate extensions, so an element they cannot read must
+/// not abort the whole parse — but a duplicate attribute or a
+/// truncated data element is malformed, never first-wins. None
+/// when the body is not a status-ok document.
+fn status_data_rows(body: &str) -> Option<Vec<(String, String)>> {
+    if !parse_status_ok(body) {
+        return None;
+    }
+    let root = xml_root_element(body, "status")?;
+    let inner = root.inner.unwrap_or_default();
+    let spans = xml_descendant_spans(inner, "data").ok()?;
+    let mut rows = Vec::new();
+    for &(start, tag_end, close_start, _, self_closing) in &spans {
+        let tag = &inner[start + 1 + "data".len()..tag_end - 1];
+        if tag_has_duplicate_attr(tag) {
+            return None;
+        }
+        if self_closing {
+            continue;
+        }
+        let Some(name) = tag_attr(tag, "name") else {
+            continue;
+        };
+        rows.push((name, inner[tag_end..close_start].to_string()));
+    }
+    Some(rows)
 }
 
 /// The branch result in a `render_ok` branch response:
@@ -422,46 +447,20 @@ pub(crate) fn parse_maintained_instances(body: &str) -> Option<Vec<MaintainedIns
 /// network name that is not a valid OBS name is malformed, never
 /// stored.
 pub(crate) fn parse_maintenance_branch_result(body: &str) -> Option<MaintenanceBranchResult> {
-    if !parse_status_ok(body) {
-        return None;
-    }
     let mut target_project = None;
     let mut target_package = None;
     let mut source_project = None;
     let mut source_package = None;
-    let mut rest = body;
-    while let Some(pos) = rest.find("<data") {
-        let after_tag = &rest[pos + "<data".len()..];
-        let first = after_tag.chars().next()?;
-        if !(first.is_whitespace() || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        let end = find_tag_end(after_tag)?;
-        let tag = &after_tag[..end];
-        if tag.trim_end().ends_with('/') {
-            // Self-closing: no value to read; skip the element.
-            rest = &after_tag[end + 1..];
-            continue;
-        }
-        let inner = &after_tag[end + 1..];
-        let close = inner.find("</data>")?;
-        let value = &inner[..close];
-        // Nameless: skip the element instead of aborting the parse.
-        let Some(name) = tag_attr(tag, "name") else {
-            rest = &inner[close + "</data>".len()..];
-            continue;
-        };
+    for (name, value) in status_data_rows(body)? {
         if !value.is_empty() {
             match name.as_str() {
-                "target_project" => target_project = Some(value.to_string()),
-                "target_package" => target_package = Some(value.to_string()),
-                "project" => source_project = Some(value.to_string()),
-                "package" => source_package = Some(value.to_string()),
+                "target_project" => target_project = Some(value),
+                "target_package" => target_package = Some(value),
+                "project" => source_project = Some(value),
+                "package" => source_package = Some(value),
                 _ => {}
             }
         }
-        rest = &inner[close + "</data>".len()..];
     }
     // Every network name is validated before it is stored: an invalid
     // name from the server is a malformed response, not a result to
@@ -493,41 +492,16 @@ pub(crate) fn parse_maintenance_branch_result(body: &str) -> Option<MaintenanceB
 pub(crate) fn parse_create_maintenance_incident_result(
     body: &str,
 ) -> Option<MaintenanceIncidentResult> {
-    if !parse_status_ok(body) {
-        return None;
-    }
     let mut target_project = None;
-    let mut rest = body;
-    while let Some(pos) = rest.find("<data") {
-        let after_tag = &rest[pos + "<data".len()..];
-        let first = after_tag.chars().next()?;
-        if !(first.is_whitespace() || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        let end = find_tag_end(after_tag)?;
-        let tag = &after_tag[..end];
-        if tag.trim_end().ends_with('/') {
-            // Self-closing: no value to read; skip the element.
-            rest = &after_tag[end + 1..];
-            continue;
-        }
-        let inner = &after_tag[end + 1..];
-        let close = inner.find("</data>")?;
+    for (name, value) in status_data_rows(body)? {
         // osc strips the value: a padded response still parses.
         // Without the trim a padded value fails validation after
         // the server already created the incident, and a retry
         // would open a duplicate.
-        let value = inner[..close].trim();
-        // Nameless: skip the element instead of aborting the parse.
-        let Some(name) = tag_attr(tag, "name") else {
-            rest = &inner[close + "</data>".len()..];
-            continue;
-        };
+        let value = value.trim();
         if !value.is_empty() && name.as_str() == "targetproject" {
             target_project = Some(value.to_string());
         }
-        rest = &inner[close + "</data>".len()..];
     }
     // Every network name is validated before it is stored: an invalid
     // name from the server is a malformed response, not a result to
@@ -652,12 +626,14 @@ impl<'a> ObsClient<'a> {
             &[("view", "info")],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        let element = find_element_tag(&body, "sourceinfo").ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::ServerError,
-                format!("unexpected OBS sourceinfo response for {project}/{package}"),
-            )
-        })?;
+        let element = find_element_tag(&body, "sourceinfo")
+            .filter(|element| !tag_has_duplicate_attr(element))
+            .ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!("unexpected OBS sourceinfo response for {project}/{package}"),
+                )
+            })?;
         Ok(match tag_attr(element, "version") {
             Some(version) if !version.is_empty() && version != "unknown" => Some(version),
             _ => None,
@@ -1037,6 +1013,28 @@ mod tests {
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].1, "");
         assert!(posted[0].2);
+    }
+
+    #[test]
+    fn maintained_instances_reject_nested_singletons_and_pin_status_data_rows() {
+        // A nested second devel/target is a duplicate, not
+        // part of the outer element whole.
+        for body in [
+            "<collection><package project=\"a\" package=\"foo\"><devel project=\"d\" package=\"foo\"><devel project=\"e\" package=\"foo\"/></devel><target project=\"t\" package=\"foo\"/></package></collection>",
+            "<collection><package project=\"a\" package=\"foo\"><target project=\"t\" package=\"foo\"><target project=\"u\" package=\"foo\"/></target></package></collection>",
+        ] {
+            assert_eq!(parse_maintained_instances(body), None, "{body}");
+        }
+        // A nested data element reads as the outer row whole.
+        assert_eq!(
+            status_data_rows(
+                "<status code=\"ok\"><data name=\"target_project\">a<data name=\"x\">b</data>c</data></status>"
+            ),
+            Some(vec![(
+                "target_project".to_string(),
+                "a<data name=\"x\">b</data>c".to_string()
+            )])
+        );
     }
 
     #[test]
@@ -3289,5 +3287,40 @@ mod tests {
             ]
         );
         assert!(http.post_calls().is_empty());
+    }
+    #[test]
+    fn maintenance_hand_scans_do_not_judge_hidden_markup() {
+        // A package row hidden in a comment is not a row, and a
+        // nested package reads as the outer row whole.
+        let instances = parse_maintained_instances(
+            "<collection><!-- <package project=\"hidden\" package=\"foo\"><target project=\"home:alice\" package=\"foo\"/></package> --><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\"/></package></collection>",
+        )
+        .expect("one real instance");
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].source_project, "openSUSE:Leap:15.6:Update");
+        // A devel/target pair hidden in a comment does not make a
+        // duplicate, and a real duplicate target fails closed.
+        assert!(parse_maintained_instances(
+            "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><!-- <target project=\"home:hidden\" package=\"foo\"/> --><target project=\"home:alice\" package=\"foo\"/></package></collection>"
+        )
+        .is_some());
+        assert!(parse_maintained_instances(
+            "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><target project=\"home:alice\" package=\"foo\"/><target project=\"home:bob\" package=\"foo\"/></package></collection>"
+        )
+        .is_none());
+        // Data hidden in a comment or CDATA is not a result, and a
+        // duplicate name attribute is malformed, not first-wins.
+        assert!(parse_maintenance_branch_result(
+            "<status code=\"ok\"><!-- <data name=\"target_project\">home:hidden</data> --></status>"
+        )
+        .is_none());
+        assert!(parse_create_maintenance_incident_result(
+            "<status code=\"ok\"><![CDATA[<data name=\"targetproject\">openSUSE:Maintenance:1</data>]]></status>"
+        )
+        .is_none());
+        assert!(parse_maintenance_branch_result(
+            "<status code=\"ok\"><data name=\"target_project\" name=\"package\">home:alice</data></status>"
+        )
+        .is_none());
     }
 }

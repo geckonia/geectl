@@ -94,15 +94,16 @@ use crate::xml::XmlChild;
 use crate::xml::XmlChildren;
 use crate::xml::XmlDoc;
 use crate::xml::find_attr;
-use crate::xml::find_tag_end;
-use crate::xml::scan_tag;
 use crate::xml::strip_xml_misc_around_root;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_content_blank;
 use crate::xml::xml_descendant_spans;
 use crate::xml::xml_elements;
 use crate::xml::xml_escape;
+use crate::xml::xml_has_duplicate_descendant;
 use crate::xml::xml_reject_stray_text;
+use crate::xml::xml_root_element;
+use crate::xml::xml_tag_attributes;
 use crate::xml::xml_unescape;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
@@ -521,15 +522,50 @@ pub(crate) struct LinkInfo {
     pub error: Option<String>,
 }
 
+/// The one identity element named `name` in `inner`, as its
+/// opening-tag attribute text and inner XML (None for a
+/// self-closing element), through the shared descendant walk: an
+/// element hidden in a comment or CDATA section is not the
+/// identity element, and a hidden second one does not refuse a
+/// real one. A second real one — beside the first or nested
+/// inside it — is malformed, as is an unterminated one: identity
+/// elements (`<linkinfo>`, `<serviceinfo>`) appear at most once
+/// in a listing, and a second one must not be silently dropped
+/// behind the first. One finder for every identity reader, so
+/// the boundary, unterminated, and duplicate rules live once.
+fn identity_element<'a>(
+    inner: &'a str,
+    name: &str,
+    malformed: &impl Fn() -> GeectlError,
+) -> Result<Option<(&'a str, Option<&'a str>)>, GeectlError> {
+    let spans = xml_descendant_spans(inner, name).map_err(|_| malformed())?;
+    let Some(&(start, tag_end, close_start, _, self_closing)) = spans.first() else {
+        return Ok(None);
+    };
+    if xml_has_duplicate_descendant(inner, name) != Some(false) {
+        return Err(malformed());
+    }
+    let element_inner = if self_closing {
+        None
+    } else {
+        Some(&inner[tag_end..close_start])
+    };
+    Ok(Some((
+        &inner[start + 1 + name.len()..tag_end - 1],
+        element_inner,
+    )))
+}
+
 /// Read the `<linkinfo>` element from an OBS directory listing.
 /// None when the listing carries no linkinfo (the package is not a
 /// link). An error when the body is not a `<directory>` document at
 /// all — a truncated 200 body must not read as "not a link". An
 /// `xsrcmd5` that is not exactly 32 hex digits is malformed too, as
-/// is a second `<linkinfo>`: a listing carries at most one, and a
-/// second identity element must not be silently dropped behind the
-/// first. The attributes are read from the open tag only, so a
-/// linkinfo with `<linked>` children still parses.
+/// is a second `<linkinfo>` or a duplicate attribute: a listing
+/// carries at most one, and a second identity element must not be
+/// silently dropped behind the first. The attributes are read from
+/// the open tag only, so a linkinfo with `<linked>` children still
+/// parses.
 pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError> {
     let malformed = || malformed_xml_document(body, "directory", "directory");
     let doc = open_xml_document(body, "directory", "directory")?;
@@ -537,82 +573,68 @@ pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError
         // Self-closing `<directory .../>`: no children, no linkinfo.
         return Ok(None);
     };
-    let mut rest = inner;
-    while let Some(pos) = rest.find("<linkinfo") {
-        let after_tag = &rest[pos + "<linkinfo".len()..];
-        let Some(first) = after_tag.chars().next() else {
-            return Err(malformed());
-        };
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        // The tag end is scanned quote-aware: a `>` inside an
-        // attribute value (the free-form `error` text) must not end
-        // the tag, or a broken link would read as unbroken.
-        let Some((end, _)) = scan_tag(rest, pos) else {
-            return Err(malformed());
-        };
-        let tag = &rest[pos..end];
-        let mut info = LinkInfo::default();
-        if let Some(value) = find_attr(tag, "project") {
-            info.project = Some(value);
-        }
-        if let Some(value) = find_attr(tag, "package") {
-            info.package = Some(value);
-        }
-        if let Some(value) = find_attr(tag, "srcmd5") {
-            // The md5 is a checksum, not free text: a value that
-            // is not exactly 32 hex digits is malformed, not a
-            // value to carry.
-            if !is_md5(&value) {
-                return Err(malformed());
-            }
-            info.srcmd5 = Some(value);
-        }
-        if let Some(value) = find_attr(tag, "baserev") {
-            // The baserev is an md5, like the srcmd5: a value that
-            // is not exactly 32 hex digits is malformed, not a
-            // value to carry.
-            if !is_md5(&value) {
-                return Err(malformed());
-            }
-            info.baserev = Some(value);
-        }
-        if let Some(value) = find_attr(tag, "xsrcmd5") {
-            // The md5 is a checksum, not free text: a value that
-            // is not exactly 32 hex digits is malformed, not a
-            // value to carry.
-            if !is_md5(&value) {
-                return Err(malformed());
-            }
-            info.xsrcmd5 = Some(value);
-        }
-        if let Some(value) = find_attr(tag, "lastworking") {
-            // The lastworking revision is an md5: a value that is
-            // not exactly 32 hex digits is malformed, not a
-            // revision to fetch.
-            if !is_md5(&value) {
-                return Err(malformed());
-            }
-            info.lastworking = Some(value);
-        }
-        if let Some(value) = find_attr(tag, "lsrcmd5") {
-            // The lsrcmd5 is a checksum, like the xsrcmd5: a
-            // value that is not exactly 32 hex digits is
-            // malformed, not a revision to bind to.
-            if !is_md5(&value) {
-                return Err(malformed());
-            }
-            info.lsrcmd5 = Some(value);
-        }
-        if let Some(value) = find_attr(tag, "error") {
-            info.error = Some(value);
-        }
-        refuse_second_element(&rest[end..], "linkinfo", &malformed)?;
-        return Ok(Some(info));
+    let Some((tag, _)) = identity_element(inner, "linkinfo", &malformed)? else {
+        return Ok(None);
+    };
+    if tag_has_duplicate_attr(tag) {
+        return Err(malformed());
     }
-    Ok(None)
+    let mut info = LinkInfo::default();
+    if let Some(value) = find_attr(tag, "project") {
+        info.project = Some(value);
+    }
+    if let Some(value) = find_attr(tag, "package") {
+        info.package = Some(value);
+    }
+    if let Some(value) = find_attr(tag, "srcmd5") {
+        // The md5 is a checksum, not free text: a value that
+        // is not exactly 32 hex digits is malformed, not a
+        // value to carry.
+        if !is_md5(&value) {
+            return Err(malformed());
+        }
+        info.srcmd5 = Some(value);
+    }
+    if let Some(value) = find_attr(tag, "baserev") {
+        // The baserev is an md5, like the srcmd5: a value that
+        // is not exactly 32 hex digits is malformed, not a
+        // value to carry.
+        if !is_md5(&value) {
+            return Err(malformed());
+        }
+        info.baserev = Some(value);
+    }
+    if let Some(value) = find_attr(tag, "xsrcmd5") {
+        // The md5 is a checksum, not free text: a value that
+        // is not exactly 32 hex digits is malformed, not a
+        // value to carry.
+        if !is_md5(&value) {
+            return Err(malformed());
+        }
+        info.xsrcmd5 = Some(value);
+    }
+    if let Some(value) = find_attr(tag, "lastworking") {
+        // The lastworking revision is an md5: a value that is
+        // not exactly 32 hex digits is malformed, not a
+        // revision to fetch.
+        if !is_md5(&value) {
+            return Err(malformed());
+        }
+        info.lastworking = Some(value);
+    }
+    if let Some(value) = find_attr(tag, "lsrcmd5") {
+        // The lsrcmd5 is a checksum, like the xsrcmd5: a
+        // value that is not exactly 32 hex digits is
+        // malformed, not a revision to bind to.
+        if !is_md5(&value) {
+            return Err(malformed());
+        }
+        info.lsrcmd5 = Some(value);
+    }
+    if let Some(value) = find_attr(tag, "error") {
+        info.error = Some(value);
+    }
+    Ok(Some(info))
 }
 
 /// The link-chain depth cap: `depth` counts the links followed
@@ -861,6 +883,30 @@ pub(crate) fn parse_directory_rev(body: &str) -> Result<DirectoryRev, GeectlErro
     Ok((rev, vrev, srcmd5))
 }
 
+/// The `<entry>` rows of a directory listing, each as its
+/// opening-tag attribute text, through the shared descendant
+/// walk: an entry hidden in a comment or CDATA section is not a
+/// row, and an entry nested in an entry reads as the outer row
+/// whole. A malformed entry — unterminated, or carrying a
+/// duplicate attribute — is a malformed listing, not a skippable
+/// row. One row reader for the package-name, commit-filelist,
+/// and directory parsers, so the judging lives once.
+fn entry_tags<'a>(
+    inner: &'a str,
+    malformed: &impl Fn() -> GeectlError,
+) -> Result<Vec<&'a str>, GeectlError> {
+    let spans = xml_descendant_spans(inner, "entry").map_err(|_| malformed())?;
+    let mut tags = Vec::new();
+    for &(start, tag_end, _, _, _) in &spans {
+        let tag = &inner[start + 1 + "entry".len()..tag_end - 1];
+        if tag_has_duplicate_attr(tag) {
+            return Err(malformed());
+        }
+        tags.push(tag);
+    }
+    Ok(tags)
+}
+
 /// The package names in an OBS project directory listing: the
 /// `name` of every `<entry>`. An error when the body is not a
 /// `<directory>` document, or when an entry carries no name.
@@ -871,94 +917,62 @@ pub(crate) fn parse_package_names(body: &str) -> Result<Vec<String>, GeectlError
         return Ok(Vec::new());
     };
     let mut names = Vec::new();
-    let mut rest = inner;
-    while let Some(pos) = rest.find("<entry") {
-        let after_tag = &rest[pos + "<entry".len()..];
-        let Some(first) = after_tag.chars().next() else {
-            return Err(malformed());
-        };
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        let Some(end) = find_tag_end(after_tag) else {
-            return Err(malformed());
-        };
-        let tag = &after_tag[..end];
+    for tag in entry_tags(inner, &malformed)? {
         let Some(name) = find_attr(tag, "name") else {
             return Err(malformed());
         };
         names.push(name);
-        rest = &after_tag[end..];
     }
     Ok(names)
 }
 
+/// The revision number of a `<revision rev="N" .../>` document,
+/// judged at its root through the shared walk: a revision hidden
+/// in a comment or nested in another document is not the answer,
+/// `<revisions>` is not a revision element, and a duplicate
+/// attribute is malformed rather than first-wins. The number is
+/// the `rev` attribute of the root, not text after it and not a
+/// longer name that ends in it (`vrev="3"` is not `rev`); spaced,
+/// entity, and padded forms are the same number.
 pub(crate) fn parse_revision(body: &str) -> Option<u64> {
-    let pos = body.find("<revision")?;
-    let after_tag = &body[pos + "<revision".len()..];
-    // The tag name must end here: `<revisions>` is not a revision
-    // element. The next character is whitespace, `/`, or `>`.
-    let first = after_tag.chars().next()?;
-    if !(first.is_whitespace() || first == '/' || first == '>') {
+    let root = xml_root_element(body, "revision")?;
+    if tag_has_duplicate_attr(root.open_tag) {
         return None;
     }
-    // The revision number is the `rev` attribute of this element, not
-    // text after it — and it must be the `rev` attribute, not a longer
-    // name that ends in it (`vrev="3"` is not `rev`).
-    let end = find_tag_end(after_tag)?;
-    let element = &after_tag[..end];
-    let mut rest = element;
-    while let Some(pos) = rest.find("rev=") {
-        if pos > 0 && !rest.as_bytes()[pos - 1].is_ascii_whitespace() {
-            rest = &rest[pos + "rev=".len()..];
-            continue;
-        }
-        let after_eq = &rest[pos + "rev=".len()..];
-        let quote = after_eq.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            return None;
-        }
-        let close = after_eq[1..].find(quote)?;
-        let value = &after_eq[1..1 + close];
-        let number: u64 = value.parse().ok()?;
-        if number == 0 {
-            return None;
-        }
-        return Some(number);
+    let raw = tag_attr(root.open_tag, "rev")?;
+    if !valid_entity_refs(&raw) {
+        return None;
     }
-    None
+    let number: u64 = xml_unescape(&raw).trim().parse().ok()?;
+    if number == 0 {
+        return None;
+    }
+    Some(number)
 }
 
-/// Whether the body is a staged-upload answer: a `<revision>` element
-/// whose `rev` attribute is the literal `repository`. Any other body
-/// (a numbered revision, a status document) is not a staged answer.
+/// Whether the body is a staged-upload answer: a `<revision>`
+/// root document whose `rev` attribute is the literal
+/// `repository`. Any other body (a numbered revision, a status
+/// document, a revision hidden in a comment) is not a staged
+/// answer.
 fn staged_revision_ok(body: &str) -> bool {
-    let Some(pos) = body.find("<revision") else {
+    let Some(root) = xml_root_element(body, "revision") else {
         return false;
     };
-    let after_tag = &body[pos + "<revision".len()..];
-    let Some(first) = after_tag.chars().next() else {
-        return false;
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
+    if tag_has_duplicate_attr(root.open_tag) {
         return false;
     }
-    let Some(end) = find_tag_end(after_tag) else {
-        return false;
-    };
-    tag_attr(&after_tag[..end], "rev").as_deref() == Some("repository")
+    tag_attr(root.open_tag, "rev").is_some_and(|value| {
+        valid_entity_refs(&value) && xml_unescape(&value).trim() == "repository"
+    })
 }
 
-/// The first `<serviceinfo ...>` open tag in a directory body:
-/// the open tag's element text (up to the closing `>`) and the body
-/// after it. The tag name must end at whitespace, `/`, or `>` — a
-/// `<serviceinformation>` element is not a serviceinfo element — and
-/// an unterminated tag is malformed, not skippable, as is a second
-/// `<serviceinfo>`: a listing carries at most one identity element.
-/// `None` when the body carries no serviceinfo element. One finder
-/// for both `<serviceinfo>` readers (the listing and the
-/// commit-filelist answer), so the boundary rule, the
+/// The `<serviceinfo ...>` identity element of a directory body:
+/// its opening-tag attribute text and, for a paired element, its
+/// inner XML. `None` when the body carries no serviceinfo
+/// element. One finder for both `<serviceinfo>` readers (the
+/// listing and the commit-filelist answer), through
+/// [`identity_element`], so the boundary rule, the
 /// unterminated-tag rule, and the duplicate rule live once.
 struct ServiceinfoTag<'a> {
     element: &'a str,
@@ -967,65 +981,20 @@ struct ServiceinfoTag<'a> {
     inner: Option<&'a str>,
 }
 
-/// Refuse a second `<tag>` element in `rest`, the body after the
-/// first one's open tag: identity elements (`<linkinfo>`,
-/// `<serviceinfo>`) appear at most once in a listing, and a second
-/// one — another target, a malformed digest — must not be silently
-/// dropped behind the first. The tag name must end at whitespace,
-/// `/`, or `>`, like every element reader here: a longer tag name
-/// is not the identity element.
-fn refuse_second_element(
-    rest: &str,
-    tag: &str,
-    malformed: &impl Fn() -> GeectlError,
-) -> Result<(), GeectlError> {
-    let needle = format!("<{tag}");
-    let mut rest = rest;
-    while let Some(pos) = rest.find(&needle) {
-        let after_tag = &rest[pos + needle.len()..];
-        let Some(first) = after_tag.chars().next() else {
-            return Err(malformed());
-        };
-        if first.is_whitespace() || first == '/' || first == '>' {
-            return Err(malformed());
-        }
-        rest = after_tag;
-    }
-    Ok(())
-}
-
 fn find_serviceinfo<'a>(
     body: &'a str,
     malformed: &impl Fn() -> GeectlError,
 ) -> Result<Option<ServiceinfoTag<'a>>, GeectlError> {
-    // Through the shared walk: a serviceinfo hidden in a
-    // comment or CDATA is not the listing's service state, and
-    // a hidden second one does not refuse a real one. A second
-    // real one — beside the first or nested inside it — is
-    // malformed, as is an unterminated one.
-    let spans = xml_descendant_spans(body, "serviceinfo").map_err(|_| malformed())?;
-    let Some(&(start, tag_end, close_start, _, self_closing)) = spans.first() else {
-        return Ok(None);
-    };
-    if spans.len() > 1 {
-        return Err(malformed());
-    }
-    let inner = if self_closing {
-        None
-    } else {
-        Some(&body[tag_end..close_start])
-    };
-    if let Some(inner) = inner
-        && !xml_descendant_spans(inner, "serviceinfo")
-            .map_err(|_| malformed())?
-            .is_empty()
+    let found = identity_element(body, "serviceinfo", malformed)?;
+    // A duplicate or malformed attribute on the serviceinfo
+    // refuses in both readers, like the linkinfo: its code
+    // and md5s are never read first-wins.
+    if let Some((element, _)) = &found
+        && tag_has_duplicate_attr(element)
     {
         return Err(malformed());
     }
-    Ok(Some(ServiceinfoTag {
-        element: &body[start + 1 + "serviceinfo".len()..tag_end - 1],
-        inner,
-    }))
+    Ok(found.map(|(element, inner)| ServiceinfoTag { element, inner }))
 }
 /// Read the `code` of a `<serviceinfo>` open tag as a `ServiceCode`.
 /// An absent or unknown code is malformed, not a state to guess at:
@@ -1095,23 +1064,7 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
     };
     let mut missing = Vec::new();
     let mut hash_challenge = Vec::new();
-    let mut rest = inner;
-    while let Some(pos) = rest.find("<entry") {
-        let after_tag = &rest[pos + "<entry".len()..];
-        let Some(first) = after_tag.chars().next() else {
-            return Err(malformed());
-        };
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            // Skip the whole first character, not one byte: a
-            // multi-byte character (`<entryé`) would panic on a
-            // byte-boundary slice.
-            rest = &after_tag[first.len_utf8()..];
-            continue;
-        }
-        let Some(end) = find_tag_end(after_tag) else {
-            return Err(malformed());
-        };
-        let element = &after_tag[..end];
+    for element in entry_tags(inner, &malformed)? {
         let Some(name) = tag_attr(element, "name").map(|value| xml_unescape(&value)) else {
             return Err(malformed());
         };
@@ -1121,7 +1074,6 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
         if error.as_deref() == Some("missing") {
             missing.push(name);
         }
-        rest = &after_tag[end + 1..];
     }
     // A running server-side service run is reported on the answer's
     // `<serviceinfo>`: the caller polls the directory until it
@@ -1204,26 +1156,7 @@ pub(crate) fn parse_directory_named(
         ));
     };
     let mut entries = Vec::new();
-    let mut rest = inner;
-    while let Some(pos) = rest.find("<entry") {
-        let after_tag = &rest[pos + "<entry".len()..];
-        // The tag name must end here: `<entryname>` is not an entry
-        // element. The next character is whitespace, `/`, or `>`.
-        let Some(first) = after_tag.chars().next() else {
-            return Err(malformed());
-        };
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        // The element ends at the first `>` outside a quoted attribute
-        // value: a `>` inside a file name must not end the tag early.
-        // An unterminated entry is a malformed listing, not a
-        // skippable element.
-        let Some(end) = find_tag_end(after_tag) else {
-            return Err(malformed());
-        };
-        let element = &after_tag[..end];
+    for element in entry_tags(inner, &malformed)? {
         let name = tag_attr(element, "name").ok_or_else(malformed)?;
         let size = match tag_attr(element, "size") {
             Some(value) => Some(value.parse::<u64>().map_err(|_| malformed())?),
@@ -1248,30 +1181,16 @@ pub(crate) fn parse_directory_named(
             mtime,
             md5,
         });
-        rest = &after_tag[end..];
     }
     let mut linkinfo = None;
     let mut link_present = false;
     let mut link_error = None;
     let mut link_lsrcmd5 = None;
     let mut link_xsrcmd5 = None;
-    let mut rest = inner;
-    while let Some(pos) = rest.find("<linkinfo") {
-        let after_tag = &rest[pos + "<linkinfo".len()..];
-        let Some(first) = after_tag.chars().next() else {
+    if let Some((element, _)) = identity_element(inner, "linkinfo", &malformed)? {
+        if tag_has_duplicate_attr(element) {
             return Err(malformed());
-        };
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            rest = after_tag;
-            continue;
         }
-        // The tag end is scanned quote-aware: a `>` inside the
-        // free-form error text must not end the tag, or a broken
-        // link would read as unbroken.
-        let Some(end) = find_tag_end(after_tag) else {
-            return Err(malformed());
-        };
-        let element = &after_tag[..end];
         link_present = true;
         // A linkinfo can name its target and still carry an
         // expansion error, so the error rides its own field. A
@@ -1306,11 +1225,6 @@ pub(crate) fn parse_directory_named(
         if let (Some(project), Some(package)) = (project, package.or(own_package)) {
             linkinfo = Some((project, package));
         }
-        // A listing carries at most one linkinfo: a second
-        // identity element is malformed, not silently dropped
-        // behind the first.
-        refuse_second_element(&after_tag[end..], "linkinfo", &malformed)?;
-        break;
     }
     // The service run state, when the listing carries one (a
     // listing carries at most one `<serviceinfo>`). An
@@ -1341,6 +1255,9 @@ pub(crate) fn parse_directory_named(
                 Some(inner_si) => {
                     let error = element_text(inner_si, "error");
                     // An <error> element that never closes is a malformed listing, not a failure without text: element_text returns None for a self-closing <error/>, an unclosed one, and a blank paired one, so tell them apart. A self-closing tag (with or without a space before the slash) and a blank paired tag carry no text and are fine; a paired tag that never closes is not. The first <error> wins, as in element_text, so a second <error> behind a first no-text one is malformed: the server writes at most one, and an unclosed or text-carrying second one must not be silently dropped. The walk bounds each error element, so one hidden in a comment is not an error element at all.
+                    if xml_has_duplicate_descendant(inner_si, "error") == Some(true) {
+                        return Err(malformed());
+                    }
                     if error.is_none() {
                         let found = elements(inner_si, "error").map_err(|_| malformed())?;
                         if found.len() > 1
@@ -2051,8 +1968,19 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
     check_value(&name)?;
     let devel = {
         let mut found = None;
-        for (element, _) in elements(inner, "devel")? {
+        for (element, devel_inner) in elements(inner, "devel")? {
             check_tag(&element)?;
+            // A nested second `<devel>` is a duplicate, not
+            // content of the outer element whole.
+            if !xml_descendant_spans(&devel_inner, "devel")
+                .map_err(|_| malformed())?
+                .is_empty()
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "unexpected OBS project meta response: duplicate <devel> in <project>",
+                ));
+            }
             if let Some(project) = tag_attr(&element, "project") {
                 // A second `<devel>` carrying a project is rejected,
                 // not read as the first: a single-value child with
@@ -2086,7 +2014,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
     // `<path>` without one.
     let maintenance = {
         let maintenance_elements = elements(inner, "maintenance")?;
-        if maintenance_elements.len() > 1 {
+        if xml_has_duplicate_descendant(inner, "maintenance") == Some(true) {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 "unexpected OBS project meta response: duplicate <maintenance> in <project>",
@@ -2193,7 +2121,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
             // has no defined kept value, and the meta write
             // path refuses the duplicate too.
             let master_elements = elements(&download_inner, "master")?;
-            if master_elements.len() > 1 {
+            if xml_has_duplicate_descendant(&download_inner, "master") == Some(true) {
                 return Err(GeectlError::new(
                     ErrorKind::ServerError,
                     "unexpected OBS project meta response: duplicate <master> in <download>",
@@ -2356,7 +2284,18 @@ pub fn parse_package_meta(body: &str) -> Result<PackageMeta, GeectlError> {
     let project = tag_attr(&open_tag, "project").ok_or_else(malformed)?;
     let devel = {
         let mut found = None;
-        for (element, _) in elements(inner, "devel")? {
+        for (element, devel_inner) in elements(inner, "devel")? {
+            // A nested second `<devel>` is a duplicate, not
+            // content of the outer element whole.
+            if !xml_descendant_spans(&devel_inner, "devel")
+                .map_err(|_| malformed())?
+                .is_empty()
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "unexpected OBS package meta response: duplicate <devel> in <package>",
+                ));
+            }
             if let Some(devel_project) = tag_attr(&element, "project") {
                 // A missing package attribute means the devel package
                 // keeps this package's name: the setter omits it in
@@ -2403,113 +2342,42 @@ pub fn parse_package_meta(body: &str) -> Result<PackageMeta, GeectlError> {
     })
 }
 
-/// Validate the attributes on a flag's opening tag: every attribute
-/// must be `repository` or `arch`, may not repeat, and must carry a
-/// quoted value (`"` or `'`, whitespace around `=` allowed).
-/// Attributes are separated from each other by whitespace, and the
-/// self-closing `/` may follow the last value directly. Anything
-/// else — an unknown
-/// name, a bare name, an unquoted or unterminated value, a blank
-/// value, a missing separator, a repeated name — is malformed and
-/// fails the parse, so
-/// a scoped flag never reads as a broader one. The values themselves
-/// are read through `tag_attr` afterwards, which is unambiguous once
-/// the structure is validated: no duplicates, all values quoted.
+/// Validate the attributes on a flag's opening tag: every
+/// attribute must be `repository` or `arch`, may not repeat, and
+/// must carry a quoted, non-blank value (`"` or `'`, whitespace
+/// around `=` allowed). The structure is judged by the shared
+/// attribute scan: a bare name, an unquoted or unterminated
+/// value, a stray token, a missing separator, and a repeated
+/// name are malformed the same way every judged tag is, and fail
+/// the parse here so a scoped flag never reads as a broader one.
+/// The values themselves are read through `tag_attr` afterwards,
+/// which is unambiguous once the structure is validated: no
+/// duplicates, all values quoted.
 fn validate_flag_attributes(
     open_tag: &str,
     label: &str,
     malformed: &dyn Fn(&str) -> GeectlError,
 ) -> Result<(), GeectlError> {
-    let bytes = open_tag.as_bytes();
-    let mut i = 0;
-    let mut seen: Vec<&str> = Vec::new();
-    while i < bytes.len() {
-        // Whitespace between attributes.
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        // A trailing `/` ends a self-closing tag; only whitespace
-        // may follow it.
-        if bytes[i] == b'/' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i != bytes.len() {
-                return Err(malformed(&format!(
-                    "unexpected content after `/` on <{label}> in <build>"
-                )));
-            }
-            break;
-        }
-        // The name.
-        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-            return Err(malformed(&format!(
-                "unexpected character in attributes on <{label}> in <build>"
-            )));
-        }
-        let start = i;
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.' | b':'))
-        {
-            i += 1;
-        }
-        let name = &open_tag[start..i];
-        if !matches!(name, "repository" | "arch") {
+    let Some(attributes) = xml_tag_attributes(open_tag) else {
+        return Err(malformed(&format!(
+            "malformed attributes on <{label}> in <build>"
+        )));
+    };
+    for (name, value) in &attributes {
+        if !matches!(name.as_str(), "repository" | "arch") {
             return Err(malformed(&format!(
                 "unknown attribute {name} on <{label}> in <build>"
             )));
         }
-        if seen.contains(&name) {
+        if !valid_entity_refs(value) {
             return Err(malformed(&format!(
-                "duplicate attribute {name} on <{label}> in <build>"
-            )));
-        }
-        seen.push(name);
-        // Whitespace around `=` is allowed; a bare name is not.
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            return Err(malformed(&format!(
-                "attribute {name} without a value on <{label}> in <build>"
-            )));
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        // The value must be quoted; a `/` or the end of the tag
-        // right after `=` means the value is missing, not unquoted.
-        if i >= bytes.len() || bytes[i] == b'/' {
-            return Err(malformed(&format!(
-                "missing value for attribute {name} on <{label}> in <build>"
-            )));
-        }
-        if bytes[i] != b'"' && bytes[i] != b'\'' {
-            return Err(malformed(&format!(
-                "unquoted value for attribute {name} on <{label}> in <build>"
-            )));
-        }
-        let quote = bytes[i];
-        i += 1;
-        let value_start = i;
-        while i < bytes.len() && bytes[i] != quote {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            return Err(malformed(&format!(
-                "unterminated value for attribute {name} on <{label}> in <build>"
+                "invalid entity reference in attribute {name} on <{label}> in <build>"
             )));
         }
         // A blank value reads as absent in `tag_attr`, so a scoped
         // flag with an empty value would read as a global one: reject
         // it here, on the unescaped value, mirroring `tag_attr`'s
         // blank rule (`&#32;` counts as blank too).
-        let value = &open_tag[value_start..i];
         let blank = if value.contains('&') {
             xml_attr_blank(&xml_unescape(value))
         } else {
@@ -2518,15 +2386,6 @@ fn validate_flag_attributes(
         if blank {
             return Err(malformed(&format!(
                 "blank value for attribute {name} on <{label}> in <build>"
-            )));
-        }
-        i += 1;
-        // A separator (whitespace) or the self-closing slash must
-        // follow the value: a name directly after the closing quote
-        // is a missing separator, not another attribute.
-        if i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
-            return Err(malformed(&format!(
-                "missing separator after attribute {name} on <{label}> in <build>"
             )));
         }
     }
@@ -2550,7 +2409,7 @@ fn parse_package_build_flags(inner: &str) -> Result<Vec<BuildFlag>, GeectlError>
         )
     };
     let blocks = elements(inner, "build")?;
-    if blocks.len() > 1 {
+    if xml_has_duplicate_descendant(inner, "build") == Some(true) {
         return Err(malformed("duplicate <build> in package meta"));
     }
     let Some((_, block_inner)) = blocks.into_iter().next() else {
@@ -19691,6 +19550,61 @@ mod tests {
     }
 
     #[test]
+    fn directory_parsers_judge_duplicate_attributes_and_nested_singletons() {
+        // Duplicate attributes on the serviceinfo and on the
+        // directory root refuse in every directory reader,
+        // never first-wins.
+        for body in [
+            "<directory><serviceinfo code=\"running\" code=\"failed\"/></directory>",
+            "<directory><serviceinfo code=\"running\" xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>",
+            "<directory srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/>",
+            "<directory name=\"foo\" name=\"bar\"/>",
+            // A nested second identity element is a duplicate.
+            "<directory><serviceinfo code=\"running\"><serviceinfo code=\"failed\"/></serviceinfo></directory>",
+            "<directory><linkinfo project=\"a\"><linkinfo project=\"b\"/></linkinfo></directory>",
+        ] {
+            assert!(parse_directory(body).is_err(), "{body}");
+        }
+        assert!(
+            parse_commitfilelist_response(
+                "<directory><serviceinfo code=\"running\" code=\"failed\"/></directory>"
+            )
+            .is_err()
+        );
+        for body in [
+            "<directory error=\"missing\" error=\"other\"/>",
+            "<directory rev=\"1\" rev=\"2\"/>",
+            "<directory srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/>",
+        ] {
+            assert!(parse_commitfilelist_response(body).is_err(), "{body}");
+        }
+        assert!(parse_directory_rev("<directory rev=\"1\" rev=\"2\"/>").is_err());
+        assert!(
+            parse_directory_rev(
+                "<directory srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/>"
+            )
+            .is_err()
+        );
+        // Flag attributes: an unknown entity refuses, a known
+        // one is the value it spells.
+        let malformed =
+            |context: &str| GeectlError::new(ErrorKind::ServerError, context.to_string());
+        assert!(validate_flag_attributes(" repository=\"&foo;\"", "disable", &malformed).is_err());
+        assert!(
+            validate_flag_attributes(
+                " repository=\"openSUSE&#58;Factory\"",
+                "disable",
+                &malformed
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_flag_attributes(" repository=\"a\" repository=\"b\"", "disable", &malformed)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn parse_directory_rejects_duplicate_linkinfo_and_serviceinfo() {
         // A listing carries at most one linkinfo and one
         // serviceinfo: a second identity element — another
@@ -26875,5 +26789,54 @@ mod tests {
             err.to_string().contains("moved under the read"),
             "err: {err}"
         );
+    }
+    #[test]
+    fn remote_hand_scans_do_not_judge_hidden_markup() {
+        // Entries and linkinfo hidden in comments or CDATA are not
+        // listing rows, and a hidden second linkinfo does not
+        // refuse the real one.
+        let listing = parse_directory(
+            "<directory name=\"foo\"><!-- <entry name=\"hidden\"/> --><![CDATA[<entry name=\"also-hidden\"/>]]><entry name=\"real\"/><!-- <linkinfo project=\"hidden\" package=\"foo\"/> --><linkinfo project=\"devel:foo\" package=\"foo\"/></directory>",
+        )
+        .expect("listing parses");
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "real");
+        assert_eq!(
+            listing.linkinfo,
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        let info = parse_linkinfo(
+            "<directory><!-- <linkinfo project=\"hidden\"/> --><linkinfo project=\"devel:foo\" package=\"foo\"/></directory>",
+        )
+        .expect("linkinfo parses")
+        .expect("real linkinfo");
+        assert_eq!(info.project.as_deref(), Some("devel:foo"));
+        // A duplicate attribute on an entry or linkinfo is
+        // malformed, not first-wins.
+        assert!(parse_directory("<directory><entry name=\"a\" name=\"b\"/></directory>").is_err());
+        assert!(
+            parse_linkinfo("<directory><linkinfo project=\"a\" project=\"b\"/></directory>")
+                .is_err()
+        );
+        assert!(
+            parse_package_names(
+                "<directory><!-- <entry name=\"hidden\"/> --><entry name=\"real\"/></directory>"
+            )
+            .is_ok_and(|names| names == vec!["real".to_string()])
+        );
+        // The revision document is judged at its root, with the
+        // shared attribute rules: spaced and entity forms read,
+        // hidden and duplicate forms do not.
+        assert_eq!(parse_revision("<revision rev = \"3\" />"), Some(3));
+        assert_eq!(parse_revision("<revision rev=\"&#51;\" />"), Some(3));
+        assert_eq!(
+            parse_revision("<!-- <revision rev=\"9\"/> --><revision rev=\"3\"/>"),
+            Some(3)
+        );
+        assert_eq!(parse_revision("<x><revision rev=\"3\"/></x>"), None);
+        assert_eq!(parse_revision("<revision rev=\"3\" rev=\"4\"/>"), None);
+        assert!(!staged_revision_ok(
+            "<!-- <revision rev=\"repository\"/> --><revision rev=\"3\"/>"
+        ));
     }
 }

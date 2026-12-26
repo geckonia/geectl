@@ -8,6 +8,7 @@ use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::text::mentions_standalone_id;
+use crate::xml::xml_has_duplicate_descendant;
 use crate::xml::xml_unescape;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -1751,6 +1752,16 @@ pub(crate) enum ActionShape<'a> {
     },
 }
 
+/// Whether `inner` carries more than one `<element>`, through
+/// the shared descendant walk: an element hidden in a comment or
+/// CDATA section does not count, and a nested second element is
+/// a duplicate, not part of the outer element whole. None when the
+/// element is malformed — the action is malformed, never a match
+/// or a non-match.
+fn duplicate_action_element(inner: &str, element: &str) -> Option<bool> {
+    xml_has_duplicate_descendant(inner, element)
+}
+
 impl<'a> ActionShape<'a> {
     /// True when an action whose inner XML is `inner` (None when the
     /// action tag is self-closing, so it has no target) counts for
@@ -1780,20 +1791,7 @@ impl<'a> ActionShape<'a> {
         // action is malformed, never a match or a non-match.
         if let Some(inner) = inner {
             for element in ["source", "target"] {
-                let mut occurrences = 0usize;
-                let mut rest = inner;
-                while let Some(pos) = rest.find(&format!("<{element}")) {
-                    let after = &rest[pos + element.len() + 1..];
-                    if after
-                        .chars()
-                        .next()
-                        .is_some_and(|ch| ch.is_whitespace() || ch == '/' || ch == '>')
-                    {
-                        occurrences += 1;
-                    }
-                    rest = after;
-                }
-                if occurrences > 1 {
+                if duplicate_action_element(inner, element)? {
                     return None;
                 }
                 if let Some(tag) = find_element_tag(inner, element) {
@@ -1938,20 +1936,7 @@ impl<'a> ActionShape<'a> {
                 // non-match, like the source/target pre-check.
                 if let Some(inner) = inner {
                     for element in ["person", "group"] {
-                        let mut occurrences = 0usize;
-                        let mut rest = inner;
-                        while let Some(pos) = rest.find(&format!("<{element}")) {
-                            let after = &rest[pos + element.len() + 1..];
-                            if after
-                                .chars()
-                                .next()
-                                .is_some_and(|ch| ch.is_whitespace() || ch == '/' || ch == '>')
-                            {
-                                occurrences += 1;
-                            }
-                            rest = after;
-                        }
-                        if occurrences > 1 {
+                        if duplicate_action_element(inner, element)? {
                             return None;
                         }
                         if let Some(tag) = find_element_tag(inner, element) {
@@ -2043,6 +2028,34 @@ pub(crate) struct ActionTarget<'a> {
 mod tests {
     use super::*;
     use crate::debug::Debug;
+
+    #[test]
+    fn action_shape_rejects_nested_singleton_duplicates() {
+        // A nested second source/target/person/group is a
+        // duplicate the shape check refuses, not part of the
+        // outer element whole.
+        for inner in [
+            "<source project=\"a\" package=\"foo\"><source project=\"x\" package=\"foo\"/></source><target project=\"b\" package=\"foo\"/>",
+            "<source project=\"a\" package=\"foo\"/><target project=\"b\" package=\"foo\"><target project=\"x\" package=\"foo\"/></target>",
+        ] {
+            assert_eq!(
+                ActionShape::Any.matches_action(Some(inner)),
+                None,
+                "{inner}"
+            );
+        }
+        let add_role = ActionShape::AddRoleGrantee {
+            target_project: "b",
+            group: "g",
+            role: "maintainer",
+        };
+        for inner in [
+            "<target project=\"b\"/><group name=\"g\" role=\"maintainer\"><group name=\"h\" role=\"maintainer\"/></group>",
+            "<target project=\"b\"/><person name=\"p\" role=\"maintainer\"><person name=\"q\" role=\"maintainer\"/></person><group name=\"g\" role=\"maintainer\"/>",
+        ] {
+            assert_eq!(add_role.matches_action(Some(inner)), None, "{inner}");
+        }
+    }
 
     #[test]
     fn cve_id_parse_validates_shape() {

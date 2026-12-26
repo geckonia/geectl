@@ -3934,6 +3934,154 @@ pub(crate) fn xml_attr_names(tag: &str) -> Vec<String> {
     names
 }
 
+/// Resolve one XML general reference (`amp`, `#115`, `#x62`) to
+/// its text, through the library's entity table for the named
+/// references. An unknown or invalid reference is malformed
+/// metadata, never silently dropped text: a signed character
+/// reference (`&#+65;`) is not an XML reference, and a code point
+/// that is not an XML 1.0 character resolves to nothing.
+pub(crate) fn xml_resolve_general_ref(name: &str) -> Option<String> {
+    if let Some(named) = resolve_xml_entity(name) {
+        return Some(named.to_string());
+    }
+    let code = if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+        if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        let decimal = name.strip_prefix('#')?;
+        if decimal.is_empty() || !decimal.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        decimal.parse::<u32>().ok()?
+    };
+    if !matches!(code, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF) {
+        return None;
+    }
+    char::from_u32(code).map(|c| c.to_string())
+}
+
+/// Whether every `&` in a raw attribute value starts a resolvable
+/// entity or character reference. An unknown reference must not
+/// pass through unescaping as fabricated text.
+pub(crate) fn xml_valid_entity_refs(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(at) = rest.find('&') {
+        let after = &rest[at + 1..];
+        let Some(end) = after.find(';') else {
+            return false;
+        };
+        if xml_resolve_general_ref(&after[..end]).is_none() {
+            return false;
+        }
+        rest = &after[end + 1..];
+    }
+    true
+}
+
+/// True when an attribute occurrence is not an attribute the
+/// judging path reads: the element name a bare attribute text may
+/// be preceded by, and the empty-element slash at the end of a
+/// tag. Everything else the scan lists is judged.
+fn attr_occurrence_ignored(tag: &str, index: usize, occurrence: &AttrOccurrence) -> bool {
+    // A slash token is the empty-element mark however spaced
+    // or repeated, or a stray token abutting the name: the
+    // walk reads those shapes as the element, so the
+    // attribute judging does not refuse them either.
+    if !occurrence.name.is_empty() && occurrence.name.bytes().all(|byte| byte == b'/') {
+        return true;
+    }
+    index == 0
+        && occurrence.value.is_none()
+        && !occurrence.has_eq
+        && tag.starts_with(&occurrence.name)
+        && tag[occurrence.name.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == '/' || c == '>')
+}
+
+/// Whether a tag's attribute text carries a duplicate attribute
+/// name or a malformed occurrence: a bare or unquoted attribute,
+/// a stray token, an unrecovered or terminal occurrence, an
+/// invalid name, a non-XML-whitespace separator, or an assignment
+/// abutting the previous occurrence. The scan recovers those
+/// shapes so a following attribute stays readable; a parser
+/// judging the tag refuses them instead of reading first-wins,
+/// so the recovery never fabricates a value.
+pub(crate) fn xml_tag_has_duplicate_or_malformed_attr(tag: &str) -> bool {
+    let occurrences = scan_attributes(tag);
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut previous_end: Option<usize> = None;
+    for (index, occurrence) in occurrences.iter().enumerate() {
+        if attr_occurrence_ignored(tag, index, occurrence) {
+            continue;
+        }
+        // The whitespace before the name is the separator: a
+        // non-XML whitespace there is a malformed tag the walk
+        // refuses, and no separator at all after the previous
+        // occurrence is the same.
+        let separator = &tag[occurrence.span.0..];
+        let separator = &separator[..separator
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(separator.len())];
+        if separator
+            .chars()
+            .any(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
+            || previous_end.is_some_and(|end| {
+                occurrence.span.0 < end || (occurrence.span.0 == end && separator.is_empty())
+            })
+            || occurrence.unrecovered
+            || occurrence.terminal
+            || occurrence.value.is_none()
+            || !is_valid_name(&occurrence.name)
+            || !seen.insert(occurrence.name.as_str())
+        {
+            return true;
+        }
+        previous_end = Some(occurrence.span.1);
+    }
+    false
+}
+
+/// The raw values of every well-formed occurrence of attribute
+/// `name` in a tag's text, in order. A malformed occurrence is
+/// skipped, as in [`find_attr_raw`]; a caller that judges the tag
+/// refuses duplicates through
+/// [`xml_tag_has_duplicate_or_malformed_attr`] first.
+pub(crate) fn xml_attr_values<'a>(tag: &'a str, name: &str) -> Vec<&'a str> {
+    if name.is_empty() {
+        return Vec::new();
+    }
+    scan_attributes(tag)
+        .into_iter()
+        .filter(|occurrence| occurrence.name == name)
+        .filter_map(|occurrence| occurrence.value)
+        .filter_map(|(start, end)| tag.get(start..end))
+        .collect()
+}
+
+/// Every attribute of a tag as `(name, raw value)`, in order, or
+/// None when the tag carries a duplicate or malformed occurrence
+/// (see [`xml_tag_has_duplicate_or_malformed_attr`]): the judging
+/// form of the attribute scan, for a parser that models the
+/// whole attribute set.
+pub(crate) fn xml_tag_attributes(tag: &str) -> Option<Vec<(String, String)>> {
+    if xml_tag_has_duplicate_or_malformed_attr(tag) {
+        return None;
+    }
+    let mut attributes = Vec::new();
+    for (index, occurrence) in scan_attributes(tag).into_iter().enumerate() {
+        if attr_occurrence_ignored(tag, index, &occurrence) {
+            continue;
+        }
+        let (start, end) = occurrence.value?;
+        attributes.push((occurrence.name, tag.get(start..end)?.to_string()));
+    }
+    Some(attributes)
+}
+
 pub(crate) fn find_attr(tag: &str, name: &str) -> Option<String> {
     let raw = find_attr_raw(tag, name)?;
     // The blank rule runs on the unescaped value: `&#32;` is a space
@@ -4086,6 +4234,74 @@ pub(crate) fn xml_escape(s: &str) -> String {
     quick_xml::escape::escape(s).into_owned()
 }
 
+/// Whether a processing instruction's target is reserved: a
+/// target starting with `xml` (any case) is not misc and not a
+/// prolog, except the exact `xml-stylesheet` target, the
+/// standard exception every root judge accepts alike. Judged
+/// on bytes: a multibyte target's third byte need not be a
+/// char boundary, and slicing it panics.
+fn pi_target_reserved(raw: &str) -> bool {
+    let target = raw
+        .strip_prefix("<?")
+        .unwrap_or(raw)
+        .split(|c: char| c.is_whitespace() || c == '?')
+        .next()
+        .unwrap_or_default();
+    xml_pi_name_reserved(target)
+}
+
+/// Whether a processing-instruction target name is reserved:
+/// see [`pi_target_reserved`].
+pub(crate) fn xml_pi_name_reserved(target: &str) -> bool {
+    !target.eq_ignore_ascii_case("xml-stylesheet")
+        && target
+            .as_bytes()
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"xml"))
+}
+
+/// Whether a DOCTYPE carries an internal subset: a `[`
+/// outside a quoted literal. The subset's entities could
+/// spell values the document does not plainly carry, so a
+/// root judge refuses it; a plain DOCTYPE is misc, and a
+/// bracket inside a quoted literal is literal text.
+fn doctype_has_internal_subset(raw: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '[' => return true,
+            None => {}
+        }
+    }
+    false
+}
+
+/// Whether `inner` carries more than one `<name>` element,
+/// beside the first or nested inside it, through the shared
+/// descendant walk: an element hidden in a comment or CDATA
+/// section does not count, and a nested second singleton is
+/// a duplicate, not part of the outer element whole. None
+/// when the element is malformed. The singleton rule every
+/// single-value reader judges through, so the nested shape
+/// is refused the same way everywhere.
+pub(crate) fn xml_has_duplicate_descendant(inner: &str, name: &str) -> Option<bool> {
+    let spans = xml_descendant_spans(inner, name).ok()?;
+    if spans.len() > 1 {
+        return Some(true);
+    }
+    let Some(&(_, tag_end, close_start, _, self_closing)) = spans.first() else {
+        return Some(false);
+    };
+    if self_closing {
+        return Some(false);
+    }
+    let nested = xml_descendant_spans(&inner[tag_end..close_start], name).ok()?;
+    Some(!nested.is_empty())
+}
+
 /// The root element's span of `text`, with XML misc (whitespace, comments,
 /// processing instructions) around it skipped — the strict parser rejects
 /// anything but a prolog before the root. Unplaceable input returns
@@ -4104,7 +4320,15 @@ pub(crate) fn strip_xml_misc_around_root(text: &str) -> &str {
                 {
                     continue;
                 }
-                WalkEvent::Event(Event::Comment(_) | Event::PI(_) | Event::Decl(_)) => continue,
+                WalkEvent::Event(Event::Comment(_)) => continue,
+                // A reserved PI target is not misc to skip, and
+                // a declaration is only a declaration at the
+                // very start: both leave the input unplaceable
+                // for the strict parser to refuse.
+                WalkEvent::Event(Event::PI(_)) if !pi_target_reserved(&text[start..end]) => {
+                    continue;
+                }
+                WalkEvent::Event(Event::Decl(_)) if start <= '\u{feff}'.len_utf8() => continue,
                 WalkEvent::Event(event) => return Some((start, end, event.into_owned())),
                 // Markup, a bare fragment, or an invalid tag before
                 // the root is not misc to skip: the input is
@@ -4135,14 +4359,157 @@ pub(crate) fn strip_xml_misc_around_root(text: &str) -> &str {
             None => return &text[root_start..root_end],
             Some(Ok((start, end, WalkEvent::Event(Event::Text(_) | Event::GeneralRef(_)))))
                 if xml_content_blank(&text[start..end]) => {}
-            Some(Ok((
-                _,
-                _,
-                WalkEvent::Event(Event::Comment(_) | Event::PI(_) | Event::Decl(_)),
-            ))) => {}
+            Some(Ok((_, _, WalkEvent::Event(Event::Comment(_))))) => {}
+            Some(Ok((start, end, WalkEvent::Event(Event::PI(_)))))
+                if !pi_target_reserved(&text[start..end]) => {}
             _ => return text,
         }
     }
+}
+
+/// The root element of a document, as the shared walk judges it:
+/// the opening tag's attribute text (between the root name and
+/// `>`) and, unless the root is self-closing, its inner XML.
+pub(crate) struct XmlRoot<'a> {
+    /// The attribute text after the root name.
+    pub(crate) open_tag: &'a str,
+    /// The inner XML, or None for a self-closing root.
+    pub(crate) inner: Option<&'a str>,
+    /// True when the root is the empty-element form.
+    pub(crate) self_closing: bool,
+}
+
+/// The `<{root}>` document in `body`, or None when `body` is not
+/// that document: XML misc (whitespace, comments, processing
+/// instructions, a declaration, a DOCTYPE without an internal
+/// subset) may precede the root
+/// and whitespace, comments, and processing instructions may
+/// follow it, and nothing else may stand outside it. A root
+/// hidden in a comment or CDATA section, nested in another root,
+/// truncated, or followed by junk is refused, never read as the
+/// document — the one envelope every root-document parser judges
+/// through, instead of a search for the root's opening text.
+pub(crate) fn xml_root_element<'a>(body: &'a str, root: &str) -> Option<XmlRoot<'a>> {
+    // A reserved PI target is not misc to skip, a declaration
+    // is only a declaration at the very start of the document
+    // (after a BOM), and a DOCTYPE internal subset refuses:
+    // see `pi_target_reserved` and `doctype_has_internal_subset`.
+    let pi_reserved = |start: usize, end: usize| pi_target_reserved(&body[start..end]);
+    let mut walk = EventWalk::new(body);
+    let (start, tag_end, self_closing) = loop {
+        let (start, end, event) = match walk.next_event()? {
+            Ok(found) => found,
+            Err(_) => return None,
+        };
+        match event {
+            WalkEvent::Event(Event::Text(_) | Event::GeneralRef(_))
+                if xml_content_blank(&body[start..end]) =>
+            {
+                continue;
+            }
+            WalkEvent::Event(Event::Decl(_)) if start <= '\u{feff}'.len_utf8() => continue,
+            WalkEvent::Event(Event::PI(_)) if !pi_reserved(start, end) => continue,
+            WalkEvent::Event(Event::Comment(_)) => continue,
+            WalkEvent::Event(Event::DocType(_))
+                if !doctype_has_internal_subset(&body[start..end]) =>
+            {
+                continue;
+            }
+            WalkEvent::Event(Event::Empty(open))
+                if open.name().as_ref() == root && !tag_has_bare_lt(&open) =>
+            {
+                break (start, end, true);
+            }
+            WalkEvent::Event(Event::Start(open))
+                if open.name().as_ref() == root && !tag_has_bare_lt(&open) =>
+            {
+                break (start, end, false);
+            }
+            _ => return None,
+        }
+    };
+    let open_tag = &body[start + 1 + root.len()..tag_end - 1];
+    // A duplicate or malformed root attribute refuses at the
+    // envelope: no root-document reader reads it first-wins.
+    if xml_tag_has_duplicate_or_malformed_attr(open_tag) {
+        return None;
+    }
+    let inner = if self_closing {
+        None
+    } else {
+        match scan_element_end(&mut walk, root) {
+            ScanElementEnd::End { close_start, .. } => Some(&body[tag_end..close_start]),
+            _ => return None,
+        }
+    };
+    // Only misc may follow the root.
+    loop {
+        match walk.next_event() {
+            None => {
+                return Some(XmlRoot {
+                    open_tag,
+                    inner,
+                    self_closing,
+                });
+            }
+            Some(Ok((start, end, WalkEvent::Event(Event::Text(_) | Event::GeneralRef(_)))))
+                if xml_content_blank(&body[start..end]) => {}
+            Some(Ok((start, end, WalkEvent::Event(Event::PI(_))))) if !pi_reserved(start, end) => {}
+            Some(Ok((_, _, WalkEvent::Event(Event::Comment(_))))) => {}
+            _ => return None,
+        }
+    }
+}
+
+/// The body with comments, processing instructions, and the XML
+/// declaration removed, as the shared walk classifies them: a
+/// comment opener inside a quoted attribute value is value text
+/// and survives, a CDATA section is kept as its escaped text so
+/// markup inside it cannot fabricate elements and legitimate
+/// text survives, and an unterminated construct drops the rest —
+/// what it hides is inside it, not after it. Hand scanners that
+/// search the result for element tags must not read commented
+/// markup as real rows.
+pub(crate) fn xml_strip_markup(body: &str) -> Cow<'_, str> {
+    if !body.contains("<!--") && !body.contains("<![CDATA[") && !body.contains("<?") {
+        return Cow::Borrowed(body);
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut walk = EventWalk::new(body);
+    loop {
+        let (start, end, event) = match walk.next_event() {
+            None => break,
+            Some(Ok(found)) => found,
+            // An unterminated construct is opaque to the end of
+            // the input.
+            Some(Err(_)) => break,
+        };
+        match event {
+            // A construct inside a tag, or an empty tag, is
+            // malformed content the search judges: stripping the
+            // comment out of it would clean it into a tag the
+            // walk refused, so the body stands as written.
+            WalkEvent::InvalidTag | WalkEvent::EmptyTag => return Cow::Borrowed(body),
+            WalkEvent::Event(Event::Comment(_) | Event::PI(_) | Event::Decl(_)) => {}
+            WalkEvent::Event(Event::CData(_)) => {
+                let raw = &body[start..end];
+                let content = raw
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|rest| rest.strip_suffix("]]>"))
+                    .unwrap_or(raw);
+                for ch in content.chars() {
+                    match ch {
+                        '&' => out.push_str("&amp;"),
+                        '<' => out.push_str("&lt;"),
+                        '>' => out.push_str("&gt;"),
+                        _ => out.push(ch),
+                    }
+                }
+            }
+            _ => out.push_str(&body[start..end]),
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Scan from just past an element's open tag to just past its close
@@ -4347,18 +4714,7 @@ impl XmlDoc {
                 }
             }
             Some(Ok((start, end, WalkEvent::Event(Event::PI(_))))) => {
-                let target = text[*start + 2..*end]
-                    .split(|c: char| c.is_whitespace() || c == '?')
-                    .next()
-                    .unwrap_or("");
-                // Judged on bytes: a multibyte target's third byte
-                // need not be a char boundary.
-                if !target.eq_ignore_ascii_case("xml-stylesheet")
-                    && target
-                        .as_bytes()
-                        .get(..3)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"xml"))
-                {
+                if pi_target_reserved(&text[*start..*end]) {
                     return Err(malformed("no root element"));
                 }
                 event = walk.next_event();
@@ -5055,6 +5411,19 @@ pub(crate) fn xml_elements<'a>(body: &'a str, name: &str) -> Result<Vec<&'a str>
             "unexpected OBS response: invalid tag name in element content",
         ),
     })?;
+    // A duplicate or malformed attribute on a row refuses:
+    // the row's values are read from its open tag, and
+    // first-wins there fabricates the row.
+    if spans.iter().any(|&(start, tag_end, _, _, _)| {
+        xml_tag_has_duplicate_or_malformed_attr(&body[start + 1 + name.len()..tag_end - 1])
+    }) {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected OBS response: duplicate or malformed attribute on <{name}> element"
+            ),
+        ));
+    }
     Ok(spans
         .iter()
         .map(|&(start, _, _, elem_end, _)| &body[start..elem_end])
@@ -6322,6 +6691,149 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn xml_root_element_judges_misc_around_the_root() {
+        // A multibyte PI target is misc, not a panic: the
+        // reserved-target check judges bytes, never a char
+        // boundary slice. Before and after the root alike.
+        assert!(xml_root_element("<?\u{e9}\u{e9}?><status code=\"ok\"/>", "status").is_some());
+        assert!(xml_root_element("<status code=\"ok\"/><?\u{e9}\u{e9}?>", "status").is_some());
+        // The exact xml-stylesheet target is the standard
+        // exception, as in XmlDoc::parse; every other xml*
+        // target is reserved, before and after the root.
+        assert!(
+            xml_root_element(
+                "<?xml-stylesheet type=\"text/xsl\" href=\"a\"?><status code=\"ok\"/>",
+                "status"
+            )
+            .is_some()
+        );
+        assert!(
+            xml_root_element(
+                "<status code=\"ok\"/><?xml-stylesheet href=\"a\"?>",
+                "status"
+            )
+            .is_some()
+        );
+        for body in [
+            "<?xmlfoo?><status code=\"ok\"/>",
+            "<?XMLfoo?><status code=\"ok\"/>",
+            "<?xml-stylesheetx?><status code=\"ok\"/>",
+            "<status code=\"ok\"/><?xmlfoo?>",
+            // A declaration is only a declaration at the very
+            // start: after a comment or after the root it is
+            // reserved-target misc and refuses.
+            "<!--c--><?xml version=\"1.0\"?><status code=\"ok\"/>",
+            "<status code=\"ok\"/><?xml version=\"1.0\"?>",
+            "<?xml version=\"1.0\"?><?xml version=\"1.0\"?><status code=\"ok\"/>",
+        ] {
+            assert!(xml_root_element(body, "status").is_none(), "{body:?}");
+        }
+        // Declaration and BOM at the start are the prolog shape.
+        assert!(
+            xml_root_element(
+                "\u{feff}<?xml version=\"1.0\"?>\n<status code=\"ok\"/>",
+                "status"
+            )
+            .is_some()
+        );
+        assert!(xml_root_element("\u{feff}<status code=\"ok\"/>", "status").is_some());
+        // A plain DOCTYPE is misc; an internal subset is not:
+        // its entities could spell values the document does
+        // not plainly carry. A bracket inside a quoted literal
+        // is literal text, not a subset.
+        assert!(xml_root_element("<!DOCTYPE status><status code=\"ok\"/>", "status").is_some());
+        assert!(
+            xml_root_element(
+                "<!DOCTYPE status SYSTEM \"a[b\"><status code=\"ok\"/>",
+                "status"
+            )
+            .is_some()
+        );
+        assert!(
+            xml_root_element(
+                "<!DOCTYPE status [<!ENTITY x \"ok\">]><status code=\"&x;\"/>",
+                "status"
+            )
+            .is_none()
+        );
+        // A duplicate or malformed root attribute refuses at
+        // the envelope, for every root-document reader.
+        assert!(xml_root_element("<status code=\"ok\" code=\"failed\"/>", "status").is_none());
+        assert!(xml_root_element("<status code=\"ok\" stray/>", "status").is_none());
+    }
+
+    #[test]
+    fn xml_tag_attribute_judging_covers_malformed_shapes() {
+        for tag in [
+            "a=\"1\" a=\"2\"",
+            // An assignment abutting the previous one.
+            "a=\"1\"b=\"2\"",
+            // Non-XML whitespace is not a separator.
+            "a=\"1\"\u{a0}b=\"2\"",
+            "a=\"1\"\u{c}b=\"2\"",
+            // Bare and unquoted occurrences.
+            "b=\"2\" a",
+            "a=1",
+            "a=\"1\" b",
+        ] {
+            assert!(xml_tag_has_duplicate_or_malformed_attr(tag), "{tag:?}");
+            assert!(xml_tag_attributes(tag).is_none(), "{tag:?}");
+        }
+        // The element-name form and the empty-element slash
+        // are not attributes to judge.
+        for tag in [
+            "a=\"1\"",
+            "a=\"1\"/",
+            "a=\"1\" /",
+            // The empty-element slash however spaced or
+            // repeated, and a stray slash abutting the name,
+            // as the walk reads them.
+            "a=\"1\"//",
+            "/ a=\"1\"",
+            " a = \"1\" b='2' ",
+            "status code=\"ok\"",
+        ] {
+            assert!(!xml_tag_has_duplicate_or_malformed_attr(tag), "{tag:?}");
+        }
+        // Raw values survive for the caller to entity-judge:
+        // a known entity is the value it spells, an unknown
+        // one is refused by the entity check, never decoded
+        // into fabricated text here.
+        assert_eq!(
+            xml_tag_attributes("a=\"x&amp;y\" b=\"2\""),
+            Some(vec![
+                ("a".to_string(), "x&amp;y".to_string()),
+                ("b".to_string(), "2".to_string()),
+            ])
+        );
+        assert!(xml_valid_entity_refs("x&amp;y"));
+        assert!(!xml_valid_entity_refs("x&foo;y"));
+        // A row carrying a duplicate attribute is malformed,
+        // never read first-wins.
+        assert!(xml_elements("<result code=\"a\" code=\"b\"/>", "result").is_err());
+        assert!(xml_elements("<result code=\"a\"/>", "result").is_ok());
+    }
+
+    #[test]
+    fn strip_xml_misc_around_root_judges_reserved_pis() {
+        assert_eq!(
+            strip_xml_misc_around_root("<?xml-stylesheet href=\"a\"?><link a=\"b\"/>"),
+            "<link a=\"b\"/>"
+        );
+        // Reserved targets and a declaration after the root
+        // are not misc to skip: the input stands unchanged
+        // for the strict parser to refuse.
+        for body in [
+            "<?xmlfoo?><link a=\"b\"/>",
+            "<link a=\"b\"/><?xmlfoo?>",
+            "<link a=\"b\"/><?xml version=\"1.0\"?>",
+            "<!--c--><?xml version=\"1.0\"?><link a=\"b\"/>",
+        ] {
+            assert_eq!(strip_xml_misc_around_root(body), body, "{body:?}");
+        }
     }
 
     #[test]
