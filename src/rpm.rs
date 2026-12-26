@@ -296,6 +296,13 @@ impl SonameAudit {
     pub fn checked(&self) -> usize {
         self.packages.len()
     }
+
+    /// True when part of the input could not be judged: a skipped
+    /// candidate or compared-against input leaves the audit over a
+    /// subset, so it is unjudged, never a clean verdict.
+    pub fn has_unjudged(&self) -> bool {
+        !self.skipped.is_empty()
+    }
 }
 
 /// The largest lead-plus-headers the RPM reader will accept, in
@@ -1696,56 +1703,93 @@ pub fn audit_rpm_sets(candidate_paths: &[PathBuf], against_paths: &[PathBuf]) ->
 /// The RPMs under a directory, recursively: `*.rpm` except
 /// debuginfo, debugsource, and source RPMs, as the script filters
 /// them. Sorted, so the audit order is stable.
-pub fn rpms_in_dir(dir: &Path) -> Vec<PathBuf> {
+///
+/// The listing is complete or it is an error: a directory that
+/// cannot be listed, an entry that cannot be read, a symlinked
+/// directory (never followed, so whatever RPMs it holds are
+/// unjudged), and a non-regular `*.rpm` entry all fail the listing
+/// instead of returning the subset that could be read — a soname
+/// audit over that subset could pass clean over RPMs it never saw.
+/// A symlinked `*.rpm` file is listed: the audit reads through the
+/// link, and a dangling one is a skipped input there.
+pub fn rpms_in_dir(dir: &Path) -> Result<Vec<PathBuf>, GeectlError> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&current) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
+        let entries = std::fs::read_dir(&current)
+            .map_err(|e| internal(format!("cannot list RPMs in {}: {e}", current.display())))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| internal(format!("cannot list RPMs in {}: {e}", current.display())))?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|e| {
+                internal(format!(
+                    "cannot inspect {} while listing RPMs: {e}",
+                    path.display()
+                ))
+            })?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let is_rpm = name.ends_with(".rpm")
+                && !name.contains("debuginfo")
+                && !name.contains("debugsource")
+                && !name.ends_with(".src.rpm")
+                && !name.ends_with(".nosrc.rpm");
             if file_type.is_dir() {
-                stack.push(entry.path());
-            } else if file_type.is_file() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if !name.ends_with(".rpm")
-                    || name.contains("debuginfo")
-                    || name.contains("debugsource")
-                    || name.ends_with(".src.rpm")
-                    || name.ends_with(".nosrc.rpm")
-                {
-                    continue;
-                }
-                out.push(entry.path());
+                stack.push(path);
+            } else if is_rpm && (file_type.is_file() || file_type.is_symlink()) {
+                out.push(path);
+            } else if is_rpm {
+                return Err(invalid(format!(
+                    "{}: not a regular file; the RPM listing is unjudged",
+                    path.display()
+                )));
+            } else if file_type.is_symlink() && path.is_dir() {
+                return Err(invalid(format!(
+                    "{}: symlinked directory is not followed; the RPM listing is unjudged",
+                    path.display()
+                )));
             }
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// The directory holding a build root's built RPMs: the `.build.log`
 /// `BUILD_ROOT` when the log names one, the `.mount` tree for a
-/// kvm root, else the root's own `.build.packages/RPMS`.
-pub fn rpmdir_of(root: &Path) -> PathBuf {
-    if let Ok(log) = std::fs::read_to_string(root.join(".build.log")) {
-        for line in log.lines() {
-            if let Some(rest) = line.split_once("Using BUILD_ROOT=") {
-                let build_root = rest.1;
-                return PathBuf::from(build_root)
-                    .join(".build.packages")
-                    .join("RPMS");
+/// kvm root, else the root's own `.build.packages/RPMS`. A log
+/// that exists but cannot be read is an error, never the fallback
+/// directory: the log may name a different `BUILD_ROOT`, and
+/// auditing the fallback would judge a partial set as the whole.
+/// The log reads lossily, so a non-UTF-8 build log still yields
+/// its `BUILD_ROOT` line.
+pub fn rpmdir_of(root: &Path) -> Result<PathBuf, GeectlError> {
+    let log_path = root.join(".build.log");
+    match std::fs::read(&log_path) {
+        Ok(bytes) => {
+            let log = String::from_utf8_lossy(&bytes);
+            for line in log.lines() {
+                if let Some(rest) = line.split_once("Using BUILD_ROOT=") {
+                    let build_root = rest.1;
+                    return Ok(PathBuf::from(build_root)
+                        .join(".build.packages")
+                        .join("RPMS"));
+                }
             }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(internal(format!(
+                "cannot read build log {}: {e}; the RPM listing is unjudged",
+                log_path.display()
+            )));
         }
     }
     if root.join("img").exists() && root.join(".mount").is_dir() {
-        return root.join(".mount").join(".build.packages").join("RPMS");
+        return Ok(root.join(".mount").join(".build.packages").join("RPMS"));
     }
-    root.join(".build.packages").join("RPMS")
+    Ok(root.join(".build.packages").join("RPMS"))
 }
 
 /// True when a directory is a build root: it carries a build log, a
@@ -1763,57 +1807,88 @@ pub fn is_build_root(dir: &Path) -> bool {
 /// name, so scanning the root is what the replaced script's `find`
 /// did. An empty resolved dir falls back the same way: a root
 /// reused across build methods can hold its RPMs elsewhere while
-/// the resolved dir sits empty.
-pub fn rpmdir_of_or_root(root: &Path) -> PathBuf {
-    let dir = rpmdir_of(root);
-    if dir.is_dir() && !rpms_in_dir(&dir).is_empty() {
-        dir
+/// the resolved dir sits empty. A resolved dir whose listing
+/// cannot be read whole is an error, never the fallback: falling
+/// back would audit a different, partial set as if it were whole.
+pub fn rpmdir_of_or_root(root: &Path) -> Result<PathBuf, GeectlError> {
+    let dir = rpmdir_of(root)?;
+    if dir.is_dir() && !rpms_in_dir(&dir)?.is_empty() {
+        Ok(dir)
     } else {
-        root.to_path_buf()
+        Ok(root.to_path_buf())
     }
 }
 
 /// The built RPMs of a build root — or, when the directory is no
 /// build root, the RPMs of the directory itself. When the resolved
 /// RPMS dir is absent, or not a directory holding RPMs, the root
-/// itself is scanned instead.
-pub fn rpms_in_build_root(root: &Path) -> Vec<PathBuf> {
+/// itself is scanned instead. The listing is complete or an error
+/// (see [`rpms_in_dir`]).
+pub fn rpms_in_build_root(root: &Path) -> Result<Vec<PathBuf>, GeectlError> {
     if is_build_root(root) {
-        rpms_in_dir(&rpmdir_of_or_root(root))
+        rpms_in_dir(&rpmdir_of_or_root(root)?)
     } else {
         rpms_in_dir(root)
     }
+}
+
+/// List one level of the build-roots tree for
+/// [`newest_build_root`]: the real subdirectories, complete or an
+/// error. A symlinked directory is unjudged — never followed, so a
+/// root behind it would be silently dropped from the candidates
+/// and an older root audited as the newest. A plain file is not a
+/// directory level and is judged as holding no roots.
+fn build_root_subdirs(dir: &Path, missing_is_empty: bool) -> Result<Vec<PathBuf>, GeectlError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if missing_is_empty && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(e) => {
+            return Err(internal(format!(
+                "cannot list build roots in {}: {e}",
+                dir.display()
+            )));
+        }
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| internal(format!("cannot list build roots in {}: {e}", dir.display())))?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| {
+            internal(format!(
+                "cannot inspect {} while listing build roots: {e}",
+                path.display()
+            ))
+        })?;
+        if file_type.is_dir() {
+            out.push(path);
+        } else if file_type.is_symlink() && path.is_dir() {
+            return Err(invalid(format!(
+                "{}: symlinked directory is not followed; the build-root listing is unjudged",
+                path.display()
+            )));
+        }
+    }
+    Ok(out)
 }
 
 /// The newest build root under a cache directory: the newest
 /// `build-roots/<project>/<package>/<root>` by the modification
 /// time of the directory holding its RPMs. A root with no RPMs to
 /// check is not a candidate; an osc-shaped root resolves to the
-/// root itself (see [`rpmdir_of_or_root`]).
-pub fn newest_build_root(cache_dir: &Path) -> Option<PathBuf> {
+/// root itself (see [`rpmdir_of_or_root`]). The candidate listing
+/// is complete or an error: a level that cannot be listed, or a
+/// candidate whose RPM listing or holding-directory time cannot
+/// be read, is unjudged — picking another root instead would
+/// audit a subset as if it were the newest whole.
+pub fn newest_build_root(cache_dir: &Path) -> Result<Option<PathBuf>, GeectlError> {
     let base = cache_dir.join("build-roots");
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(projects) = std::fs::read_dir(&base) {
-        for project in projects.flatten() {
-            if !project.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let Ok(packages) = std::fs::read_dir(project.path()) else {
-                continue;
-            };
-            for package in packages.flatten() {
-                if !package.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    continue;
-                }
-                let Ok(roots) = std::fs::read_dir(package.path()) else {
-                    continue;
-                };
-                for root in roots.flatten() {
-                    if root.file_type().is_ok_and(|kind| kind.is_dir()) {
-                        candidates.push(root.path());
-                    }
-                }
-            }
+    for project in build_root_subdirs(&base, true)? {
+        for package in build_root_subdirs(&project, false)? {
+            candidates.extend(build_root_subdirs(&package, false)?);
         }
     }
     let walked = !candidates.is_empty();
@@ -1830,43 +1905,53 @@ pub fn newest_build_root(cache_dir: &Path) -> Option<PathBuf> {
     // its RPMs: for an osc-shaped root the scan dir is the root
     // itself, whose mtime does not move when an RPM is written
     // deep under it.
-    let mut resolved: Vec<(PathBuf, std::time::SystemTime)> = candidates
-        .into_iter()
-        .filter_map(|candidate| {
-            if walked {
-                let dir = rpmdir_of_or_root(&candidate);
-                let rpms = rpms_in_dir(&dir);
-                if rpms.is_empty() {
-                    None
-                } else {
-                    let dir_mtime = std::fs::metadata(&dir)
-                        .and_then(|metadata| metadata.modified())
-                        .ok();
-                    let holding_mtime = rpms
-                        .iter()
-                        .filter_map(|rpm| {
-                            rpm.parent()
-                                .and_then(|parent| std::fs::metadata(parent).ok())
-                                .and_then(|metadata| metadata.modified().ok())
-                        })
-                        .max();
-                    holding_mtime.or(dir_mtime).map(|mtime| (dir, mtime))
-                }
-            } else {
-                let dir = rpmdir_of(&candidate);
-                if dir.is_dir() {
-                    std::fs::metadata(&dir)
-                        .and_then(|metadata| metadata.modified())
-                        .ok()
-                        .map(|modified| (dir, modified))
-                } else {
-                    None
-                }
+    let mut resolved: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for candidate in candidates {
+        if walked {
+            let dir = rpmdir_of_or_root(&candidate)?;
+            let rpms = rpms_in_dir(&dir)?;
+            if rpms.is_empty() {
+                continue;
             }
-        })
-        .collect();
+            let mut holding_mtime: Option<std::time::SystemTime> = None;
+            for rpm in &rpms {
+                let parent = rpm.parent().ok_or_else(|| {
+                    internal(format!(
+                        "cannot order build root {}: {} has no holding directory",
+                        candidate.display(),
+                        rpm.display()
+                    ))
+                })?;
+                let modified = std::fs::metadata(parent)
+                    .and_then(|metadata| metadata.modified())
+                    .map_err(|e| {
+                        internal(format!(
+                            "cannot read the modification time of {} while ordering build roots: {e}",
+                            parent.display()
+                        ))
+                    })?;
+                holding_mtime = Some(holding_mtime.map_or(modified, |best| best.max(modified)));
+            }
+            if let Some(mtime) = holding_mtime {
+                resolved.push((dir, mtime));
+            }
+        } else {
+            let dir = rpmdir_of(&candidate)?;
+            if dir.is_dir() {
+                let modified = std::fs::metadata(&dir)
+                    .and_then(|metadata| metadata.modified())
+                    .map_err(|e| {
+                        internal(format!(
+                            "cannot read the modification time of {} while ordering build roots: {e}",
+                            dir.display()
+                        ))
+                    })?;
+                resolved.push((dir, modified));
+            }
+        }
+    }
     resolved.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    resolved.into_iter().next().map(|(dir, _)| dir)
+    Ok(resolved.into_iter().next().map(|(dir, _)| dir))
 }
 
 /// Header value types the test builders write.
@@ -2886,7 +2971,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            rpmdir_of(&root),
+            rpmdir_of(&root).unwrap(),
             PathBuf::from("/srv/roots/x86_64/.build.packages/RPMS")
         );
     }
@@ -2906,9 +2991,64 @@ mod tests {
             std::fs::write(rpms.join(name), b"x").unwrap();
         }
         assert_eq!(
-            rpms_in_dir(&rpms),
+            rpms_in_dir(&rpms).unwrap(),
             vec![rpms.join("libfoo1-1.0.x86_64.rpm")]
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rpms_in_dir_refuses_an_unreadable_subdirectory() {
+        // A subdirectory that cannot be listed may hold RPMs the
+        // audit never sees: the listing is unjudged, never the
+        // readable subset.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir();
+        let rpms = dir.join("rpms");
+        let hidden = rpms.join("hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(rpms.join("a-1-1.x86_64.rpm"), b"x").unwrap();
+        std::fs::write(hidden.join("b-1-1.x86_64.rpm"), b"x").unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root bypasses the mode: only assert the refusal when the
+        // fixture is actually denied.
+        let denied = std::fs::read_dir(&hidden).is_err();
+        let listed = rpms_in_dir(&rpms);
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if denied {
+            let err = listed.unwrap_err();
+            assert!(err.to_string().contains("cannot list RPMs"), "got: {err}");
+            assert!(err.to_string().contains("hidden"), "got: {err}");
+        } else {
+            assert_eq!(listed.unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rpms_in_dir_refuses_a_symlinked_subdirectory_and_lists_a_symlinked_rpm() {
+        // A symlinked directory is never followed, so RPMs behind
+        // it are unjudged; a symlinked RPM file is listed and read
+        // through the link by the audit.
+        let dir = test_dir();
+        let rpms = dir.join("rpms");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&rpms).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("b-1-1.x86_64.rpm"), b"x").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("b-1-1.x86_64.rpm"),
+            rpms.join("b-1-1.x86_64.rpm"),
+        )
+        .unwrap();
+        assert_eq!(
+            rpms_in_dir(&rpms).unwrap(),
+            vec![rpms.join("b-1-1.x86_64.rpm")]
+        );
+        std::os::unix::fs::symlink(&outside, rpms.join("linked")).unwrap();
+        let err = rpms_in_dir(&rpms).unwrap_err();
+        assert!(err.to_string().contains("unjudged"), "got: {err}");
+        assert!(err.to_string().contains("linked"), "got: {err}");
     }
 
     /// Pin a directory's mtime: `newest_build_root` orders by it,
@@ -2956,7 +3096,7 @@ mod tests {
         let new = write_build_root(&cache, "proj", "pkg", "root-new");
         set_mtime(&old, 1_700_000_000);
         set_mtime(&new, 1_700_000_100);
-        assert_eq!(newest_build_root(&cache), Some(new));
+        assert_eq!(newest_build_root(&cache).unwrap(), Some(new));
     }
 
     #[test]
@@ -2967,14 +3107,14 @@ mod tests {
         let b = write_build_root(&cache, "proj", "pkg", "root-b");
         set_mtime(&a, 1_700_000_000);
         set_mtime(&b, 1_700_000_000);
-        assert_eq!(newest_build_root(&cache), Some(a));
+        assert_eq!(newest_build_root(&cache).unwrap(), Some(a));
     }
 
     #[test]
     fn newest_build_root_returns_none_without_roots() {
         let cache = test_dir();
         std::fs::create_dir_all(&cache).unwrap();
-        assert_eq!(newest_build_root(&cache), None);
+        assert_eq!(newest_build_root(&cache).unwrap(), None);
         // A build-roots tree whose only root has no RPMS dir is
         // not a root either.
         let root = cache
@@ -2983,13 +3123,13 @@ mod tests {
             .join("pkg")
             .join("root");
         std::fs::create_dir_all(&root).unwrap();
-        assert_eq!(newest_build_root(&cache), None);
+        assert_eq!(newest_build_root(&cache).unwrap(), None);
         // A file where a project dir belongs is skipped, not read.
         let cache = test_dir();
         let file = cache.join("build-roots").join("proj");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"x").unwrap();
-        assert_eq!(newest_build_root(&cache), None);
+        assert_eq!(newest_build_root(&cache).unwrap(), None);
     }
 
     #[test]
@@ -3010,7 +3150,7 @@ mod tests {
         std::fs::create_dir_all(&rpms).unwrap();
         std::fs::write(root.join(".build.log"), "building\n").unwrap();
         std::fs::write(rpms.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
-        assert_eq!(newest_build_root(&cache), Some(root));
+        assert_eq!(newest_build_root(&cache).unwrap(), Some(root));
     }
 
     #[test]
@@ -3047,7 +3187,7 @@ mod tests {
         set_mtime(&root_a, 1_700_000_000);
         set_mtime(&rpms_b, 1_700_000_000);
         set_mtime(&root_b, 1_700_000_100);
-        assert_eq!(newest_build_root(&cache), Some(root_a));
+        assert_eq!(newest_build_root(&cache).unwrap(), Some(root_a));
     }
 
     #[test]
@@ -3064,9 +3204,9 @@ mod tests {
         std::fs::create_dir_all(&rpms).unwrap();
         std::fs::write(root.join(".build.log"), "building\n").unwrap();
         std::fs::write(rpms.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
-        assert_eq!(rpmdir_of_or_root(&root), root);
+        assert_eq!(rpmdir_of_or_root(&root).unwrap(), root);
         assert_eq!(
-            rpms_in_build_root(&root),
+            rpms_in_build_root(&root).unwrap(),
             vec![rpms.join("libfoo1-1.0.x86_64.rpm")]
         );
     }
@@ -3078,7 +3218,7 @@ mod tests {
         let rpms = root.join(".build.packages").join("RPMS");
         std::fs::create_dir_all(&rpms).unwrap();
         std::fs::write(rpms.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
-        assert_eq!(rpmdir_of_or_root(&root), rpms);
+        assert_eq!(rpmdir_of_or_root(&root).unwrap(), rpms);
     }
 
     #[test]
@@ -3094,9 +3234,9 @@ mod tests {
             .join("RPMS");
         std::fs::create_dir_all(&osc_rpms).unwrap();
         std::fs::write(osc_rpms.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
-        assert_eq!(rpmdir_of_or_root(&root), root);
+        assert_eq!(rpmdir_of_or_root(&root).unwrap(), root);
         assert_eq!(
-            rpms_in_build_root(&root),
+            rpms_in_build_root(&root).unwrap(),
             vec![osc_rpms.join("libfoo1-1.0.x86_64.rpm")]
         );
     }
@@ -3108,7 +3248,7 @@ mod tests {
         let rpms = root.join(".build.packages").join("RPMS");
         std::fs::create_dir_all(rpms.parent().unwrap()).unwrap();
         std::fs::write(&rpms, b"not a dir").unwrap();
-        assert_eq!(rpmdir_of_or_root(&root), root);
+        assert_eq!(rpmdir_of_or_root(&root).unwrap(), root);
     }
 
     /// A parsed file entry owned by root:root with no link target,
