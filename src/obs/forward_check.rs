@@ -237,6 +237,12 @@ struct Checker<'a> {
     user: &'a str,
     project: &'a str,
     package: &'a str,
+    /// The Factory package name the devel package forwards
+    /// to: the devel name until the reverse devel lookup
+    /// resolves a renamed devel package to its Factory name.
+    /// Every Factory-side read keys on this name; devel-side
+    /// reads keep `package`.
+    factory_package: String,
     /// The devel package's tree at each source revision asked
     /// about, so a forward's revision is read at most once.
     rev_trees: HashMap<String, Option<ExpandedTree>>,
@@ -317,6 +323,7 @@ impl<'a> ObsClient<'a> {
             user,
             project,
             package,
+            factory_package: package.to_string(),
             rev_trees: HashMap::new(),
             interrupted,
             missing_historical_listing_fails_closed: false,
@@ -360,6 +367,7 @@ impl<'a> ObsClient<'a> {
             user: "",
             project,
             package,
+            factory_package: package.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &interrupted,
             missing_historical_listing_fails_closed: true,
@@ -752,6 +760,36 @@ impl<'a> Checker<'a> {
                 ));
             }
         }
+        // Resolve the Factory package name through the reverse
+        // devel lookup: a renamed devel package is recorded
+        // under its Factory name, so Factory-side reads keyed
+        // by the devel name would miss the package Factory
+        // holds and judge it new. Exactly one Factory
+        // dependent is the name; none keeps the devel name
+        // (the new-package path); several prove no single
+        // name, so the verdict is UNKNOWN naming them.
+        if let Some(result) = self.cut_off_if_interrupted() {
+            return Ok(result);
+        }
+        let dependents = self
+            .obs
+            .factory_packages_developed_in(self.project, self.package)?;
+        match dependents.as_slice() {
+            [] => {}
+            [factory_package] => self.factory_package = factory_package.clone(),
+            several => {
+                return Ok(self.result(
+                    ForwardCheckVerdict::Unknown,
+                    format!(
+                        "several openSUSE:Factory packages record devel {}/{}: {}",
+                        self.project,
+                        self.package,
+                        several.join(", ")
+                    ),
+                    None,
+                ));
+            }
+        }
         // The Factory devel record is read once here, and a wrong
         // devel returns before the role step: the role step never
         // re-reads it, so it can never name a wrong devel this
@@ -819,7 +857,7 @@ impl<'a> Checker<'a> {
         if let Some(result) = self.cut_off_if_interrupted() {
             return Ok(result);
         }
-        let factory = self.expanded_tree(FACTORY_PROJECT, self.package, None)?;
+        let factory = self.expanded_tree(FACTORY_PROJECT, &self.factory_package, None)?;
         if let Some(factory) = &factory
             && expanded_files_match(&factory.files, &devel.files)
         {
@@ -1065,7 +1103,7 @@ impl<'a> Checker<'a> {
         let mut search = RequestSearch::new()
             .source_projects(vec![self.project.to_string()])
             .target_projects(vec![FACTORY_PROJECT.to_string()])
-            .target_packages(vec![self.package.to_string()])
+            .target_packages(vec![self.factory_package.clone()])
             .states(states)
             .types(vec!["submit".to_string()]);
         if let Some(since) = since {
@@ -1077,13 +1115,15 @@ impl<'a> Checker<'a> {
             let Some(rev) = request.actions.iter().find_map(|action| match action {
                 RequestAction::Submit {
                     source_project,
+                    source_package,
                     source_rev,
                     target_project,
                     target_package,
                     ..
                 } if source_project == self.project
+                    && source_package == self.package
                     && target_project.as_deref() == Some(FACTORY_PROJECT)
-                    && target_package.as_deref() == Some(self.package) =>
+                    && target_package.as_deref() == Some(self.factory_package.as_str()) =>
                 {
                     Some(source_rev.clone())
                 }
@@ -1110,13 +1150,16 @@ impl<'a> Checker<'a> {
     /// to this one), or the package under another spelling — else
     /// `None`.
     fn factory_devel(&self) -> Result<Option<String>, GeectlError> {
-        let meta = match self.obs.package_meta(FACTORY_PROJECT, self.package) {
+        let meta = match self
+            .obs
+            .package_meta(FACTORY_PROJECT, &self.factory_package)
+        {
             Ok(meta) => meta,
             Err(err) if err.status() == Some(404) => {
                 // Not in Factory by this name: check the other
                 // spellings before calling it new.
                 let packages = self.obs.list_packages(FACTORY_PROJECT)?;
-                let want = spelling_key(self.package);
+                let want = spelling_key(&self.factory_package);
                 let near: Vec<&str> = packages
                     .iter()
                     .map(String::as_str)
@@ -1130,7 +1173,10 @@ impl<'a> Checker<'a> {
                 // name — with an ellipsis when names were dropped —
                 // instead of cutting one mid-name.
                 const DETAIL_WIDTH: usize = 160;
-                let prefix = format!("NOT IN {FACTORY_PROJECT} as {}, but it has ", self.package);
+                let prefix = format!(
+                    "NOT IN {FACTORY_PROJECT} as {}, but it has ",
+                    self.factory_package
+                );
                 let suffix = " — the same package under another spelling: work on that one, never package it anew";
                 // Shown names are a prefix of the list, so the
                 // ellipsis means "more follow"; the first name is
@@ -1185,15 +1231,23 @@ impl<'a> Checker<'a> {
                 // carries no `<devel>` in its meta, only a line in
                 // the file. No record in either index reads as no
                 // wrong devel, and the verdict is None as before.
-                match self.obs.devel_packages_lookup(self.package)? {
+                match self.obs.devel_packages_lookup(&self.factory_package)? {
                     Some(pair) => pair,
                     None => return Ok(None),
                 }
             }
         };
-        if devel_project == self.project {
+        if devel_project == self.project && devel_package == self.package {
             return Ok(None);
         }
+        // The recorded pair decides, not the project alone: a
+        // different package in the same devel project is a
+        // wrong devel, named by its pair.
+        let wrong = if devel_project == self.project {
+            format!("openSUSE:Factory develops it as {devel_project}/{devel_package}")
+        } else {
+            format!("openSUSE:Factory develops it in {devel_project}")
+        };
         // A listing and a `_link` that disagree fail closed instead of a possibly wrong verdict.
         // Coordinates only: an unparsable pin must not fail a hint that never reads the pin.
         match self
@@ -1205,12 +1259,8 @@ impl<'a> Checker<'a> {
             {
                 Ok(None)
             }
-            Ok(_) => Ok(Some(format!(
-                "openSUSE:Factory develops it in {devel_project}"
-            ))),
-            Err(err) if err.status() == Some(404) => Ok(Some(format!(
-                "openSUSE:Factory develops it in {devel_project}"
-            ))),
+            Ok(_) => Ok(Some(wrong)),
+            Err(err) if err.status() == Some(404) => Ok(Some(wrong)),
             Err(err) => Err(err),
         }
     }
@@ -1435,12 +1485,15 @@ impl<'a> Checker<'a> {
     /// it holds it now; the include-deleted listing says when it
     /// held it and deleted it.
     fn factory_held(&self) -> Result<FactoryHeld, GeectlError> {
-        match self.obs.package_meta(FACTORY_PROJECT, self.package) {
+        match self
+            .obs
+            .package_meta(FACTORY_PROJECT, &self.factory_package)
+        {
             Ok(_) => Ok(FactoryHeld::Held),
             Err(err) if err.status() == Some(404) => {
                 match self
                     .obs
-                    .list_files(FACTORY_PROJECT, self.package, None, true)
+                    .list_files(FACTORY_PROJECT, &self.factory_package, None, true)
                 {
                     Ok(listing) if !listing.entries.is_empty() => Ok(FactoryHeld::Deleted),
                     Ok(_) => Ok(FactoryHeld::NeverHeld),
@@ -2142,7 +2195,11 @@ mod tests {
     /// body for the same URL in the fake, so the base registers
     /// no Factory 404 that a test would override with a body.
     fn base_http() -> FakeHttp {
-        FakeHttp::new()
+        // The reverse devel lookup resolves no Factory
+        // dependent by default: the Factory name is the devel
+        // name, and the git index it unions in maps an
+        // unrelated package.
+        devel_search(FakeHttp::new(), "<collection matches=\"0\"></collection>")
             .with_get(&one_search_url(), &collection(&[]))
             .with_get(
                 &directory_url(PROJECT, PACKAGE),
@@ -2653,6 +2710,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -2714,6 +2772,183 @@ mod tests {
         assert_eq!(result.detail, "");
     }
 
+    /// The reverse devel search for the devel pair, answering
+    /// with `matches` as the Factory packages recording it.
+    fn devel_search(http: FakeHttp, matches: &str) -> FakeHttp {
+        devel_search_for(http, PACKAGE, matches)
+    }
+
+    fn devel_search_for(http: FakeHttp, package: &str, matches: &str) -> FakeHttp {
+        http.with_get(
+            &FakeHttp::devel_package_search_url(BASE, PROJECT, package),
+            matches,
+        )
+        .with_get(
+            crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+            "bar devel:tools\n",
+        )
+    }
+
+    #[test]
+    fn forward_check_in_factory_for_a_renamed_devel_package() {
+        // Factory `foo` records its devel as the renamed
+        // `devel:languages:python/python-foo`, and no Factory
+        // package carries the devel name: the Factory copy is
+        // read under the Factory name, so matching files read
+        // IN-FACTORY, never NEW-IN-FACTORY for a new
+        // `openSUSE:Factory/python-foo`.
+        let http = devel_search(
+            base_http(),
+            "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
+        )
+        .with_get(
+            &package_meta_url(FACTORY_PROJECT, "foo"),
+            &package_meta_xml(FACTORY_PROJECT, "foo", Some((PROJECT, PACKAGE)), &[], &[], None),
+        )
+        .with_get(
+            &directory_url(FACTORY_PROJECT, "foo"),
+            &directory_xml(OTHER_MD5, &[("python-foo.spec", SPEC_MD5)]),
+        )
+        .with_get(
+            &search_url(
+                &RequestSearch::new()
+                    .source_projects(vec![PROJECT.to_string()])
+                    .target_projects(vec![FACTORY_PROJECT.to_string()])
+                    .target_packages(vec!["foo".to_string()])
+                    .states(RequestState::open_or_declined_states())
+                    .types(vec!["submit".to_string()]),
+            ),
+            &collection(&[]),
+        );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::InFactory);
+        assert_eq!(result.detail, "");
+    }
+
+    #[test]
+    fn forward_check_forwarded_for_a_renamed_devel_package() {
+        // An open forward of the renamed devel package targets
+        // `openSUSE:Factory/foo`: the forwards search and the
+        // action match read the Factory name, so the open
+        // request reads FORWARDED.
+        let forwards_url = search_url(
+            &RequestSearch::new()
+                .source_projects(vec![PROJECT.to_string()])
+                .target_projects(vec![FACTORY_PROJECT.to_string()])
+                .target_packages(vec!["foo".to_string()])
+                .states(RequestState::open_or_declined_states())
+                .types(vec!["submit".to_string()]),
+        );
+        let http = devel_search(
+            base_http(),
+            "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
+        )
+        .with_get(
+            &package_meta_url(FACTORY_PROJECT, "foo"),
+            &package_meta_xml(FACTORY_PROJECT, "foo", Some((PROJECT, PACKAGE)), &[], &[], None),
+        )
+        .with_get(
+            &forwards_url,
+            &collection(&[request_xml(
+                1001,
+                "bob",
+                "review",
+                "2026-11-20T10:00:00",
+                "2026-11-20T10:00:00",
+                "bob",
+                "",
+                PROJECT,
+                PACKAGE,
+                Some(DEVEL_SRCMD5),
+                FACTORY_PROJECT,
+                "foo",
+            )]),
+        );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
+        assert_eq!(result.request_id, Some(1001));
+    }
+
+    #[test]
+    fn forward_check_unknown_when_several_factory_packages_record_the_devel() {
+        // Two Factory packages record the same devel package:
+        // no single Factory name is proven, so the verdict is
+        // UNKNOWN naming both instead of judging one.
+        let http = devel_search(
+            base_http(),
+            "<collection matches=\"2\"><package name=\"foo\" project=\"openSUSE:Factory\"/><package name=\"bar\" project=\"openSUSE:Factory\"/></collection>",
+        )
+        .with_get(
+            &package_meta_url(FACTORY_PROJECT, "foo"),
+            &package_meta_xml(FACTORY_PROJECT, "foo", Some((PROJECT, PACKAGE)), &[], &[], None),
+        )
+        .with_get(
+            &package_meta_url(FACTORY_PROJECT, "bar"),
+            &package_meta_xml(FACTORY_PROJECT, "bar", Some((PROJECT, PACKAGE)), &[], &[], None),
+        );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert!(
+            result.detail.contains("bar") && result.detail.contains("foo"),
+            "detail: {}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn forward_check_wrong_devel_when_factory_records_another_package_in_the_project() {
+        // The Factory package records a different package in
+        // the same devel project: the recorded pair decides,
+        // not the project alone.
+        let http = devel_search(base_http(), "<collection matches=\"0\"></collection>")
+            .with_get(
+                &package_meta_url(FACTORY_PROJECT, PACKAGE),
+                &package_meta_xml(
+                    FACTORY_PROJECT,
+                    PACKAGE,
+                    Some((PROJECT, "python-bar")),
+                    &[],
+                    &[],
+                    None,
+                ),
+            )
+            .with_get_error(&directory_url(PROJECT, "python-bar"), ErrorKind::NotFound);
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::WrongDevel);
+        assert!(
+            result.detail.contains("python-bar"),
+            "detail: {}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn forward_check_ignores_a_forward_from_another_source_package() {
+        // An open forward from a different package in the same
+        // devel project to the Factory package is not this
+        // package's forward.
+        let http = devel_search(base_http(), "<collection matches=\"0\"></collection>").with_get(
+            &open_forwards_url(),
+            &collection(&[request_xml(
+                1001,
+                "bob",
+                "review",
+                "2026-11-20T10:00:00",
+                "2026-11-20T10:00:00",
+                "bob",
+                "",
+                PROJECT,
+                "python-bar",
+                Some(DEVEL_SRCMD5),
+                FACTORY_PROJECT,
+                PACKAGE,
+            )]),
+        );
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(http)));
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Due);
+    }
+
     #[test]
     fn forward_check_due_when_factory_holds_other_files() {
         let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())));
@@ -2770,9 +3005,10 @@ mod tests {
 
     #[test]
     fn forward_check_wrong_devel_when_factory_develops_elsewhere() {
-        // The decision stops at the Factory devel record: only
-        // the own-request search and the Factory meta are read.
-        let http = FakeHttp::new()
+        // The decision stops at the Factory devel record: the
+        // own-request search, the reverse devel lookup, and
+        // the Factory meta are read.
+        let http = devel_search(FakeHttp::new(), "<collection matches=\"0\"></collection>")
             .with_get(&one_search_url(), &collection(&[]))
             .with_get(
                 &package_meta_url(FACTORY_PROJECT, PACKAGE),
@@ -2795,8 +3031,11 @@ mod tests {
     fn forward_check_wrong_devel_when_the_git_index_develops_elsewhere() {
         // The Factory meta records no devel, but the git index
         // maps the package elsewhere: the verdict reads the file's
-        // record the same way it reads the meta's.
-        let http = FakeHttp::new()
+        // record the same way it reads the meta's. The
+        // reverse lookup unions the same index in and finds
+        // no dependent: the file keys the devel package by
+        // the Factory name, which is not this package.
+        let http = devel_search(FakeHttp::new(), "<collection matches=\"0\"></collection>")
             .with_get(&one_search_url(), &collection(&[]))
             .with_get(
                 &package_meta_url(FACTORY_PROJECT, PACKAGE),
@@ -2817,7 +3056,13 @@ mod tests {
         // A failed git index read must never read as "no devel
         // mapping": the Factory meta records none and the file
         // cannot be read, so the check errors instead of deciding.
+        // The reverse search answers empty; its git-index
+        // union is the read that fails.
         let http = FakeHttp::new()
+            .with_get(
+                &FakeHttp::devel_package_search_url(BASE, PROJECT, PACKAGE),
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get(&one_search_url(), &collection(&[]))
             .with_get(
                 &package_meta_url(FACTORY_PROJECT, PACKAGE),
@@ -2933,16 +3178,20 @@ mod tests {
                 ])
                 .types(vec!["submit".to_string()]),
         );
-        let http = FakeHttp::new()
-            .with_get(&one_url, &collection(&[]))
-            .with_get_error(
-                &package_meta_url(FACTORY_PROJECT, "python-authlib"),
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                &format!("{BASE}/source/{FACTORY_PROJECT}"),
-                &directory_xml(OTHER_MD5, &entries),
-            );
+        let http = devel_search_for(
+            FakeHttp::new(),
+            "python-authlib",
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&one_url, &collection(&[]))
+        .with_get_error(
+            &package_meta_url(FACTORY_PROJECT, "python-authlib"),
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            &format!("{BASE}/source/{FACTORY_PROJECT}"),
+            &directory_xml(OTHER_MD5, &entries),
+        );
         let client = obs_client(&http);
         let result = client
             .forward_check(
@@ -2997,16 +3246,20 @@ mod tests {
                 ])
                 .types(vec!["submit".to_string()]),
         );
-        let http = FakeHttp::new()
-            .with_get(&one_url, &collection(&[]))
-            .with_get_error(
-                &package_meta_url(FACTORY_PROJECT, package),
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                &format!("{BASE}/source/{FACTORY_PROJECT}"),
-                &directory_xml(OTHER_MD5, &[("python_Authlib_Long_Name", SPEC_MD5)]),
-            );
+        let http = devel_search_for(
+            FakeHttp::new(),
+            package,
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&one_url, &collection(&[]))
+        .with_get_error(
+            &package_meta_url(FACTORY_PROJECT, package),
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            &format!("{BASE}/source/{FACTORY_PROJECT}"),
+            &directory_xml(OTHER_MD5, &[("python_Authlib_Long_Name", SPEC_MD5)]),
+        );
         let client = obs_client(&http);
         let result = client
             .forward_check(PROJECT, package, USER, None, &AtomicBool::new(false))
@@ -3040,16 +3293,20 @@ mod tests {
                 ])
                 .types(vec!["submit".to_string()]),
         );
-        let http = FakeHttp::new()
-            .with_get(&one_url, &collection(&[]))
-            .with_get_error(
-                &package_meta_url(FACTORY_PROJECT, "python-authlib"),
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                &format!("{BASE}/source/{FACTORY_PROJECT}"),
-                &directory_xml(OTHER_MD5, &[("python-Authlib", SPEC_MD5)]),
-            );
+        let http = devel_search_for(
+            FakeHttp::new(),
+            "python-authlib",
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&one_url, &collection(&[]))
+        .with_get_error(
+            &package_meta_url(FACTORY_PROJECT, "python-authlib"),
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            &format!("{BASE}/source/{FACTORY_PROJECT}"),
+            &directory_xml(OTHER_MD5, &[("python-Authlib", SPEC_MD5)]),
+        );
         let client = obs_client(&http);
         let result = client
             .forward_check(
@@ -3393,6 +3650,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -3572,6 +3830,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -3613,6 +3872,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -3644,6 +3904,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -3669,6 +3930,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -4153,6 +4415,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -4220,6 +4483,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -4275,6 +4539,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -4324,6 +4589,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,
@@ -4368,6 +4634,7 @@ mod tests {
             user: USER,
             project: PROJECT,
             package: PACKAGE,
+            factory_package: PACKAGE.to_string(),
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
             missing_historical_listing_fails_closed: false,

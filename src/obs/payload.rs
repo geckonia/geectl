@@ -4094,6 +4094,18 @@ pub(crate) fn git_devel_remediation(data: &NoRecordedDevel) -> String {
 enum TargetDevelCheck {
     /// The target package records the source as its devel project and package.
     RecordedDevelMatches,
+    /// The Factory packages recording the target as their
+    /// devel project and package, resolved through the
+    /// reverse lookup: a renamed devel target is recorded
+    /// under its Factory name, so the by-name Factory read
+    /// cannot name the verified packages.
+    FactoryRecordMatches(Vec<String>),
+    /// The record names another devel project and package:
+    /// the refusal, carried as an outcome so the
+    /// Factory-record check can resolve a renamed target
+    /// through the reverse lookup before refusing. The
+    /// target check refuses it at once.
+    RecordedDevelMismatch(GeectlError),
     /// The target package does not exist yet.
     NoTargetPackage,
     /// The target package exists but records no devel project: the
@@ -5446,8 +5458,12 @@ impl<'a> SrFiling<'a> {
                 }
                 // Unreachable from the target-meta arm: the
                 // non-devel-target skip belongs to the
-                // Factory-record arm below.
-                TargetDevelCheck::SkippedNonDevelTarget => {}
+                // Factory-record arm below, the renamed-target
+                // match is that arm's outcome, and a mismatch
+                // refused before the dry-run branch.
+                TargetDevelCheck::SkippedNonDevelTarget
+                | TargetDevelCheck::FactoryRecordMatches(_)
+                | TargetDevelCheck::RecordedDevelMismatch(_) => {}
             }
             match factory_record_check {
                 Some(TargetDevelCheck::RecordedDevelMatches) => {
@@ -5480,6 +5496,20 @@ impl<'a> SrFiling<'a> {
                         payload.target_project, payload.target_package
                     ));
                 }
+                Some(TargetDevelCheck::FactoryRecordMatches(dependents)) => {
+                    let verified = dependents
+                        .iter()
+                        .map(|package| format!("openSUSE:Factory/{package}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.dry_run.note(&format!(
+                        "verified {}/{} is the recorded devel project and package of {verified}",
+                        payload.target_project, payload.target_package
+                    ));
+                }
+                // Unreachable: a mismatch refused before the
+                // dry-run branch.
+                Some(TargetDevelCheck::RecordedDevelMismatch(_)) => {}
                 Some(TargetDevelCheck::SkippedNonDevelSource) | None => {}
             }
             for note in dry_run_supersede {
@@ -5793,7 +5823,10 @@ impl<'a> SrFiling<'a> {
     /// the target named, a present project means the package
     /// really is missing for this caller, so the first submission
     /// proceeds. A recorded devel that names another project or
-    /// package refuses the filing with the rule named. No devel
+    /// package carries the refusal with the rule named as a
+    /// mismatch outcome: the target check refuses it, the
+    /// Factory-record check resolves a renamed target first.
+    /// No devel
     /// at all allows the filing instead: with nothing recorded
     /// there is nothing to contradict the source, so the submit
     /// proceeds — a Factory target names the change-devel command
@@ -5842,14 +5875,18 @@ impl<'a> SrFiling<'a> {
                 {
                     Ok(TargetDevelCheck::RecordedDevelMatches)
                 }
-                Some((recorded_project, recorded_package)) => Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to submit {} to {}: {record_owner} records devel {recorded_project}/{recorded_package}, not {}",
-                        check.source, check.mismatch_target, check.expected_desc
+                Some((recorded_project, recorded_package)) => Ok(
+                    TargetDevelCheck::RecordedDevelMismatch(
+                        GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to submit {} to {}: {record_owner} records devel {recorded_project}/{recorded_package}, not {}",
+                                check.source, check.mismatch_target, check.expected_desc
+                            ),
+                        )
+                        .with_remediation_opt(check.meta_mismatch_remediation),
                     ),
-                )
-                .with_remediation_opt(check.meta_mismatch_remediation)),
+                ),
                 None => {
                     // No devel in the meta: the git index answers
                     // instead, when the check consults it — a
@@ -5865,21 +5902,25 @@ impl<'a> SrFiling<'a> {
                         {
                             Ok(TargetDevelCheck::RecordedDevelMatches)
                         }
-                        Some((recorded_project, recorded_package)) => Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
-                            format!(
-                                "refusing to submit {} to {}: {record_owner} records devel {recorded_project}/{recorded_package} in pkgs/_meta/devel_packages, not {}",
-                                check.source, check.target, check.expected_desc
+                        Some((recorded_project, recorded_package)) => Ok(
+                            TargetDevelCheck::RecordedDevelMismatch(
+                                GeectlError::new(
+                                    ErrorKind::InvalidInput,
+                                    format!(
+                                        "refusing to submit {} to {}: {record_owner} records devel {recorded_project}/{recorded_package} in pkgs/_meta/devel_packages, not {}",
+                                        check.source, check.target, check.expected_desc
+                                    ),
+                                )
+                                .with_remediation(git_devel_remediation(
+                                    &NoRecordedDevel::new(
+                                        check.expected_project,
+                                        check.expected_package,
+                                        check.meta_project,
+                                        check.meta_package,
+                                    ),
+                                )),
                             ),
-                        )
-                        .with_remediation(git_devel_remediation(
-                            &NoRecordedDevel::new(
-                                check.expected_project,
-                                check.expected_package,
-                                check.meta_project,
-                                check.meta_package,
-                            ),
-                        ))),
+                        ),
                         None => Ok(TargetDevelCheck::NoRecordedDevel),
                     }
                 }
@@ -5948,6 +5989,13 @@ impl<'a> SrFiling<'a> {
                 }
             },
         )?;
+        // A recorded devel naming another pair refuses the
+        // filing: the target record is the record that
+        // authorizes it, and no reverse lookup renames it.
+        let outcome = match outcome {
+            TargetDevelCheck::RecordedDevelMismatch(err) => return Err(err),
+            outcome => outcome,
+        };
         // No recorded devel (or no target package yet) authorizes
         // a Factory filing only from a known devel project: a
         // value in the Factory devel mapping, or the target
@@ -6267,7 +6315,12 @@ impl<'a> SrFiling<'a> {
     /// same hidden-404 reason as the
     /// target-meta check. A 404 on the authenticated read means the
     /// package really is missing for this caller, so the first
-    /// submission to the target proceeds.
+    /// submission to the target proceeds. A renamed devel
+    /// target resolves through the reverse lookup
+    /// ([`ObsClient::factory_packages_developed_in`]) when the
+    /// by-name read does not verify it: verified Factory
+    /// dependents match, and none leaves the by-name outcome
+    /// — the mismatch refusal included — standing.
     fn check_factory_record(&self, payload: &SrPayload) -> Result<TargetDevelCheck, GeectlError> {
         if !is_plausible_devel_target(&payload.target_project)
             || payload.target_project == "openSUSE:Factory:ARM"
@@ -6276,7 +6329,7 @@ impl<'a> SrFiling<'a> {
         }
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
-        self.verify_recorded_devel(
+        let outcome = self.verify_recorded_devel(
             RecordedDevelCheck {
                 meta_project: FACTORY_PROJECT,
                 meta_package: &payload.target_package,
@@ -6298,7 +6351,33 @@ impl<'a> SrFiling<'a> {
                 consult_git_index: true,
             },
             || Ok(TargetDevelCheck::NoTargetPackage),
-        )
+        )?;
+        // A renamed devel target is recorded under its
+        // Factory name, so the by-name read above misses it:
+        // no Factory package under the devel name reads as a
+        // first submission, and a same-named Factory package
+        // recording another devel refuses a target Factory
+        // does record elsewhere. The reverse lookup resolves
+        // the target pair; verified Factory dependents are
+        // the match. None leaves the by-name outcome standing,
+        // mismatch refusal included.
+        match outcome {
+            TargetDevelCheck::RecordedDevelMatches => Ok(TargetDevelCheck::RecordedDevelMatches),
+            outcome => {
+                let dependents = self.obs.factory_packages_developed_in(
+                    &payload.target_project,
+                    &payload.target_package,
+                )?;
+                if dependents.is_empty() {
+                    match outcome {
+                        TargetDevelCheck::RecordedDevelMismatch(err) => Err(err),
+                        outcome => Ok(outcome),
+                    }
+                } else {
+                    Ok(TargetDevelCheck::FactoryRecordMatches(dependents))
+                }
+            }
+        }
     }
 
     /// Refuse a filing whose target project is scmsync-fed: the
@@ -12588,6 +12667,164 @@ mod tests {
             .check_factory_record(&payload())
             .expect_err("gone meta must error");
         assert_eq!(err.status(), Some(410));
+    }
+
+    /// The reverse devel lookup for `project`/`package`
+    /// answering no Factory dependent, with the git index it
+    /// unions in mapping an unrelated package.
+    fn with_empty_reverse_devel_search(http: FakeHttp, project: &str, package: &str) -> FakeHttp {
+        http.with_get(
+            &FakeHttp::devel_package_search_url("https://api.opensuse.org", project, package),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(
+            crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+            "qux devel:tools\n",
+        )
+    }
+
+    /// A filing to the renamed devel target
+    /// `devel:languages:python/python-foo`, whose Factory
+    /// package is `foo`.
+    fn renamed_devel_payload() -> SrPayload {
+        SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "python-foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn check_factory_record_matches_a_renamed_devel_target() {
+        // Factory `foo` records the target as its devel under
+        // the renamed name, and no Factory package carries
+        // the devel name: the reverse lookup verifies the
+        // target instead of reading it as a first submission
+        // to a missing `openSUSE:Factory/python-foo`.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                &warnings_search_url("devel:languages:python", "python-foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        assert_eq!(filing.file(&renamed_devel_payload()).unwrap(), None);
+        assert!(
+            dry.plan().iter().any(|line| line.contains(
+                "verified devel:languages:python/python-foo is the recorded devel project and package of openSUSE:Factory/foo"
+            )),
+            "plan: {:?}",
+            dry.plan()
+        );
+        assert!(
+            !dry.plan()
+                .iter()
+                .any(|line| line.contains("openSUSE:Factory/python-foo has no package yet")),
+            "plan: {:?}",
+            dry.plan()
+        );
+    }
+
+    #[test]
+    fn check_factory_record_renamed_target_wins_over_a_same_named_mismatch() {
+        // A same-named Factory package recording another
+        // devel does not refuse a filing to the target that
+        // Factory `foo` records as its devel.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                "<package name=\"python-foo\" project=\"openSUSE:Factory\"><devel project=\"devel:other\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        assert!(
+            filing
+                .check_factory_record(&renamed_devel_payload())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn check_factory_record_mismatch_refuses_without_a_renamed_dependent() {
+        // The same-named Factory package records another
+        // devel and no Factory package records the target:
+        // the mismatch refusal stands.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                "<package name=\"python-foo\" project=\"openSUSE:Factory\"><devel project=\"devel:other\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_factory_record(&renamed_devel_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("devel:other/python-foo"),
+            "context: {}",
+            err.context
+        );
     }
 
     #[test]
@@ -19406,7 +19643,7 @@ mod tests {
         // remediation names neither the change-devel command
         // nor the git file, and names the source package whose
         // status was checked, not the target.
-        let http = FakeHttp::new()
+        let http = with_empty_reverse_devel_search(FakeHttp::new(), "devel:other", "foo")
             .with_get(
                 "https://api.opensuse.org/source/devel:other/foo/_meta",
                 "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -22085,7 +22322,7 @@ mod tests {
         // The git-backed status was never probed at that site,
         // so the remediation names neither the change-devel
         // command nor the git file.
-        let http = FakeHttp::new()
+        let http = with_empty_reverse_devel_search(FakeHttp::new(), "devel:other", "foo")
             .with_get(
                 "https://api.opensuse.org/source/devel:other/foo/_meta",
                 "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -22128,7 +22365,7 @@ mod tests {
                 .contains("file-change-devel"),
             "{err:?}"
         );
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 4);
         assert!(http.post_calls().is_empty());
     }
 
@@ -22137,7 +22374,7 @@ mod tests {
         // The Factory record names the target project but another
         // package: a rename case must fail the 100% match, like
         // the target-meta arm.
-        let http = FakeHttp::new()
+        let http = with_empty_reverse_devel_search(FakeHttp::new(), "devel:other", "foo")
             .with_get(
                 "https://api.opensuse.org/source/devel:other/foo/_meta",
                 "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -22180,7 +22417,7 @@ mod tests {
                 .contains("file-change-devel"),
             "{err:?}"
         );
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 4);
         assert!(http.post_calls().is_empty());
     }
 
@@ -22214,6 +22451,14 @@ mod tests {
             crate::obs::devel_packages::DEVEL_PACKAGES_URL,
             "qux devel:tools\n",
         )
+        .with_get(
+            &FakeHttp::devel_package_search_url(
+                "https://api.opensuse.org",
+                "devel:other",
+                "foo",
+            ),
+            "<collection matches=\"0\"></collection>",
+        )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
@@ -22240,16 +22485,30 @@ mod tests {
         // obsinfo byte read records with the text reads, after
         // the source meta read it falls back from.
         let calls = http.whole_file_get_calls();
-        assert_eq!(calls.len(), 15);
+        assert_eq!(calls.len(), 16);
+        // The reverse devel search for the target pair runs
+        // after the by-name Factory read, before the
+        // git-backed probe of the target.
         assert_eq!(
             calls[3],
+            (
+                FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:other",
+                    "foo",
+                ),
+                true
+            )
+        );
+        assert_eq!(
+            calls[4],
             (
                 "https://api.opensuse.org/source/devel:other/foo/_meta".to_string(),
                 true
             )
         );
         assert_eq!(
-            calls[4],
+            calls[5],
             (
                 "https://api.opensuse.org/source/devel:other/foo/_scmsync.obsinfo".to_string(),
                 true
@@ -22284,6 +22543,18 @@ mod tests {
             "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27foo%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
             "<collection matches=\"0\"></collection>",
         )
+        .with_get(
+            &FakeHttp::devel_package_search_url(
+                "https://api.opensuse.org",
+                "devel:other",
+                "foo",
+            ),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(
+            crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+            "qux devel:tools\n",
+        )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
@@ -22304,7 +22575,7 @@ mod tests {
         );
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(http.post_calls().len(), 1);
     }
 
