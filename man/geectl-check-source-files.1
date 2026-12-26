@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-check-source-files 1  "geectl-check-source-files 0.5.3" 
 .SH NAME
-geectl\-check\-source\-files \- Cross\-check a package\*(Aqs spec `Source:`/`Patch:` entries against the files actually committed: every entry must resolve to a committed file, and every committed source file must be referenced by an entry. A mismatch fails the run (exit 24); clean exits 0 with `verdict: "pass"`. Links are expanded, so a linked package is checked against the files the build sees
+geectl\-check\-source\-files \- Cross\-check a package\*(Aqs spec `Source:`/`Patch:` entries against the files actually committed: every entry must resolve to a committed file, and every committed source file must be referenced by an entry. A committed file with an invalid name (shell metacharacters, whitespace, a leading `\-`) fails too. A mismatch fails the run (exit 24); clean exits 0 with `verdict: "pass"`. Links are expanded, so a linked package is checked against the files the build sees
 .SH SYNOPSIS
 \fBgeectl check source\-files\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
 .SH DESCRIPTION
-Cross\-check a package\*(Aqs spec `Source:`/`Patch:` entries against the files actually committed: every entry must resolve to a committed file, and every committed source file must be referenced by an entry. A mismatch fails the run (exit 24); clean exits 0 with `verdict: "pass"`. Links are expanded, so a linked package is checked against the files the build sees
+Cross\-check a package\*(Aqs spec `Source:`/`Patch:` entries against the files actually committed: every entry must resolve to a committed file, and every committed source file must be referenced by an entry. A committed file with an invalid name (shell metacharacters, whitespace, a leading `\-`) fails too. A mismatch fails the run (exit 24); clean exits 0 with `verdict: "pass"`. Links are expanded, so a linked package is checked against the files the build sees
 .SH OPTIONS
 .TP
 \fB\-h\fR, \fB\-\-help\fR
