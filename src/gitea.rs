@@ -8930,8 +8930,9 @@ fn git_blob_hash(sha: &str, content: &[u8]) -> String {
 /// of [`git_blob_hash`], named for the fixture helpers that
 /// build a tree entry and its blob from one content.
 pub(crate) fn git_blob_sha1(content: &[u8]) -> String {
+    use sha1::Digest as _;
     let header = format!("blob {}\0", content.len());
-    let mut hasher = Sha1::new();
+    let mut hasher = sha1::Sha1::new();
     hasher.update(header.as_bytes());
     hasher.update(content);
     hasher
@@ -8939,129 +8940,6 @@ pub(crate) fn git_blob_sha1(content: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-/// SHA-1 (FIPS 180-1), for verifying a 40-hex git blob SHA
-/// against the content a server answered with. The tree carries
-/// no SHA-1 library — `sha2` covers the 64-hex form — and the
-/// digest here is a content identity check against a pinned
-/// SHA, never a signature. Pinned by the git blob vectors in
-/// the tests, including a multi-block content.
-struct Sha1 {
-    state: [u32; 5],
-    buffered: [u8; 64],
-    buffered_len: usize,
-    total_len: u64,
-}
-
-impl Sha1 {
-    fn new() -> Self {
-        Sha1 {
-            state: [
-                0x6745_2301,
-                0xefcd_ab89,
-                0x98ba_dcfe,
-                0x1032_5476,
-                0xc3d2_e1f0,
-            ],
-            buffered: [0; 64],
-            buffered_len: 0,
-            total_len: 0,
-        }
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buffered_len > 0 {
-            let take = (64 - self.buffered_len).min(data.len());
-            self.buffered[self.buffered_len..self.buffered_len + take]
-                .copy_from_slice(&data[..take]);
-            self.buffered_len += take;
-            data = &data[take..];
-            if self.buffered_len == 64 {
-                let block = self.buffered;
-                self.compress(&block);
-                self.buffered_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let (block, rest) = data.split_at(64);
-            let mut full = [0u8; 64];
-            full.copy_from_slice(block);
-            self.compress(&full);
-            data = rest;
-        }
-        if !data.is_empty() {
-            self.buffered[..data.len()].copy_from_slice(data);
-            self.buffered_len = data.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 20] {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.update(&[0x80]);
-        while self.buffered_len != 56 {
-            self.update(&[0]);
-        }
-        // The length append must not count toward total_len;
-        // update() already ran, so feed the length through the
-        // buffer directly: buffered_len is 56, eight bytes fill
-        // the block exactly.
-        self.buffered[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buffered;
-        self.compress(&block);
-        let mut out = [0u8; 20];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (
-            self.state[0],
-            self.state[1],
-            self.state[2],
-            self.state[3],
-            self.state[4],
-        );
-        for (i, &word) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-                _ => (b ^ c ^ d, 0xca62_c1d6),
-            };
-            let next = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(word);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = next;
-        }
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-    }
 }
 
 /// Parse a git-trees response into its typed form. The tree SHA

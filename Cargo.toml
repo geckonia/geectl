@@ -100,6 +100,11 @@ rpm = { version = "0.30.2", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# SHA-1 for verifying a 40-hex git blob SHA against the content
+# a server answered with (see `git_blob_sha1` in `src/gitea.rs`):
+# a content identity check against a pinned SHA, never a
+# signature. Already in the tree via `pgp`.
+sha1 = "0.11"
 sha2 = "0.11"
 signal-hook = "0.4"
 tempfile = "3"
