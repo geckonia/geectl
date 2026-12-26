@@ -142,6 +142,48 @@ pub struct PackageSnapshot {
 /// kernel-source, is ~11 MiB.
 pub const MAX_VALIDATOR_FILE_BYTES: usize = 100 * 1024 * 1024;
 
+/// The most entries one local snapshot load enumerates: a
+/// package directory carries tens of files, occasionally
+/// hundreds; past this the load refuses instead of collecting
+/// an unbounded listing.
+pub const MAX_SNAPSHOT_ENTRIES: usize = 4096;
+
+/// The most byte-judged and signed-payload files whose bytes
+/// one local snapshot load retains, and the most `.spec` and
+/// `.changes` files whose text it retains: the same file
+/// bound the remote validator views apply, so the local gate
+/// and the filing check bound the same sets alike.
+pub const MAX_SNAPSHOT_BYTE_FILES: usize = 512;
+pub const MAX_SNAPSHOT_TEXT_FILES: usize = 512;
+
+/// The total retained text and the total retained raw bytes
+/// one local snapshot load holds, each capped at what one
+/// file may reach ([`MAX_VALIDATOR_FILE_BYTES`]): the
+/// per-file cap alone does not bound the load, so many files
+/// under the cap refuse together instead of accumulating.
+pub const MAX_SNAPSHOT_TEXT_BYTES: usize = MAX_VALIDATOR_FILE_BYTES;
+pub const MAX_SNAPSHOT_BYTE_BYTES: usize = MAX_VALIDATOR_FILE_BYTES;
+
+/// Charge retained bytes against a snapshot total budget:
+/// past the budget the load refuses naming the file, instead
+/// of accumulating.
+fn charge_snapshot_total(
+    total: &mut usize,
+    max: usize,
+    name: &str,
+    len: usize,
+    what: &str,
+) -> std::io::Result<()> {
+    if len > max.saturating_sub(*total) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name}: retained {what} past the {max}-byte total budget"),
+        ));
+    }
+    *total += len;
+    Ok(())
+}
+
 /// Read one validator content file (`.spec` or `.changes`) from a
 /// package directory, bounded and symlink-safe: the shared guarded
 /// read ([`crate::support::read_bounded_file_production`]) capped at
@@ -155,9 +197,8 @@ pub const MAX_VALIDATOR_FILE_BYTES: usize = 100 * 1024 * 1024;
 /// empty file — the same rule the server side applies to a listed
 /// file that cannot be read.
 #[cfg(not(target_os = "linux"))]
-fn read_validator_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    crate::support::read_bounded_file_production(path, MAX_VALIDATOR_FILE_BYTES)
-        .map(|(_, bytes)| bytes)
+fn read_validator_file(path: &std::path::Path, cap: usize) -> std::io::Result<Vec<u8>> {
+    crate::support::read_bounded_file_production(path, cap).map(|(_, bytes)| bytes)
 }
 
 /// The typed cause a failed `/proc/self/fd` listing carries
@@ -391,7 +432,15 @@ impl PackageSnapshot {
     /// as the `.spec`/`.changes` reads
     /// ([`MAX_VALIDATOR_FILE_BYTES`]): an oversized or linked
     /// byte-judged file fails the load naming itself, never
-    /// reads as empty and never passes unjudged. The plain
+    /// reads as empty and never passes unjudged. The load is
+    /// bounded in total as well as per file: the entry count,
+    /// the retained text and byte file counts, and the
+    /// retained text and byte totals each refuse past their
+    /// bound ([`MAX_SNAPSHOT_ENTRIES`],
+    /// [`MAX_SNAPSHOT_BYTE_FILES`], [`MAX_SNAPSHOT_TEXT_BYTES`],
+    /// [`MAX_SNAPSHOT_BYTE_BYTES`]), and a signed payload past
+    /// the byte budget is omitted for verification to report
+    /// skipped, like a payload past the per-file bound. The plain
     /// [`Self::from_dir`] reads no byte-judged file, so a
     /// changelog-only caller never pays for — or fails on —
     /// bytes it does not judge.
@@ -509,20 +558,56 @@ impl PackageSnapshot {
         // The read opens the entry's exact name, so a non-UTF8
         // name still resolves; the lossy string below is only the
         // map key, the suffix check, and the diagnostic.
-        let read_content = |file_name: &std::ffi::OsStr| -> std::io::Result<Vec<u8>> {
+        let read_content = |file_name: &std::ffi::OsStr, cap: usize| -> std::io::Result<Vec<u8>> {
             #[cfg(target_os = "linux")]
             {
-                crate::support::read_bounded_file_at(&dir_file, file_name, MAX_VALIDATOR_FILE_BYTES)
+                crate::support::read_bounded_file_at(&dir_file, file_name, cap)
                     .map(|(_, bytes)| bytes)
                     .map_err(|e| named_read_error(file_name, e))
             }
             #[cfg(not(target_os = "linux"))]
             {
-                read_validator_file(&dir.join(file_name))
+                read_validator_file(&dir.join(file_name), cap)
                     .map_err(|e| named_read_error(file_name, e))
             }
         };
-        let entries: Vec<_> = entries.collect::<std::io::Result<Vec<_>>>()?;
+        // Read under the remaining total budget as well as the
+        // per-file cap, so a file past the total refuses
+        // without being read whole first; the refusal names
+        // the total budget, not the per-file cap it also
+        // crossed.
+        let read_capped = |file_name: &std::ffi::OsStr,
+                           name: &str,
+                           remaining: usize,
+                           max_total: usize,
+                           what: &str|
+         -> std::io::Result<Vec<u8>> {
+            let cap = remaining.min(MAX_VALIDATOR_FILE_BYTES);
+            read_content(file_name, cap).map_err(|e| {
+                if cap < MAX_VALIDATOR_FILE_BYTES && e.to_string().contains("exceeds") {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("{name}: retained {what} past the {max_total}-byte total budget"),
+                    )
+                } else {
+                    e
+                }
+            })
+        };
+        // The listing itself is bounded: collect entry by
+        // entry and refuse past the entry bound instead of
+        // collecting an unbounded directory first.
+        let mut listing = Vec::new();
+        for entry in entries {
+            if listing.len() >= MAX_SNAPSHOT_ENTRIES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("package directory carries more than {MAX_SNAPSHOT_ENTRIES} entries"),
+                ));
+            }
+            listing.push(entry?);
+        }
+        let entries = listing;
         // The signed payloads: every file a detached signature
         // present in the directory signs, so the byte load
         // carries the bytes verification judges. Derived from
@@ -536,6 +621,10 @@ impl PackageSnapshot {
         } else {
             std::collections::HashSet::new()
         };
+        let mut text_files = 0usize;
+        let mut text_total = 0usize;
+        let mut byte_files = 0usize;
+        let mut byte_total = 0usize;
         for entry in entries {
             // Without a handle-relative open, an entry is only
             // usable while the directory at the path is still the
@@ -585,18 +674,53 @@ impl PackageSnapshot {
             // silently skipped. Every other file is present by
             // name only when it is a file — a symlink to a file
             // still names the file the spec references.
-            let content = if has_suffix_ci(&name, ".changes") {
-                let bytes = read_content(&file_name)?;
-                if collect_bytes && signed_payloads.contains(&name) {
+            let content = if has_suffix_ci(&name, ".changes") || has_suffix_ci(&name, ".spec") {
+                if text_files >= MAX_SNAPSHOT_TEXT_FILES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "{name}: more than {MAX_SNAPSHOT_TEXT_FILES} spec and changes files"
+                        ),
+                    ));
+                }
+                text_files += 1;
+                let bytes = read_capped(
+                    &file_name,
+                    &name,
+                    MAX_SNAPSHOT_TEXT_BYTES.saturating_sub(text_total),
+                    MAX_SNAPSHOT_TEXT_BYTES,
+                    "text",
+                )?;
+                // A signed spec or changes payload rides beside
+                // its text into the byte budget it leaves: past
+                // the budget the bytes are omitted and
+                // verification reports the payload skipped,
+                // never a load failure over a payload.
+                if collect_bytes
+                    && signed_payloads.contains(&name)
+                    && byte_files < MAX_SNAPSHOT_BYTE_FILES
+                    && bytes.len() <= MAX_SNAPSHOT_BYTE_BYTES.saturating_sub(byte_total)
+                {
+                    byte_files += 1;
+                    byte_total += bytes.len();
                     file_bytes.insert(name.clone(), bytes.clone());
                 }
-                normalize_changes_content(&bytes)
-            } else if has_suffix_ci(&name, ".spec") {
-                let bytes = read_content(&file_name)?;
-                if collect_bytes && signed_payloads.contains(&name) {
-                    file_bytes.insert(name.clone(), bytes.clone());
-                }
-                String::from_utf8_lossy(&bytes).into_owned()
+                let content = if has_suffix_ci(&name, ".changes") {
+                    normalize_changes_content(&bytes)
+                } else {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                };
+                // Normalization and lossy decoding can expand
+                // the retained text past the raw bytes read:
+                // charge the larger of the two.
+                charge_snapshot_total(
+                    &mut text_total,
+                    MAX_SNAPSHOT_TEXT_BYTES,
+                    &name,
+                    bytes.len().max(content.len()),
+                    "text",
+                )?;
+                content
             } else {
                 // Present by name only when it is a file. A missing
                 // entry — it vanished between the listing and the
@@ -604,27 +728,59 @@ impl PackageSnapshot {
                 // like a broken name-only link. Any other metadata
                 // failure fails the snapshot instead of silently
                 // dropping the entry.
-                match std::fs::metadata(&path) {
+                let file_len = match std::fs::metadata(&path) {
                     Ok(meta) => {
                         if !meta.is_file() {
                             continue;
                         }
+                        meta.len()
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(named_read_error(&file_name, e)),
-                }
+                };
                 if collect_bytes && crate::validators::is_byte_judged_file(&name) {
-                    let bytes = read_content(&file_name)?;
+                    if byte_files >= MAX_SNAPSHOT_BYTE_FILES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "{name}: more than {MAX_SNAPSHOT_BYTE_FILES} byte-judged files"
+                            ),
+                        ));
+                    }
+                    let bytes = read_capped(
+                        &file_name,
+                        &name,
+                        MAX_SNAPSHOT_BYTE_BYTES.saturating_sub(byte_total),
+                        MAX_SNAPSHOT_BYTE_BYTES,
+                        "bytes",
+                    )?;
+                    charge_snapshot_total(
+                        &mut byte_total,
+                        MAX_SNAPSHOT_BYTE_BYTES,
+                        &name,
+                        bytes.len(),
+                        "bytes",
+                    )?;
+                    byte_files += 1;
                     file_bytes.insert(name.clone(), bytes);
                 } else if collect_bytes && signed_payloads.contains(&name) {
                     // A signed payload is carried for verification
                     // only: a payload that cannot be read under
-                    // the bound (oversized, symlinked, a
-                    // directory a clearsigned sibling names)
-                    // omits its bytes and verification reports
-                    // skipped, instead of failing the whole load
-                    // over a file nothing else judges.
-                    if let Ok(bytes) = read_content(&file_name) {
+                    // the bound (oversized, past the remaining
+                    // byte budget, symlinked, a directory a
+                    // clearsigned sibling names) omits its bytes
+                    // and verification reports skipped, instead
+                    // of failing the whole load over a file
+                    // nothing else judges. The advertised size
+                    // refuses the read before it runs.
+                    let remaining = MAX_SNAPSHOT_BYTE_BYTES.saturating_sub(byte_total);
+                    if byte_files < MAX_SNAPSHOT_BYTE_FILES
+                        && file_len <= remaining as u64
+                        && let Ok(bytes) = read_content(&file_name, remaining)
+                        && bytes.len() <= remaining
+                    {
+                        byte_files += 1;
+                        byte_total += bytes.len();
                         file_bytes.insert(name.clone(), bytes);
                     }
                 }
@@ -9796,6 +9952,63 @@ mod tests {
         assert_eq!(snapshot.files["baselibs.conf"], "");
         let plain = PackageSnapshot::from_dir(dir.path()).unwrap();
         assert!(plain.files.contains_key("_service"));
+    }
+
+    #[test]
+    fn from_dir_bounds_entry_count_and_retained_totals() {
+        // The per-file cap alone does not bound the load: many
+        // entries, many byte-judged files, and retained text or
+        // bytes past the total budget each refuse instead of
+        // accumulating without bound.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..4097 {
+            std::fs::write(dir.path().join(format!("f{i:04}.txt")), "").unwrap();
+        }
+        let err = match PackageSnapshot::from_dir(dir.path()) {
+            Ok(_) => panic!("an over-bound listing must refuse"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("entries"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..513 {
+            std::fs::write(dir.path().join(format!("p{i:03}.patch")), "x\n").unwrap();
+        }
+        let err = PackageSnapshot::from_dir_with_bytes(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("byte"), "{err}");
+
+        // Sparse fixtures: the retained-total refusal reads
+        // under the remaining budget, never the whole second
+        // file past it.
+        let sparse = |dir: &std::path::Path, name: &str, len: u64| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_len(len).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        sparse(dir.path(), "a.patch", 60 * 1024 * 1024);
+        sparse(dir.path(), "b.patch", 60 * 1024 * 1024);
+        let err = PackageSnapshot::from_dir_with_bytes(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("total"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        sparse(dir.path(), "a.spec", 60 * 1024 * 1024);
+        sparse(dir.path(), "b.spec", 60 * 1024 * 1024);
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("total"), "{err}");
+
+        // A signed payload past the byte budget is omitted, not
+        // a load failure: verification reports it skipped, like
+        // a payload past the per-file bound.
+        let dir = tempfile::tempdir().unwrap();
+        sparse(dir.path(), "src.tar.gz", 101 * 1024 * 1024);
+        std::fs::write(dir.path().join("src.tar.gz.asc"), "sig\n").unwrap();
+        std::fs::write(dir.path().join("foo.keyring"), "key\n").unwrap();
+        let (_snapshot, bytes) = PackageSnapshot::from_dir_with_bytes(dir.path()).unwrap();
+        assert!(!bytes.contains_key("src.tar.gz"), "{:?}", bytes.keys());
     }
 
     #[test]

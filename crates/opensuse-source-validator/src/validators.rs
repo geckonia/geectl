@@ -472,11 +472,25 @@ pub fn partition_findings(findings: Vec<Finding>) -> (Vec<Finding>, Vec<Finding>
 /// only with empty content. Raw bytes for the byte-judged
 /// files ride beside the pairs when the caller supplies them
 /// ([`EffectivePackage::with_file_bytes`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct EffectivePackage {
     files: Vec<(String, String)>,
     bytes: Vec<(String, Vec<u8>)>,
+    /// The byte-content outcomes over this view, computed once:
+    /// `validate` and `skipped` read the same verdict, so the
+    /// signature verification behind it runs once per view, not
+    /// once per call. A clone shares the cache; replacing the
+    /// bytes resets it.
+    byte_outcomes: std::sync::Arc<std::sync::OnceLock<Vec<(String, ByteOutcome)>>>,
 }
+
+impl PartialEq for EffectivePackage {
+    fn eq(&self, other: &Self) -> bool {
+        self.files == other.files && self.bytes == other.bytes
+    }
+}
+
+impl Eq for EffectivePackage {}
 
 impl EffectivePackage {
     /// The view over the given files, sorted by name so a run is
@@ -486,6 +500,7 @@ impl EffectivePackage {
         EffectivePackage {
             files,
             bytes: Vec::new(),
+            byte_outcomes: std::sync::Arc::default(),
         }
     }
 
@@ -499,6 +514,7 @@ impl EffectivePackage {
     /// bytes. Additive: a view built without bytes judges
     /// exactly as before, with the byte rules reported skipped.
     pub fn with_file_bytes(mut self, bytes: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
+        self.byte_outcomes = std::sync::Arc::default();
         self.bytes = bytes.into_iter().collect();
         self.bytes.sort_by(|a, b| a.0.cmp(&b.0));
         self.bytes.dedup_by(|later, earlier| {
@@ -1139,7 +1155,14 @@ fn is_byte_content_file(name: &str) -> bool {
 /// keyring over the signed file's bytes, a clearsigned `.asc`
 /// must verify over its embedded text, and a signature or
 /// keyring that does not parse, or a signature that does not
-/// verify, refuses — never a silent pass. Verification is
+/// verify, refuses — never a silent pass. Key validity is
+/// judged at signature time: the self-bindings must verify,
+/// and a signing component that was revoked or expired when
+/// the signature was made, or whose key flags do not allow
+/// signing, does not verify it. Private key material in a
+/// keyring or signature file refuses. Key and signature
+/// counts are bounded, so verification work stays bounded
+/// however large the keyring or signature file is. Verification is
 /// local only: no network, no keyserver, no trust database;
 /// the keyring in the package is the whole trust root, exactly
 /// as upstream `25-keyring-validate` runs gpg against it. A
@@ -1152,6 +1175,7 @@ pub struct ByteContentValidator;
 
 /// One byte-judged file's outcome: findings, or the reason the
 /// file could not be judged.
+#[derive(Debug, Clone)]
 enum ByteOutcome {
     Findings(Vec<Finding>),
     Unjudged(String),
@@ -1160,7 +1184,15 @@ enum ByteOutcome {
 /// Judge every byte-judged file of the view once, in file order:
 /// the shared walk behind `validate` and `skipped`, so a file
 /// cannot be both judged and reported unjudged.
-fn byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutcome)> {
+fn byte_outcomes(new_files: &EffectivePackage) -> &[(String, ByteOutcome)] {
+    new_files
+        .byte_outcomes
+        .get_or_init(|| compute_byte_outcomes(new_files))
+}
+
+/// Compute the byte outcomes over the view: the one walk
+/// [`byte_outcomes`] caches on the view.
+fn compute_byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutcome)> {
     let signatures = SignatureContext::new(new_files);
     let mut outcomes = Vec::new();
     for name in new_files.names() {
@@ -1377,6 +1409,66 @@ fn judge_zip(name: &str, bytes: &[u8]) -> ByteOutcome {
     ByteOutcome::Findings(Vec::new())
 }
 
+/// The most OpenPGP keys one keyring may carry: a release
+/// keyring carries a handful of keys, occasionally dozens;
+/// past this the keyring refuses instead of multiplying the
+/// binding and signature verification work.
+const MAX_PGP_KEYS: usize = 512;
+/// The most subkeys, identities, and signatures on one
+/// component of one key, and the most binding signatures on
+/// one key: the same bound, per component, so a single key
+/// cannot carry unbounded verification work either.
+const MAX_PGP_SUBKEYS_PER_KEY: usize = 64;
+const MAX_PGP_IDENTITIES_PER_KEY: usize = 64;
+const MAX_PGP_SIGNATURES_PER_COMPONENT: usize = 64;
+const MAX_PGP_BINDING_SIGNATURES_PER_KEY: usize = 512;
+/// The most signature packets one signature file may carry:
+/// multi-signer files carry a few; past this the file refuses.
+const MAX_SIGNATURES_PER_FILE: usize = 16;
+/// The most armor blocks one keyring or signature file may
+/// carry, so splitting the armor stays bounded work.
+const MAX_ARMOR_BLOCKS: usize = 1024;
+/// The most packets the secret-packet tag scan walks in one
+/// keyring or signature stream: past the product of the key
+/// and component caps above, so a keyring inside those caps
+/// always scans whole; past it the scan is unwalkable and
+/// the material refuses instead of passing unscanned.
+const MAX_PGP_PACKETS: usize = 524_288;
+
+/// One key component's validity state, evaluated from its
+/// verified self-signatures: when it was created, when it was
+/// revoked (`Some(0)` when a revocation carries no creation
+/// time, so no signature predates it), when it expires, and
+/// whether its key flags allow signing.
+struct ComponentState {
+    created_at: u32,
+    revoked_at: Option<u32>,
+    expires_at: Option<u64>,
+    sign_allowed: bool,
+}
+
+impl ComponentState {
+    /// Whether the component was valid at `time`: created,
+    /// not yet revoked or expired, and — when the component
+    /// itself signs — allowed to sign by its key flags.
+    fn valid_at(&self, time: u32, require_sign: bool) -> bool {
+        time >= self.created_at
+            && self.revoked_at.is_none_or(|revoked| time < revoked)
+            && self
+                .expires_at
+                .is_none_or(|expires| u64::from(time) < expires)
+            && (!require_sign || self.sign_allowed)
+    }
+}
+
+/// One OpenPGP key whose self-bindings verified, with the
+/// validity state of its primary key and each subkey.
+struct ValidatedKey {
+    key: pgp::composed::SignedPublicKey,
+    primary: ComponentState,
+    subkeys: Vec<ComponentState>,
+}
+
 /// The package's signature-verification context, built once
 /// per run: the keyring files present, the OpenPGP keys and
 /// minisign key parsed out of them, and the parse failure when
@@ -1387,13 +1479,15 @@ struct SignatureContext {
     /// Every `.keyring` file name in the package, in order.
     keyrings: Vec<String>,
     /// OpenPGP keys parsed from the keyring bytes (armored
-    /// blocks and binary packets, several keys per file).
-    pgp_keys: Vec<pgp::composed::SignedPublicKey>,
+    /// blocks and binary packets, several keys per file) whose
+    /// self-bindings verified.
+    pgp_keys: Vec<ValidatedKey>,
     /// The minisign public key parsed from the keyring bytes,
     /// when the keyring carries one instead of OpenPGP keys.
     minisign_key: Option<minisign_verify::PublicKey>,
-    /// Keyrings present that yielded no usable key, by name.
-    keyring_errors: Vec<(String, String)>,
+    /// Keyrings present that yielded no usable key, by name,
+    /// with the rule the refusal reports under.
+    keyring_errors: Vec<(String, &'static str, String)>,
 }
 
 impl SignatureContext {
@@ -1404,7 +1498,7 @@ impl SignatureContext {
             .filter(|name| has_suffix_ci(name, ".keyring"))
             .map(str::to_string)
             .collect();
-        let mut pgp_keys = Vec::new();
+        let mut pgp_keys: Vec<ValidatedKey> = Vec::new();
         let mut minisign_key = None;
         let mut keyring_errors = Vec::new();
         for name in &keyrings {
@@ -1441,17 +1535,35 @@ impl SignatureContext {
                 }
             }
             match parse_pgp_keys(bytes) {
-                Ok(keys) if !keys.is_empty() => pgp_keys.extend(keys),
+                Ok(keys) if !keys.is_empty() => {
+                    absorb_pgp_keys(keys, name, &mut pgp_keys, &mut keyring_errors);
+                }
                 Ok(_) => keyring_errors.push((
                     name.clone(),
+                    "keyring-unparsable",
                     format!(
                         "keyring file {name} carries no parseable OpenPGP or minisign public key"
                     ),
                 )),
-                Err(error) => keyring_errors.push((
-                    name.clone(),
-                    format!("keyring file {name} does not parse: {error}"),
-                )),
+                Err(error) => {
+                    // Public keys beside private material still
+                    // judge signatures, so the refusal is the
+                    // private material alone and verification
+                    // does not also report skipped.
+                    if error.rule == "private-key-material" {
+                        absorb_pgp_keys(
+                            parse_public_keys_lenient(bytes),
+                            name,
+                            &mut pgp_keys,
+                            &mut keyring_errors,
+                        );
+                    }
+                    keyring_errors.push((
+                        name.clone(),
+                        error.rule,
+                        format!("keyring file {name} {}", error.message),
+                    ));
+                }
             }
         }
         SignatureContext {
@@ -1483,9 +1595,9 @@ impl SignatureContext {
                 ),
             ));
         }
-        for (keyring, error) in &self.keyring_errors {
+        for (keyring, rule, error) in &self.keyring_errors {
             if keyring == name {
-                findings.push(Finding::error("keyring-unparsable", error.clone()));
+                findings.push(Finding::error(rule, error.clone()));
             }
         }
         ByteOutcome::Findings(findings)
@@ -1506,12 +1618,6 @@ impl SignatureContext {
             ByteOutcome::Unjudged(reason) => return ByteOutcome::Unjudged(reason),
             _ => {}
         }
-        if self.keyrings.is_empty() {
-            return ByteOutcome::Findings(vec![Finding::warning(
-                "signature-without-keyring",
-                format!("signature file {name} has no keyring to verify against"),
-            )]);
-        }
         if has_suffix_ci(name, ".minisig") {
             return self.judge_minisig(name, bytes, package);
         }
@@ -1519,6 +1625,40 @@ impl SignatureContext {
         // it needs no sibling file.
         if is_clearsigned(bytes) {
             return self.judge_clearsigned(name, bytes);
+        }
+        // Parse before any absence reports skipped or warns:
+        // private material, no signature packet, and garbage
+        // signature material all refuse whether or not a
+        // keyring or the signed bytes are present to verify
+        // against. Only a signature that parses earns the
+        // missing-keyring warning below.
+        let (signatures, parse_error) = match parse_detached_signatures(bytes) {
+            Ok(signatures) if !signatures.is_empty() => (signatures, None),
+            Ok(_) => {
+                return ByteOutcome::Findings(vec![Finding::error(
+                    "signature-unparsable",
+                    format!("signature file {name} carries no OpenPGP signature"),
+                )]);
+            }
+            Err(error) if error.rule == "private-key-material" => {
+                return ByteOutcome::Findings(vec![Finding::error(
+                    error.rule,
+                    format!("signature file {name} {}", error.message),
+                )]);
+            }
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        if let Some(error) = parse_error {
+            return ByteOutcome::Findings(vec![Finding::error(
+                error.rule,
+                format!("signature file {name} {}", error.message),
+            )]);
+        }
+        if self.keyrings.is_empty() {
+            return ByteOutcome::Findings(vec![Finding::warning(
+                "signature-without-keyring",
+                format!("signature file {name} has no keyring to verify against"),
+            )]);
         }
         let Some(payload_name) = signed_file_name(name) else {
             return ByteOutcome::Unjudged(format!("cannot derive the signed file of {name}"));
@@ -1539,30 +1679,12 @@ impl SignatureContext {
                 "the keyring carries no OpenPGP key to verify against".to_string(),
             );
         }
-        let signatures = match parse_detached_signatures(bytes) {
-            Ok(signatures) if !signatures.is_empty() => signatures,
-            Ok(_) => {
-                return ByteOutcome::Findings(vec![Finding::error(
-                    "signature-unparsable",
-                    format!("signature file {name} carries no OpenPGP signature"),
-                )]);
-            }
-            Err(error) => {
-                return ByteOutcome::Findings(vec![Finding::error(
-                    "signature-unparsable",
-                    format!(
-                        "signature file {name} does not parse as an OpenPGP signature: {error}"
-                    ),
-                )]);
-            }
-        };
         // Every signature present must verify: a second,
         // invalid signature behind a valid first one refuses.
-        if signatures.iter().all(|signature| {
-            self.pgp_keys
-                .iter()
-                .any(|key| verify_detached(signature, key, payload))
-        }) {
+        if signatures
+            .iter()
+            .all(|signature| verify_data_signature(&signature.signature, &self.pgp_keys, payload))
+        {
             ByteOutcome::Findings(Vec::new())
         } else {
             ByteOutcome::Findings(vec![Finding::error(
@@ -1575,43 +1697,80 @@ impl SignatureContext {
     }
 
     /// A clearsigned `.asc`: verify the embedded text against
-    /// any keyring key (primary or subkey).
+    /// any keyring key (primary or subkey). The message is the
+    /// whole file: material before or behind it, a second
+    /// message, no signature packet, or too many packets
+    /// refuse instead of riding behind a verified first
+    /// message.
     fn judge_clearsigned(&self, name: &str, bytes: &[u8]) -> ByteOutcome {
+        // Shape and signature count refuse before any absence
+        // reports skipped or warns: a clearsigned message
+        // with no signature packet is unparsable material,
+        // keyring or no keyring.
+        let text = String::from_utf8_lossy(bytes);
+        let headers = |header: &str| text.lines().filter(|line| line.trim() == header).count();
+        let trailing = text
+            .lines()
+            .skip_while(|line| line.trim() != "-----END PGP SIGNATURE-----")
+            .skip(1)
+            .any(|line| !line.trim().is_empty());
+        if headers("-----BEGIN PGP SIGNED MESSAGE-----") != 1
+            || headers("-----BEGIN PGP SIGNATURE-----") != 1
+            || headers("-----END PGP SIGNATURE-----") != 1
+            || trailing
+        {
+            return ByteOutcome::Findings(vec![Finding::error(
+                "signature-unparsable",
+                format!("clearsigned file {name} carries material outside the signed message"),
+            )]);
+        }
+        // Garbage clearsigned material refuses like garbage
+        // detached material: absence warns only for a message
+        // that parses and carries a signature.
+        let message = match pgp::composed::CleartextSignedMessage::from_armor(bytes) {
+            Ok((message, _headers)) => message,
+            // Generic refusal: the raw pgp parse error can
+            // name secret key parameters, and no finding
+            // embeds it.
+            Err(_error) => {
+                return ByteOutcome::Findings(vec![Finding::error(
+                    "signature-unparsable",
+                    format!("clearsigned file {name} does not parse"),
+                )]);
+            }
+        };
+        if message.signatures().is_empty() {
+            return ByteOutcome::Findings(vec![Finding::error(
+                "signature-unparsable",
+                format!("clearsigned file {name} carries no OpenPGP signature"),
+            )]);
+        }
+        if message.signatures().len() > MAX_SIGNATURES_PER_FILE {
+            return ByteOutcome::Findings(vec![Finding::error(
+                "signature-unparsable",
+                format!(
+                    "clearsigned file {name} carries more than {MAX_SIGNATURES_PER_FILE} signatures"
+                ),
+            )]);
+        }
+        if self.keyrings.is_empty() {
+            return ByteOutcome::Findings(vec![Finding::warning(
+                "signature-without-keyring",
+                format!("signature file {name} has no keyring to verify against"),
+            )]);
+        }
         if self.pgp_keys.is_empty() {
             return ByteOutcome::Unjudged(
                 "the keyring carries no OpenPGP key to verify against".to_string(),
             );
         }
-        let message = match pgp::composed::CleartextSignedMessage::from_armor(bytes) {
-            Ok((message, _headers)) => message,
-            Err(error) => {
-                return ByteOutcome::Findings(vec![Finding::error(
-                    "signature-unparsable",
-                    format!("clearsigned file {name} does not parse: {error}"),
-                )]);
-            }
-        };
         // Every signature on the message must verify against
         // some keyring key, not only the first that matches.
+        let text = message.signed_text();
         let verified = message
-            .verify_many(|_index, signature, text| {
-                let ok = self.pgp_keys.iter().any(|key| {
-                    signature.verify(key, text).is_ok()
-                        || key
-                            .public_subkeys
-                            .iter()
-                            .any(|subkey| signature.verify(subkey, text).is_ok())
-                });
-                if ok {
-                    Ok(())
-                } else {
-                    Err(pgp::errors::Error::from(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "no keyring key verifies this signature",
-                    )))
-                }
-            })
-            .is_ok();
+            .signatures()
+            .iter()
+            .all(|signature| verify_data_signature(signature, &self.pgp_keys, text.as_bytes()));
         if verified {
             ByteOutcome::Findings(Vec::new())
         } else {
@@ -1625,25 +1784,10 @@ impl SignatureContext {
     /// A `.minisig`: verify against the minisign key in the
     /// keyring over the signed file's bytes.
     fn judge_minisig(&self, name: &str, bytes: &[u8], package: &EffectivePackage) -> ByteOutcome {
-        let Some(payload_name) = signed_file_name(name) else {
-            return ByteOutcome::Unjudged(format!("cannot derive the signed file of {name}"));
-        };
-        if !package.names().contains(&payload_name.as_str()) {
-            return ByteOutcome::Findings(vec![Finding::error(
-                "signature-without-file",
-                format!("signature file {name} signs {payload_name}, which is not in the package"),
-            )]);
-        }
-        let Some(payload) = package.file_bytes(&payload_name) else {
-            return ByteOutcome::Unjudged(format!(
-                "the view carries no bytes for signed file {payload_name}"
-            ));
-        };
-        let Some(key) = &self.minisign_key else {
-            return ByteOutcome::Unjudged(
-                "the keyring carries no minisign key to verify against".to_string(),
-            );
-        };
+        // Shape and decode first: garbage minisign material
+        // refuses whether or not a keyring is present; only a
+        // signature that parses earns the missing-keyring
+        // warning.
         let Ok(text) = std::str::from_utf8(bytes) else {
             return ByteOutcome::Findings(vec![Finding::error(
                 "signature-unparsable",
@@ -1671,44 +1815,478 @@ impl SignatureContext {
         }
         let signature = match minisign_verify::Signature::decode(text.trim()) {
             Ok(signature) => signature,
-            Err(error) => {
+            Err(_error) => {
                 return ByteOutcome::Findings(vec![Finding::error(
                     "signature-unparsable",
-                    format!("minisign signature file {name} does not parse: {error}"),
+                    format!("minisign signature file {name} does not parse"),
                 )]);
             }
         };
+        if self.keyrings.is_empty() {
+            return ByteOutcome::Findings(vec![Finding::warning(
+                "signature-without-keyring",
+                format!("signature file {name} has no keyring to verify against"),
+            )]);
+        }
+        let Some(payload_name) = signed_file_name(name) else {
+            return ByteOutcome::Unjudged(format!("cannot derive the signed file of {name}"));
+        };
+        if !package.names().contains(&payload_name.as_str()) {
+            return ByteOutcome::Findings(vec![Finding::error(
+                "signature-without-file",
+                format!("signature file {name} signs {payload_name}, which is not in the package"),
+            )]);
+        }
+        let Some(payload) = package.file_bytes(&payload_name) else {
+            return ByteOutcome::Unjudged(format!(
+                "the view carries no bytes for signed file {payload_name}"
+            ));
+        };
+        let Some(key) = &self.minisign_key else {
+            return ByteOutcome::Unjudged(
+                "the keyring carries no minisign key to verify against".to_string(),
+            );
+        };
         match key.verify(payload, &signature, false) {
             Ok(()) => ByteOutcome::Findings(Vec::new()),
-            Err(error) => ByteOutcome::Findings(vec![Finding::error(
+            Err(_error) => ByteOutcome::Findings(vec![Finding::error(
                 "signature-invalid",
                 format!(
-                    "minisign signature file {name} does not verify against the keyring for {payload_name}: {error}"
+                    "minisign signature file {name} does not verify against the keyring for {payload_name}"
                 ),
             )]),
         }
     }
 }
 
-/// Verify a detached signature against a key's primary key or
-/// any of its subkeys: upstream signers commonly sign with a
-/// subkey, and gpg accepts either.
-fn verify_detached(
-    signature: &pgp::composed::DetachedSignature,
-    key: &pgp::composed::SignedPublicKey,
+/// Verify one data signature against the validated keys: the
+/// signature must carry a creation time, must not be past its
+/// own expiration, and must verify cryptographically against
+/// a primary key or subkey that was valid — created, not
+/// revoked or expired, allowed to sign — when the signature
+/// was made. Upstream signers commonly sign with a subkey,
+/// and gpg accepts either; a certify-only primary signing
+/// directly, or an encryption-only subkey signing, does not
+/// verify. The issuer, when the signature names one, prunes
+/// the components tried, so a large keyring does not multiply
+/// the cryptographic work per signature.
+fn verify_data_signature(
+    signature: &pgp::packet::Signature,
+    keys: &[ValidatedKey],
     payload: &[u8],
 ) -> bool {
-    signature.verify(key, payload).is_ok()
-        || key
-            .public_subkeys
+    if check_signature_subpackets(signature).is_err() {
+        return false;
+    }
+    let Some(created) = signature.created().map(|time| time.as_secs()) else {
+        return false;
+    };
+    if let Some(expires) = signature
+        .signature_expiration_time()
+        .and_then(|duration| duration.as_secs())
+        && u64::from(created) + u64::from(expires) <= system_now().max(0) as u64
+    {
+        return false;
+    }
+    keys.iter().any(|validated| {
+        let key = &validated.key;
+        (issuer_matches(signature, key)
+            && validated.primary.valid_at(created, true)
+            && signature.verify(key, payload).is_ok())
+            || (validated.primary.valid_at(created, false)
+                && key
+                    .public_subkeys
+                    .iter()
+                    .zip(&validated.subkeys)
+                    .any(|(subkey, state)| {
+                        issuer_matches(signature, subkey)
+                            && state.valid_at(created, true)
+                            && signature.verify(subkey, payload).is_ok()
+                    }))
+    })
+}
+
+/// Whether the signature names this component as its issuer,
+/// or names no issuer at all — the same match the library's
+/// verification applies, read first so components the
+/// signature does not name cost no cryptographic work.
+fn issuer_matches(
+    signature: &pgp::packet::Signature,
+    component: &impl pgp::types::KeyDetails,
+) -> bool {
+    let fingerprints = signature.issuer_fingerprint();
+    let key_ids = signature.issuer_key_id();
+    (fingerprints.is_empty() && key_ids.is_empty())
+        || fingerprints
             .iter()
-            .any(|subkey| signature.verify(subkey, payload).is_ok())
+            .any(|fingerprint| *fingerprint == &component.fingerprint())
+        || key_ids
+            .iter()
+            .any(|key_id| *key_id == &component.legacy_key_id())
+}
+
+/// Whether a binding signature claims the primary key as its
+/// issuer, or names no issuer: the self-signatures whose
+/// cryptographic verification binds the component. A
+/// signature naming another issuer is a third-party
+/// statement, which neither binds nor breaks the component.
+fn self_issued(signature: &pgp::packet::Signature, primary: &impl pgp::types::KeyDetails) -> bool {
+    issuer_matches(signature, primary)
+}
+
+/// Refuse a signature carrying a critical subpacket twice in
+/// its hashed area: which creation time, key flags, or
+/// expiration applies would be ambiguous, so the shape fails
+/// closed instead of picking one.
+fn check_signature_subpackets(signature: &pgp::packet::Signature) -> Result<(), String> {
+    use pgp::packet::SubpacketData;
+    let Some(config) = signature.config() else {
+        return Ok(());
+    };
+    let counts = [
+        config
+            .hashed_subpackets
+            .iter()
+            .filter(|subpacket| matches!(subpacket.data, SubpacketData::SignatureCreationTime(_)))
+            .count(),
+        config
+            .hashed_subpackets
+            .iter()
+            .filter(|subpacket| matches!(subpacket.data, SubpacketData::KeyFlags(_)))
+            .count(),
+        config
+            .hashed_subpackets
+            .iter()
+            .filter(|subpacket| matches!(subpacket.data, SubpacketData::KeyExpirationTime(_)))
+            .count(),
+        config
+            .hashed_subpackets
+            .iter()
+            .filter(|subpacket| matches!(subpacket.data, SubpacketData::SignatureExpirationTime(_)))
+            .count(),
+    ];
+    if counts.iter().any(|count| *count > 1) {
+        return Err("a signature carries a critical subpacket more than once".to_string());
+    }
+    Ok(())
+}
+
+/// The latest of a component's self-signatures, by creation
+/// time: the one whose key flags and expiration state the
+/// component's current terms, as gpg reads the key.
+fn latest_signature<'a>(
+    signatures: &[&'a pgp::packet::Signature],
+) -> Option<&'a pgp::packet::Signature> {
+    signatures
+        .iter()
+        .max_by_key(|signature| signature.created().map_or(0, |time| time.as_secs()))
+        .copied()
+}
+
+/// One component's validity state from its latest
+/// self-signature and its revocation signatures. Key flags
+/// absent from the self-signature allow signing, the legacy
+/// shape; flags present without the sign bit refuse it.
+fn component_state(
+    created_at: u32,
+    legacy_expiration_days: Option<u16>,
+    metadata: Option<&pgp::packet::Signature>,
+    revocations: &[&pgp::packet::Signature],
+) -> ComponentState {
+    use pgp::packet::SubpacketData;
+    let sign_allowed = metadata.is_none_or(|signature| {
+        let carries_flags = signature.config().is_some_and(|config| {
+            config
+                .hashed_subpackets
+                .iter()
+                .any(|subpacket| matches!(subpacket.data, SubpacketData::KeyFlags(_)))
+        });
+        !carries_flags || signature.key_flags().sign()
+    });
+    let expires_at = match metadata.and_then(|signature| signature.key_expiration_time()) {
+        Some(duration) => duration
+            .as_secs()
+            .map(|seconds| u64::from(created_at) + u64::from(seconds)),
+        None => legacy_expiration_days
+            .filter(|days| *days > 0)
+            .map(|days| u64::from(created_at) + u64::from(days) * 86_400),
+    };
+    ComponentState {
+        created_at,
+        revoked_at: revocations
+            .iter()
+            .map(|signature| signature.created().map_or(0, |time| time.as_secs()))
+            .min(),
+        expires_at,
+        sign_allowed,
+    }
+}
+
+/// Whether the newest self-signatures tie on creation time
+/// with divergent terms (sign allowance or expiry): which
+/// terms govern is ambiguous, so the key refuses instead of
+/// picking one. Identical tied terms are one statement twice.
+fn tied_metadata_diverges(
+    created_at: u32,
+    legacy_expiration_days: Option<u16>,
+    candidates: &[&pgp::packet::Signature],
+) -> bool {
+    let Some(latest) = candidates
+        .iter()
+        .map(|signature| signature.created().map_or(0, |time| time.as_secs()))
+        .max()
+    else {
+        return false;
+    };
+    let mut terms = candidates
+        .iter()
+        .filter(|signature| signature.created().map_or(0, |time| time.as_secs()) == latest)
+        .map(|signature| {
+            let state = component_state(created_at, legacy_expiration_days, Some(signature), &[]);
+            (state.sign_allowed, state.expires_at)
+        });
+    let Some(first) = terms.next() else {
+        return false;
+    };
+    terms.any(|term| term != first)
+}
+
+/// Verify one key's self-bindings and evaluate its validity
+/// state: every self-signature on the primary, its user ids
+/// and attributes, and its subkeys must verify
+/// cryptographically through the library, each identity and
+/// subkey must carry a self-signature binding it, and the
+/// component counts stay bounded. Third-party certifications
+/// neither bind nor break a component — a keyring exported
+/// with them still verifies — but a revocation by another
+/// key is not judged here and refuses the key instead of
+/// being ignored.
+fn validate_pgp_key(key: pgp::composed::SignedPublicKey) -> Result<ValidatedKey, String> {
+    use pgp::packet::SignatureType;
+    use pgp::types::{KeyDetails as _, Tag};
+    let details = &key.details;
+    if key.public_subkeys.len() > MAX_PGP_SUBKEYS_PER_KEY {
+        return Err(format!(
+            "a key carries more than {MAX_PGP_SUBKEYS_PER_KEY} subkeys"
+        ));
+    }
+    if details.users.len() + details.user_attributes.len() > MAX_PGP_IDENTITIES_PER_KEY {
+        return Err(format!(
+            "a key carries more than {MAX_PGP_IDENTITIES_PER_KEY} identities"
+        ));
+    }
+    let component_counts = std::iter::once(details.revocation_signatures.len())
+        .chain(std::iter::once(details.direct_signatures.len()))
+        .chain(details.users.iter().map(|user| user.signatures.len()))
+        .chain(
+            details
+                .user_attributes
+                .iter()
+                .map(|attribute| attribute.signatures.len()),
+        )
+        .chain(
+            key.public_subkeys
+                .iter()
+                .map(|subkey| subkey.signatures.len()),
+        );
+    let mut binding_signatures = 0usize;
+    for count in component_counts {
+        if count > MAX_PGP_SIGNATURES_PER_COMPONENT {
+            return Err(format!(
+                "a key component carries more than {MAX_PGP_SIGNATURES_PER_COMPONENT} signatures"
+            ));
+        }
+        binding_signatures += count;
+    }
+    if binding_signatures > MAX_PGP_BINDING_SIGNATURES_PER_KEY {
+        return Err(format!(
+            "a key carries more than {MAX_PGP_BINDING_SIGNATURES_PER_KEY} binding signatures"
+        ));
+    }
+    let primary = &key.primary_key;
+    let check = |signature: &pgp::packet::Signature| check_signature_subpackets(signature);
+    for signature in details
+        .revocation_signatures
+        .iter()
+        .chain(&details.direct_signatures)
+        .chain(details.users.iter().flat_map(|user| &user.signatures))
+        .chain(
+            details
+                .user_attributes
+                .iter()
+                .flat_map(|attribute| &attribute.signatures),
+        )
+        .chain(
+            key.public_subkeys
+                .iter()
+                .flat_map(|subkey| &subkey.signatures),
+        )
+    {
+        check(signature)?;
+    }
+    // Primary revocations: self-revocations verify and state
+    // the revocation time; another key's revocation refuses.
+    let mut revocations: Vec<&pgp::packet::Signature> = Vec::new();
+    for signature in &details.revocation_signatures {
+        if !self_issued(signature, primary) {
+            return Err("a key carries a revocation signature by another key".to_string());
+        }
+        signature
+            .verify_key(primary)
+            .map_err(|_error| "a key revocation does not verify".to_string())?;
+        revocations.push(signature);
+    }
+    let mut direct: Vec<&pgp::packet::Signature> = Vec::new();
+    for signature in &details.direct_signatures {
+        if self_issued(signature, primary) {
+            signature
+                .verify_key(primary)
+                .map_err(|_error| "a direct key signature does not verify".to_string())?;
+            direct.push(signature);
+        }
+    }
+    // Identities: each user id and attribute carries a
+    // verified self-certification; self-revocations of an
+    // identity verify too, third-party certifications are
+    // statements about the key, not bindings of it.
+    let mut primary_user_certs: Vec<&pgp::packet::Signature> = Vec::new();
+    let mut identity_certs: Vec<&pgp::packet::Signature> = Vec::new();
+    for user in &details.users {
+        let mut certs = Vec::new();
+        for signature in &user.signatures {
+            if !self_issued(signature, primary) {
+                continue;
+            }
+            signature
+                .verify_certification(primary, Tag::UserId, &user.id)
+                .map_err(|_error| "a user id self-signature does not verify".to_string())?;
+            if signature.typ() != Some(SignatureType::CertRevocation) {
+                certs.push(signature);
+            }
+        }
+        if certs.is_empty() {
+            return Err("a key carries a user id with no self-signature".to_string());
+        }
+        if user.is_primary() {
+            primary_user_certs.extend(&certs);
+        }
+        identity_certs.extend(certs);
+    }
+    for attribute in &details.user_attributes {
+        let mut certs = Vec::new();
+        for signature in &attribute.signatures {
+            if !self_issued(signature, primary) {
+                continue;
+            }
+            signature
+                .verify_certification(primary, Tag::UserAttribute, &attribute.attr)
+                .map_err(|_error| "a user attribute self-signature does not verify".to_string())?;
+            if signature.typ() != Some(SignatureType::CertRevocation) {
+                certs.push(signature);
+            }
+        }
+        if certs.is_empty() {
+            return Err("a key carries a user attribute with no self-signature".to_string());
+        }
+        identity_certs.extend(certs);
+    }
+    if primary.version() == pgp::types::KeyVersion::V6 && direct.is_empty() {
+        return Err("a v6 key carries no direct key signature".to_string());
+    }
+    let metadata_candidates = if !direct.is_empty() {
+        &direct
+    } else if !primary_user_certs.is_empty() {
+        &primary_user_certs
+    } else {
+        &identity_certs
+    };
+    if metadata_candidates.is_empty() {
+        return Err("a key carries no self-signature binding the primary key".to_string());
+    }
+    if tied_metadata_diverges(
+        primary.created_at().as_secs(),
+        primary.legacy_v3_expiration_days(),
+        metadata_candidates,
+    ) {
+        return Err("a key carries tied self-signatures with divergent terms".to_string());
+    }
+    let primary_state = component_state(
+        primary.created_at().as_secs(),
+        primary.legacy_v3_expiration_days(),
+        latest_signature(metadata_candidates),
+        &revocations,
+    );
+    let mut subkeys = Vec::new();
+    let mut subkey_fingerprints: Vec<pgp::types::Fingerprint> = Vec::new();
+    for subkey in &key.public_subkeys {
+        // The same subkey twice, once revoked and once clean,
+        // is the duplicate-primary ambiguity one level down.
+        let fingerprint = subkey.fingerprint();
+        if subkey_fingerprints.contains(&fingerprint) {
+            return Err("a key carries the same subkey more than once".to_string());
+        }
+        subkey_fingerprints.push(fingerprint);
+        let bindings: Vec<&pgp::packet::Signature> = subkey
+            .signatures
+            .iter()
+            .filter(|signature| signature.typ() == Some(SignatureType::SubkeyBinding))
+            .collect();
+        if bindings.is_empty() {
+            return Err("a key carries a subkey with no binding signature".to_string());
+        }
+        subkey
+            .verify_bindings(primary)
+            .map_err(|_error| "a subkey binding does not verify".to_string())?;
+        if tied_metadata_diverges(
+            subkey.created_at().as_secs(),
+            subkey.legacy_v3_expiration_days(),
+            &bindings,
+        ) {
+            return Err(
+                "a subkey carries tied binding signatures with divergent terms".to_string(),
+            );
+        }
+        let revocations: Vec<&pgp::packet::Signature> = subkey
+            .signatures
+            .iter()
+            .filter(|signature| signature.typ() == Some(SignatureType::SubkeyRevocation))
+            .collect();
+        subkeys.push(component_state(
+            subkey.created_at().as_secs(),
+            subkey.legacy_v3_expiration_days(),
+            latest_signature(&bindings),
+            &revocations,
+        ));
+    }
+    Ok(ValidatedKey {
+        key,
+        primary: primary_state,
+        subkeys,
+    })
+}
+
+/// One keyring or signature parse refusal: the rule it
+/// reports under and the message tail after the file name.
+struct ParseError {
+    rule: &'static str,
+    message: String,
+}
+
+impl ParseError {
+    fn unparsable(message: String) -> Self {
+        ParseError {
+            rule: "signature-unparsable",
+            message,
+        }
+    }
 }
 
 /// Split armored text into its blocks of one label, refusing
 /// any non-blank material outside a block: trailing junk
 /// behind a valid block is unparsable material, never ignored.
-fn armor_blocks(text: &str, label: &str) -> Option<Vec<String>> {
+/// The block count is bounded, so splitting stays bounded
+/// work however many blocks the file carries.
+fn armor_blocks(text: &str, label: &str) -> Result<Vec<String>, String> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
     let mut blocks = Vec::new();
@@ -1718,7 +2296,7 @@ fn armor_blocks(text: &str, label: &str) -> Option<Vec<String>> {
         let trimmed = line.trim();
         if trimmed == begin {
             if in_block {
-                return None;
+                return Err(format!("material outside the {label} blocks"));
             }
             in_block = true;
             block.clear();
@@ -1728,15 +2306,252 @@ fn armor_blocks(text: &str, label: &str) -> Option<Vec<String>> {
             if trimmed == end {
                 in_block = false;
                 blocks.push(block.join("\n"));
+                if blocks.len() > MAX_ARMOR_BLOCKS {
+                    return Err(format!("more than {MAX_ARMOR_BLOCKS} {label} armor blocks"));
+                }
             }
         } else if !trimmed.is_empty() {
-            return None;
+            return Err(format!("material outside the {label} blocks"));
         }
     }
     if in_block {
-        return None;
+        return Err(format!("material outside the {label} blocks"));
     }
-    Some(blocks)
+    Ok(blocks)
+}
+
+/// One secret-packet tag scan outcome over a dearmored
+/// keyring or signature stream: no secret packet, a secret
+/// key or subkey packet, or a stream the scan cannot walk
+/// whole (malformed or truncated packet headers, armor that
+/// does not dearmor, or more packets than the bound).
+enum SecretScan {
+    Clean,
+    Secret,
+    Unwalkable,
+}
+
+/// Scan keyring or signature bytes for secret-key packets,
+/// regardless of whether the public parse succeeds: a secret
+/// packet beside a public key or a signature passes that
+/// parse clean, so the scan is the refusal. This is a simple
+/// bounded tag walk over the dearmored streams — packet
+/// headers only, bodies skipped by their stated lengths, no
+/// packet contents judged. Anything the walk cannot cover
+/// is unwalkable and fails closed behind it, never a pass.
+fn secret_packet_scan(bytes: &[u8], label: &str) -> SecretScan {
+    use std::io::Read as _;
+    let text = String::from_utf8_lossy(bytes);
+    if text.contains("-----BEGIN PGP PRIVATE KEY BLOCK-----") {
+        return SecretScan::Secret;
+    }
+    if text.contains(&format!("-----BEGIN {label}-----")) {
+        let Ok(blocks) = armor_blocks(&text, label) else {
+            return SecretScan::Unwalkable;
+        };
+        let mut unwalkable = false;
+        for block in &blocks {
+            let options = pgp::armor::DearmorOptions::new().set_limit(block.len());
+            let mut stream = Vec::new();
+            let dearmored =
+                pgp::armor::Dearmor::with_options(std::io::Cursor::new(block.as_bytes()), options)
+                    .read_to_end(&mut stream);
+            match dearmored {
+                Ok(_) => match stream_secret_scan(&stream) {
+                    SecretScan::Secret => return SecretScan::Secret,
+                    SecretScan::Unwalkable => unwalkable = true,
+                    SecretScan::Clean => {}
+                },
+                Err(_) => unwalkable = true,
+            }
+        }
+        return if unwalkable {
+            SecretScan::Unwalkable
+        } else {
+            SecretScan::Clean
+        };
+    }
+    if text.contains("-----BEGIN PGP") {
+        // Armor of another label: the strict parse and the
+        // shape check judge it; the scan covers no stream.
+        return SecretScan::Unwalkable;
+    }
+    stream_secret_scan(bytes)
+}
+
+/// Walk one binary packet stream's headers, refusing a
+/// secret key (tag 5) or secret subkey (tag 7) packet.
+/// Old- and new-format headers and partial body lengths are
+/// the whole grammar; a header that does not fit the stream
+/// is unwalkable.
+fn stream_secret_scan(stream: &[u8]) -> SecretScan {
+    let mut pos = 0usize;
+    let mut packets = 0usize;
+    while pos < stream.len() {
+        packets += 1;
+        if packets > MAX_PGP_PACKETS {
+            return SecretScan::Unwalkable;
+        }
+        let header = stream[pos];
+        pos += 1;
+        if header & 0x80 == 0 {
+            return SecretScan::Unwalkable;
+        }
+        if header & 0x40 != 0 {
+            // New-format header: six-bit tag, then a length
+            // series whose partial lengths chain.
+            if matches!(header & 0x3f, 5 | 7) {
+                return SecretScan::Secret;
+            }
+            loop {
+                let Some(&first) = stream.get(pos) else {
+                    return SecretScan::Unwalkable;
+                };
+                pos += 1;
+                let (length, partial) = match first {
+                    0..=191 => (usize::from(first), false),
+                    192..=223 => {
+                        let Some(&second) = stream.get(pos) else {
+                            return SecretScan::Unwalkable;
+                        };
+                        pos += 1;
+                        (
+                            ((usize::from(first) - 192) << 8) + usize::from(second) + 192,
+                            false,
+                        )
+                    }
+                    224..=254 => (1usize << (first & 0x1f), true),
+                    255 => {
+                        let Some(octets) = stream.get(pos..pos + 4) else {
+                            return SecretScan::Unwalkable;
+                        };
+                        pos += 4;
+                        (
+                            u32::from_be_bytes([octets[0], octets[1], octets[2], octets[3]])
+                                as usize,
+                            false,
+                        )
+                    }
+                };
+                if stream.len() - pos < length {
+                    return SecretScan::Unwalkable;
+                }
+                pos += length;
+                if !partial {
+                    break;
+                }
+            }
+        } else {
+            // Old-format header: four-bit tag, two-bit
+            // length type; type 3 runs to the stream's end.
+            if matches!((header >> 2) & 0x0f, 5 | 7) {
+                return SecretScan::Secret;
+            }
+            let length = match header & 0x03 {
+                0 => {
+                    let Some(&octet) = stream.get(pos) else {
+                        return SecretScan::Unwalkable;
+                    };
+                    pos += 1;
+                    usize::from(octet)
+                }
+                1 => {
+                    let Some(octets) = stream.get(pos..pos + 2) else {
+                        return SecretScan::Unwalkable;
+                    };
+                    pos += 2;
+                    usize::from(u16::from_be_bytes([octets[0], octets[1]]))
+                }
+                2 => {
+                    let Some(octets) = stream.get(pos..pos + 4) else {
+                        return SecretScan::Unwalkable;
+                    };
+                    pos += 4;
+                    u32::from_be_bytes([octets[0], octets[1], octets[2], octets[3]]) as usize
+                }
+                _ => stream.len() - pos,
+            };
+            if stream.len() - pos < length {
+                return SecretScan::Unwalkable;
+            }
+            pos += length;
+        }
+    }
+    SecretScan::Clean
+}
+
+/// Validate parsed keys into the context: every key's
+/// self-bindings verify and its validity state is evaluated
+/// once, here — an unbound key refuses the keyring instead of
+/// verifying signatures by its subkeys alone, and a duplicate
+/// primary key is ambiguous material, never two chances at a
+/// clean copy beside a revoked one.
+fn absorb_pgp_keys(
+    keys: Vec<pgp::composed::SignedPublicKey>,
+    name: &str,
+    pgp_keys: &mut Vec<ValidatedKey>,
+    keyring_errors: &mut Vec<(String, &'static str, String)>,
+) {
+    let mut seen: Vec<pgp::types::Fingerprint> = pgp_keys
+        .iter()
+        .map(|validated| pgp::types::KeyDetails::fingerprint(&validated.key))
+        .collect();
+    for key in keys {
+        let fingerprint = pgp::types::KeyDetails::fingerprint(&key);
+        if seen.contains(&fingerprint) {
+            keyring_errors.push((
+                name.to_string(),
+                "keyring-invalid",
+                format!("keyring file {name} carries the same primary key more than once"),
+            ));
+            continue;
+        }
+        seen.push(fingerprint);
+        match validate_pgp_key(key) {
+            Ok(validated) => pgp_keys.push(validated),
+            Err(error) => keyring_errors.push((
+                name.to_string(),
+                "keyring-invalid",
+                format!("keyring file {name} carries an invalid key: {error}"),
+            )),
+        }
+    }
+}
+
+/// The public keys parseable from bytes that also carry
+/// private material, bounded like [`parse_pgp_keys`]: the
+/// strict parse already refused the file, this only keeps
+/// signature verification judged beside the refusal.
+fn parse_public_keys_lenient(bytes: &[u8]) -> Vec<pgp::composed::SignedPublicKey> {
+    use pgp::composed::Deserializable as _;
+    let text = String::from_utf8_lossy(bytes);
+    let mut keys = Vec::new();
+    if text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+        if let Ok((many, _headers)) = pgp::composed::SignedPublicKey::from_armor_many(bytes) {
+            for key in many {
+                match key {
+                    Ok(key) => keys.push(key),
+                    Err(_) => break,
+                }
+                if keys.len() >= MAX_PGP_KEYS {
+                    break;
+                }
+            }
+        }
+        return keys;
+    }
+    if let Ok(many) = pgp::composed::SignedPublicKey::from_bytes_many(bytes) {
+        for key in many {
+            match key {
+                Ok(key) => keys.push(key),
+                Err(_) => break,
+            }
+            if keys.len() >= MAX_PGP_KEYS {
+                break;
+            }
+        }
+    }
+    keys
 }
 
 /// Parse every OpenPGP public key in keyring bytes: armored
@@ -1745,46 +2560,99 @@ fn armor_blocks(text: &str, label: &str) -> Option<Vec<String>> {
 /// stop after the first of), or binary packets in sequence.
 /// Strict: every block and packet must parse and no material
 /// may trail the last one — a corrupt second key refuses the
-/// keyring instead of being silently dropped.
-fn parse_pgp_keys(bytes: &[u8]) -> Result<Vec<pgp::composed::SignedPublicKey>, String> {
+/// keyring instead of being silently dropped. The key count
+/// is bounded. Secret-key packets refuse under their own
+/// rule wherever they sit, beside a public key included:
+/// the bounded tag scan runs over the dearmored streams
+/// regardless of parse success, and a stream it cannot walk
+/// whole refuses instead of passing unscanned. Parse
+/// refusals are generic — the raw pgp error can name secret
+/// key parameters and never reaches a finding.
+fn parse_pgp_keys(bytes: &[u8]) -> Result<Vec<pgp::composed::SignedPublicKey>, ParseError> {
     use pgp::composed::Deserializable as _;
+    let private = || ParseError {
+        rule: "private-key-material",
+        message: "carries private key material".to_string(),
+    };
+    let unparsable = || ParseError {
+        rule: "keyring-unparsable",
+        message: "does not parse".to_string(),
+    };
+    let scan = secret_packet_scan(bytes, "PGP PUBLIC KEY BLOCK");
+    if matches!(scan, SecretScan::Secret) {
+        return Err(private());
+    }
     let text = String::from_utf8_lossy(bytes);
+    let mut keys = Vec::new();
     if text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
-        let blocks = armor_blocks(&text, "PGP PUBLIC KEY BLOCK")
-            .ok_or_else(|| "material outside the key blocks".to_string())?;
-        let mut keys = Vec::new();
+        let blocks = armor_blocks(&text, "PGP PUBLIC KEY BLOCK").map_err(|error| ParseError {
+            rule: "keyring-unparsable",
+            message: error,
+        })?;
         for block in &blocks {
             // One block may carry several keys (the standard
-            //  shape): collect
-            // every item, refuse on any error.
+            // shape): collect every item, refuse on any error.
             let (many, _headers) =
                 pgp::composed::SignedPublicKey::from_armor_many(block.as_bytes())
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|_error| unparsable())?;
             for key in many {
-                keys.push(key.map_err(|error| error.to_string())?);
+                keys.push(key.map_err(|_error| unparsable())?);
+                if keys.len() > MAX_PGP_KEYS {
+                    return Err(ParseError {
+                        rule: "keyring-invalid",
+                        message: format!("carries more than {MAX_PGP_KEYS} keys"),
+                    });
+                }
             }
         }
-        return Ok(keys);
+    } else {
+        let many = pgp::composed::SignedPublicKey::from_bytes_many(bytes)
+            .map_err(|_error| unparsable())?;
+        for key in many {
+            keys.push(key.map_err(|_error| unparsable())?);
+            if keys.len() > MAX_PGP_KEYS {
+                return Err(ParseError {
+                    rule: "keyring-invalid",
+                    message: format!("carries more than {MAX_PGP_KEYS} keys"),
+                });
+            }
+        }
     }
-    let many = pgp::composed::SignedPublicKey::from_bytes_many(bytes)
-        .map_err(|error| error.to_string())?;
-    many.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())
+    if matches!(scan, SecretScan::Unwalkable) {
+        return Err(unparsable());
+    }
+    Ok(keys)
 }
 
 /// Parse every detached OpenPGP signature in signature bytes,
 /// armored blocks or binary packets, with the same strictness
 /// as [`parse_pgp_keys`]: trailing or corrupt material
-/// refuses instead of riding behind a valid first signature.
+/// refuses instead of riding behind a valid first signature,
+/// the packet count is bounded, secret-key packets refuse
+/// under their own rule beside a signature included, and
+/// parse refusals are generic.
 fn parse_detached_signatures(
     bytes: &[u8],
-) -> Result<Vec<pgp::composed::DetachedSignature>, String> {
+) -> Result<Vec<pgp::composed::DetachedSignature>, ParseError> {
     use pgp::composed::Deserializable as _;
+    let unparsable =
+        || ParseError::unparsable("does not parse as an OpenPGP signature".to_string());
+    let too_many = || {
+        ParseError::unparsable(format!(
+            "carries more than {MAX_SIGNATURES_PER_FILE} signatures"
+        ))
+    };
+    let scan = secret_packet_scan(bytes, "PGP SIGNATURE");
+    if matches!(scan, SecretScan::Secret) {
+        return Err(ParseError {
+            rule: "private-key-material",
+            message: "carries private key material".to_string(),
+        });
+    }
     let text = String::from_utf8_lossy(bytes);
+    let mut signatures = Vec::new();
     if text.contains("-----BEGIN PGP SIGNATURE-----") {
-        let blocks = armor_blocks(&text, "PGP SIGNATURE")
-            .ok_or_else(|| "material outside the signature blocks".to_string())?;
-        let mut signatures = Vec::new();
+        let blocks = armor_blocks(&text, "PGP SIGNATURE").map_err(ParseError::unparsable)?;
         for block in &blocks {
             // One block may carry several signature packets
             // (the standard gpg multi-signer shape): collect
@@ -1793,17 +2661,28 @@ fn parse_detached_signatures(
             // valid first one.
             let (many, _headers) =
                 pgp::composed::DetachedSignature::from_armor_many(block.as_bytes())
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|_error| unparsable())?;
             for signature in many {
-                signatures.push(signature.map_err(|error| error.to_string())?);
+                signatures.push(signature.map_err(|_error| unparsable())?);
+                if signatures.len() > MAX_SIGNATURES_PER_FILE {
+                    return Err(too_many());
+                }
             }
         }
-        return Ok(signatures);
+    } else {
+        let many = pgp::composed::DetachedSignature::from_bytes_many(bytes)
+            .map_err(|_error| unparsable())?;
+        for signature in many {
+            signatures.push(signature.map_err(|_error| unparsable())?);
+            if signatures.len() > MAX_SIGNATURES_PER_FILE {
+                return Err(too_many());
+            }
+        }
     }
-    let many = pgp::composed::DetachedSignature::from_bytes_many(bytes)
-        .map_err(|error| error.to_string())?;
-    many.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())
+    if matches!(scan, SecretScan::Unwalkable) {
+        return Err(unparsable());
+    }
+    Ok(signatures)
 }
 
 /// Whether the bytes are a clearsigned message.
@@ -1847,15 +2726,18 @@ pub fn signed_payload_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Has
 }
 
 /// The signature/keyring shape rules, judged before
-/// verification: empty refuses; every armored block must
-/// close, in order, and any armor prefix that is not a
-/// complete known block closing in order refuses; a complete
-/// block of a type this check does not classify (a
-/// `PGP MESSAGE`, a `PGP PRIVATE KEY BLOCK`) and a `.asc`
-/// carrying no armor at all are unjudged (a binary signature
-/// under an armor name is not a shape this check classifies).
-/// A clean shape then goes to full verification against the
-/// keyring in [`SignatureContext`].
+/// verification: empty refuses; private key material — a
+/// private-key armor label of any flavour, or a minisign
+/// secret key — refuses; every armored block must close, in
+/// order, and any armor prefix that is not a complete known
+/// block closing in order refuses; a complete block of an
+/// unaccepted type (a `PGP MESSAGE`) refuses too. This is a
+/// shallow surface check, not a GPG suite: the expected
+/// shapes are a public-key keyring and a signature, anything
+/// else fails closed here or in the strict parse behind it,
+/// never passes and is never handled exactly. A clean shape
+/// then goes to verification against the keyring in
+/// [`SignatureContext`].
 fn judge_signature_shape(name: &str, bytes: &[u8]) -> ByteOutcome {
     let keyring = has_suffix_ci(name, ".keyring");
     if bytes_blank(bytes) {
@@ -1869,37 +2751,72 @@ fn judge_signature_shape(name: &str, bytes: &[u8]) -> ByteOutcome {
             format!("{kind} file {name} is empty"),
         )]);
     }
+    let text = String::from_utf8_lossy(bytes);
+    // A minisign secret key names itself encrypted in its
+    // comment line: private material refuses in a keyring or
+    // a signature file alike, never as an unparsable public
+    // shape. A signature's comment names the secret key it
+    // came from and must not match.
+    if text.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("untrusted comment:") && line.contains("encrypted secret key")
+    }) {
+        return ByteOutcome::Findings(vec![Finding::error(
+            "private-key-material",
+            format!("{name} carries private key material"),
+        )]);
+    }
+    // Private-key armor of any flavour (PGP, PEM, SSH, RSA)
+    // refuses by its label alone, in a keyring or signature
+    // file alike: private material, never an unaccepted shape
+    // reporting skipped.
+    if text.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("-----BEGIN ") && line.contains("PRIVATE KEY") && line.ends_with("-----")
+    }) {
+        return ByteOutcome::Findings(vec![Finding::error(
+            "private-key-material",
+            format!("{name} carries private key material"),
+        )]);
+    }
     // Minisign signatures and keys are comment-plus-base64
     // text, not PGP armor: shape is non-emptiness, and the
-    // minisign parser judges the rest during verification.
-    if has_suffix_ci(name, ".minisig") {
+    // minisign parser judges the rest during verification. A
+    // private key block inside one still refuses by shape.
+    if has_suffix_ci(name, ".minisig") && !text.contains("-----BEGIN PGP PRIVATE KEY BLOCK-----") {
         return ByteOutcome::Findings(Vec::new());
     }
-    let text = String::from_utf8_lossy(bytes);
     match scan_armor_blocks(&text) {
+        ArmorScan::PrivateKey => ByteOutcome::Findings(vec![Finding::error(
+            "private-key-material",
+            format!("{name} carries private key material"),
+        )]),
         ArmorScan::Truncated(block) => ByteOutcome::Findings(vec![Finding::error(
             "signature-truncated",
             format!("{name} carries a truncated or unmatched {block} armor block"),
         )]),
-        ArmorScan::Unjudged(reason) => ByteOutcome::Unjudged(reason),
-        ArmorScan::Clean { saw_known_begin } => {
-            if has_suffix_ci(name, ".asc") && !saw_known_begin {
-                ByteOutcome::Unjudged("no PGP armor block in an .asc file".to_string())
+        ArmorScan::Unknown(reason) => ByteOutcome::Findings(vec![Finding::error(
+            if keyring {
+                "keyring-unparsable"
             } else {
-                ByteOutcome::Findings(Vec::new())
-            }
-        }
+                "signature-unparsable"
+            },
+            format!("{name} carries {reason}"),
+        )]),
+        // No armor at all is binary material: the strict
+        // parse behind the shape judges it, garbage included.
+        ArmorScan::Clean => ByteOutcome::Findings(Vec::new()),
     }
 }
 
 /// One armor scan outcome: every block a complete known block
-/// closing in order (and whether a known BEGIN was seen, the
-/// `.asc` no-armor bound), the block left truncated or
-/// unmatched, or why a complete block cannot be classified.
+/// closing in order, the block left truncated or unmatched,
+/// or why a complete block is not an accepted shape.
 enum ArmorScan {
-    Clean { saw_known_begin: bool },
+    Clean,
+    PrivateKey,
     Truncated(String),
-    Unjudged(String),
+    Unknown(String),
 }
 
 /// The block one armor header names: a classified type, the
@@ -1909,6 +2826,7 @@ enum ArmorScan {
 enum ArmorBlock {
     Known(&'static str),
     SignedMessage,
+    PrivateKey,
     Unknown(String),
 }
 
@@ -1917,6 +2835,7 @@ impl ArmorBlock {
         match self {
             ArmorBlock::Known(label) => label,
             ArmorBlock::SignedMessage => "PGP SIGNED MESSAGE",
+            ArmorBlock::PrivateKey => "PGP PRIVATE KEY BLOCK",
             ArmorBlock::Unknown(label) => label,
         }
     }
@@ -2006,6 +2925,7 @@ fn parse_armor_header(
         "SIGNATURE" => ArmorBlock::Known("PGP SIGNATURE"),
         "PUBLIC KEY BLOCK" => ArmorBlock::Known("PGP PUBLIC KEY BLOCK"),
         "SIGNED MESSAGE" => ArmorBlock::SignedMessage,
+        "PRIVATE KEY BLOCK" => ArmorBlock::PrivateKey,
         _ => ArmorBlock::Unknown(label),
     };
     Some(Ok(ArmorHeader {
@@ -2026,8 +2946,9 @@ fn parse_armor_header(
 /// close the open block (a stray END, or another type's
 /// END), a clearsigned header no signature block follows,
 /// and a block still open at the end of the file. A complete
-/// block of an unclassified type closes in order like any
-/// other, then reports unjudged instead of passing. The
+/// private key block closes in order like any other, then
+/// refuses as private material; a complete block of an
+/// unaccepted type refuses instead of passing. The
 /// named type is the block left open, or the stray header's
 /// own type when nothing is open.
 ///
@@ -2042,7 +2963,7 @@ fn scan_armor_blocks(text: &str) -> ArmorScan {
     let mut open: Option<(String, bool)> = None;
     let mut awaiting_signature = false;
     let mut unknown_seen: Option<String> = None;
-    let mut saw_known_begin = false;
+    let mut private_seen = false;
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] != b'-' {
@@ -2081,7 +3002,6 @@ fn scan_armor_blocks(text: &str) -> ArmorScan {
                     return ArmorScan::Truncated(label);
                 }
                 awaiting_signature = true;
-                saw_known_begin = true;
             }
             ArmorBlock::Known(_) if header.is_begin => {
                 if let Some((open_label, _)) = open {
@@ -2091,10 +3011,9 @@ fn scan_armor_blocks(text: &str) -> ArmorScan {
                     return ArmorScan::Truncated("PGP SIGNED MESSAGE".to_string());
                 }
                 awaiting_signature = false;
-                saw_known_begin = true;
                 open = Some((label, false));
             }
-            ArmorBlock::Unknown(_) if header.is_begin => {
+            ArmorBlock::Unknown(_) | ArmorBlock::PrivateKey if header.is_begin => {
                 if let Some((open_label, _)) = open {
                     return ArmorScan::Truncated(open_label);
                 }
@@ -2106,7 +3025,9 @@ fn scan_armor_blocks(text: &str) -> ArmorScan {
             // An END of a known or unclassified type.
             _ => match open.take() {
                 Some((open_label, unknown)) if open_label == label => {
-                    if unknown && unknown_seen.is_none() {
+                    if label == "PGP PRIVATE KEY BLOCK" {
+                        private_seen = true;
+                    } else if unknown && unknown_seen.is_none() {
                         unknown_seen = Some(label);
                     }
                 }
@@ -2124,12 +3045,15 @@ fn scan_armor_blocks(text: &str) -> ArmorScan {
     if awaiting_signature {
         return ArmorScan::Truncated("PGP SIGNED MESSAGE".to_string());
     }
+    if private_seen {
+        return ArmorScan::PrivateKey;
+    }
     if let Some(label) = unknown_seen {
-        return ArmorScan::Unjudged(format!(
-            "complete {label} armor block is not a signature or keyring shape this check classifies"
+        return ArmorScan::Unknown(format!(
+            "a complete {label} armor block, not an accepted signature or keyring shape"
         ));
     }
-    ArmorScan::Clean { saw_known_begin }
+    ArmorScan::Clean
 }
 
 impl SourceValidator for ByteContentValidator {
@@ -2145,9 +3069,9 @@ impl SourceValidator for ByteContentValidator {
     ) -> Vec<Finding> {
         dedupe_findings(
             byte_outcomes(new_files)
-                .into_iter()
+                .iter()
                 .flat_map(|(_, outcome)| match outcome {
-                    ByteOutcome::Findings(findings) => findings,
+                    ByteOutcome::Findings(findings) => findings.clone(),
                     ByteOutcome::Unjudged(_) => Vec::new(),
                 })
                 .collect(),
@@ -2161,7 +3085,7 @@ impl SourceValidator for ByteContentValidator {
         _ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
         byte_outcomes(new_files)
-            .into_iter()
+            .iter()
             .filter_map(|(name, outcome)| match outcome {
                 ByteOutcome::Unjudged(reason) => {
                     Some(format!("skipped: byte-content: {name}: {reason}"))
@@ -15528,6 +16452,14 @@ mod byte_content_tests {
         ByteContentValidator.skipped(&view(files), None, ValidationCtx::default())
     }
 
+    fn messages(files: &[(&str, &[u8])]) -> Vec<String> {
+        ByteContentValidator
+            .validate(&view(files), None, ValidationCtx::default())
+            .iter()
+            .map(|finding| finding.message.clone())
+            .collect()
+    }
+
     const UNIFIED: &[u8] = b"--- a/foo.c\n+++ b/foo.c\n@@ -1,3 +1,3 @@\n-old\n+new\n";
 
     #[test]
@@ -15725,15 +16657,29 @@ mod byte_content_tests {
             rules(&[("src.tar.gz.asc", truncated)]),
             ["signature-truncated"]
         );
+        // Garbage signature material refuses with or without a
+        // keyring: absence warns only for a signature that
+        // parses.
         let armored = b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
-        assert!(rules(&[("src.tar.gz.asc", armored)]).is_empty());
-        assert!(rules(&[("src.tar.gz.sig", b"\x89\x01\x02binary")]).is_empty());
+        assert_eq!(
+            rules(&[("src.tar.gz.asc", armored)]),
+            ["signature-unparsable"]
+        );
+        assert_eq!(
+            rules(&[("src.tar.gz.sig", b"\x89\x01\x02binary")]),
+            ["signature-unparsable"]
+        );
         assert_eq!(
             rules(&[("foo.keyring", b"\x99\x01\x02binary")]),
             ["keyring-unparsable"]
         );
-        // A binary .asc is unjudged, never a silent pass.
-        assert_eq!(skipped(&[("src.tar.gz.asc", b"\x89\x01\x02")]).len(), 1);
+        // A binary .asc is judged by the strict parse like any
+        // binary signature: garbage refuses, never a skip.
+        assert_eq!(
+            rules(&[("src.tar.gz.asc", b"\x89\x01\x02")]),
+            ["signature-unparsable"]
+        );
+        assert!(skipped(&[("src.tar.gz.asc", b"\x89\x01\x02")]).is_empty());
     }
 
     #[test]
@@ -15750,7 +16696,12 @@ mod byte_content_tests {
         assert_eq!(rules(&[("foo.keyring", &keyring)]), ["keyring-unparsable"]);
         let mut sigs = sig.to_vec();
         sigs.extend_from_slice(sig);
-        assert!(rules(&[("src.tar.gz.asc", &sigs)]).is_empty());
+        // Both blocks close, then the strict parse refuses the
+        // garbage packets inside them.
+        assert_eq!(
+            rules(&[("src.tar.gz.asc", &sigs)]),
+            ["signature-unparsable"]
+        );
         let mut mixed = key.to_vec();
         mixed.extend_from_slice(sig);
         assert_eq!(rules(&[("foo.keyring", &mixed)]), ["keyring-unparsable"]);
@@ -15818,13 +16769,14 @@ mod byte_content_tests {
     }
 
     #[test]
-    fn partial_and_unknown_armor_prefixes_refuse_or_report_unjudged() {
+    fn partial_and_unknown_armor_prefixes_refuse() {
         // Any `-----BEGIN PGP` / `-----END PGP` prefix that is
         // not a complete known block closing in order is
         // truncated or unmatched armor, never a silent pass
-        // behind a complete block or under a type this check
-        // does not classify. A complete block of an unclassified
-        // type is unjudged, not a pass.
+        // behind a complete block or under an unaccepted type.
+        // A complete block of an unaccepted type refuses too:
+        // only the expected signature/keyring shapes pass the
+        // surface check.
         let sig: &[u8] = b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
         let append = |complete: &[u8], tail: &[u8]| {
             let mut bytes = complete.to_vec();
@@ -15850,10 +16802,6 @@ mod byte_content_tests {
             (
                 "src.tar.gz.asc",
                 b"-----BEGIN PGP MESSAGE-----\nabc\n".to_vec(),
-            ),
-            (
-                "foo.keyring",
-                b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n".to_vec(),
             ),
             // A partial BEGIN or END header behind a complete
             // block, cut at the type, the dashes, or the keyword.
@@ -15893,48 +16841,39 @@ mod byte_content_tests {
             );
         }
 
-        // Complete blocks of unclassified types report unjudged:
-        // the shape closes, but a message is not a signature and
-        // a private key block is not a public keyring shape.
-        let unjudged: Vec<(&str, Vec<u8>)> = vec![
-            (
-                "src.tar.gz.asc",
-                b"-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----\n".to_vec(),
-            ),
-            (
-                "foo.keyring",
-                b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----\n"
-                    .to_vec(),
-            ),
-            (
-                "foo.keyring",
-                append(
-                    b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----\n",
-                    b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----\n",
-                ),
-            ),
-        ];
-        for (name, bytes) in &unjudged {
-            assert!(
-                rules(&[(name, bytes)]).is_empty(),
-                "{name}: {}",
-                String::from_utf8_lossy(bytes)
-            );
-            assert_eq!(
-                skipped(&[(name, bytes)]).len(),
-                1,
-                "{name}: {}",
-                String::from_utf8_lossy(bytes)
-            );
+        // A complete block of an unaccepted type refuses: the
+        // shape closes, but a message is not a signature or
+        // keyring shape, in either file.
+        for name in ["src.tar.gz.asc", "foo.keyring"] {
+            let message: &[u8] = b"-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----\n";
+            let expected = if name.ends_with(".keyring") {
+                "keyring-unparsable"
+            } else {
+                "signature-unparsable"
+            };
+            assert_eq!(rules(&[(name, message)]), [expected], "{name}");
+            assert!(skipped(&[(name, message)]).is_empty(), "{name}");
         }
+        // A truncated private key block refuses as private
+        // material by its label, before any truncation shape.
+        assert_eq!(
+            rules(&[(
+                "foo.keyring",
+                b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n".as_slice()
+            )]),
+            ["private-key-material"]
+        );
 
-        // A clearsigned message carries its signature block
-        // after the signed-message header and passes.
+        // A clearsigned header with a garbage signature block
+        // refuses: the shape closes, the packet does not parse.
         let clearsigned = append(
             b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\ntext\n",
             sig,
         );
-        assert!(rules(&[("src.tar.gz.asc", &clearsigned)]).is_empty());
+        assert_eq!(
+            rules(&[("src.tar.gz.asc", &clearsigned)]),
+            ["signature-unparsable"]
+        );
         assert!(skipped(&[("src.tar.gz.asc", &clearsigned)]).is_empty());
     }
 
@@ -15967,6 +16906,32 @@ mod byte_content_tests {
     const RSA_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQENBGsvlAEBCAC1tAOa6TYAFlxmpHK53VP5wlRp4AVwitKlT8AcFeY9nBWicJGz\nnO2PUuVR5cewICtp6gPxiLjhgLFPWP3uFpGBkk+MHzyz/VydF95WFZ/3xmh5gz6r\nT8LfgFzsKdYJl/vXFOoR8UZ883VxycVnDhGrqYtCBeYdk0V99wOtNGTQGEvIee7e\nf3yng6/hpqfSOoLYU2I0oivABT2IN1W45SsxlrxiJ0br7p82mWvFwMgBj9qR8R9y\ni4E6aIohpoluF/+PKoJcqjn2E1BtbS3XrRLQAOUqmKTc666ZLN/7c1c+KoCVcYHX\nUN80MYYM4vz68JxD+dqzHiFcYDeloOxbuQMRABEBAAG0IFJTQSBTaWduZXIgPHJz\nYUBleGFtcGxlLmludmFsaWQ+iQFuBBMBCABYFiEEjgG0lvwZWvIeoY8Nqwm4jrz3\nm7sFAmsvlAEbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMCwzAxsvBAULCQgHAgIi\nAgYVCgkICwIEFgIDAQIeBwIXgAAKCRCrCbiOvPebu/UaB/45YMvTBcK9ko4llCij\nfW/ACQ9IQyszzaFqsfXQ114UuIf8k38Vv1IgmxL6BhvhkoZv6BYOlCw+4glP5XcN\nwp2Cwwafyezrzp7Pf76IEbPBdQ+ZHdYLWenV/m+ZBG8LngaZzlxO7tKZSD3nYhWB\nosQOOni+62bnvkeVQ261HsB0pyN2mRuDYYjCBUPJoolU75yl/GrDMFCXUMeEw/1v\n8gSBAlzHC++PtvJSDUASIXjDnogOxUKqZ/pcZ0pln220DjEepLZoxHKkH3pBJuJP\nlitpuvKggBGSyqqjYotVl44T7z8mogmpTBau92bFYhhUzXuteSjsQYKBKBaaFB7f\nXQxl\n=6GFQ\n-----END PGP PUBLIC KEY BLOCK-----\n";
     const RSA_SIG_ASC: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niQFkBAABCABOFiEEjgG0lvwZWvIeoY8Nqwm4jrz3m7sFAmsvlAEbFIAAAAAABAAO\nbWFudTIsMi41KzEuMTIsMCwzFBxyc2FAZXhhbXBsZS5pbnZhbGlkAAoJEKsJuI68\n95u7i5gH/iBrWACDrU2xwzqzYnvgcGiW/af6z0zktbPbYz7A6z3nl+CXgQBe021O\nEnn6LIKY9exdkSjg/6VU8JzN1pEyVOR8VSuYDGA3YVkVwT+a6V+Mctu2lZ+bOSI0\nTI9CjdYdOioFCylP95WM5L4ecgw7OjcKqY4J85B1KgmoVBLpjR16bSzLp2iBb6OU\nbjemIFPuo8pTCcSFvercF6zV8wEWuecsHE6A//jOaNb1acnG3m2h0RLSQmhPl/tA\nCubT6WV/t6LYMQWj+MA99qf772GOORaMCdlDtJb3HQ5KflJkBQNUmi6zcQGYQc8Q\npXjWTwr96ye1kB/UPMijyZsN3fWPfp0=\n=yQIB\n-----END PGP SIGNATURE-----\n";
     const CLEARSIGNED: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\npayload bytes for signature tests\n-----BEGIN PGP SIGNATURE-----\n\niJEEARYKADkWIQQDMPF7SaJc4MqskOUFfw/biQoUIwUCay+UARsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQBX8P24kKFCPG7gD8Cj8dhrQBqTZ0i9ysg9Im\nr8QNP1hRjgPg0p6IGzUWFC4BAMXNsaicKvVXIxtXNRrPtXNC3ml9QgS+cVODMDIW\nVSIL\n=gtfs\n-----END PGP SIGNATURE-----\n";
+
+    const VALID_SUB_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAXSH6j/L6N/cqUeLr0UCMvu5HH+4d6Hm25QaI\n8iWEo+S0JFZhbGlkIFNpZ25lciA8dmFsaWRAZXhhbXBsZS5pbnZhbGlkPoivBBMW\nCgBXFiEEF9xrKShEVaQ/QrOeMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIs\nMi41KzEuMTIsMiwyAhsBBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4HAheAAAoJEDB9\n1cBUKiEuVOcA+gMQc7XFg03u5LkOYqM+VQblKABpL73jnxG3xXPkcViUAQD8HWgX\nmDnY1AbOSw9U3RT0PNkjHS/RD3PkYiKRSQpLD7gzBF4L4QAWCSsGAQQB2kcPAQEH\nQHISXcp6SB/cz0p062JClGTFAgW+iESNghQ2ma0I6IPViQELBBgWCgA8FiEEF9xr\nKShEVaQ/QrOeMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIs\nMiwyAhsCAIEJEDB91cBUKiEudiAEGRYKAB0WIQQGJxLpoDp8m+mCCpPT0se3LJCZ\n1AUCXgvhAAAKCRDT0se3LJCZ1KWLAP9uze3C/O0hLwruKTVv8oSK2Eopp8S7Fp2u\nBR+ZsU7o7AD+I8eaPdhc5FrBd0eXa4s4M0kSuMfkGYrFCwjsoOewCg/V7QD/dRxu\nqs9pAIRa/XiWLcxzjXzyOHmSk1+Wl9SXJhifW9EBAJr0VffTnmbUaU110I7ry/HD\neAvIgKAl9pnvKb2SZIADuDgEXgvhABIKKwYBBAGXVQEFAQEHQJdlwZ/U+hO2Eatl\n7b67mw8JwxAbEo/ZKuZlkp2ljJBgAwEIB4iUBBgWCgA8FiEEF9xrKShEVaQ/QrOe\nMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAoJ\nEDB91cBUKiEuG4wBAKQaflZ2O4tiJJYmbfCvy9p/u7z/UYPc30i6cakqCdjqAP9y\nULIdjlnu49Dp2d1B7IBTIjk5k6WSoZmOZpFfVHguDA==\n=pUql\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const VALID_SUB_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQGJxLpoDp8m+mCCpPT0se3LJCZ1AUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ09LHtyyQmdTHOQD/auFcSpgO0/t2JhP9CT0F\nfu0Nv0IuhCQb5JpZu6g5yMwA/Rxb4MAdCXaRqn+GPWIT8cn6RWX+h1mmU413s9gR\nKxgE\n=prIp\n-----END PGP SIGNATURE-----\n";
+    const THIRDPARTY_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAXSH6j/L6N/cqUeLr0UCMvu5HH+4d6Hm25QaI\n8iWEo+S0JFZhbGlkIFNpZ25lciA8dmFsaWRAZXhhbXBsZS5pbnZhbGlkPoivBBMW\nCgBXFiEEF9xrKShEVaQ/QrOeMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIs\nMi41KzEuMTIsMiwyAhsBBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4HAheAAAoJEDB9\n1cBUKiEuVOcA+gMQc7XFg03u5LkOYqM+VQblKABpL73jnxG3xXPkcViUAQD8HWgX\nmDnY1AbOSw9U3RT0PNkjHS/RD3PkYiKRSQpLD4h1BBAWCgAdFiEEqA0AUuPgCwb8\nD/F00cI6sldC+qwFAl7URQAACgkQ0cI6sldC+qydvgEAkWYWbt+RjLTDoMOPTGV0\nqJVfADCtqRNjZEBsq1jBYv4BAMnozF5JrjZQTOOoqVR3+i8EoqrjrEtz/JKgRV3T\nR7ANuDMEXgvhABYJKwYBBAHaRw8BAQdAchJdynpIH9zPSnTrYkKUZMUCBb6IRI2C\nFDaZrQjog9WJAQsEGBYKADwWIQQX3GspKERVpD9Cs54wfdXAVCohLgUCXgvhABsU\ngAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwIAgQkQMH3VwFQqIS52IAQZFgoA\nHRYhBAYnEumgOnyb6YIKk9PSx7cskJnUBQJeC+EAAAoJENPSx7cskJnUpYsA/27N\n7cL87SEvCu4pNW/yhIrYSimnxLsWna4FH5mxTujsAP4jx5o92FzkWsF3R5drizgz\nSRK4x+QZisULCOyg57AKD9XtAP91HG6qz2kAhFr9eJYtzHONfPI4eZKTX5aX1Jcm\nGJ9b0QEAmvRV99OeZtRpTXXQjuvL8cN4C8iAoCX2me8pvZJkgAO4OAReC+EAEgor\nBgEEAZdVAQUBAQdAl2XBn9T6E7YRq2XtvrubDwnDEBsSj9kq5mWSnaWMkGADAQgH\niJQEGBYKADwWIQQX3GspKERVpD9Cs54wfdXAVCohLgUCXgvhABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDICGwwACgkQMH3VwFQqIS4bjAEApBp+VnY7i2IkliZt\n8K/L2n+7vP9Rg9zfSLpxqSoJ2OoA/3JQsh2OWe7j0OnZ3UHsgFMiOTmTpZKhmY5m\nkV9UeC4M\n=VITU\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const UNBOUND_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAXSH6j/L6N/cqUeLr0UCMvu5HH+4d6Hm25QaI8iWEo+S0JFZh\nbGlkIFNpZ25lciA8dmFsaWRAZXhhbXBsZS5pbnZhbGlkPoivBBMWCgBXFiEEF9xrKShEVaQ/QrOe\nMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsBBQsJCAcCAiICBhUK\nCQgLAgQWAgMBAh4HAheAAAoJEDB91cBUKiEuVOcA+gMQc7XFg03u5LkOYqM+VQblKABpL73jnxG3\nxXPkcViUAQD8HWgXmDnY1AbOSw9U3RT0PNkjHS/RD3PkYiKRSQpLD7gzBF4L4QAWCSsGAQQB2kcP\nAQEHQHISXcp6SB/cz0p062JClGTFAgW+iESNghQ2ma0I6IPViQELBBgWCgA8FiEEF9xrKShEVaQ/\nQrOeMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsCAIEJEDB91cBU\nKiEudiAEGRYKAB0WIQQGJxLpoDp8m+mCCpPT0se3LJCZ1AUCXgvhAAAKCRDT0se3LJCZ1KWLAP9u\nze3C/O0hLwruKTVv8oSK2Eopp8S7Fp2uBR+ZsU7o7AD+I8eaPdhc5FrBd0eXa4s4M0kSuMfkGYrF\nCwjsoOewCg/V7QD/dRxuqs9pAIRa/XiWLcxzjXzyOHmSk1+Wl9SXJhifW9EBAJr0VffTnmbUaU11\n0I7ry/HDeAvIgKAl9pnvKb2SZIACuDgEXgvhABIKKwYBBAGXVQEFAQEHQJdlwZ/U+hO2Eatl7b67\nmw8JwxAbEo/ZKuZlkp2ljJBgAwEIB4iUBBgWCgA8FiEEF9xrKShEVaQ/QrOeMH3VwFQqIS4FAl4L\n4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAoJEDB91cBUKiEuG4wBAKQaflZ2O4ti\nJJYmbfCvy9p/u7z/UYPc30i6cakqCdjqAP9yULIdjlnu49Dp2d1B7IBTIjk5k6WSoZmOZpFfVHgu\nDA==\n=5HUl\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const EXP_BEFORE_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAt68id8jDD2eM59ohx0XUvueTvQCeVy9iy+SJ\nwjX/0+y0IEV4cCBTaWduZXIgPGV4cEBleGFtcGxlLmludmFsaWQ+iK8EExYKAFcW\nIQRZ5NBSn9Az7PQq2l6z85EGjP+BhwUCXgvhABsUgAAAAAAEAA5tYW51MiwyLjUr\nMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQs/ORBoz/\ngYdJDAD/U/1VvR3G2qGIgu22YVE/V7/Pa9kKF7XHsTRnLn0/fGEA/1EawoSVFCyN\n001B/d4amXrEhNiha0Z1KWA7Qo433kEOuDMEXgvhABYJKwYBBAHaRw8BAQdAVS76\nY8brzas4CPME6+7jNbLPloLLi+pDZy3norztX6SJAREEGBYKAEIWIQRZ5NBSn9Az\n7PQq2l6z85EGjP+BhwUCXgvhABsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIC\nGwIFCQHhM4AAgQkQs/ORBoz/gYd2IAQZFgoAHRYhBEoJtwAIq2S+UGImo946Y4PF\nGu8OBQJeC+EAAAoJEN46Y4PFGu8OYVsBAN0ghHWhN/AFgnae1bmOf1/SQtaZmU3T\n/sBRg4Irnn0FAQDxyMnQekiL51wBibZH59LL1Ehl/J1uBzfKBgGoEWARBhqwAPoC\nkUPfxs70V6QtlvWDOMRk8fcRqxUPX7HFS+vezuVK6AD/TT7S3SH03l/8qA7kEEf/\ndPoOuRvRmUXgZf9AQjwCSw4=\n=Shyp\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const EXP_BEFORE_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQRKCbcACKtkvlBiJqPeOmODxRrvDgUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ3jpjg8Ua7w7NkAEAo5PXD+6I7pOg/d4lj2t+\nTvDX+M6PiOxna/SVSu1udf8A/RK38fRM0PSFtxnsxPhdah/ZDktotXg8kV4yKpar\n6VcA\n=wZJ4\n-----END PGP SIGNATURE-----\n";
+    const EXP_AFTER_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAjjhOY7fDCK+Pkjw+FRORzUvu9Vb4Si8ixkdA\ndagLt360IkV4cEEgU2lnbmVyIDxleHBhQGV4YW1wbGUuaW52YWxpZD6IrwQTFgoA\nVxYhBI/RvYxrplaEEZz1BxZp/tWIaxe7BQJeC+EAGxSAAAAAAAQADm1hbnUyLDIu\nNSsxLjEyLDIsMgIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRAWaf7V\niGsXuxmYAP48fgNYclagyiVwC6xGQd+WcNqigQilVlppboYbUSPKNAEAl8qCkcvU\nu1Bev+6tIjuWMo9xSS9idZLBr7Wp1KFH6g+4MwReC+EAFgkrBgEEAdpHDwEBB0Cj\nasxWlXvBiGxz9N9ovoYAwSt42uwlB729Kj6pN0ZCGYkBEQQYFgoAQhsUgAAAAAAE\nAA5tYW51MiwyLjUrMS4xMiwyLDICGwIWIQSP0b2Ma6ZWhBGc9QcWaf7ViGsXuwUC\nXgvhAQUJAeKFAACBdiAEGRYKAB0WIQRvlvD5pSTzuM7THaqNEvCClZf6aAUCXgvh\nAAAKCRCNEvCClZf6aKujAQC/rTCAgC5K58YFkB0eCgUSN1akdCq8Q9KTcLdASEes\n6AD/U5WfFfuENcbzJZV73Nij0BRgeuiUycERrhZYhBh0BQwJEBZp/tWIaxe7HCkB\nAJI5RDBcSYTXoAo5ZG1R/cDRpGDJ/S0keWIZCy/JQRxxAQCkSgnMIb5WnkCdTJvW\nz/1wFumx9ckDh8psdrrVxTvLDQ==\n=FQvN\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const EXP_AFTER_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQRvlvD5pSTzuM7THaqNEvCClZf6aAUCZ3SFgBsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQjRLwgpWX+mh8swEA22smBRtiyzjkn73RfVo/\nPjZoDhQ2MNZtiB6nQKtIj2sBAJPM/Nn+gdZYxubIVmUermToTP56t/Fr93ldPwPn\ncz8I\n=aQLp\n-----END PGP SIGNATURE-----\n";
+    const REVSUB_AFTER_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdA42ZoRmnWUqVcAIvck8kEsoNU93y4exNyzgsA\nrdQ7x3O0K1JldlN1YiBhZnRlciA8cmV2c3ViLWFmdGVyQGV4YW1wbGUuaW52YWxp\nZD6IrwQTFgoAVxYhBBoYNk3G81p8eWLuOnB9seZMBSydBQJeC+EAGxSAAAAAAAQA\nDm1hbnUyLDIuNSsxLjEyLDIsMgIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIX\ngAAKCRBwfbHmTAUsndZSAP9/CPw+1tupSKBVKBQnbG/TPD9HpEIEXanWj7hyYxas\nFgD/fC2mWxwJ8wxkNcfyAB04dLYgvtuwUV7DHyjv4fRVaQi4MwReC+EAFgkrBgEE\nAdpHDwEBB0A+0f3LKA9MTTJ+aolgxnifLg4dDsADVAxyUT1Ij6xT54h4BCgWCgAg\nFiEEGhg2TcbzWnx5Yu46cH2x5kwFLJ0FAl/uZgACHQAACgkQcH2x5kwFLJ25XAD/\neezh2a+CCS1TwykEO/LsVS7KQMSYYESXvV0fhk6wiaAA/1dKXP6Y9K2YkHnaneNK\n/0A5epRyqb0685l10nZwcSUPiQELBBgWCgA8FiEEGhg2TcbzWnx5Yu46cH2x5kwF\nLJ0FAl4L4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsCAIEJEHB9seZM\nBSyddiAEGRYKAB0WIQRa/KYLDMRfM2QmvB/+9RTecQHB0AUCXgvhAAAKCRD+9RTe\ncQHB0A81AQCo7c9X/dQ5XIbldvqQpPWpxnf35Z7khkcds3Crdvr1LwEA7WN8iV3x\n+ndWUph5IHjQMFACnQ4X5Li7UBbfDNCdAgadFwD/YvpFMd6DDK8sH6cXej8DoDlj\nM7f7fAu56U41XqQ0oZ4A/RtxChvPkewPCvupARinY7vl2zdrTjgus9WUJpXicJEE\n=u7ez\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const REVSUB_AFTER_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQRa/KYLDMRfM2QmvB/+9RTecQHB0AUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ/vUU3nEBwdAblQEA3TqDVYUvZ86jrLCFu/Pe\nmS5N/WxggsWJXNDIT2jlfREA/2NqmqIvsBiOERH40foAU9+EDhXaObDdMe68RnFL\nAh4I\n=Q+/3\n-----END PGP SIGNATURE-----\n";
+    const REVSUB_BEFORE_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAUlD3SsTn0XCc888/Ggo9/SPxjlpQyKp8NXec\nhUj1WVK0LVJldlN1YiBiZWZvcmUgPHJldnN1Yi1iZWZvcmVAZXhhbXBsZS5pbnZh\nbGlkPoivBBMWCgBXFiEEyypeJvoyIH0ZT1IewpINVibL9KkFAl4L4QAbFIAAAAAA\nBAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4H\nAheAAAoJEMKSDVYmy/Sp/9EBAMcxMOa++1Ybt5K7rOVS3MzR4PlDQaxlMX4Hf+MQ\ngqCEAQCg/i0xjb6tDh56JrGj70PFkNqAuWtewjqs5527S7uCCbgzBF4L4QAWCSsG\nAQQB2kcPAQEHQLbbr4N3W0j+7N5Wzez5UF8wmtNiQN7Y6eQUPFjCu1uiiHgEKBYK\nACAWIQTLKl4m+jIgfRlPUh7Ckg1WJsv0qQUCX+5mAAIdAAAKCRDCkg1WJsv0qZ3b\nAQC6u8SMAu118evYXFHaEqgEYN2V7hOjX73Uplky9XXRVQD7BWEplS5Pwf++iCVr\n7oo6F4TichVgrrk5u781KWDGOQGJAQsEGBYKADwWIQTLKl4m+jIgfRlPUh7Ckg1W\nJsv0qQUCXgvhABsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwIAgQkQwpIN\nVibL9Kl2IAQZFgoAHRYhBGXB3XkJeKEIDKGSNY3yUWcGkAs6BQJeC+EAAAoJEI3y\nUWcGkAs6liYBAKMl9tQZYDXlT5fktRy9Domx5c2Lv1vDIe2/Nt1dYU18AP4zK+6B\nC1oBpFaUCLoEEkQDEGt98JBHaPlPvq/8JsPqC+F6AP9gs3sUmWKuBuG9gkI2czGZ\niY0yhKScr8BKLkHWyNY+PwD9HMbz1lMylJg6A9F+ruMAUzwvc7hUDrTa+jl9+zp3\ngAg=\n=t/my\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const REVSUB_BEFORE_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQRlwd15CXihCAyhkjWN8lFnBpALOgUCZ3SFgBsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQjfJRZwaQCzrgSwEA7SHi1CzyXZu9P0qDtyap\nUp0gpCkyT+GHaIgvkmkVkvYBAOzeto8PNA0zCKZX7jIuUTslWXNrWpFn13U4qGPx\nGEIF\n=D1DJ\n-----END PGP SIGNATURE-----\n";
+    const REVPRI_AFTER_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdASeEYQbP+6BsBN9oDl3qLKFUhDL0HjKEjvEVMVGKQh4eIjwQg\nFgoANxYhBBa3YDY8IGQuKusnWmYTKPP9hxppBQJf7mYAFiMEFrdgNjwgZC4q6ydaZhMo8/2HGmkC\nHQAACgkQZhMo8/2HGmkIAwD+O+k8T7gv3K4PKLWKNGSF6YunOXD0DYYQMirQKufCpjgA/AxTj5YL\nH0JneAgu0ulHgaVYFZa+hRujle9syEcU8icHtCtSZXZQcmkgYWZ0ZXIgPHJldnByaS1hZnRlckBl\neGFtcGxlLmludmFsaWQ+iK8EExYKAFcWIQQWt2A2PCBkLirrJ1pmEyjz/YcaaQUCXgvhABsUgAAA\nAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQ\nZhMo8/2HGmmHjwEApe2L4gP14TsvF8wAsz6bVwU9ZXMrN5sbvl4bsYO2uNMBAKAkb9rlfw40Wj+D\nHcyt4l2t+3vnR1mfFwfJQ1qfu1EKuDMEXgvhABYJKwYBBAHaRw8BAQdAC91WlWaOM/EtIxObAqoA\nOoNF8IKHR2abOjv6xcFrD8iJAQsEGBYKADwWIQQWt2A2PCBkLirrJ1pmEyjz/YcaaQUCXgvhABsU\ngAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwIAgQkQZhMo8/2HGml2IAQZFgoAHRYhBBfKEiLu\nI0IPL3qzyvudv7e0DNSJBQJeC+EAAAoJEPudv7e0DNSJrtAA/0pfga6yV9io+zeAHLbet8v50pYi\npc79rBi/mQg/xEmjAQDN4NH5exx9Tutzz7bWjamYZK2DQJgltyLc6iLQHKWACD5lAP93wevWT15+\nrLAe0dJG0wDls/Loo8hn39icnq1txGHIkAD9Grhm33Wpfgr+rJfk044oi0g7TYHphOXFdZkJtsuN\nTgI=\n=Jw4W\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const REVPRI_AFTER_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQXyhIi7iNCDy96s8r7nb+3tAzUiQUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ+52/t7QM1InqFgD7BLnV63tOoH5ShuXYBbnr\n5Svr2rOJCmi9HIWBCLpJ4TcBAPQlwuNbwiUx38JcZgGlJVhuMvgKyLVllPfIMjXg\n4a8B\n=IbVK\n-----END PGP SIGNATURE-----\n";
+    const REVPRI_BEFORE_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAtxehfHrxc8FUo7KFdO4WOy06MItwmONlhcxmHwbYdrKIjwQg\nFgoANxYhBAf3lKSha7bGQKLyIEqhynaxk98aBQJf7mYAFiMEB/eUpKFrtsZAovIgSqHKdrGT3xoC\nHQAACgkQSqHKdrGT3xqOhAEAkXMSWOmcjDowM9uy9Y8gJlfOSEc3zqkdVl0wufdhtAsBAIqe0X+T\nTh1rjy/u6JQa1dzAG4QQMEg4T7EMFzzYs10LtC1SZXZQcmkgYmVmb3JlIDxyZXZwcmktYmVmb3Jl\nQGV4YW1wbGUuaW52YWxpZD6IrwQTFgoAVxYhBAf3lKSha7bGQKLyIEqhynaxk98aBQJeC+EAGxSA\nAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAK\nCRBKocp2sZPfGpT/AQC7VucBQhIvM7pNT5eqpnQ30vZiDO4t6agQNbeDbRsWkgEA8h+SU+AysoWS\nyyVJhIG9/f9vrBaQrWhduwnkDMAEAQO4MwReC+EAFgkrBgEEAdpHDwEBB0DjDQ1LDIoNWNB3PZuM\nJ4bInnju8STqVI37z3xzqysmq4kBCwQYFgoAPBYhBAf3lKSha7bGQKLyIEqhynaxk98aBQJeC+EA\nGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbAgCBCRBKocp2sZPfGnYgBBkWCgAdFiEEplm6\nfxTjxzuNcTtmcflU60q6eL8FAl4L4QAACgkQcflU60q6eL+0ewD9HCjLqUIqgWae5pbqAp+mhv0c\n7S16DNtGkACfiKA4lNgA/1dLN9qZ3vHh3ksbPqu8+SESawYf35oNvTz1ZTK9+j4IkH4BANnQPq6K\n26EOo1f/JPK2RgE9599Sso8XZzjuh+Tpf74JAQDUWAzCQz22GFZubxSRoISkz/Wn12pjMPitF2p8\n/sQTCQ==\n=Uxey\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const REVPRI_BEFORE_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQSmWbp/FOPHO41xO2Zx+VTrSrp4vwUCZ3SFgBsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQcflU60q6eL9LsQEAtjP0/i5re/WnBp6WgdTJ\ndDsPJsKjczm2fJRkCnAtT7kA/RmeAFU9B93HPCbc95+FT/EjZ5fCMlD0GKS3rDy8\n5FgE\n=o9Ws\n-----END PGP SIGNATURE-----\n";
+    const EXPPRI_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdArokS31L4dVfMbU4TxAo7kn0Xib7R9EQ5KDaW\nG0NznlC0JkV4cFByaSBTaWduZXIgPGV4cHByaUBleGFtcGxlLmludmFsaWQ+iLUE\nExYKAF0bFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcCAiICBhUK\nCQgLAgQWAgMBAh4HAheAFiEExqqeTyCeoUEczuo67yHZPDsxX9MFAl4L4QEFCQHi\nhQAACgkQ7yHZPDsxX9NCBQEA4Ucmx0R8b6weZTJXImYBt2GjzpBgRudDBjgUCUMi\nSA8BANDuokxc3xmR5z/7MhVqVsiJrENrhVHLjoSM3XezzKAIuDMEXgvhABYJKwYB\nBAHaRw8BAQdA+GtrqKAX3C22HfnLKCSP0kWLBOa5FNpQT0qrUIuYq32JAQsEGBYK\nADwWIQTGqp5PIJ6hQRzO6jrvIdk8OzFf0wUCXgvhABsUgAAAAAAEAA5tYW51Miwy\nLjUrMS4xMiwyLDICGwIAgQkQ7yHZPDsxX9N2IAQZFgoAHRYhBBvws//uavoRJtkb\nK+iOocI1E26zBQJeC+EAAAoJEOiOocI1E26zGp8A/2ENh0o84qw+6qIynAC1eO8D\nZIJaxNpohKz0sT9sqsEZAP99q/4H72IFGemI/GcanioyUREzS9AWSB1CShiPGljo\nDETRAQCUPYIz1aMr4wz/yA5d3Z59zIGe3YITfUvMMOKGN12N8wEAmbuix3b0loQX\npNW5x35WMo5jfDEJOTOOPJb2DVd8UQc=\n=ucG7\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const EXPPRI_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQb8LP/7mr6ESbZGyvojqHCNRNuswUCZ3SFgBsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ6I6hwjUTbrOCcQEAyYdsUaYwPuzYsuwNsD4d\n3iNpnQEX6A2Q1g+cqdEtQF8BANtlwYDzWpI1t67j9MSLNKwSo8/UoVLz+pIS9guU\nA4sH\n=m6oY\n-----END PGP SIGNATURE-----\n";
+    const ENCONLY_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQENBF4L4QABCAC/aGCaRtZjEyfzYqJ7XUpN+GJ3ujdSvjfOHlPHkc1aOxote8yw\nr3ZFNlNIKbQ1agsFyYBgyGqQDcj1++en0ngkIMk/2npY6ibOTP9j5kqT8w4JEXWD\nDnGVWmgoAGnRj9o4VpRlv1tQs+0zOoyN7tixqc08h5wnJJ9ET2wVfFOevbO0Gc38\nq9c+tPYTI9x/aAtFXg04j0Q7sQVhtAv7vdoy/VgcTrzhvTfVLjTTJOFmX5uUPIU2\nZ7J+g7NLXYHiZ7ghmAgIrkSZPxawsw5RWuTsDvvUh5EeuekdjXA3F/9KgBopstbK\nazATMZs47j8HIpGI3vLWGmtlYCG4utQp2atHABEBAAG0KEVuY09ubHkgU2lnbmVy\nIDxlbmNvbmx5QGV4YW1wbGUuaW52YWxpZD6JAW0EEwEIAFcWIQT60VNs5WIFayD7\nu/HCX8LiHYQX5wUCXgvhABsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwMF\nCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQwl/C4h2EF+d6MggAoNvJ3PLa\nPW88lcOtSexM+c0jN2yHK9PJVUUNKWmFzuqTrP6UItlkunUsbW9WDmUdVuxqsjHQ\nQBC1YgZwLILFq4IncMhUxPBhYD5rGGk4YET4M80a724gxoLYCIwp2rHYThatcYBp\nVmvhLpRq/HZ1k+Qogkyt5sQBykBuxnQaVkkIKpTK7lkwowZHTYf2SZxNcGA8l77G\njcTpFky6bC3g7SFODFFD5VLmvZ0kClkTRCd1W+M/gGPDpFnv606KXlzlnZd0PV6f\n+G+PAzg9wGUUG9AjxY4x6KJzSmrzxKR7DIVYZmDDTbtu8oNjNUnLlpAZ3Ru/5r4r\n+cHHDXPC9z3gUrkBDQReC+EAAQgAnIZ4WQzxGXEZBHtqWYm+MZ30vo3a1o+RJRtu\nIxHdFDlha/rJPOkOkvIjaQhtXgtixFlAyTb8NsSZEJOHwX9xw/lnZ9xjeYuKCiiP\npDXjEYD4YNS/Ypk2nzD3dCNdnv3263sT/ET8cJSTndPzM+mRv4NzqIz44A9UybmH\n6dgKVMGcH91uHdevfQw5S6wgRZVRpFzdiS/LknOgiiwvb26FSb/RVar6/D8pWt8+\nCtWc4buqHKUfX6yoxbDTtWSX8fefsalnvfxXt1G5DU7/AVCrPGbpHC7MNWGBuD0e\nA4/C0UucgFKC/TIxiP6r6N+17LDgoyDdUbiMglneH+W1ONo7DQARAQABiQKIBBgB\nCAA8GxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMhYhBPrRU2zlYgVrIPu78cJf\nwuIdhBfnBQJrMBnsAhsMAUDAdCAEGQEIAB0WIQR2nLanpC7eh6H+YSRutxdOWWF5\nbQUCXgvhAAAKCRButxdOWWF5bRRdB/9GzFGvu8Ef98QU4zfPWMf03aa1A0yW0h9t\nEQTBKDPVcGonDYDEy43Ho7E4ug3q6EDKomlW/KSWrDKLbKifSoezFHY5dPNXmC+L\nf8uicTEvjqk5NLfTjR939q0BvFMRGTlpMCefJLhDvXCOm4TFiH+KBtxJWNt5kJiA\nrQ+5U1+GSdsE2rxsrqsKF4sI8Ix2slNrEYzIOmUiI4xK/J5JUpjR8/GlDW5gJmcD\no95vRp+YN+jfI8FAqReo7vC5M6L4VCxXHFVGTdbNQBCyKqDja4oKkbAfoPYFZEpG\nFJ4jzpp5q1mOZaf9DpxsKeYoI/L7hd4y6+tNIPtP0DECGmeNK9mECRDCX8LiHYQX\n5wONB/9X4hBygL04aQkTX0msvyzWOhuAPanO7PSTp+4ZxpuiPJiQgE7IhJli3wsL\nDEYVOsuuDCERrsWLtX16PPdt2a3jIm8Wbz/Cu5ZM83htA6tJ2bJycP4GYRVDSSGU\n6VpRwh3V2cu9PWS5AddD57+68UeZZYKaLSzBvbFqPjPA7+zBKnBvRLCVd1a5AWya\nUl+dqndN8jN1ea6z2B0aIpnAEMX5pVcqbnPdqhA/7aN7Y0Nim/WZkxZVahI4/0Zt\nuz7nfxP/cgRK2ZDWrInKyAhZdNxg3VGB37HjPDQlS3Lg5EFMe9Iz93koUPYHUWvn\nbvqeQQec3VfBzq0x6IvJvH6IANVO\n=5UbE\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const ENCONLY_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niQFPBAABCAA5FiEEdpy2p6Qu3oeh/mEkbrcXTllheW0FAl7URQAbFIAAAAAABAAO\nbWFudTIsMi41KzEuMTIsMiwyAAoJEG63F05ZYXltG8QH/j2pcoIFnJcAxb/s+6K+\nMCj3aY8zwBJfl1dD+6U23mesoRV6TLnnjDupzyHPQ/5yG16wXYEpMMsEMytHKQqH\nk/7oh8dOaxb22GBzXw8AxG8yMdpn3mN67M7PqRnvxUG9l/giAqkbpoMM8837M7E9\n8Q1r8MaJlQH2ogYWUdH0do8+LK4mHQPNxxgNAEwAbUEl9Wdy4aeaCYISUVMkGcHY\nLY2iXo6Up3yxsE75r4mmZIIyYN2Gsrf7WIIpcMNP/tgG7mrwDriBetN45LFtLnT9\nWchZRkBX1qENoP9s34Qu4ep0CNCUjM911wT6MGUtvi5JtPYmiCrpj4jGE5+9S+VW\noyo=\n=+wJ9\n-----END PGP SIGNATURE-----\n";
+    const CERTONLY_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAoiuem/xfWElLdS5eYN2GMyvNmOxBnYDiFT3n\niVpHAqi0KkNlcnRPbmx5IFNpZ25lciA8Y2VydG9ubHlAZXhhbXBsZS5pbnZhbGlk\nPoivBBMWCgBXGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgULCQgHAgIiAgYV\nCgkICwIEFgIDAQIeBwIXgBYhBBbo/xKuXsveVNLrTY6n28aaGAfYBQJrMBntAhsB\nAAoJEI6n28aaGAfYEy0BAKfQ7Kc5WxysyXef5fppHDFpe2jvEM/ylJuRj5EFtyDc\nAP0dM+8oWIVy5TOf4PglxvlYdWOLPY0ouRWX2dPmGOXwBg==\n=sdaZ\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const CERTONLY_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQW6P8Srl7L3lTS602Op9vGmhgH2AUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQjqfbxpoYB9gVrQD/dGX5l0WobovXwnK9aBD6\nSeDK47HoOQDm6V83tBn7240BAKWI2p52lP0j+vueZDs0SyldzxJzoCDUtAOL8WO0\n8lcK\n=L8rr\n-----END PGP SIGNATURE-----\n";
+    const SIGEXP_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAeErEYRNfCh+3ug5EMms7JetPsb3Ig4kY7dgf\nDCaoMoG0JlNpZ0V4cCBTaWduZXIgPHNpZ2V4cEBleGFtcGxlLmludmFsaWQ+iK8E\nExYKAFcWIQSR/mfRSRCbJ1FfA257z1sSqeqDUAUCXgvhABsUgAAAAAAEAA5tYW51\nMiwyLjUrMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQ\ne89bEqnqg1AazAD/U7Iye+OGl+D/U8fUY7B8JvhIVTmB4EqYoM6sKVmiy2AA/0eb\nKtvLfObe79zDdgi42H9p0KTxdrbOn+PN7vN/Dm0F\n=XJk3\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const SIGEXP_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJcEABYKAD8WIQSR/mfRSRCbJ1FfA257z1sSqeqDUAUCXtRFAAWDAAFRgBsUgAAA\nAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIACgkQe89bEqnqg1CFFAD+O1ypkVEPA95i\nRdY+FugYu8T4xnK/wlkCbim1txAFoiMBAK1+54fjdOW7vjeBLJDiamiXtTAo9qw4\nHR6F+Do9FSwK\n=zKt1\n-----END PGP SIGNATURE-----\n";
+    const SECRET_PRIMARY_PACKET: &[u8] = b"\x94\x58\x04\x5e\x0b\xe1\x00\x16\x09\x2b\x06\x01\x04\x01\xda\x47\x0f\x01\x01\x07\x40\x5d\x21\xfa\x8f\xf2\xfa\x37\xf7\x2a\x51\xe2\xeb\xd1\x40\x8c\xbe\xee\x47\x1f\xee\x1d\xe8\x79\xb6\xe5\x06\x88\xf2\x25\x84\xa3\xe4\x00\x01\x00\x83\x57\x86\x99\x5e\x8f\x77\xd1\xc3\x79\x5c\x6e\xe6\x40\x65\x0e\x0a\x02\x1c\x06\xdd\x98\x7d\x67\xaf\xb7\x97\xda\x88\x26\x41\x08\x0e\x23";
 
     #[test]
     fn detached_signatures_verify_against_the_keyring() {
@@ -16293,6 +17258,357 @@ mod byte_content_tests {
             ("foo.keyring", &key),
         ];
         assert_eq!(rules(&files), ["keyring-unparsable"]);
+    }
+
+    #[test]
+    fn private_key_material_refuses() {
+        // A private key block is never a keyring or signature
+        // shape: alone, behind a public key, or in a signature
+        // file, it refuses instead of reporting skipped.
+        let private: &[u8] =
+            b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----\n";
+        assert_eq!(rules(&[("foo.keyring", private)]), ["private-key-material"]);
+        assert!(skipped(&[("foo.keyring", private)]).is_empty());
+        let mut keyring = ED_KEYRING.to_vec();
+        keyring.extend_from_slice(private);
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", &keyring),
+        ];
+        assert_eq!(rules(&files), ["private-key-material"]);
+        assert!(skipped(&files).is_empty());
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", private),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["private-key-material"]);
+        // A minisign secret key in the keyring refuses the same.
+        let minisign_secret: &[u8] = b"untrusted comment: minisign encrypted secret key\nRWRTY0x5K0d6a0V4aW5nU2VjcmV0S2V5Qnl0ZXNGb3JUaGVUZXN0VmVjdG9y\n";
+        assert_eq!(
+            rules(&[("foo.keyring", minisign_secret)]),
+            ["private-key-material"]
+        );
+        // Binary secret-key packets refuse in both shapes: the
+        // packet parses as a secret key, not as public material.
+        assert_eq!(
+            rules(&[("foo.keyring", SECRET_PRIMARY_PACKET)]),
+            ["private-key-material"]
+        );
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.sig", SECRET_PRIMARY_PACKET),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["private-key-material"]);
+        // Private material refuses without a signed file or a
+        // keyring to verify against, never as a skip or a
+        // missing-keyring warning.
+        let files: [(&str, &[u8]); 1] = [("src.tar.gz.sig", SECRET_PRIMARY_PACKET)];
+        assert_eq!(rules(&files), ["private-key-material"]);
+        // Secret packets beside a public key refuse too:
+        // inside the public-key armor, as a secret subkey
+        // packet, and appended to the binary public packets.
+        // The public parse succeeding does not pass them clean.
+        let armored_secret_beside: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEay+T/BYJKwYBBAHaRw8BAQdArbqowzxxrqzTQ3qn6qRSH/FV5s1KfSyd1Ove\niqWVgxi0IlRlc3QgU2lnbmVyIDx0ZXN0QGV4YW1wbGUuaW52YWxpZD6IrwQTFgoA\nVxYhBAMw8XtJolzgyqyQ5QV/D9uJChQjBQJrL5P8GxSAAAAAAAQADm1hbnUyLDIu\nNSsxLjEyLDAsMwIbIwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRAFfw/b\niQoUIxL2AQDTfgQJFAFEdW/cUbPV/IF6hMrMHIp1oZwPL6yOLAdbrQEAkVX69dK4\nby9uc0zojKE8/vY5wgmW55CQxrWsrEXM7AOUWAReC+EAFgkrBgEEAdpHDwEBB0Bd\nIfqP8vo39ypR4uvRQIy+7kcf7h3oebblBojyJYSj5AABAINXhplej3fRw3lcbuZA\nZQ4KAhwG3Zh9Z6+3l9qIJkEIDiM=\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        let armored_secret_subkey_beside: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEay+T/BYJKwYBBAHaRw8BAQdArbqowzxxrqzTQ3qn6qRSH/FV5s1KfSyd1Ove\niqWVgxi0IlRlc3QgU2lnbmVyIDx0ZXN0QGV4YW1wbGUuaW52YWxpZD6IrwQTFgoA\nVxYhBAMw8XtJolzgyqyQ5QV/D9uJChQjBQJrL5P8GxSAAAAAAAQADm1hbnUyLDIu\nNSsxLjEyLDAsMwIbIwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRAFfw/b\niQoUIxL2AQDTfgQJFAFEdW/cUbPV/IF6hMrMHIp1oZwPL6yOLAdbrQEAkVX69dK4\nby9uc0zojKE8/vY5wgmW55CQxrWsrEXM7AOcWAReC+EAFgkrBgEEAdpHDwEBB0Bd\nIfqP8vo39ypR4uvRQIy+7kcf7h3oebblBojyJYSj5AABAINXhplej3fRw3lcbuZA\nZQ4KAhwG3Zh9Z6+3l9qIJkEIDiM=\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        // A second public-key block carrying only the secret
+        // packet refuses the same.
+        let mut second_block_secret = ED_KEYRING.to_vec();
+        second_block_secret.extend_from_slice(
+            b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nlFgEXgvhABYJKwYBBAHaRw8BAQdAXSH6j/L6N/cqUeLr0UCMvu5HH+4d6Hm25QaI\n8iWEo+QAAQCDV4aZXo930cN5XG7mQGUOCgIcBt2YfWevt5faiCZBCA4j\n-----END PGP PUBLIC KEY BLOCK-----\n",
+        );
+        for keyring in [
+            armored_secret_beside,
+            armored_secret_subkey_beside,
+            second_block_secret.as_slice(),
+        ] {
+            let files: [(&str, &[u8]); 3] = [
+                ("src.tar.gz", PAYLOAD),
+                ("src.tar.gz.asc", ED_SIG_ASC),
+                ("foo.keyring", keyring),
+            ];
+            assert_eq!(rules(&files), ["private-key-material"]);
+            assert!(skipped(&files).is_empty());
+        }
+        let mut binary_keyring = Vec::new();
+        {
+            use std::io::Read as _;
+            pgp::armor::Dearmor::new(std::io::Cursor::new(ED_KEYRING))
+                .read_to_end(&mut binary_keyring)
+                .expect("dearmor the keyring fixture");
+        }
+        binary_keyring.extend_from_slice(SECRET_PRIMARY_PACKET);
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", &binary_keyring),
+        ];
+        assert_eq!(rules(&files), ["private-key-material"]);
+        assert!(skipped(&files).is_empty());
+        // A secret packet beside a detached signature packet
+        // in one signature block refuses the same.
+        let sig_secret_beside: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQDMPF7SaJc4MqskOUFfw/biQoUIwUCay+T/BsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQBX8P24kKFCNr6AEAxunXbtZ9GMM0d4ye89P\nX75zpF5deReuCPPkdbcxuD+QBAKjTH7QJqNuOqkXLHtyD3VVwMD2KRxpkBGnvqt\nmesIMIlFgEXgvhABYJKwYBBAHaRw8BAQdAXSH6j/L6N/cqUeLr0UCMvu5HH+4d6\nHm25QaI8iWEo+QAAQCDV4aZXo930cN5XG7mQGUOCgIcBt2YfWevt5faiCZBCA4j\n-----END PGP SIGNATURE-----\n";
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", sig_secret_beside),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["private-key-material"]);
+        assert!(skipped(&files).is_empty());
+        // PEM, SSH, and RSA private-key armor refuses by label
+        // in a signature or keyring file alike.
+        for label in [
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+        ] {
+            let pem = format!("-----BEGIN {label}-----\nabc\n-----END {label}-----\n");
+            assert_eq!(
+                rules(&[("src.tar.gz.asc", pem.as_bytes())]),
+                ["private-key-material"],
+                "{label}"
+            );
+            assert_eq!(
+                rules(&[("foo.keyring", pem.as_bytes())]),
+                ["private-key-material"],
+                "{label}"
+            );
+            assert!(skipped(&[("foo.keyring", pem.as_bytes())]).is_empty());
+        }
+    }
+
+    #[test]
+    fn secret_material_refuses_without_echoing_it() {
+        // A secret-key packet in the clearsigned signature
+        // block refuses with a generic message: the raw pgp
+        // parse error names the secret parameters, and no
+        // signature or keyring finding embeds it.
+        let clear_secret: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\npayload bytes for signature tests\n-----BEGIN PGP SIGNATURE-----\n\nlFgEXgvhABYJKwYBBAHaRw8BAQdAXSH6j/L6N/cqUeLr0UCMvu5HH+4d6Hm25QaI\n8iWEo+QAAQCDV4aZXo930cN5XG7mQGUOCgIcBt2YfWevt5faiCZBCA4j\n-----END PGP SIGNATURE-----\n";
+        let files: [(&str, &[u8]); 2] = [("notes.asc", clear_secret), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        assert_eq!(
+            messages(&files),
+            ["clearsigned file notes.asc does not parse"]
+        );
+        // Garbage keyring and detached signature material
+        // refuse generically too, with no raw pgp error text.
+        let garbage_keyring: &[u8] =
+            b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        assert_eq!(
+            rules(&[("foo.keyring", garbage_keyring)]),
+            ["keyring-unparsable"]
+        );
+        assert_eq!(
+            messages(&[("foo.keyring", garbage_keyring)]),
+            ["keyring file foo.keyring does not parse"]
+        );
+        let garbage_sig: &[u8] =
+            b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", garbage_sig),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        assert_eq!(
+            messages(&files),
+            ["signature file src.tar.gz.asc does not parse as an OpenPGP signature"]
+        );
+    }
+
+    #[test]
+    fn garbage_signature_material_refuses_without_a_keyring() {
+        // Unparsable signature material refuses whether or not a
+        // keyring or the signed file is present, detached,
+        // clearsigned, and minisign alike; a signature that
+        // parses still only warns without a keyring.
+        let garbage_clear: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\npayload\n-----BEGIN PGP SIGNATURE-----\n\nnot!base64!\n-----END PGP SIGNATURE-----\n";
+        assert_eq!(
+            rules(&[("notes.asc", garbage_clear)]),
+            ["signature-unparsable"]
+        );
+        let garbage_detached: &[u8] =
+            b"-----BEGIN PGP SIGNATURE-----\n\nnot!base64!\n-----END PGP SIGNATURE-----\n";
+        assert_eq!(
+            rules(&[("src.tar.gz.asc", garbage_detached)]),
+            ["signature-unparsable"]
+        );
+        assert_eq!(
+            rules(&[("src.tar.gz.minisig", b"not a minisign signature".as_slice())]),
+            ["signature-unparsable"]
+        );
+        let files = [("src.tar.gz", PAYLOAD), ("src.tar.gz.asc", ED_SIG_ASC)];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+    }
+
+    #[test]
+    fn tied_divergent_self_signatures_refuse_the_key() {
+        // Two newest self-signatures tie on creation time with
+        // divergent terms: which governs is ambiguous, so the
+        // key refuses instead of picking one.
+        const TIE_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxjMEZVPxABYJKwYBBAHaRw8BAQdApsuKP64Wnwb7p6MY/hnxYTDVrCElTnL/ZZf+\n5DSYWBvNIk1ldGEgU2lnbmVyIDxtZXRhQGV4YW1wbGUuaW52YWxpZD7CewQTFggA\nIwUCZVPxFBYhBBrNi4zwsWzhquSZuqy1pknVE1kFAhsBAhkBAAoJEKy1pknVE1kF\n37sA/RvvkZlcyiHtWq1D1Uww+1M/d0FGOJ0J8zC8hs31AfxZAQD4URLRybOO7Zjr\nM9I8iV4zBfD0JW9FWOR7xh3gHA9gDcJ7BBMWCAAjBQJlU/EUFiEEGs2LjPCxbOGq\n5Jm6rLWmSdUTWQUCGwMCGQEACgkQrLWmSdUTWQWEnwD/aji+nSRZiEO5LZEg+0eg\noWThV/EZW3RzOugNKpcPQjQA/11EtMHrbPLo9p3tVgWBesS8J3xAu+z9oGmtgD/J\nIMcMzjMEZVPxABYJKwYBBAHaRw8BAQdAWWbpESv673ohg0jQbShb00DKh1Bq64lI\nJY9OHYiZZFPCwBsEGBYIAI0FAmVT8QoWIQQazYuM8LFs4arkmbqstaZJ1RNZBQIb\nAmwgBBkWCAAdBQJlU/EKFiEEBiMEfLZtHk86ZC2xNNdgIzYSlasAAFf3AP0enhOV\nqb2/M+7M7cg55g2tTshtzCwXs6IyV3aEsK46fAEAl0HyAuj3PgKH+grlj7us2AUH\narxeerBDAcGI7x4hkgcAAPedAQCMeIeyT/OPoCmMgAiCSBmEh8Kks23BsgWK7LQ+\nZeG7LAD+NylBea7KQTil2BxAP2gbWRTlbwETKeoDoLiu2SDc7wQ=\n=MEGv\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        const TIE_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\nwnUEABYIAB0FAmVT8R4WIQQazYuM8LFs4arkmbqstaZJ1RNZBQAKCRCstaZJ1RNZ\nBQ7aAP92NIZy8Jq5BOYuA2yKgmx4Lu7VKad6ojVr6WFS+YvNJQD/ZTi3b6szvfmE\nzLJlm1eONvcC5knpIDbIbk0r01czHww=\n=F/zg\n-----END PGP SIGNATURE-----\n";
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", TIE_SIG),
+            ("foo.keyring", TIE_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["keyring-invalid"], "{:?}", rules(&files));
+    }
+
+    #[test]
+    fn clearsigned_without_signatures_or_with_trailing_material_refuses() {
+        // A clearsigned message whose signature block carries no
+        // signature packet verifies nothing: it refuses like a
+        // detached signature with no packet, never passes clean.
+        let zero: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\npayload bytes for signature tests\n-----BEGIN PGP SIGNATURE-----\n\n-----END PGP SIGNATURE-----\n";
+        let files = [("notes.asc", zero), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        assert!(skipped(&files).is_empty());
+        // No OpenPGP key to verify against does not soften a
+        // zero-signature message into a skip.
+        let files: [(&str, &[u8]); 2] = [
+            ("src.tar.gz.asc", zero),
+            (
+                "foo.keyring",
+                b"untrusted comment: minisign public key\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n",
+            ),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        // Material behind the signature block, and a second
+        // clearsigned message behind the first, refuse instead
+        // of riding behind a verified first message.
+        let mut trailing = CLEARSIGNED.to_vec();
+        trailing.extend_from_slice(b"trailing junk\n");
+        let files: [(&str, &[u8]); 2] = [("notes.asc", &trailing), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        let mut twice = CLEARSIGNED.to_vec();
+        twice.extend_from_slice(CLEARSIGNED);
+        let files: [(&str, &[u8]); 2] = [("notes.asc", &twice), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+    }
+
+    #[test]
+    fn key_validity_is_evaluated_at_signature_time() {
+        // A signing subkey under a certify-only primary verifies,
+        // with an encryption subkey beside it; a third-party
+        // certification on the user id does not break the
+        // self-bindings. A signature made before the signing
+        // subkey or the primary expired or was revoked still
+        // verifies: validity is judged when the signature was
+        // made, not when the check runs.
+        for (keyring, sig) in [
+            (VALID_SUB_KEYRING, VALID_SUB_SIG),
+            (THIRDPARTY_KEYRING, VALID_SUB_SIG),
+            (EXP_BEFORE_KEYRING, EXP_BEFORE_SIG),
+            (REVSUB_AFTER_KEYRING, REVSUB_AFTER_SIG),
+            (REVPRI_AFTER_KEYRING, REVPRI_AFTER_SIG),
+        ] {
+            let files = [
+                ("src.tar.gz", PAYLOAD),
+                ("src.tar.gz.asc", sig),
+                ("foo.keyring", keyring),
+            ];
+            assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+            assert!(skipped(&files).is_empty());
+        }
+        // A subkey whose binding signature does not verify is
+        // unbound: the keyring refuses, even though the data
+        // signature verifies against the subkey alone.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", VALID_SUB_SIG),
+            ("foo.keyring", UNBOUND_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["keyring-invalid"]);
+        // A signature made after the signing subkey or the
+        // primary expired or was revoked, by an
+        // encryption-only subkey, by a certify-only primary, or
+        // past its own signature expiration does not verify.
+        for (keyring, sig) in [
+            (EXP_AFTER_KEYRING, EXP_AFTER_SIG),
+            (REVSUB_BEFORE_KEYRING, REVSUB_BEFORE_SIG),
+            (REVPRI_BEFORE_KEYRING, REVPRI_BEFORE_SIG),
+            (EXPPRI_KEYRING, EXPPRI_SIG),
+            (ENCONLY_KEYRING, ENCONLY_SIG),
+            (CERTONLY_KEYRING, CERTONLY_SIG),
+            (SIGEXP_KEYRING, SIGEXP_SIG),
+        ] {
+            let files = [
+                ("src.tar.gz", PAYLOAD),
+                ("src.tar.gz.asc", sig),
+                ("foo.keyring", keyring),
+            ];
+            assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
+        }
+    }
+
+    #[test]
+    fn key_and_signature_counts_are_bounded() {
+        // A keyring carrying hundreds of copies of one key and a
+        // signature file carrying dozens of packets refuse
+        // instead of multiplying the verification work.
+        let mut keyring = Vec::new();
+        for _ in 0..513 {
+            keyring.extend_from_slice(ED_KEYRING);
+        }
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", &keyring),
+        ];
+        assert_eq!(rules(&files), ["keyring-invalid"]);
+        // The same primary key twice is ambiguous material:
+        // a clean copy beside a revoked one must not verify.
+        let mut keyring = ED_KEYRING.to_vec();
+        keyring.extend_from_slice(ED_KEYRING);
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", &keyring),
+        ];
+        assert_eq!(rules(&files), ["keyring-invalid"]);
+        let mut sig = Vec::new();
+        for _ in 0..17 {
+            sig.extend_from_slice(ED_SIG_ASC);
+        }
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", &sig),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+    }
+
+    #[test]
+    fn byte_outcomes_compute_once_per_view() {
+        // `validate` and `skipped` read one cached verdict:
+        // the signature verification behind it runs once per
+        // view, not once per call.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        let view = view(&files);
+        let first = byte_outcomes(&view);
+        let second = byte_outcomes(&view);
+        assert!(std::ptr::eq(first, second));
+        assert!(
+            ByteContentValidator
+                .validate(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+        assert!(
+            ByteContentValidator
+                .skipped(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+        assert!(std::ptr::eq(first, byte_outcomes(&view)));
     }
 
     #[test]

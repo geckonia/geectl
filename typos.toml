@@ -53,4 +53,4 @@ extend-words = { nd = "nd", ist = "ist" }
 # not spelling. Scoped to that file.
 [type.validators-signature-fixture]
 extend-glob = ["**/validators.rs"]
-extend-words = { Ot = "Ot", VOR = "VOR" }
+extend-words = { Ot = "Ot", VOR = "VOR", BA = "BA", Rin = "Rin", Ba = "Ba", IZ = "IZ", PN = "PN", Ue = "Ue", Wya = "Wya", Iz = "Iz" }
