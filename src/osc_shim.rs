@@ -464,9 +464,14 @@ pub enum OscCommand {
     /// File a submit request (aliases: sr, submitreq).
     #[command(alias = "sr", alias = "submitreq")]
     SubmitRequest {
-        /// The target project (required: devel-derived targets are
-        /// not shimmed yet). With four positionals the first two are
-        /// the source project and package instead.
+        /// The target project. Omit it to file the checkout
+        /// source along its recorded devel linkage (the
+        /// `request file` leaf resolves the record: to the
+        /// recorded devel project and package, or to
+        /// openSUSE:Factory when the source is the recorded
+        /// devel pair; no recorded devel refuses naming
+        /// `sr DESTPRJ [DESTPKG]`). With four positionals the
+        /// first two are the source project and package instead.
         #[arg(value_name = "PROJECT-OR-SOURCE")]
         positional: Vec<String>,
         /// The request description (also used as the `.changes`
@@ -513,10 +518,13 @@ pub enum OscCommand {
     /// Show the build log of a local build root (alias: lbl).
     #[command(alias = "lbl")]
     LocalBuildLog {
-        /// The repository the root was built for.
-        repository: String,
-        /// The architecture the root was built for.
-        arch: String,
+        /// The repository the root was built for. Omit together
+        /// with the architecture to read the newest log across
+        /// the package's build roots.
+        repository: Option<String>,
+        /// The architecture the root was built for. Omit together
+        /// with the repository to read the newest log instead.
+        arch: Option<String>,
         /// Hidden unmapped flags: local log reads take no window
         /// or strip options (read the root's `.build.log` directly
         /// for those).
@@ -1083,7 +1091,7 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             )?;
             refuse_if(
                 *nodevelproject,
-                "sr --nodevelproject skips devel following; the shim always files direct — pass the target explicitly",
+                "sr --nodevelproject skips devel following; pass the target explicitly (`sr DESTPRJ [DESTPKG]`)",
             )?;
             refuse_if(
                 *separate_requests,
@@ -1098,8 +1106,7 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                 "transferring the _link file on submit is not shimmed",
             )?;
             let _ = yes;
-            let (source_project, source_package, target_project, target_package) =
-                sr_coords(positional, ctx)?;
+            let (source_project, source_package, target) = sr_coords(positional, ctx)?;
             // Resolved last: the `-F` read waits for every error above.
             let msg = resolve_message_ctx(ctx)?;
             let mut argv = vec![
@@ -1107,11 +1114,23 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                 "file".to_string(),
                 flag_value("--source-project", &source_project),
                 flag_value("--source-package", &source_package),
-                flag_value("--target-project", &target_project),
-                flag_value("--target-package", &target_package),
-                flag_value("--description", &msg),
-                flag_value("--changes-entry", &msg),
             ];
+            // Bare `sr` emits no target flags: the leaf resolves
+            // the recorded devel linkage for the source (the
+            // recorded devel pair, or openSUSE:Factory when the
+            // source is that pair), so the plan shows the derived
+            // target; the hidden form flag makes the
+            // no-recorded-devel refusal name `sr DESTPRJ
+            // [DESTPKG]`, the form this surface takes.
+            if target.is_none() {
+                argv.push("--explicit-target-form=osc-sr".to_string());
+            }
+            if let Some((target_project, target_package)) = &target {
+                argv.push(flag_value("--target-project", target_project));
+                argv.push(flag_value("--target-package", target_package));
+            }
+            argv.push(flag_value("--description", &msg));
+            argv.push(flag_value("--changes-entry", &msg));
             if !cleanup {
                 // Plain `osc sr` sends no sourceupdate at all: the
                 // branch survives accept unless the caller opts into
@@ -1143,14 +1162,28 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             let project = wc_required(ctx, "lbl")?;
             // The leaf takes the coordinates as flags
             // (`log SPEC [--repository --arch]`); the spec
-            // directory is the positional.
-            let argv = vec![
+            // directory is the positional. Bare `lbl` emits
+            // neither flag: the leaf reads the newest log across
+            // the package's build roots. One coordinate alone
+            // names no root.
+            let mut argv = vec![
                 "local-build".to_string(),
                 "log".to_string(),
                 flag_value("--project", &project),
-                flag_value("--repository", repository),
-                flag_value("--arch", arch),
             ];
+            match (repository, arch) {
+                (Some(repository), Some(arch)) => {
+                    argv.push(flag_value("--repository", repository));
+                    argv.push(flag_value("--arch", arch));
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "osc lbl takes REPOSITORY ARCH together, or neither to read the newest local build log",
+                    ));
+                }
+            }
             steps.push(OscStep::Run(geectl_argv_positionals(
                 argv,
                 vec![".".to_string()],
@@ -1754,18 +1787,20 @@ fn looks_like_url(positional: &str) -> bool {
     positional.starts_with("http://") || positional.starts_with("https://")
 }
 
-/// Resolve `sr` positionals: `[DESTPRJ [DESTPKG]]` (source from the
-/// working copy) or `[SOURCEPRJ SOURCEPKG DESTPRJ [DESTPKG]]`. The
-/// two-positional split is osc's: with two, both name the target.
-/// The target has no working-copy default (devel-derived targets
-/// are a follow-up), so zero positionals fail naming it. The source
-/// resolves lazily so fully explicit filings never touch the
-/// working copy.
+/// Resolve `sr` positionals: none (source from the working copy,
+/// target from the source's recorded devel linkage — the recorded
+/// devel pair, or openSUSE:Factory when the source is that pair —
+/// resolved by the `request file` leaf), `[DESTPRJ [DESTPKG]]`
+/// (source from the working copy), or
+/// `[SOURCEPRJ SOURCEPKG DESTPRJ [DESTPKG]]`.
+/// The two-positional split is osc's: with two, both name the
+/// target. The source resolves lazily so fully explicit filings
+/// never touch the working copy.
 #[allow(clippy::type_complexity)]
 fn sr_coords(
     positional: &[String],
     ctx: &OscContext<'_>,
-) -> Result<(String, String, String, String), GeectlError> {
+) -> Result<(String, String, Option<(String, String)>), GeectlError> {
     fn sr_source(ctx: &OscContext<'_>) -> Result<(String, String), GeectlError> {
         match wc_identity(ctx)? {
             Some(wc) => Ok((wc.project, wc.package)),
@@ -1776,17 +1811,16 @@ fn sr_coords(
         }
     }
     match positional {
-        [] => Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "osc sr needs the target project (`sr DESTPRJ [DESTPKG]`); devel-derived targets are not shimmed yet",
-        )),
+        [] => {
+            let (source_project, source_package) = sr_source(ctx)?;
+            Ok((source_project, source_package, None))
+        }
         [dest] => {
             let (source_project, source_package) = sr_source(ctx)?;
             Ok((
                 source_project,
                 source_package.clone(),
-                dest.clone(),
-                source_package,
+                Some((dest.clone(), source_package)),
             ))
         }
         [dest_project, dest_package] => {
@@ -1794,21 +1828,18 @@ fn sr_coords(
             Ok((
                 source_project,
                 source_package,
-                dest_project.clone(),
-                dest_package.clone(),
+                Some((dest_project.clone(), dest_package.clone())),
             ))
         }
         [src_project, src_package, dest_project] => Ok((
             src_project.clone(),
             src_package.clone(),
-            dest_project.clone(),
-            src_package.clone(),
+            Some((dest_project.clone(), src_package.clone())),
         )),
         [src_project, src_package, dest_project, dest_package] => Ok((
             src_project.clone(),
             src_package.clone(),
-            dest_project.clone(),
-            dest_package.clone(),
+            Some((dest_project.clone(), dest_package.clone())),
         )),
         _ => Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -2452,13 +2483,37 @@ mod tests {
     }
 
     #[test]
-    fn sr_rejects_bare_and_two_positionals_like_osc() {
+    fn sr_bare_omits_the_target_for_the_recorded_devel_linkage() {
+        // Bare `sr` in a checkout files the checkout source with
+        // no target flags: the `request file` leaf resolves the
+        // recorded devel linkage (the recorded devel pair, or
+        // openSUSE:Factory when the source is that pair) and
+        // refuses naming `sr DESTPRJ [DESTPKG]` when none is
+        // recorded — the hidden form flag carries that naming.
         let cli = parse(&["osc", "sr", "-m", "msg"]);
-        let err = translate(&cli, &ctx_msg(&[], &some_wc, "msg")).unwrap_err();
-        assert!(err.context.contains("target project"));
+        let plan = translate(&cli, &ctx_msg(&[], &some_wc, "msg")).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "request",
+                "file",
+                "--source-project=WP",
+                "--source-package=WQ",
+                "--explicit-target-form=osc-sr",
+                "--description=msg",
+                "--changes-entry=msg",
+                "--without-cleanup",
+                "--live",
+            ]
+        );
+        // Bare `sr` still needs the checkout source.
+        let cli = parse(&["osc", "sr", "-m", "msg"]);
+        let err = translate(&cli, &ctx_msg(&[], &no_wc, "msg")).unwrap_err();
+        assert!(err.context.contains("source"), "{}", err.context);
+        // Two positionals name the target; the source is missing.
         let cli = parse(&["osc", "sr", "A", "B", "-m", "msg"]);
         let err = translate(&cli, &ctx_msg(&[], &no_wc, "msg")).unwrap_err();
-        // Two positionals name the target; the source is missing.
         assert!(err.context.contains("source"));
     }
 
@@ -2499,6 +2554,35 @@ mod tests {
         let cli = parse(&["osc", "sr", "TP", "-m", "msg", "-d"]);
         let plan = translate(&cli, &ctx_msg(&[], &some_wc, "msg")).unwrap();
         assert!(!to_std(run_step(&plan)).iter().any(|i| i == "--live"));
+    }
+
+    #[test]
+    fn lbl_bare_reads_the_newest_log() {
+        // Bare `lbl` in a checkout omits the coordinates: the
+        // `local-build log` leaf reads the newest log across the
+        // package's build roots.
+        let cli = parse(&["osc", "lbl"]);
+        let plan = translate(&cli, &ctx(&[], &some_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "local-build",
+                "log",
+                "--project=WP",
+                "--live",
+                "--",
+                ".",
+            ]
+        );
+        // One coordinate alone names no root.
+        let cli = parse(&["osc", "lbl", "standard"]);
+        let err = translate(&cli, &ctx(&[], &some_wc)).unwrap_err();
+        assert!(err.context.contains("together"), "{}", err.context);
+        // Bare `lbl` still needs the checkout project.
+        let cli = parse(&["osc", "lbl"]);
+        let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
+        assert!(err.context.contains("working copy"), "{}", err.context);
     }
 
     #[test]

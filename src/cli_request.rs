@@ -435,6 +435,13 @@ pub enum RequestCommand {
     File {
         #[command(flatten)]
         file: FileArgs,
+        /// Hidden: which explicit-target form the
+        /// no-recorded-devel refusal names. The osc shim's bare
+        /// `sr` passes `osc-sr` so the refusal names
+        /// `sr DESTPRJ [DESTPKG]`; the default names
+        /// `--target-project`.
+        #[arg(long, hide = true, value_parser = ["geectl", "osc-sr"], default_value = "geectl")]
+        explicit_target_form: String,
     },
     /// File a submit request and supersede an old one with it, plus
     /// every other open submit request for the same hop from the same
@@ -1506,10 +1513,25 @@ pub fn run_request(
                 Ok(CommandOutput::new(payload, text))
             })
         }
-        RequestCommand::File { file } => file_request(debug, live, instance, &file, None),
-        RequestCommand::Refile { file, supersede } => {
-            file_request(debug, live, instance, &file, Some(&supersede))
-        }
+        RequestCommand::File {
+            file,
+            explicit_target_form,
+        } => file_request(
+            debug,
+            live,
+            instance,
+            &file,
+            None,
+            explicit_target_hint(&explicit_target_form),
+        ),
+        RequestCommand::Refile { file, supersede } => file_request(
+            debug,
+            live,
+            instance,
+            &file,
+            Some(&supersede),
+            explicit_target_hint("geectl"),
+        ),
         RequestCommand::FileSetBugowner {
             target_project,
             target_package,
@@ -2130,6 +2152,7 @@ fn file_request(
     instance: Option<&str>,
     file: &FileArgs,
     supersede: Option<&str>,
+    explicit_hint: &str,
 ) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(
@@ -2230,7 +2253,7 @@ fn file_request(
                 &file.source_package,
                 file.target_project.as_deref(),
                 file.target_package.as_deref(),
-                "pass --target-project explicitly",
+                explicit_hint,
             )?;
             let mut resolved = file.clone();
             resolved.target_project = Some(target_project);
@@ -2396,6 +2419,16 @@ fn file_request(
             Ok(CommandOutput::new(filed, text))
         },
     )
+}
+
+/// The explicit-target form the no-recorded-devel refusal names,
+/// per caller surface: the geectl flag, or the osc shim's
+/// positional form for a bare `sr`.
+fn explicit_target_hint(form: &str) -> &'static str {
+    match form {
+        "osc-sr" => "pass the target explicitly (`sr DESTPRJ [DESTPKG]`)",
+        _ => "pass --target-project explicitly",
+    }
 }
 
 /// Resolve one submit pair's target for `file`: explicit values win; an
@@ -6758,7 +6791,7 @@ mod tests {
         ])
         .expect("file parses");
         match cli.command {
-            RequestCommand::File { file } => {
+            RequestCommand::File { file, .. } => {
                 assert_eq!(file.cve, vec!["CVE-2026-12345", "CVE-2026-12346"]);
                 assert!(!file.without_cleanup);
             }
@@ -6785,10 +6818,38 @@ mod tests {
         ])
         .expect("bare file parses");
         match cli.command {
-            RequestCommand::File { file } => {
+            RequestCommand::File {
+                file,
+                explicit_target_form,
+            } => {
                 assert_eq!(file.target_project, None);
                 assert_eq!(file.target_package, None);
+                assert_eq!(explicit_target_form, "geectl");
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // The osc shim's bare `sr` names its surface with the
+        // hidden form flag.
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "file",
+            "--source-project",
+            "home:alice:branches:foo",
+            "--source-package",
+            "foo",
+            "--explicit-target-form",
+            "osc-sr",
+            "--description",
+            "Submit foo",
+            "--changes-entry",
+            "- Fix a bug.",
+        ])
+        .expect("file with the shim form flag parses");
+        match cli.command {
+            RequestCommand::File {
+                explicit_target_form,
+                ..
+            } => assert_eq!(explicit_target_form, "osc-sr"),
             other => panic!("unexpected command: {other:?}"),
         }
         // An explicit --target-package alone parses too: it pairs
@@ -6809,7 +6870,7 @@ mod tests {
         ])
         .expect("file with only a target package parses");
         match cli.command {
-            RequestCommand::File { file } => {
+            RequestCommand::File { file, .. } => {
                 assert_eq!(file.target_project, None);
                 assert_eq!(file.target_package.as_deref(), Some("python-foo"));
             }
@@ -6954,7 +7015,7 @@ mod tests {
         ])
         .expect("a bullet changes entry parses");
         match cli.command {
-            RequestCommand::File { file } => {
+            RequestCommand::File { file, .. } => {
                 assert_eq!(file.changes_entry, "- Fix CVE-2026-12345.");
             }
             other => panic!("unexpected command: {other:?}"),
@@ -7412,7 +7473,7 @@ mod tests {
         ])
         .expect("force and entries parse");
         match cli.command {
-            RequestCommand::File { file } => {
+            RequestCommand::File { file, .. } => {
                 assert!(file.force);
                 assert_eq!(file.entries.get(), 2);
             }
@@ -8616,6 +8677,20 @@ mod tests {
             force: false,
             entries: std::num::NonZeroUsize::new(1).unwrap(),
         }
+    }
+
+    #[test]
+    fn explicit_target_hint_names_the_caller_surface_form() {
+        // The osc shim's bare `sr` refusal names the positional
+        // form it takes; every other caller names the flag.
+        assert_eq!(
+            explicit_target_hint("osc-sr"),
+            "pass the target explicitly (`sr DESTPRJ [DESTPKG]`)"
+        );
+        assert_eq!(
+            explicit_target_hint("geectl"),
+            "pass --target-project explicitly"
+        );
     }
 
     #[test]
