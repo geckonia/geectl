@@ -50,7 +50,8 @@ extend-words = { nd = "nd", ist = "ist" }
 
 # Base64 fragments of the checked-in OpenPGP test vectors in
 # validators.rs tokenize as words; they are signature bytes,
-# not spelling. Scoped to that file.
+# not spelling. `ser` is the rPGP serialization module name.
+# Scoped to that file.
 [type.validators-signature-fixture]
 extend-glob = ["**/validators.rs"]
-extend-words = { Ot = "Ot", VOR = "VOR" }
+extend-words = { Ot = "Ot", VOR = "VOR", ba = "ba", ND = "ND", Nd = "Nd", Ue = "Ue", ser = "ser" }

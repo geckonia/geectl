@@ -142,6 +142,22 @@ pub struct PackageSnapshot {
 /// kernel-source, is ~11 MiB.
 pub const MAX_VALIDATOR_FILE_BYTES: usize = 100 * 1024 * 1024;
 
+/// The most directory entries a snapshot load enumerates
+/// (100,000): the per-file cap bounds one file, this bounds
+/// the listing itself, so a directory of millions of names
+/// refuses instead of allocating for all of them. Real
+/// packages carry at most a few thousand top-level files.
+pub const MAX_SNAPSHOT_ENTRIES: usize = 100_000;
+
+/// The most content bytes a snapshot load reads in total
+/// (512 MiB), across `.spec`/`.changes` content, byte-judged
+/// files, and signed payloads: the per-file cap alone lets
+/// many files at the cap accumulate without bound. Real
+/// packages stay far under it — the largest Factory
+/// `.changes` file measured is ~11 MiB and a signed payload
+/// is one source tarball.
+pub const MAX_SNAPSHOT_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+
 /// Read one validator content file (`.spec` or `.changes`) from a
 /// package directory, bounded and symlink-safe: the shared guarded
 /// read ([`crate::support::read_bounded_file_production`]) capped at
@@ -273,6 +289,32 @@ fn named_read_error(file_name: &std::ffi::OsStr, e: std::io::Error) -> std::io::
     )
 }
 
+/// Account one content read against the snapshot total cap
+/// ([`MAX_SNAPSHOT_TOTAL_BYTES`]): commits the running total
+/// only when the read fits, so a refused optional read (a
+/// signed payload) leaves the total unchanged for the files
+/// after it.
+fn check_snapshot_total(
+    total: &mut usize,
+    len: usize,
+    max_total_bytes: usize,
+    name: &str,
+) -> std::io::Result<()> {
+    let next = total
+        .checked_add(len)
+        .filter(|next| *next <= max_total_bytes);
+    match next {
+        Some(next) => {
+            *total = next;
+            Ok(())
+        }
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("snapshot content exceeds {max_total_bytes} bytes at {name}"),
+        )),
+    }
+}
+
 impl PackageSnapshot {
     /// Build a snapshot from `(name, content)` pairs, as the
     /// validator registry passes them: the content rules mirror
@@ -376,7 +418,14 @@ impl PackageSnapshot {
     /// directory, so a non-directory is refused by the open itself
     /// before any open handler runs or `read_dir` is reached.
     pub fn from_dir(dir: &std::path::Path) -> std::io::Result<Self> {
-        Self::from_dir_impl(dir, None, false).map(|(snapshot, _)| snapshot)
+        Self::from_dir_impl(
+            dir,
+            None,
+            false,
+            MAX_SNAPSHOT_ENTRIES,
+            MAX_SNAPSHOT_TOTAL_BYTES,
+        )
+        .map(|(snapshot, _)| snapshot)
     }
 
     /// Read a directory into a snapshot plus the raw bytes of
@@ -398,7 +447,13 @@ impl PackageSnapshot {
     pub fn from_dir_with_bytes(
         dir: &std::path::Path,
     ) -> std::io::Result<(Self, std::collections::BTreeMap<String, Vec<u8>>)> {
-        Self::from_dir_impl(dir, None, true)
+        Self::from_dir_impl(
+            dir,
+            None,
+            true,
+            MAX_SNAPSHOT_ENTRIES,
+            MAX_SNAPSHOT_TOTAL_BYTES,
+        )
     }
 
     /// Test-only entry: the same load, but runs `hook` once after
@@ -414,7 +469,26 @@ impl PackageSnapshot {
         dir: &std::path::Path,
         mut hook: impl FnMut(),
     ) -> std::io::Result<Self> {
-        Self::from_dir_impl(dir, Some(&mut hook), false).map(|(snapshot, _)| snapshot)
+        Self::from_dir_impl(
+            dir,
+            Some(&mut hook),
+            false,
+            MAX_SNAPSHOT_ENTRIES,
+            MAX_SNAPSHOT_TOTAL_BYTES,
+        )
+        .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Test-only entry: the byte-collecting load under
+    /// explicit entry/total bounds, so the bound refusals
+    /// test without creating 100,000 files or 512 MiB.
+    #[cfg(test)]
+    fn from_dir_with_limits(
+        dir: &std::path::Path,
+        max_entries: usize,
+        max_total_bytes: usize,
+    ) -> std::io::Result<(Self, BTreeMap<String, Vec<u8>>)> {
+        Self::from_dir_impl(dir, None, true, max_entries, max_total_bytes)
     }
 
     /// The directory load, with an optional post-open hook (see
@@ -427,6 +501,8 @@ impl PackageSnapshot {
         dir: &std::path::Path,
         hook: Option<&mut dyn FnMut()>,
         collect_bytes: bool,
+        max_entries: usize,
+        max_total_bytes: usize,
     ) -> std::io::Result<(Self, BTreeMap<String, Vec<u8>>)> {
         let mut files = BTreeMap::new();
         let mut file_bytes = BTreeMap::new();
@@ -522,7 +598,20 @@ impl PackageSnapshot {
                     .map_err(|e| named_read_error(file_name, e))
             }
         };
-        let entries: Vec<_> = entries.collect::<std::io::Result<Vec<_>>>()?;
+        // The listing itself is bounded: enumeration stops
+        // and refuses past the entry cap instead of
+        // allocating for an unbounded directory.
+        let mut bounded_entries = Vec::new();
+        for entry in entries {
+            bounded_entries.push(entry?);
+            if bounded_entries.len() > max_entries {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("snapshot directory carries more than {max_entries} entries"),
+                ));
+            }
+        }
+        let entries = bounded_entries;
         // The signed payloads: every file a detached signature
         // present in the directory signs, so the byte load
         // carries the bytes verification judges. Derived from
@@ -536,6 +625,11 @@ impl PackageSnapshot {
         } else {
             std::collections::HashSet::new()
         };
+        // Content bytes read so far, against the total cap:
+        // every read below accounts before its bytes are
+        // kept, so many files at the per-file cap refuse
+        // instead of accumulating.
+        let mut total_bytes = 0usize;
         for entry in entries {
             // Without a handle-relative open, an entry is only
             // usable while the directory at the path is still the
@@ -587,12 +681,14 @@ impl PackageSnapshot {
             // still names the file the spec references.
             let content = if has_suffix_ci(&name, ".changes") {
                 let bytes = read_content(&file_name)?;
+                check_snapshot_total(&mut total_bytes, bytes.len(), max_total_bytes, &name)?;
                 if collect_bytes && signed_payloads.contains(&name) {
                     file_bytes.insert(name.clone(), bytes.clone());
                 }
                 normalize_changes_content(&bytes)
             } else if has_suffix_ci(&name, ".spec") {
                 let bytes = read_content(&file_name)?;
+                check_snapshot_total(&mut total_bytes, bytes.len(), max_total_bytes, &name)?;
                 if collect_bytes && signed_payloads.contains(&name) {
                     file_bytes.insert(name.clone(), bytes.clone());
                 }
@@ -615,6 +711,7 @@ impl PackageSnapshot {
                 }
                 if collect_bytes && crate::validators::is_byte_judged_file(&name) {
                     let bytes = read_content(&file_name)?;
+                    check_snapshot_total(&mut total_bytes, bytes.len(), max_total_bytes, &name)?;
                     file_bytes.insert(name.clone(), bytes);
                 } else if collect_bytes && signed_payloads.contains(&name) {
                     // A signed payload is carried for verification
@@ -624,7 +721,15 @@ impl PackageSnapshot {
                     // omits its bytes and verification reports
                     // skipped, instead of failing the whole load
                     // over a file nothing else judges.
-                    if let Ok(bytes) = read_content(&file_name) {
+                    if let Ok(bytes) = read_content(&file_name)
+                        && check_snapshot_total(
+                            &mut total_bytes,
+                            bytes.len(),
+                            max_total_bytes,
+                            &name,
+                        )
+                        .is_ok()
+                    {
                         file_bytes.insert(name.clone(), bytes);
                     }
                 }
@@ -9796,6 +9901,27 @@ mod tests {
         assert_eq!(snapshot.files["baselibs.conf"], "");
         let plain = PackageSnapshot::from_dir(dir.path()).unwrap();
         assert!(plain.files.contains_key("_service"));
+    }
+
+    #[test]
+    fn from_dir_bounds_entries_and_total_bytes() {
+        // The listing and the total content read are bounded
+        // beside the per-file cap: many entries, or many
+        // files whose bytes add up past the total, refuse
+        // instead of accumulating.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foo.spec"), SPEC).unwrap();
+        std::fs::write(dir.path().join("foo.changes"), "x".repeat(64)).unwrap();
+        std::fs::write(dir.path().join("foo-2.0.tar.gz"), "binary").unwrap();
+        // Under both bounds the load succeeds.
+        PackageSnapshot::from_dir_with_limits(dir.path(), 3, usize::MAX).unwrap();
+        // One entry past the entry bound refuses.
+        let err = PackageSnapshot::from_dir_with_limits(dir.path(), 2, usize::MAX).unwrap_err();
+        assert!(err.to_string().contains("more than 2 entries"), "{err}");
+        // Content past the total bound refuses, naming the
+        // file that crossed it.
+        let err = PackageSnapshot::from_dir_with_limits(dir.path(), 3, 32).unwrap_err();
+        assert!(err.to_string().contains("exceeds 32 bytes"), "{err}");
     }
 
     #[test]
