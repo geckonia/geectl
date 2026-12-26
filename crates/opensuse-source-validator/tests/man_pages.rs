@@ -15,7 +15,11 @@
 //!   its source);
 //! - the value choices the page documents (`tumbleweed|release`)
 //!   equal the non-option literals the parser matches, whether
-//!   as `Some("...")`, a plain match arm, or a comparison;
+//!   as `Some("...")`, a match arm (guarded, or-pattern, tuple
+//!   and constructor arms included), a comparison, a `matches!`
+//!   pattern, a membership array (`["..."].contains(...)`), or
+//!   a const/static/let binding matched in one of those
+//!   positions;
 //! - the EXIT STATUS codes equal the codes the binary returns
 //!   through `ExitCode` or `process::exit`;
 //! - for `opensuse-source-check`, the options, choices and exit
@@ -27,14 +31,23 @@
 //!   with a value refuses a missing value, and a documented
 //!   choice is accepted while an undocumented one is refused.
 //!
-//! The extraction reads the plausible shapes these files use
-//! and fails closed on anything else: a parser rewritten
-//! around constants or a derive macro yields no option literals
-//! here, the sets stop matching, and the guard must be taught
-//! the new shape instead of passing silently. An exit shape the
-//! extraction cannot read (`ExitCode::from(CONST)`, an unknown
-//! `ExitCode` variant) is a problem entry naming the shape,
-//! never a silently missing code.
+//! The extraction reads the plausible shapes these files use.
+//! Removing or moving the documented surface fails closed: a
+//! parser rewritten around a derive macro or a helper call
+//! yields no matching literals here, the sets stop matching,
+//! and the guard must be taught the new shape instead of
+//! passing silently. A shape the extraction cannot read is a
+//! problem entry naming it, never a silently missing entry: an
+//! unknown exit shape (`ExitCode::from(CONST)`, an unknown
+//! `ExitCode` variant), a const/static string built by a
+//! non-literal expression, and a single-token const/static
+//! string or string array nothing matches as a choice (a
+//! usage or message constant carries whitespace and is prose,
+//! not surface). The bound is an added choice matched only
+//! through a shape not listed above, such as a helper call
+//! taking the literal: that contributes no choice here, so a
+//! new matching shape must be taught to the extraction in the
+//! same change that introduces it.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -264,66 +277,539 @@ fn source_options(src: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Whether the text after a literal continues a plain match
-/// arm: `=>` directly, or an or-pattern of further literals
-/// ending in `=>`.
-fn plain_arm_follows(rest: &str) -> bool {
+/// The byte length of the string literal at the start of
+/// `rest`, quotes included, when one starts there.
+fn skip_literal(rest: &str) -> Option<usize> {
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut chars = rest[1..].char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' => return Some(at + 2),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The byte length of the identifier at the start of `rest`,
+/// when one starts there.
+fn skip_ident(rest: &str) -> Option<usize> {
+    let len: usize = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .map(char::len_utf8)
+        .sum();
+    (len > 0).then_some(len)
+}
+
+/// Whether a match guard ends in the arm arrow: scan the guard
+/// expression, skipping literals and nested brackets, for the
+/// `=>` at the guard's own level. A comma, semicolon or
+/// closing bracket first means this was not an arm guard (a
+/// `matches!` guard, say), not a choice arm.
+fn guard_arm_follows(rest: &str) -> bool {
+    let mut depth = 0i32;
+    let mut chars = rest.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => {
+                let Some(len) = skip_literal(&rest[at..]) else {
+                    return false;
+                };
+                while chars.peek().is_some_and(|(next, _)| *next < at + len) {
+                    chars.next();
+                }
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            '=' if depth == 0 && chars.peek().is_some_and(|(_, next)| *next == '>') => {
+                return true;
+            }
+            ',' | ';' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a comma continues a bracketed pattern (tuple, slice
+/// or struct) ending in the arm arrow: the arrow counts only
+/// after a closing bracket drops below the literal's own
+/// level, so a literal in an arm body followed by the next
+/// arm's arrow does not count.
+fn tuple_arm_follows(rest: &str) -> bool {
+    let mut depth = 0i32;
+    let mut chars = rest.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => {
+                let Some(len) = skip_literal(&rest[at..]) else {
+                    return false;
+                };
+                while chars.peek().is_some_and(|(next, _)| *next < at + len) {
+                    chars.next();
+                }
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '=' if chars.peek().is_some_and(|(_, next)| *next == '>') => {
+                return depth < 0;
+            }
+            // A comma below the literal's level is the arm
+            // separator after a bracketed arm body, not part
+            // of a pattern: the next arm's arrow is not this
+            // literal's.
+            ',' if depth < 0 => return false,
+            ';' if depth <= 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the text after a literal or binding continues a
+/// match arm: `=>` directly, a guard ending in `=>`, an
+/// or-pattern of further literals or bindings ending in either,
+/// a constructor/tuple/slice/struct closer, or a comma inside
+/// a bracketed pattern.
+fn arm_follows(rest: &str) -> bool {
     let mut rest = rest.trim_start();
     loop {
         if rest.starts_with("=>") {
             return true;
         }
-        let Some(after) = rest.strip_prefix('|') else {
-            return false;
-        };
-        rest = after.trim_start();
-        if !rest.starts_with('"') {
-            return false;
+        if let Some(after) = rest.strip_prefix("if")
+            && after
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+        {
+            return guard_arm_follows(after);
         }
-        // Skip the next literal in the or-pattern.
-        let mut chars = rest[1..].char_indices();
-        let mut closed = None;
-        while let Some((at, c)) = chars.next() {
-            match c {
-                '\\' => {
-                    chars.next();
-                }
-                '"' => {
-                    closed = Some(at + 2);
-                    break;
-                }
-                _ => {}
-            }
+        if let Some(after) = rest.strip_prefix('|')
+            && !after.starts_with('|')
+        {
+            rest = after.trim_start();
+            let Some(len) = skip_literal(rest).or_else(|| skip_ident(rest)) else {
+                return false;
+            };
+            rest = rest[len..].trim_start();
+            continue;
         }
-        let Some(closed) = closed else { return false };
-        rest = rest[closed..].trim_start();
+        if rest.starts_with([')', ']', '}']) {
+            rest = rest[1..].trim_start();
+            continue;
+        }
+        if rest.starts_with(',') {
+            return tuple_arm_follows(rest);
+        }
+        return false;
     }
 }
 
-/// The value choices the parser matches: the non-option
-/// literals matched as `Some("...")`, as a plain match arm
-/// (`"tumbleweed" =>`, or-patterns included), or by comparison
-/// (`value == "tumbleweed"`). A literal in any other position
-/// (an error message, a usage string) is not a choice.
-fn source_choices(src: &str) -> BTreeSet<String> {
-    let mut choices = BTreeSet::new();
-    for (literal, start, end) in string_literals(src) {
-        if literal.is_empty() || is_option_literal(&literal) {
+/// Whether the text after an array element finishes a
+/// membership array: further literal or binding elements, the
+/// closing bracket, then `.contains(...)` or an
+/// `.iter().any(...)` / `.into_iter().any(...)` receiver.
+fn membership_array_follows(rest: &str) -> bool {
+    let mut rest = rest.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix(',') {
+            rest = after.trim_start();
+            if rest.starts_with(']') {
+                continue;
+            }
+            let Some(len) = skip_literal(rest).or_else(|| skip_ident(rest)) else {
+                return false;
+            };
+            rest = rest[len..].trim_start();
             continue;
         }
-        let before = src[..start].trim_end();
-        let after = src[end..].trim_start();
+        let Some(after) = rest.strip_prefix(']') else {
+            return false;
+        };
+        let receiver: String = after
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .take(24)
+            .collect();
+        return receiver.starts_with(".contains(")
+            || receiver.starts_with(".iter().any(")
+            || receiver.starts_with(".into_iter().any(");
+    }
+}
+
+/// Whether `pos` falls inside one of the string literals.
+fn in_literal(pos: usize, literals: &[(String, usize, usize)]) -> bool {
+    literals
+        .iter()
+        .any(|(_, start, end)| *start <= pos && pos < *end)
+}
+
+/// The start positions of `word` as a whole word outside any
+/// string literal.
+fn word_positions(src: &str, word: &str, literals: &[(String, usize, usize)]) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let mut rest = src;
+    let mut offset = 0;
+    while let Some(at) = rest.find(word) {
+        let pos = offset + at;
+        let before_ok = src[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let after_ok = src[pos + word.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if before_ok && after_ok && !in_literal(pos, literals) {
+            positions.push(pos);
+        }
+        offset = pos + word.len();
+        rest = &src[offset..];
+    }
+    positions
+}
+
+/// The pattern spans of every `matches!(scrutinee, pattern)`
+/// in the source: from just after the first top-level comma
+/// to the closing parenthesis. A literal or binding inside
+/// the pattern side is a matched choice.
+fn matches_pattern_spans(src: &str, literals: &[(String, usize, usize)]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for pos in word_positions(src, "matches", literals) {
+        let after = src[pos + "matches".len()..].trim_start();
+        let Some(after) = after.strip_prefix('!') else {
+            continue;
+        };
+        let after = after.trim_start();
+        let Some(after) = after.strip_prefix('(') else {
+            continue;
+        };
+        let open = src.len() - after.len() - 1;
+        let mut depth = 0i32;
+        let mut comma = None;
+        let mut chars = src[open..].char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
+            match c {
+                '"' => {
+                    let Some(len) = skip_literal(&src[open + at..]) else {
+                        break;
+                    };
+                    while chars.peek().is_some_and(|(next, _)| *next < at + len) {
+                        chars.next();
+                    }
+                }
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(comma) = comma {
+                            spans.push((comma + 1, open + at));
+                        }
+                        break;
+                    }
+                }
+                ',' if depth == 1 && comma.is_none() => comma = Some(open + at),
+                _ => {}
+            }
+        }
+    }
+    spans
+}
+
+/// One const/static/let string or string-array binding.
+struct Binding {
+    kind: &'static str,
+    name: String,
+    name_span: (usize, usize),
+    values: Vec<String>,
+    array: bool,
+    constant: bool,
+    resolved: bool,
+}
+
+/// The const/static/let string and string-array bindings in
+/// the source, plus a problem entry for every const/static
+/// string shape the extraction cannot read (a `concat!(...)`
+/// value, an array element naming no binding in the file).
+/// A binding contributes its values as choices only when a use
+/// matches it as one; see [`source_choices`].
+fn string_bindings(src: &str, literals: &[(String, usize, usize)]) -> (Vec<Binding>, Vec<String>) {
+    let mut bindings = Vec::new();
+    let mut problems = Vec::new();
+    // Array element identifiers, resolved once every binding is
+    // known: (binding index, element name).
+    let mut elements: Vec<(usize, String)> = Vec::new();
+    for (keyword, constant) in [("const", true), ("static", true), ("let", false)] {
+        for pos in word_positions(src, keyword, literals) {
+            let mut rest = &src[pos + keyword.len()..];
+            let mut offset = pos + keyword.len();
+            let trimmed = rest.trim_start();
+            offset += rest.len() - trimmed.len();
+            rest = trimmed;
+            if let Some(after) = rest.strip_prefix("mut")
+                && after.chars().next().is_some_and(char::is_whitespace)
+            {
+                let trimmed = after.trim_start();
+                offset += rest.len() - trimmed.len();
+                rest = trimmed;
+            }
+            let Some(name_len) = skip_ident(rest) else {
+                continue;
+            };
+            let name = rest[..name_len].to_string();
+            let name_span = (offset, offset + name_len);
+            let after_name = rest[name_len..].trim_start();
+            // `const fn`, `let Some(x) = ...` and friends are
+            // not string bindings.
+            let (type_name, value) = if let Some(typed) = after_name.strip_prefix(':') {
+                let Some(eq) = typed.find('=') else {
+                    continue;
+                };
+                if typed[eq..].starts_with("==") || typed[eq..].starts_with("=>") {
+                    continue;
+                }
+                (typed[..eq].trim(), typed[eq + 1..].trim_start())
+            } else if let Some(value) = after_name.strip_prefix('=') {
+                if value.starts_with('=') || value.starts_with('>') {
+                    continue;
+                }
+                ("", value.trim_start())
+            } else {
+                continue;
+            };
+            let value_pos = src.len() - value.len();
+            if value.starts_with('"') {
+                let Some((literal, _, _)) =
+                    literals.iter().find(|(_, start, _)| *start == value_pos)
+                else {
+                    continue;
+                };
+                bindings.push(Binding {
+                    kind: keyword,
+                    name,
+                    name_span,
+                    values: vec![literal.clone()],
+                    array: false,
+                    constant,
+                    resolved: false,
+                });
+            } else if value.starts_with("&[")
+                || value.starts_with('[')
+                || value.starts_with("vec![")
+            {
+                let open = value.find('[').expect("array value has a bracket");
+                let mut depth = 0i32;
+                let mut close = None;
+                let mut chars = value[open..].char_indices().peekable();
+                while let Some((at, c)) = chars.next() {
+                    match c {
+                        '"' => {
+                            let Some(len) = skip_literal(&value[open + at..]) else {
+                                break;
+                            };
+                            while chars.peek().is_some_and(|(next, _)| *next < at + len) {
+                                chars.next();
+                            }
+                        }
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(open + at);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(close) = close else { continue };
+                let inside = &value[open + 1..close];
+                let inside_pos = value_pos + open + 1;
+                let values: Vec<String> = literals
+                    .iter()
+                    .filter(|(_, start, _)| {
+                        inside_pos <= *start && *start < inside_pos + inside.len()
+                    })
+                    .map(|(literal, _, _)| literal.clone())
+                    .collect();
+                // A let array of plain variables is not surface;
+                // a typed const/static array is, literal or not.
+                if values.is_empty() && !(constant && type_name.contains("[&str")) {
+                    continue;
+                }
+                let index = bindings.len();
+                for element in inside.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if !element.is_empty()
+                        && element
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    {
+                        elements.push((index, element.to_string()));
+                    }
+                }
+                bindings.push(Binding {
+                    kind: keyword,
+                    name,
+                    name_span,
+                    values,
+                    array: true,
+                    constant,
+                    resolved: false,
+                });
+            } else if constant && (type_name.contains("&str") || type_name.contains("[&str")) {
+                problems.push(format!(
+                    "choices: unrecognised shape {keyword} {name}: {type_name} = ..."
+                ));
+            }
+        }
+    }
+    // Resolve array elements naming a string binding in the
+    // file. A screaming element of a const/static array naming
+    // no binding is a shape the extraction cannot read.
+    let string_values: Vec<(String, Vec<String>)> = bindings
+        .iter()
+        .filter(|binding| !binding.array)
+        .map(|binding| (binding.name.clone(), binding.values.clone()))
+        .collect();
+    for (index, element) in elements {
+        if let Some((_, values)) = string_values.iter().find(|(name, _)| *name == element) {
+            let values = values.clone();
+            bindings[index].values.extend(values);
+        } else if bindings[index].constant
+            && element.chars().any(|c| c.is_ascii_alphabetic())
+            && element
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            problems.push(format!(
+                "choices: unrecognised shape {} {} element {element}",
+                bindings[index].kind, bindings[index].name
+            ));
+        }
+    }
+    (bindings, problems)
+}
+
+/// The value choices the parser matches, plus a problem entry
+/// for every choice shape the extraction cannot read. Reads
+/// non-option literals matched as `Some("...")`, as a match
+/// arm (plain, guarded, or-pattern, tuple and constructor
+/// arms), by comparison (`value == "..."`, `.eq(...)`), in a
+/// `matches!` pattern, in a membership array
+/// (`["...", ...].contains(...)`), or in a let-pattern, and
+/// const/static/let bindings matched in any of those
+/// positions. A literal in any other position (an error
+/// message, a usage string) is not a choice. A single-token
+/// const/static string or string array nothing matches as a
+/// choice is a problem entry: surface must not wait unwired
+/// or describe a choice the parser never accepts.
+fn source_choices(src: &str) -> (BTreeSet<String>, Vec<String>) {
+    let literals = string_literals(src);
+    let spans = matches_pattern_spans(src, &literals);
+    let in_matches = |pos: usize| spans.iter().any(|(start, end)| *start <= pos && pos < *end);
+    let mut choices = BTreeSet::new();
+    for (literal, start, end) in &literals {
+        if literal.is_empty() || is_option_literal(literal) {
+            continue;
+        }
+        let before = src[..*start].trim_end();
+        let after = src[*end..].trim_start();
+        let let_pattern = before.split_whitespace().next_back() == Some("let")
+            && after.starts_with('=')
+            && !after.starts_with("==")
+            && !after.starts_with("=>");
         if before.ends_with("Some(")
             || before.ends_with("==")
             || before.ends_with("!=")
+            || before.ends_with(".eq(")
+            || before.ends_with(".eq_ignore_ascii_case(")
             || after.starts_with("==")
             || after.starts_with("!=")
-            || plain_arm_follows(&src[end..])
+            || after.starts_with(".eq(")
+            || after.starts_with(".eq_ignore_ascii_case(")
+            || let_pattern
+            || in_matches(*start)
+            || arm_follows(&src[*end..])
+            || membership_array_follows(&src[*end..])
         {
-            choices.insert(literal);
+            choices.insert(literal.clone());
         }
     }
-    choices
+    let (mut bindings, mut problems) = string_bindings(src, &literals);
+    let definition_spans: Vec<(usize, usize)> =
+        bindings.iter().map(|binding| binding.name_span).collect();
+    for binding in &mut bindings {
+        for pos in word_positions(src, &binding.name, &literals) {
+            if definition_spans.contains(&(pos, pos + binding.name.len())) {
+                continue;
+            }
+            let before = src[..pos].trim_end();
+            if before.ends_with('.') && !before.ends_with("..") {
+                continue;
+            }
+            let after = src[pos + binding.name.len()..].trim_start();
+            let let_pattern = before.split_whitespace().next_back() == Some("let")
+                && after.starts_with('=')
+                && !after.starts_with("==")
+                && !after.starts_with("=>");
+            let membership_receiver = binding.array
+                && (after.starts_with(".contains(")
+                    || after.starts_with(".iter().any(")
+                    || after.starts_with(".into_iter().any("));
+            if before.ends_with("Some(")
+                || before.ends_with("==")
+                || before.ends_with("!=")
+                || before.ends_with(".eq(")
+                || before.ends_with(".eq_ignore_ascii_case(")
+                || after.starts_with("==")
+                || after.starts_with("!=")
+                || after.starts_with(".eq(")
+                || after.starts_with(".eq_ignore_ascii_case(")
+                || let_pattern
+                || membership_receiver
+                || in_matches(pos)
+                || arm_follows(&src[pos + binding.name.len()..])
+                || membership_array_follows(&src[pos + binding.name.len()..])
+            {
+                binding.resolved = true;
+                for value in &binding.values {
+                    if !value.is_empty() && !is_option_literal(value) {
+                        choices.insert(value.clone());
+                    }
+                }
+            }
+        }
+    }
+    for binding in &bindings {
+        if binding.constant && !binding.resolved {
+            for value in &binding.values {
+                if !value.is_empty()
+                    && !is_option_literal(value)
+                    && !value.chars().any(char::is_whitespace)
+                {
+                    problems.push(format!(
+                        "choices: unrecognised shape {} {} = {value:?} is not matched as a choice",
+                        binding.kind, binding.name
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    (choices, problems)
 }
 
 /// The code inside one `ExitCode::from(...)` / `exit(...)`
@@ -462,7 +948,9 @@ fn man_problems(binary: &str, man: &str, src: &str) -> Vec<String> {
         &page.options,
     ));
     problems.extend(set_diff("options", &page.options, &source_options(src)));
-    problems.extend(set_diff("choices", &page.choices, &source_choices(src)));
+    let (choices, choice_problems) = source_choices(src);
+    problems.extend(choice_problems);
+    problems.extend(set_diff("choices", &page.choices, &choices));
     problems.extend(set_diff(
         "synopsis choices",
         &page.synopsis_choices,
@@ -861,6 +1349,184 @@ fn guard_sees_exit_code_variants_and_plain_choices() {
         problems
             .iter()
             .any(|problem| problem.starts_with("choices:") && problem.contains("bogus")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn guard_sees_guarded_matches_contains_and_bound_choices() {
+    // A page documenting `--target bogus|other` (or a single
+    // choice, written doubled so the alternation parses) beside
+    // the fixture `--force`.
+    fn man_documenting(choices: &[&str]) -> String {
+        let word = if choices.len() == 1 {
+            format!("{0}|{0}", choices[0])
+        } else {
+            choices.join("|")
+        };
+        FIXTURE_MAN
+            .replace(
+                "[\\fB\\-\\-force\\fR]\n",
+                &format!("[\\fB\\-\\-force\\fR] [\\fB\\-\\-target\\fR {word}]\n"),
+            )
+            .replace(
+                "\\fB\\-\\-force\\fR\nForce it.\n",
+                &format!(
+                    "\\fB\\-\\-force\\fR\nForce it.\n.TP\n\\fB\\-\\-target\\fR {word}\nTarget.\n"
+                ),
+            )
+    }
+    let base = FIXTURE_SRC.replace(
+        "Some(\"--force\") => {}",
+        "Some(\"--force\") => {}\n        Some(\"--target\") => {}",
+    );
+    // Every plausible hand-parser shape that matches a choice:
+    // guarded and or-pattern arms, `matches!`, membership arrays,
+    // const/static/let-bound choices, tuple and constructor arms,
+    // equality methods and a let-pattern. Each shape must fail
+    // against the page that documents no choice and pass against
+    // the page that documents exactly its choices.
+    let shapes: &[(&str, &[&str])] = &[
+        (
+            r#"fn pick(v: &str, ok: bool) { match v { "bogus" if ok => {} _ => {} } }"#,
+            &["bogus"],
+        ),
+        (
+            r#"fn pick(v: &str, ok: bool) { match v { "bogus" | "other" if ok => {} _ => {} } }"#,
+            &["bogus", "other"],
+        ),
+        (
+            r#"fn pick(v: &str) -> bool { matches!(v, "bogus" | "other") }"#,
+            &["bogus", "other"],
+        ),
+        (
+            r#"fn pick(v: &str, ok: bool) -> bool { matches!(v.as_str(), "bogus" if ok) }"#,
+            &["bogus"],
+        ),
+        (
+            r#"fn pick(v: &str) -> bool { ["bogus", "other"].contains(&v) }"#,
+            &["bogus", "other"],
+        ),
+        (
+            r#"fn pick(v: &str) -> bool { vec!["bogus", "other",].contains(&v) }"#,
+            &["bogus", "other"],
+        ),
+        (
+            r#"fn pick(v: &str) -> bool { ["bogus", "other"].iter().any(|c| *c == v) }"#,
+            &["bogus", "other"],
+        ),
+        (
+            "const BOGUS: &str = \"bogus\";\nfn pick(v: &str) { match v { BOGUS => {} _ => {} } }",
+            &["bogus"],
+        ),
+        (
+            "static BOGUS: &str = \"bogus\";\nfn pick(v: &str) -> bool { v == BOGUS }",
+            &["bogus"],
+        ),
+        (
+            "const CHOICES: &[&str] = &[\"bogus\", \"other\"];\nfn pick(v: &str) -> bool { CHOICES.contains(&v) }",
+            &["bogus", "other"],
+        ),
+        (
+            "const OTHER: &str = \"other\";\nfn pick(v: &str, ok: bool) { match v { \"bogus\" | OTHER if ok => {} _ => {} } }",
+            &["bogus", "other"],
+        ),
+        (
+            r#"fn pick(v: &str) -> bool { let bogus = "bogus"; v == bogus }"#,
+            &["bogus"],
+        ),
+        (
+            r#"fn pick(v: &str) -> bool { let choices = ["bogus", "other"]; choices.contains(&v) }"#,
+            &["bogus", "other"],
+        ),
+        (
+            r#"fn pick(v: &str, ok: bool) { match (v, ok) { ("bogus", true) => {} _ => {} } }"#,
+            &["bogus"],
+        ),
+        (
+            r#"fn pick(v: Option<&str>) { match v { Some("bogus" | "other") => {} _ => {} } }"#,
+            &["bogus", "other"],
+        ),
+        (
+            r#"fn pick(r: Result<&str, ()>) { match r { Ok("bogus") => {} _ => {} } }"#,
+            &["bogus"],
+        ),
+        (
+            r#"fn pick(v: &str) -> bool { v.eq("bogus") || "other".eq(v) }"#,
+            &["bogus", "other"],
+        ),
+        (r#"fn pick(v: &str) { if let "bogus" = v {} }"#, &["bogus"]),
+    ];
+    for (shape, choices) in shapes {
+        let src = format!("{base}\n{shape}\n");
+        let problems = man_problems("tool", FIXTURE_MAN, &src);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.starts_with("choices:") && problem.contains("bogus")),
+            "{shape}: {problems:?}"
+        );
+        let problems = man_problems("tool", &man_documenting(choices), &src);
+        assert!(problems.is_empty(), "{shape}: {}", problems.join("\n"));
+    }
+    // A const-bound choice nothing matches as a choice fails
+    // closed naming the binding, documented or not: the page
+    // cannot silently describe a surface the parser never
+    // accepts, and an undocumented one cannot wait to be wired
+    // in unnoticed.
+    let src = format!("{base}\nconst BOGUS: &str = \"bogus\";\n");
+    for man in [FIXTURE_MAN.to_string(), man_documenting(&["bogus"])] {
+        let problems = man_problems("tool", &man, &src);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("unrecognised") && problem.contains("BOGUS")),
+            "{problems:?}"
+        );
+    }
+    // A const choice built by a shape the extraction cannot read
+    // is named, never silently missing.
+    let src = format!(
+        "{base}\nconst BOGUS: &str = concat!(\"bog\", \"us\");\nfn pick(v: &str) -> bool {{ v == BOGUS }}\n"
+    );
+    let problems = man_problems("tool", &man_documenting(&["bogus"]), &src);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("unrecognised") && problem.contains("BOGUS")),
+        "{problems:?}"
+    );
+    // Prose constants and error literals are not choices: a
+    // usage-shaped const and a message literal pass clean.
+    let src = format!(
+        "{FIXTURE_SRC}\nconst USAGE: &str = \"usage: tool [--force]\";\nfn fail() -> Result<(), String> {{ Err(\"bogus choice\".to_string()) }}\n"
+    );
+    let problems = man_problems("tool", FIXTURE_MAN, &src);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // A literal in an arm body is not the arm's choice, even
+    // with a following arm: only the pattern literal counts.
+    let src = format!(
+        "{base}\nfn pick(v: &str) {{ match v {{ _ => foo(\"bogus\"), \"other\" => {{}} }} }}\n"
+    );
+    let problems = man_problems("tool", &man_documenting(&["other"]), &src);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // The same for a bracketed arm body: its closing bracket
+    // and the arm separator do not make its literal the next
+    // arm's pattern.
+    let src = format!(
+        "{base}\nfn pick(v: &str) {{ match v {{ _ => (\"bogus\", true), \"other\" => {{}} }} }}\n"
+    );
+    let problems = man_problems("tool", &man_documenting(&["other"]), &src);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // A documented choice matched only through a helper call is
+    // not extracted, so moving the documented surface there
+    // fails as documented-but-not-accepted instead of passing.
+    let src = format!("{base}\nfn pick(v: &str) -> bool {{ check(v, \"bogus\") }}\n");
+    let problems = man_problems("tool", &man_documenting(&["bogus"]), &src);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("bogus") && problem.contains("not accepted")),
         "{problems:?}"
     );
 }
