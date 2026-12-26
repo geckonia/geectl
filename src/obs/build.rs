@@ -4278,28 +4278,71 @@ impl<'a> ObsClient<'a> {
         arch: &str,
         filename: &str,
     ) -> Result<Vec<u8>, GeectlError> {
-        self.download_binary_inner(project, package, repository, arch, filename, false)
+        self.download_binary_inner(project, package, repository, arch, filename, false, None)
     }
 
-    /// [`ObsClient::download_binary`] for the warmed binary
-    /// after its warm listing succeeded: the designated
-    /// recovery download, admitted past the auth breaker's
-    /// in-process consecutive-401 bound like
-    /// [`ObsClient::warm_binary_versions`]. Parallel workers'
-    /// binary 401s can exhaust that bound between the warm
-    /// success and this download; refusing it would fail a
-    /// download the warm already recovered.
-    pub(crate) fn warmed_download_binary(
+    /// [`ObsClient::download_binary`] with a `max_bytes` cap
+    /// enforced during the read: a body over the cap fails
+    /// with [`ErrorKind::ContentTooLarge`] instead of filling
+    /// memory, so a caller enforcing a byte budget — or
+    /// falling back to the streamed download past the cap —
+    /// judges the typed kind, never an error message. The cap
+    /// must be between 1 and the transport limit
+    /// (`MAX_BODY_BYTES`); a larger file belongs to
+    /// [`ObsClient::download_binary_to_file_capped`]. Same
+    /// validation and credentials as `download_binary`.
+    pub fn download_binary_capped(
         &self,
         project: &str,
         package: &str,
         repository: &str,
         arch: &str,
         filename: &str,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, GeectlError> {
-        self.download_binary_inner(project, package, repository, arch, filename, true)
+        self.download_binary_inner(
+            project,
+            package,
+            repository,
+            arch,
+            filename,
+            false,
+            Some(max_bytes),
+        )
     }
 
+    /// [`ObsClient::download_binary_capped`] for the warmed
+    /// binary after its warm listing succeeded: the designated
+    /// recovery download, admitted past the auth breaker's
+    /// in-process consecutive-401 bound like
+    /// [`ObsClient::warm_binary_versions`], with the cap
+    /// enforced during the read so the warmed dep download's
+    /// over-cap verdict is the typed kind the streamed
+    /// fallback keys on. Parallel workers' binary 401s can
+    /// exhaust that bound between the warm success and this
+    /// download; refusing it would fail a download the warm
+    /// already recovered.
+    pub(crate) fn warmed_download_binary_capped(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.download_binary_inner(
+            project,
+            package,
+            repository,
+            arch,
+            filename,
+            true,
+            Some(max_bytes),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn download_binary_inner(
         &self,
         project: &str,
@@ -4308,6 +4351,7 @@ impl<'a> ObsClient<'a> {
         arch: &str,
         filename: &str,
         recovery: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<u8>, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
         if !valid_obs_filename(filename) {
@@ -4316,15 +4360,33 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS binary filename: {filename:?}"),
             ));
         }
+        if let Some(max_bytes) = max_bytes
+            && (max_bytes == 0 || max_bytes > crate::http::MAX_BODY_BYTES)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "byte cap must be between 1 and {}",
+                    crate::http::MAX_BODY_BYTES
+                ),
+            ));
+        }
         let url = build_url(
             &self.base,
             &["build", project, repository, arch, package, filename],
             &[],
         );
-        if recovery {
-            self.http.get_bytes_recovery(&url, &self.credentials)
-        } else {
-            self.http.get_bytes(&url, &self.credentials)
+        match (max_bytes, recovery) {
+            (Some(max_bytes), true) => {
+                self.http
+                    .get_bytes_capped_recovery(&url, &self.credentials, max_bytes)
+            }
+            (Some(max_bytes), false) => {
+                self.http
+                    .get_bytes_capped(&url, &self.credentials, max_bytes)
+            }
+            (None, true) => self.http.get_bytes_recovery(&url, &self.credentials),
+            (None, false) => self.http.get_bytes(&url, &self.credentials),
         }
     }
 
@@ -4355,9 +4417,13 @@ impl<'a> ObsClient<'a> {
     /// over `max_bytes` fails with
     /// [`ErrorKind::ContentTooLarge`] and the partial file
     /// stays bounded by the cap, whatever size any listing
-    /// reported for the binary.
+    /// reported for the binary. The cap may pass the
+    /// transport's 100 MiB in-memory limit: the body streams,
+    /// so a legitimate large dep RPM downloads bounded
+    /// instead of failing the in-memory read or streaming
+    /// uncapped.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn download_binary_to_file_capped(
+    pub fn download_binary_to_file_capped(
         &self,
         project: &str,
         package: &str,
@@ -4379,13 +4445,13 @@ impl<'a> ObsClient<'a> {
         )
     }
 
-    /// [`ObsClient::download_binary_to_file`] as the
-    /// designated recovery download, like
-    /// [`ObsClient::warmed_download_binary`]: the streamed
+    /// [`ObsClient::download_binary_to_file_capped`] as the
+    /// designated recovery download: the capped streamed
     /// completion of a dep download parallel workers' binary
     /// 401s must not refuse at the auth breaker's in-process
     /// bound.
-    pub(crate) fn download_binary_to_file_recovery(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_binary_to_file_capped_recovery(
         &self,
         project: &str,
         package: &str,
@@ -4393,9 +4459,17 @@ impl<'a> ObsClient<'a> {
         arch: &str,
         filename: &str,
         dest: &Path,
+        max_bytes: u64,
     ) -> Result<u64, GeectlError> {
         self.download_binary_to_file_inner(
-            project, package, repository, arch, filename, dest, true, None,
+            project,
+            package,
+            repository,
+            arch,
+            filename,
+            dest,
+            true,
+            Some(max_bytes),
         )
     }
 
@@ -4411,11 +4485,6 @@ impl<'a> ObsClient<'a> {
         recovery: bool,
         max_bytes: Option<u64>,
     ) -> Result<u64, GeectlError> {
-        // No caller is both the designated recovery download
-        // and capped; the cap would win below, so refuse the
-        // combination in debug builds rather than silently
-        // dropping the recovery designation.
-        debug_assert!(!recovery || max_bytes.is_none());
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
         if !valid_obs_filename(filename) {
             return Err(GeectlError::new(
@@ -4428,14 +4497,19 @@ impl<'a> ObsClient<'a> {
             &["build", project, repository, arch, package, filename],
             &[],
         );
-        if let Some(max_bytes) = max_bytes {
-            self.http
-                .get_to_file_capped(&url, &self.credentials, dest, max_bytes)
-        } else if recovery {
-            self.http
-                .get_to_file_recovery(&url, &self.credentials, dest)
-        } else {
-            self.http.get_to_file(&url, &self.credentials, dest)
+        match (max_bytes, recovery) {
+            (Some(max_bytes), true) => {
+                self.http
+                    .get_to_file_capped_recovery(&url, &self.credentials, dest, max_bytes)
+            }
+            (Some(max_bytes), false) => {
+                self.http
+                    .get_to_file_capped(&url, &self.credentials, dest, max_bytes)
+            }
+            (None, true) => self
+                .http
+                .get_to_file_recovery(&url, &self.credentials, dest),
+            (None, false) => self.http.get_to_file(&url, &self.credentials, dest),
         }
     }
 
@@ -14298,6 +14372,56 @@ mod tests {
         assert_eq!(written, 64);
         assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 64]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn download_binary_capped_refuses_over_the_cap_with_the_typed_kind() {
+        // The capped in-memory binary read: at the cap it
+        // reads whole, over it the verdict is the typed kind
+        // a streamed fallback keys on, and an out-of-range cap
+        // refuses before any HTTP call.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/build/testproject/standard/x86_64/foo/foo-1.0-1.x86_64.rpm",
+            &[7u8; 64],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .download_binary_capped(
+                "testproject",
+                "foo",
+                "standard",
+                "x86_64",
+                "foo-1.0-1.x86_64.rpm",
+                16,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert_eq!(
+            client
+                .download_binary_capped(
+                    "testproject",
+                    "foo",
+                    "standard",
+                    "x86_64",
+                    "foo-1.0-1.x86_64.rpm",
+                    64,
+                )
+                .unwrap(),
+            vec![7u8; 64]
+        );
+        let calls = http.get_bytes_capped_calls().len();
+        let err = client
+            .download_binary_capped(
+                "testproject",
+                "foo",
+                "standard",
+                "x86_64",
+                "foo-1.0-1.x86_64.rpm",
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(http.get_bytes_capped_calls().len(), calls);
     }
 
     #[test]
