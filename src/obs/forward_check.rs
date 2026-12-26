@@ -813,36 +813,49 @@ impl<'a> Checker<'a> {
             return Ok(result);
         }
         let mut wrong_devel = self.factory_devel()?;
-        if !renamed_resolved && !self.factory_record_exact {
-            // No meta records the pair and the by-name record
-            // does not prove it either — a same-name git-index
-            // record would. A git-backed renamed devel
-            // package is invisible to the reverse lookup, so
-            // the recorded submit hop decides: one candidate
-            // the current record verifies is the Factory
-            // name — the hop plus the current record prove
-            // the pair, so no devel record is re-read under
-            // it (the git index alone would name the
-            // Factory package, not the devel package);
-            // several verified, or a candidate no
-            // current record verifies, read UNKNOWN naming
-            // them — never NEW-IN-FACTORY past a plausible
-            // renamed Factory package, and never WRONG-DEVEL
-            // from a same-name package the renamed candidate
-            // supersedes. No candidate keeps the by-name
-            // outcome: the new-package path, or the wrong
-            // devel the record named.
+        {
+            // The recorded submit hop is consulted on every
+            // resolution, not only when no meta records the
+            // pair: a git-backed renamed devel package is
+            // invisible to the reverse lookup, so beside a
+            // single meta dependent or the exact by-name
+            // record a second package verifying through the
+            // hop is several across sources and reads
+            // UNKNOWN naming them, never a silent judgement
+            // of the meta or exact package. The verified
+            // sets merge, deduped by name. With no meta or
+            // exact name chosen, one candidate the current
+            // record verifies is the Factory name — the hop
+            // plus the current record prove the pair, so no
+            // devel record is re-read under it (the git
+            // index alone would name the Factory package,
+            // not the devel package); several verified, or a
+            // candidate no current record verifies, read
+            // UNKNOWN naming them — never NEW-IN-FACTORY
+            // past a plausible renamed Factory package, and
+            // never WRONG-DEVEL from a same-name package
+            // the renamed candidate supersedes. No candidate
+            // keeps the by-name outcome: the new-package
+            // path, or the wrong devel the record named.
             if let Some(result) = self.cut_off_if_interrupted() {
                 return Ok(result);
             }
             let candidates = self
                 .obs
                 .factory_candidates_from_request_history(self.project, self.package)?;
-            match candidates.verified.as_slice() {
+            let chosen: Vec<String> = if renamed_resolved || self.factory_record_exact {
+                vec![self.factory_package.clone()]
+            } else {
+                Vec::new()
+            };
+            let merged = candidates.merged_verified(&chosen);
+            match merged.as_slice() {
                 [factory_package] => {
-                    self.factory_package = factory_package.clone();
-                    self.factory_record_exact = true;
-                    wrong_devel = None;
+                    if chosen.is_empty() {
+                        self.factory_package = factory_package.clone();
+                        self.factory_record_exact = true;
+                        wrong_devel = None;
+                    }
                 }
                 [] if candidates.is_empty() => {}
                 [] => {
@@ -3092,6 +3105,83 @@ mod tests {
         assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
         assert!(
             result.detail.contains("bar") && result.detail.contains("foo"),
+            "detail: {}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn forward_check_unknown_when_meta_and_git_backed_several() {
+        // Factory `bar` records the devel pair in its meta
+        // and git-backed Factory `foo` verifies through the
+        // recorded hop plus its index line: several verified
+        // across both sources, so the verdict is UNKNOWN
+        // naming both instead of judging the meta package.
+        let http = devel_search(
+            base_http(),
+            "<collection matches=\"1\"><package name=\"bar\" project=\"openSUSE:Factory\"/></collection>",
+        )
+        .with_get(
+            &package_meta_url(FACTORY_PROJECT, "bar"),
+            &package_meta_xml(FACTORY_PROJECT, "bar", Some((PROJECT, PACKAGE)), &[], &[], None),
+        )
+        .with_get(
+            &history_search_url_for(PACKAGE),
+            &collection(&[accepted_hop(900, "foo")]),
+        )
+        .with_get(
+            &package_meta_url(FACTORY_PROJECT, "foo"),
+            &package_meta_xml(FACTORY_PROJECT, "foo", None, &[], &[], None),
+        )
+        .with_get(
+            crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+            "foo devel:languages:python\n",
+        );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert!(
+            result.detail.contains("several") && result.detail.contains("bar, foo"),
+            "detail: {}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn forward_check_unknown_when_exact_and_git_backed_several() {
+        // Factory `python-foo` records the same-name devel
+        // pair and git-backed Factory `foo` verifies through
+        // the recorded hop plus its index line: several
+        // verified across both sources, so the verdict is
+        // UNKNOWN naming both instead of judging the exact
+        // package.
+        let http = base_http()
+            .with_get(
+                &package_meta_url(FACTORY_PROJECT, PACKAGE),
+                &package_meta_xml(
+                    FACTORY_PROJECT,
+                    PACKAGE,
+                    Some((PROJECT, PACKAGE)),
+                    &[],
+                    &[],
+                    None,
+                ),
+            )
+            .with_get(
+                &history_search_url_for(PACKAGE),
+                &collection(&[accepted_hop(900, "foo")]),
+            )
+            .with_get(
+                &package_meta_url(FACTORY_PROJECT, "foo"),
+                &package_meta_xml(FACTORY_PROJECT, "foo", None, &[], &[], None),
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert!(
+            result.detail.contains("several") && result.detail.contains("foo, python-foo"),
             "detail: {}",
             result.detail
         );

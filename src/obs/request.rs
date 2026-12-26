@@ -5929,7 +5929,13 @@ impl<'a> ObsClient<'a> {
     /// index line
     /// ([`ObsClient::factory_candidates_from_request_history`]);
     /// a candidate no current record verifies skips naming
-    /// it. None skips and reports the by-name record, as
+    /// it. The hop candidates are consulted also when a
+    /// single meta dependent or the exact by-name record
+    /// would be chosen, and the verified sets merge:
+    /// several verified across both sources skip naming
+    /// them, never a silent forward to the meta or exact
+    /// package. None skips and reports the by-name record,
+    /// as
     /// before. A skip for no recorded devel records the
     /// devel for the intended Factory package — proven
     /// coordinates only, never a guessed
@@ -5947,6 +5953,25 @@ impl<'a> ObsClient<'a> {
             && record.project == target_project
             && record.package == target_package
         {
+            // The exact record chooses this package, but a
+            // git-backed renamed second package verifying
+            // through the recorded hop is several across
+            // sources: consult the hop candidates and merge
+            // the verified sets before forwarding to the
+            // exact package.
+            let candidates =
+                self.factory_candidates_from_request_history(target_project, target_package)?;
+            let merged = candidates.merged_verified(&[target_package.to_string()]);
+            if merged.len() > 1 {
+                return Ok(ForwardHop::Skipped {
+                    source,
+                    reason: format!(
+                        "several openSUSE:Factory packages record devel {target_project}/{target_package}: {}",
+                        merged.join(", ")
+                    ),
+                    no_recorded_devel: None,
+                });
+            }
             return Ok(ForwardHop::Forward {
                 source_project: target_project.to_string(),
                 source_package: target_package.to_string(),
@@ -5961,13 +5986,36 @@ impl<'a> ObsClient<'a> {
         let dependents =
             self.factory_packages_developed_in(target_project, target_package, true)?;
         match dependents.as_slice() {
-            [factory_package] => Ok(ForwardHop::Forward {
-                source_project: target_project.to_string(),
-                source_package: target_package.to_string(),
-                target_project: FACTORY_PROJECT.to_string(),
-                target_package: factory_package.clone(),
-                maintenance: None,
-            }),
+            [factory_package] => {
+                // One meta dependent chooses this package,
+                // but a git-backed renamed second package
+                // verifying through the recorded hop is
+                // several across sources: consult the hop
+                // candidates and merge the verified sets
+                // before forwarding to the meta package. The
+                // same name verifying through both sources
+                // is one package, not several.
+                let candidates =
+                    self.factory_candidates_from_request_history(target_project, target_package)?;
+                let merged = candidates.merged_verified(&dependents);
+                if merged.len() > 1 {
+                    return Ok(ForwardHop::Skipped {
+                        source,
+                        reason: format!(
+                            "several openSUSE:Factory packages record devel {target_project}/{target_package}: {}",
+                            merged.join(", ")
+                        ),
+                        no_recorded_devel: None,
+                    });
+                }
+                Ok(ForwardHop::Forward {
+                    source_project: target_project.to_string(),
+                    source_package: target_package.to_string(),
+                    target_project: FACTORY_PROJECT.to_string(),
+                    target_package: factory_package.clone(),
+                    maintenance: None,
+                })
+            }
             [] => {
                 // No meta records the pair: a git-backed
                 // renamed devel package is invisible to the
@@ -8739,6 +8787,10 @@ mod tests {
         .with_get(FORWARD_FACTORY_PUBLIC_META_URL, FORWARD_FACTORY_META)
         .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
         .with_get(
+            &history_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(
             FORWARD_FACTORY_SEARCH_URL,
             "<collection matches=\"0\"></collection>",
         )
@@ -8808,6 +8860,10 @@ mod tests {
             )
             .with_get(FORWARD_FACTORY_PUBLIC_META_URL, FORWARD_FACTORY_META)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+            .with_get(
+                &history_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
             // The dry-run runs the new-dependency check before the
             // plan prints: both specs read (no Requires on either
             // side, so nothing is new) and the check passes.
@@ -8906,6 +8962,10 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_META_URL,
                 FORWARD_FACTORY_PUBLIC_META_NO_DEVEL,
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"0\"></collection>",
             )
             // The dry-run runs the new-dependency check before the
             // plan prints: both specs read (no Requires on either
@@ -9988,6 +10048,8 @@ mod tests {
 
     #[test]
     fn forward_package_forwards_a_package_without_a_link_when_the_factory_devel_matches() {
+        // No recorded hop names a second, git-backed Factory
+        // package beside the exact record.
         let search_url =
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
@@ -10007,6 +10069,10 @@ mod tests {
         )
         .with_get(FORWARD_FACTORY_PUBLIC_META_URL, FORWARD_FACTORY_META)
         .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+        .with_get(
+            &history_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        )
         .with_get(
             FORWARD_FACTORY_SEARCH_URL,
             "<collection matches=\"0\"></collection>",
@@ -10055,7 +10121,9 @@ mod tests {
         // `devel:languages:python/python-foo`, and no Factory
         // package carries the devel name: the hop resolves
         // through the reverse devel lookup and files to
-        // `openSUSE:Factory/foo`, not a false Skipped.
+        // `openSUSE:Factory/foo`, not a false Skipped. The
+        // recorded hop names the same Factory `foo`: the
+        // verified sets merge deduped, not several.
         let search_url = own_search_url_for_target(
             "devel:languages:python",
             "python-foo",
@@ -10098,6 +10166,10 @@ mod tests {
         .with_get(
             crate::obs::devel_packages::DEVEL_PACKAGES_URL,
             "bar devel:tools\n",
+        )
+        .with_get(
+            &history_search_url("devel:languages:python", "python-foo"),
+            RECORDED_HOP_TO_FOO,
         )
         .with_get(FORWARD_FACTORY_META_URL, factory_meta)
         .with_get(
@@ -10404,6 +10476,124 @@ mod tests {
                     )
                     .with_source_git_backed(Some(false))
                 ),
+            }
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn forward_package_skips_meta_and_git_backed_several() {
+        // Factory `bar` records the devel pair in its meta
+        // and git-backed Factory `foo` verifies through the
+        // recorded hop plus its index line: several verified
+        // across both sources, so the hop skips naming both
+        // instead of forwarding to the meta package.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/python-foo?rev=latest",
+                "<directory><entry name=\"python-foo.spec\" /></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"1\"><package name=\"bar\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                RECORDED_HOP_TO_FOO,
+            )
+            .with_get(
+                FORWARD_FACTORY_META_URL,
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(true);
+        let action = client
+            .forward_package(
+                "devel:languages:python",
+                "python-foo",
+                FORWARD_PACKAGE_BODY,
+                Some(&forward_package_line()),
+                FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
+                &ValidatorRegistry::new(),
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(
+            action,
+            ForwardActionResult::Skipped {
+                source: "devel:languages:python/python-foo".to_string(),
+                reason: "several openSUSE:Factory packages record devel devel:languages:python/python-foo: bar, foo"
+                    .to_string(),
+                no_recorded_devel: None,
+            }
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn forward_package_skips_exact_and_git_backed_several() {
+        // Factory `foo` records the same-name devel pair and
+        // git-backed Factory `bar` verifies through the
+        // recorded hop plus its index line: several verified
+        // across both sources, so the hop skips naming both
+        // instead of forwarding to the exact package.
+        let history = "<collection matches=\"1\"><request id=\"900\" creator=\"bob\"><action type=\"submit\"><source project=\"devel:languages:python\" package=\"foo\"/><target project=\"openSUSE:Factory\" package=\"bar\"/></action><state name=\"accepted\" who=\"bob\" when=\"2026-11-20T10:00:00\"/></request></collection>";
+        let http = FakeHttp::new()
+            .with_get(
+                FORWARD_DIR_URL,
+                "<directory><entry name=\"foo.spec\" /></directory>",
+            )
+            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+            .with_get(
+                &history_search_url("devel:languages:python", "foo"),
+                history,
+            )
+            .with_get(
+                FORWARD_FACTORY_PUBLIC_META_BAR_URL,
+                FORWARD_FACTORY_PUBLIC_META_BAR_NO_DEVEL,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:languages:python\n",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(true);
+        let action = client
+            .forward_package(
+                "devel:languages:python",
+                "foo",
+                FORWARD_PACKAGE_BODY,
+                Some(&forward_package_line()),
+                FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
+                &ValidatorRegistry::new(),
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(
+            action,
+            ForwardActionResult::Skipped {
+                source: "devel:languages:python/foo".to_string(),
+                reason: "several openSUSE:Factory packages record devel devel:languages:python/foo: bar, foo"
+                    .to_string(),
+                no_recorded_devel: None,
             }
         );
         assert!(http.post_calls().is_empty());

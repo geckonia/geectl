@@ -4087,6 +4087,24 @@ impl RenamedFactoryCandidates {
         names
     }
 
+    /// The verified names merged with the names another
+    /// source already verified for the same devel pair (the
+    /// exact by-name record, or the single meta dependent),
+    /// sorted and deduped: several handling applies across
+    /// sources, so a meta-recorded package and a git-backed
+    /// hop candidate verifying for the same pair are
+    /// several, never a silent win for the source consulted
+    /// first. The same name from both sources is one
+    /// package, not several. Only verified names merge: an
+    /// unverified or mismatched candidate beside a verified
+    /// name proves no second package.
+    pub(crate) fn merged_verified(&self, chosen: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = chosen.iter().chain(self.verified.iter()).cloned().collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// The first mismatched candidate and how its current
     /// record reads, for a refusal or skip reason: a meta
     /// record names the devel pair, an index record names
@@ -4207,7 +4225,14 @@ impl<'a> ObsClient<'a> {
     /// the current index line
     /// ([`ObsClient::factory_candidates_from_request_history`]);
     /// a hop candidate no current record verifies refuses
-    /// naming it. None when no record
+    /// naming it. The hop candidates are consulted also
+    /// when a single meta dependent or the exact by-name
+    /// record would be chosen, and the verified sets merge:
+    /// several verified across both sources refuse naming
+    /// them, never a silent win for the meta or exact
+    /// package. An explicit target package is the caller's
+    /// choice and is never second-guessed this way. None
+    /// when no record
     /// resolves: the caller names the target explicitly
     /// instead.
     pub fn default_submit_target(
@@ -4219,10 +4244,33 @@ impl<'a> ObsClient<'a> {
     ) -> Result<Option<(String, String)>, GeectlError> {
         let lookup_package = factory_package.unwrap_or(source_package);
         let record = self.devel_project(FACTORY_PROJECT, lookup_package)?;
+        let several_refusal = |names: &[String]| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "several openSUSE:Factory packages record devel {source_project}/{source_package}: {}; {explicit_target_hint}",
+                    names.join(", ")
+                ),
+            )
+        };
         if let Some(record) = &record
             && record.project == source_project
             && record.package == source_package
         {
+            if factory_package.is_none() {
+                // The exact record chooses this package, but
+                // a git-backed renamed second package
+                // verifying through the recorded hop is
+                // several across sources: consult the hop
+                // candidates and merge the verified sets
+                // before defaulting to the exact package.
+                let candidates =
+                    self.factory_candidates_from_request_history(source_project, source_package)?;
+                let merged = candidates.merged_verified(&[lookup_package.to_string()]);
+                if merged.len() > 1 {
+                    return Err(several_refusal(&merged));
+                }
+            }
             return Ok(Some((
                 FACTORY_PROJECT.to_string(),
                 lookup_package.to_string(),
@@ -4275,27 +4323,29 @@ impl<'a> ObsClient<'a> {
                             ));
                         }
                         several => {
-                            return Err(GeectlError::new(
-                                ErrorKind::InvalidInput,
-                                format!(
-                                    "several openSUSE:Factory packages record devel {source_project}/{source_package}: {}; {explicit_target_hint}",
-                                    several.join(", ")
-                                ),
-                            ));
+                            return Err(several_refusal(several));
                         }
                     }
                 }
                 [factory_package] => {
+                    // One meta dependent chooses this package,
+                    // but a git-backed renamed second package
+                    // verifying through the recorded hop is
+                    // several across sources: consult the hop
+                    // candidates and merge the verified sets
+                    // before defaulting to the meta package.
+                    // The same name verifying through both
+                    // sources is one package, not several.
+                    let candidates = self
+                        .factory_candidates_from_request_history(source_project, source_package)?;
+                    let merged = candidates.merged_verified(&dependents);
+                    if merged.len() > 1 {
+                        return Err(several_refusal(&merged));
+                    }
                     return Ok(Some((FACTORY_PROJECT.to_string(), factory_package.clone())));
                 }
                 several => {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!(
-                            "several openSUSE:Factory packages record devel {source_project}/{source_package}: {}; {explicit_target_hint}",
-                            several.join(", ")
-                        ),
-                    ));
+                    return Err(several_refusal(several));
                 }
             }
         }
@@ -10311,11 +10361,17 @@ mod tests {
     #[test]
     fn default_submit_target_returns_factory_for_the_recorded_devel() {
         // The source IS the recorded devel project and package: the
-        // target is Factory, never the source itself.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
-        );
+        // target is Factory, never the source itself. No recorded
+        // hop names a second, git-backed Factory package.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"0\"></collection>",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
@@ -10403,9 +10459,11 @@ mod tests {
         // Factory package carries the devel name: the reverse
         // lookup finds the Factory name, so the target is
         // Factory `foo`, never a new `Factory/python-foo`.
-        // No git-index stub: the reverse lookup must not
-        // fetch the index (or require its Gitea token) for a
-        // renamed answer the union cannot change.
+        // The recorded hop names the same Factory `foo`: the
+        // verified sets merge deduped, and the meta verifies
+        // the candidate, so no git-index stub: neither lookup
+        // must fetch the index (or require its Gitea token)
+        // for a renamed answer the union cannot change.
         let http = FakeHttp::new()
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
@@ -10422,6 +10480,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                RECORDED_HOP_TO_FOO,
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
@@ -10442,7 +10504,8 @@ mod tests {
         // A same-named Factory package recording another devel
         // does not divert the renamed devel package: the
         // source is the recorded devel of Factory `foo`, so
-        // the target is Factory `foo`.
+        // the target is Factory `foo`. No recorded hop names
+        // a second, git-backed Factory package.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
@@ -10459,6 +10522,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                "<collection matches=\"0\"></collection>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
@@ -10647,6 +10714,108 @@ mod tests {
         assert!(
             err.context
                 .contains("pass --target-project and --target-package explicitly"),
+            "context: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn default_submit_target_refuses_meta_and_git_backed_several() {
+        // Factory `bar` records the devel pair in its meta
+        // and git-backed Factory `foo` verifies through the
+        // recorded hop plus its index line: several verified
+        // across both sources, so the lookup refuses naming
+        // both instead of silently defaulting to the meta
+        // package.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"1\"><package name=\"bar\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                RECORDED_HOP_TO_FOO,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .default_submit_target(
+                "devel:languages:python",
+                "python-foo",
+                None,
+                "pass --target-project and --target-package explicitly",
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("several")
+                && err.context.contains("bar, foo")
+                && err
+                    .context
+                    .contains("pass --target-project and --target-package explicitly"),
+            "context: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn default_submit_target_refuses_exact_and_git_backed_several() {
+        // Factory `foo` records the same-name devel pair and
+        // git-backed Factory `bar` verifies through the
+        // recorded hop plus its index line: several verified
+        // across both sources, so the lookup refuses naming
+        // both instead of silently defaulting to the exact
+        // package.
+        let history = "<collection matches=\"1\"><request id=\"900\" creator=\"bob\"><action type=\"submit\"><source project=\"devel:languages:python\" package=\"foo\"/><target project=\"openSUSE:Factory\" package=\"bar\"/></action><state name=\"accepted\" who=\"bob\" when=\"2026-11-20T10:00:00\"/></request></collection>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(&history_search_url("devel:languages:python", "foo"), history)
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:languages:python\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .default_submit_target(
+                "devel:languages:python",
+                "foo",
+                None,
+                "pass --target-project and --target-package explicitly",
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("several")
+                && err.context.contains("bar, foo")
+                && err
+                    .context
+                    .contains("pass --target-project and --target-package explicitly"),
             "context: {}",
             err.context
         );
