@@ -4334,7 +4334,9 @@ impl<'a> ObsClient<'a> {
     /// [`ObsClient::download_binary`], without the transport's 100 MiB
     /// body cap. Same validation and credentials; the file is created
     /// exclusively, and a failure mid-stream leaves a partial file
-    /// for the caller to delete. Returns the bytes written.
+    /// for the caller to delete. Returns the bytes written. This
+    /// form is unbounded; callers with an expected size use
+    /// [`ObsClient::download_binary_to_file_capped`].
     pub fn download_binary_to_file(
         &self,
         project: &str,
@@ -4357,7 +4359,7 @@ impl<'a> ObsClient<'a> {
     /// stays bounded by the cap, whatever size any listing
     /// reported for the binary.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn download_binary_to_file_capped(
+    pub fn download_binary_to_file_capped(
         &self,
         project: &str,
         package: &str,

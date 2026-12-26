@@ -5607,7 +5607,9 @@ impl<'a> ObsClient<'a> {
     /// ([`RevisionSpec`]), passed verbatim. Requires credentials:
     /// the download sends the client's credentials. The file
     /// is created exclusively, and a failure mid-stream leaves a
-    /// partial file for the caller to delete. Returns the bytes written.
+    /// partial file for the caller to delete. Returns the bytes
+    /// written. This form is unbounded; callers with an expected
+    /// size use [`ObsClient::download_source_to_file_capped`].
     pub fn download_source_to_file(
         &self,
         project: &str,
@@ -5616,22 +5618,33 @@ impl<'a> ObsClient<'a> {
         rev: Option<&RevisionSpec>,
         dest: &Path,
     ) -> Result<u64, GeectlError> {
-        validate_project_package(project, package)?;
-        if !valid_obs_filename(file) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS filename: {file:?}"),
-            ));
-        }
-        assert_obs_revision(rev)?;
-        let mut query: Vec<(&str, &str)> = Vec::new();
-        let rev_text;
-        if let Some(rev) = rev {
-            rev_text = rev.to_string();
-            query.push(("rev", &rev_text));
-        }
-        let url = build_url(&self.base, &["source", project, package, file], &query);
-        self.http.get_to_file(&url, &self.credentials, dest)
+        self.download_source_to_file_inner(project, package, file, rev, dest, false, None)
+    }
+
+    /// [`ObsClient::download_source_to_file`] with a byte cap
+    /// enforced during the stream: a body over `max_bytes` fails
+    /// with [`ErrorKind::ContentTooLarge`] and the partial file
+    /// stays bounded by the cap, whatever size any listing
+    /// reported for the file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_source_to_file_capped(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&RevisionSpec>,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<u64, GeectlError> {
+        self.download_source_to_file_inner(
+            project,
+            package,
+            file,
+            rev,
+            dest,
+            false,
+            Some(max_bytes),
+        )
     }
 
     /// Download file `file` of package `package` in project `project`
@@ -5652,6 +5665,20 @@ impl<'a> ObsClient<'a> {
         rev: Option<&RevisionSpec>,
         dest: &Path,
     ) -> Result<u64, GeectlError> {
+        self.download_source_to_file_inner(project, package, file, rev, dest, true, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_source_to_file_inner(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&RevisionSpec>,
+        dest: &Path,
+        expanded: bool,
+        max_bytes: Option<u64>,
+    ) -> Result<u64, GeectlError> {
         validate_project_package(project, package)?;
         if !valid_obs_filename(file) {
             return Err(GeectlError::new(
@@ -5660,14 +5687,22 @@ impl<'a> ObsClient<'a> {
             ));
         }
         assert_obs_revision(rev)?;
-        let mut query: Vec<(&str, &str)> = vec![("expand", "1")];
+        let mut query: Vec<(&str, &str)> = Vec::new();
+        if expanded {
+            query.push(("expand", "1"));
+        }
         let rev_text;
         if let Some(rev) = rev {
             rev_text = rev.to_string();
             query.push(("rev", &rev_text));
         }
         let url = build_url(&self.base, &["source", project, package, file], &query);
-        self.http.get_to_file(&url, &self.credentials, dest)
+        if let Some(max_bytes) = max_bytes {
+            self.http
+                .get_to_file_capped(&url, &self.credentials, dest, max_bytes)
+        } else {
+            self.http.get_to_file(&url, &self.credentials, dest)
+        }
     }
 
     /// Download file `file` of package `package` in project `project`
@@ -18270,6 +18305,42 @@ mod tests {
             .unwrap();
         assert_eq!(written, bytes.len() as u64);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn download_source_to_file_capped_bounds_the_body_by_the_cap() {
+        let http = FakeHttp::new().with_get_to_file(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
+            &[7u8; 64],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let path = download_dest("capped");
+        let err = client
+            .download_source_to_file_capped(
+                "openSUSE:Factory",
+                "foo",
+                "foo-1.0.tar.gz",
+                None,
+                &path,
+                16,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 16);
+        let _ = std::fs::remove_file(&path);
+        let written = client
+            .download_source_to_file_capped(
+                "openSUSE:Factory",
+                "foo",
+                "foo-1.0.tar.gz",
+                None,
+                &path,
+                64,
+            )
+            .unwrap();
+        assert_eq!(written, 64);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 64]);
         let _ = std::fs::remove_file(&path);
     }
 
