@@ -15,3 +15,27 @@ Model only, no validation rules: `opensuse-source-validator`
 depends on this crate and re-exports it, so model-only consumers
 (buildcrab, rpmcrab) need not pull the checks. Versioned in
 lockstep with geectl.
+
+## Example
+
+Parse a spec's tags and file lists; macros stay as written:
+
+```rust
+use opensuse_spec_model::spec::parse_spec;
+
+let info = parse_spec(
+    "\
+Name: foo
+Version: 1.2.3
+Source0: foo-%{version}.tar.gz
+Patch0: fix.patch
+
+%package devel
+",
+);
+assert_eq!(info.name.as_deref(), Some("foo"));
+assert_eq!(info.version.as_deref(), Some("1.2.3"));
+assert_eq!(info.sources, ["foo-%{version}.tar.gz"]);
+assert_eq!(info.patches, ["fix.patch"]);
+assert_eq!(info.subpackages, ["foo-devel"]);
+```
