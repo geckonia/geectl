@@ -1245,159 +1245,51 @@ fn normal_diff_command(line: &str) -> bool {
 
 /// The zip rules: an encrypted entry refuses (upstream refuses
 /// a zip `unzip -t` cannot extract, encrypted or corrupt; the
-/// typed bound reads the central directory, so encryption is
-/// judged exactly and an unreadable central directory reports
-/// unjudged instead of guessing corrupt), and an archive with
-/// no entries refuses, as `unzip -t` refuses it.
+/// typed bound reads the central directory through the `zip`
+/// crate, so encryption is judged exactly and an unreadable
+/// central directory reports unjudged instead of guessing
+/// corrupt), and an archive with no entries refuses, as
+/// `unzip -t` refuses it.
 fn judge_zip(name: &str, bytes: &[u8]) -> ByteOutcome {
-    match zip_central_directory(bytes) {
-        ZipDirectory::Encrypted => ByteOutcome::Findings(vec![Finding::error(
-            "zip-encrypted",
-            format!("zip file {name} carries an encrypted entry"),
-        )]),
-        ZipDirectory::Empty => ByteOutcome::Findings(vec![Finding::error(
+    let archive = match zip::ZipArchive::new(std::io::Cursor::new(bytes)) {
+        Ok(archive) => archive,
+        Err(error) => {
+            return ByteOutcome::Unjudged(format!("zip central directory unreadable: {error}"));
+        }
+    };
+    if archive.is_empty() {
+        return ByteOutcome::Findings(vec![Finding::error(
             "zip-empty",
             format!("zip file {name} carries no entries"),
-        )]),
-        ZipDirectory::Plain => ByteOutcome::Findings(Vec::new()),
-        ZipDirectory::Unreadable(reason) => ByteOutcome::Unjudged(reason.to_string()),
+        )]);
     }
-}
-
-/// What a zip's central directory shows.
-enum ZipDirectory {
-    Plain,
-    Encrypted,
-    Empty,
-    Unreadable(&'static str),
-}
-
-/// Read a little-endian `u16`/`u32`/`u64` at `offset`, `None`
-/// past the end.
-fn zip_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    bytes
-        .get(offset..offset + 2)
-        .map(|raw| u16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn zip_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    bytes
-        .get(offset..offset + 4)
-        .map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
-fn zip_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    bytes.get(offset..offset + 8).map(|raw| {
-        u64::from_le_bytes([
-            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-        ])
-    })
-}
-
-/// Walk the central directory: locate the end-of-central-
-/// directory record in the trailing comment window, take the
-/// entry count and directory offset from it (the ZIP64 record
-/// when the plain fields saturate), then read each central
-/// header's general-purpose flag — bit 0 (encrypted) or bit 6
-/// (strong encryption) on any entry is the refusal. Any shape
-/// that does not parse exactly — no end record, a multi-disk
-/// archive, a directory running past the record, a bad header
-/// signature — is unreadable, never a pass.
-fn zip_central_directory(bytes: &[u8]) -> ZipDirectory {
-    // The end record is 22 bytes plus a comment of at most
-    // 64 KiB - 1; scan that window from the end so a signature
-    // inside the comment cannot shadow the real record — the
-    // comment length must land exactly on the file end.
-    let window = bytes.len().min(22 + 0xffff);
-    let start = bytes.len() - window;
-    let mut eocd = None;
-    let mut at = bytes.len().saturating_sub(22);
-    loop {
-        if bytes.get(at..at + 4) == Some(b"PK\x05\x06".as_slice())
-            && zip_u16(bytes, at + 20)
-                .is_some_and(|comment| at + 22 + comment as usize == bytes.len())
-        {
-            eocd = Some(at);
-            break;
-        }
-        if at == start {
-            break;
-        }
-        at -= 1;
+    // Entry metadata only: `by_index_data` reads no local
+    // header and extracts nothing. Bit 0 (encrypted, set by
+    // ZipCrypto and AES alike) or bit 6 (strong encryption,
+    // which the format requires to accompany bit 0) on any
+    // entry is the refusal.
+    let encrypted = (0..archive.len()).any(|index| {
+        archive
+            .by_index_data(index)
+            .is_ok_and(|entry| entry.encrypted() || entry.flags().as_u16() & 0x40 != 0)
+    });
+    if encrypted {
+        return ByteOutcome::Findings(vec![Finding::error(
+            "zip-encrypted",
+            format!("zip file {name} carries an encrypted entry"),
+        )]);
     }
-    let Some(eocd) = eocd else {
-        return ZipDirectory::Unreadable("no end-of-central-directory record");
-    };
-    let (Some(disk), Some(cd_disk), Some(entries), Some(cd_offset)) = (
-        zip_u16(bytes, eocd + 4),
-        zip_u16(bytes, eocd + 6),
-        zip_u16(bytes, eocd + 10),
-        zip_u32(bytes, eocd + 16),
-    ) else {
-        return ZipDirectory::Unreadable("truncated end-of-central-directory record");
-    };
-    if disk != 0 || cd_disk != 0 {
-        return ZipDirectory::Unreadable("multi-disk archive");
+    // The crate indexes entries by name, so a duplicate name
+    // hides the earlier entry from index iteration — an
+    // encrypted entry behind a plain duplicate would pass
+    // unseen. Duplicate names are therefore unjudged, never
+    // a pass.
+    if archive.has_duplicate_names() {
+        return ByteOutcome::Unjudged(
+            "zip central directory carries duplicate entry names".to_string(),
+        );
     }
-    // Saturated plain fields defer to the ZIP64 record, named
-    // by the locator immediately before the end record.
-    let (entries, cd_offset) = if entries == 0xffff || cd_offset == 0xffff_ffff {
-        match zip64_directory(bytes, eocd) {
-            Some(pair) => pair,
-            None => return ZipDirectory::Unreadable("unreadable ZIP64 directory record"),
-        }
-    } else {
-        (u64::from(entries), u64::from(cd_offset))
-    };
-    if entries == 0 {
-        return ZipDirectory::Empty;
-    }
-    let Ok(mut at) = usize::try_from(cd_offset) else {
-        return ZipDirectory::Unreadable("central directory offset out of range");
-    };
-    for _ in 0..entries {
-        if bytes.get(at..at + 4) != Some(b"PK\x01\x02".as_slice()) {
-            return ZipDirectory::Unreadable("central directory header does not parse");
-        }
-        let (Some(flags), Some(name_len), Some(extra_len), Some(comment_len)) = (
-            zip_u16(bytes, at + 8),
-            zip_u16(bytes, at + 28),
-            zip_u16(bytes, at + 30),
-            zip_u16(bytes, at + 32),
-        ) else {
-            return ZipDirectory::Unreadable("truncated central directory header");
-        };
-        if flags & 0x41 != 0 {
-            return ZipDirectory::Encrypted;
-        }
-        at += 46 + name_len as usize + extra_len as usize + comment_len as usize;
-        if at > eocd {
-            return ZipDirectory::Unreadable("central directory runs past its end record");
-        }
-    }
-    ZipDirectory::Plain
-}
-
-/// The ZIP64 entry count and central-directory offset, from the
-/// locator before the plain end record and the record it names.
-fn zip64_directory(bytes: &[u8], eocd: usize) -> Option<(u64, u64)> {
-    let locator = eocd.checked_sub(20)?;
-    if bytes.get(locator..locator + 4) != Some(b"PK\x06\x07".as_slice()) {
-        return None;
-    }
-    if zip_u32(bytes, locator + 4)? != 0 || zip_u32(bytes, locator + 16)? != 1 {
-        return None;
-    }
-    let record = usize::try_from(zip_u64(bytes, locator + 8)?).ok()?;
-    if bytes.get(record..record + 4) != Some(b"PK\x06\x06".as_slice()) {
-        return None;
-    }
-    // Disk fields saturate-check like the plain record: a
-    // multi-disk ZIP64 archive is unreadable here.
-    if zip_u32(bytes, record + 16)? != 0 || zip_u32(bytes, record + 20)? != 0 {
-        return None;
-    }
-    Some((zip_u64(bytes, record + 32)?, zip_u64(bytes, record + 48)?))
+    ByteOutcome::Findings(Vec::new())
 }
 
 /// The signature/keyring shape rules: empty refuses; every
@@ -12507,7 +12399,7 @@ mod byte_content_tests {
     }
 
     /// One central-directory entry plus its end record: the
-    /// smallest zip shape the directory walk reads.
+    /// smallest zip shape the central-directory read judges.
     fn zip_with_flags(flags: u16) -> Vec<u8> {
         let mut zip = Vec::new();
         zip.extend_from_slice(b"PK\x01\x02");
@@ -12552,6 +12444,101 @@ mod byte_content_tests {
         let mut truncated = zip_with_flags(0);
         truncated.truncate(10);
         assert_eq!(skipped(&[("src.zip", &truncated)]).len(), 1);
+    }
+
+    /// Central-directory entries plus end record, generalising
+    /// `zip_with_flags` to named entries with extra fields.
+    fn zip_entries(entries: &[(&[u8], u16, &[u8])], comment: &[u8], disk: u16) -> Vec<u8> {
+        let mut zip = Vec::new();
+        for (name, flags, extra) in entries {
+            zip.extend_from_slice(b"PK\x01\x02");
+            zip.extend_from_slice(&[0u8; 4]);
+            zip.extend_from_slice(&flags.to_le_bytes());
+            zip.extend_from_slice(&[0u8; 18]);
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&[0u8; 14]);
+            zip.extend_from_slice(name);
+            zip.extend_from_slice(extra);
+        }
+        let cd_size = zip.len() as u32;
+        let count = entries.len() as u16;
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&disk.to_le_bytes());
+        zip.extend_from_slice(&[0u8; 2]);
+        zip.extend_from_slice(&count.to_le_bytes());
+        zip.extend_from_slice(&count.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        zip.extend_from_slice(comment);
+        zip
+    }
+
+    #[test]
+    fn zip_duplicate_names_are_unjudged_never_a_pass() {
+        // The zip crate indexes by name: an encrypted entry
+        // behind a plain duplicate is hidden from iteration,
+        // so duplicates report unjudged instead of passing.
+        let hidden = zip_entries(&[(b"a", 1, b""), (b"a", 0, b"")], b"", 0);
+        assert_eq!(skipped(&[("src.zip", &hidden)]).len(), 1);
+        let plain_dup = zip_entries(&[(b"a", 0, b""), (b"a", 0, b"")], b"", 0);
+        assert_eq!(skipped(&[("src.zip", &plain_dup)]).len(), 1);
+        // A visible encrypted duplicate still refuses outright.
+        let visible = zip_entries(&[(b"a", 0, b""), (b"a", 1, b"")], b"", 0);
+        assert_eq!(rules(&[("src.zip", &visible)]), ["zip-encrypted"]);
+    }
+
+    #[test]
+    fn zip_aes_comment_multidisk_and_strong_shapes() {
+        // AES: method 99 plus the 0x9901 extra field, bit 0 set.
+        let aes_extra: &[u8] = &[0x01, 0x99, 7, 0, 2, 0, b'A', b'E', 3, 8, 0];
+        let mut aes = zip_entries(&[(b"a", 1, aes_extra)], b"", 0);
+        aes[10] = 99;
+        assert_eq!(rules(&[("src.zip", &aes)]), ["zip-encrypted"]);
+        // Strong-encryption bit alone (nonconforming without
+        // bit 0) still refuses.
+        assert_eq!(
+            rules(&[("src.zip", &zip_with_flags(0x40))]),
+            ["zip-encrypted"]
+        );
+        // A comment carrying a fake end-record signature does
+        // not shadow the real record.
+        let commented = zip_entries(&[(b"a", 0, b"")], b"PK\x05\x06 fake", 0);
+        assert!(rules(&[("src.zip", &commented)]).is_empty());
+        // Multi-disk is unjudged, never a pass.
+        let multidisk = zip_entries(&[(b"a", 0, b"")], b"", 1);
+        assert_eq!(skipped(&[("src.zip", &multidisk)]).len(), 1);
+    }
+
+    #[test]
+    fn zip64_encrypted_entry_refuses() {
+        // Saturated plain end record deferring to the ZIP64
+        // locator and record naming one encrypted entry.
+        let mut zip = zip_entries(&[(b"a", 1, b"")], b"", 0);
+        zip.truncate(zip.len() - 22);
+        let cd_size = zip.len() as u64;
+        let record = cd_size;
+        zip.extend_from_slice(b"PK\x06\x06");
+        zip.extend_from_slice(&44u64.to_le_bytes());
+        zip.extend_from_slice(&[0u8; 4]);
+        zip.extend_from_slice(&[0u8; 8]);
+        zip.extend_from_slice(&1u64.to_le_bytes());
+        zip.extend_from_slice(&1u64.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&0u64.to_le_bytes());
+        zip.extend_from_slice(b"PK\x06\x07");
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&record.to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes());
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&[0u8; 4]);
+        zip.extend_from_slice(&0xffffu16.to_le_bytes());
+        zip.extend_from_slice(&0xffffu16.to_le_bytes());
+        zip.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        zip.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(rules(&[("src.zip", &zip)]), ["zip-encrypted"]);
     }
 
     #[test]

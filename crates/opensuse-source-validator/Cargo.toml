@@ -24,6 +24,10 @@ serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 percent-encoding = "2.3"
 time = { version = "0.3.55", default-features = false }
+# Zip central-directory reading for the byte-content checks:
+# metadata only, so default features (decompression, AES) stay
+# off; encryption is judged from entry flags, never extracted.
+zip = { version = "9.10", default-features = false }
 
 [dev-dependencies]
 # Changelog tests decode legacy fixtures through the spec-model
