@@ -882,9 +882,11 @@ fn render_config_init_text(payload: &serde_json::Value) -> String {
 ///
 /// Every import is planned before anything is written: the alias
 /// for each section is derived, duplicates within the run (one alias
-/// or one URL named twice) fail the run, and each import is checked
-/// against the config file — so a conflict aborts before the first
-/// write lands.
+/// or one URL named twice) fail the run, and the whole run is
+/// checked as one batch against the config file plus the earlier
+/// planned imports — so a conflict, including a planned-vs-planned
+/// credential-variable collision, aborts before the first write
+/// lands.
 fn config_import_oscrc_payload(
     oscrc: Option<&Path>,
     apiurl: Option<&str>,
@@ -966,7 +968,7 @@ fn config_import_oscrc_payload(
         Some(path) => path.to_path_buf(),
         None => config::config_path()?,
     };
-    let mut planned: Vec<(String, String, String, config::AddInstance)> = Vec::new();
+    let mut planned: Vec<(String, String, String)> = Vec::new();
     for section in &selected {
         let username = section.username.clone().unwrap_or_default();
         let section_alias = match alias {
@@ -976,7 +978,7 @@ fn config_import_oscrc_payload(
                 None => config::alias_from_url(&section.apiurl)?,
             },
         };
-        for (other_alias, other_url, _, _) in &planned {
+        for (other_alias, other_url, _) in &planned {
             if other_alias.eq_ignore_ascii_case(&section_alias) {
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
@@ -1000,10 +1002,24 @@ fn config_import_oscrc_payload(
                 ));
             }
         }
-        let outcome =
-            config::check_add_instance(&config_path, &section_alias, &section.apiurl, force)?;
-        planned.push((section_alias, section.apiurl.clone(), username, outcome));
+        planned.push((section_alias, section.apiurl.clone(), username));
     }
+    // The whole run is checked as one batch against the config
+    // file plus the earlier planned imports: checking each import
+    // against the file alone lets a planned-vs-planned collision
+    // through (a server/file_server pair both plan as added), and
+    // the live loop below would write the first before refusing
+    // the second.
+    let additions: Vec<(&str, &str)> = planned
+        .iter()
+        .map(|(alias, apiurl, _)| (alias.as_str(), apiurl.as_str()))
+        .collect();
+    let outcomes = config::check_add_instances(&config_path, &additions, force)?;
+    let planned: Vec<(String, String, String, config::AddInstance)> = planned
+        .into_iter()
+        .zip(outcomes)
+        .map(|((alias, apiurl, username), outcome)| (alias, apiurl, username, outcome))
+        .collect();
     let mut imports_json = Vec::new();
     for (section_alias, apiurl, username, planned_outcome) in &planned {
         let outcome = if live {
@@ -2446,6 +2462,95 @@ pass = fake-password-9ZQ4
             "[instances]\na = \"https://api.one.example\"\nb = \"https://api.two.example\"\n",
             "{config_text}"
         );
+    }
+
+    #[test]
+    fn config_import_oscrc_payload_file_prefixed_pair_fails_before_writing() {
+        // A server/file_server pair planned in one multi-import:
+        // neither is in the config file yet, so checking each
+        // against the file alone plans both as added and the live
+        // run writes the first before refusing the second. The
+        // plan must refuse the pair before any write, either order,
+        // dry-run and live alike.
+        for (tag, oscrc_text) in [
+            (
+                "file-pair",
+                "[https://api.one.example]
+user = u1
+aliases = server
+
+[https://api.two.example]
+user = u2
+aliases = file_server
+",
+            ),
+            (
+                "file-pair-rev",
+                "[https://api.two.example]
+user = u2
+aliases = file_server
+
+[https://api.one.example]
+user = u1
+aliases = server
+",
+            ),
+        ] {
+            for live in [false, true] {
+                let dir = ImportTempDir::new(tag);
+                let config_path = import_config_path(&dir);
+                let oscrc = write_import_oscrc(&dir, oscrc_text);
+                let err = config_import_oscrc_payload(
+                    Some(&oscrc),
+                    None,
+                    None,
+                    false,
+                    live,
+                    Some(&config_path),
+                )
+                .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ConfigError);
+                assert!(
+                    err.context.contains("collide in credential variables"),
+                    "{}",
+                    err.context
+                );
+                assert!(
+                    !config_path.exists(),
+                    "live={live}: partial write landed: {}",
+                    std::fs::read_to_string(&config_path).unwrap_or_default()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn config_import_oscrc_payload_unspliceable_table_fails_before_writing() {
+        // An inline [instances] table cannot be spliced: the plan
+        // must refuse before the first import writes, dry-run and
+        // live alike, leaving the file byte-identical.
+        for live in [false, true] {
+            let dir = ImportTempDir::new("inline-table");
+            let config_path = import_config_path(&dir);
+            std::fs::create_dir_all(dir.0.join("geectl")).unwrap();
+            let before = "instances = { a = \"https://api.one.example\" }\n";
+            std::fs::write(&config_path, before).unwrap();
+            let oscrc = write_import_oscrc(
+                &dir,
+                "[https://api.two.example]\nuser = u2\naliases = b\n\n[https://api.three.example]\nuser = u3\naliases = c\n",
+            );
+            let err = config_import_oscrc_payload(
+                Some(&oscrc),
+                None,
+                None,
+                false,
+                live,
+                Some(&config_path),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
+        }
     }
 
     #[test]

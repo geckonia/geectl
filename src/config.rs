@@ -1707,10 +1707,87 @@ pub fn check_add_instance(
     url: &str,
     force: bool,
 ) -> Result<AddInstance, GeectlError> {
+    let mut outcomes = check_add_instances(path, &[(alias, url)], force)?;
+    Ok(outcomes.pop().unwrap_or(AddInstance::AlreadyPresent))
+}
+
+/// Check a whole run of instance additions before any of them is
+/// written: each addition is judged against the config file plus
+/// every earlier addition in the run, applied to a simulated
+/// instance table. Checking each addition against the file alone
+/// lets a planned-vs-planned collision through — a `server` +
+/// `file_server` pair in one multi-import both plan as added, and
+/// the live run writes the first before refusing the second, a
+/// partial write. The batch plan refuses the pair (and every
+/// other planned-vs-planned collision: same alias, same URL)
+/// before the first write lands. The plan also simulates each
+/// splice against the file text and re-parses it: a table the
+/// splice cannot edit (inline or dotted `[instances]`, an entry
+/// that is not a plain line, a header-shaped line inside a
+/// multiline string) refuses at plan time instead of after an
+/// earlier addition in the run has already written. Returns
+/// what each write would do, in order. No file is touched.
+pub fn check_add_instances(
+    path: &Path,
+    additions: &[(&str, &str)],
+    force: bool,
+) -> Result<Vec<AddInstance>, GeectlError> {
+    let mut simulated = load_config_at(path)?.instances;
+    let mut simulated_text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(io_error(path, e)),
+    };
+    let mut outcomes = Vec::with_capacity(additions.len());
+    for (alias, url) in additions {
+        let (outcome, url) = check_add_instance_against(path, &simulated, alias, url, force)?;
+        if outcome != AddInstance::AlreadyPresent {
+            let new_text = splice_instance(
+                &simulated_text,
+                alias,
+                &url,
+                outcome == AddInstance::Replaced,
+                path,
+            )?;
+            let parsed = parse_config(&new_text, path)?;
+            // The splice is line-shaped: a header-shaped line
+            // inside a multiline string takes the entry into the
+            // string, where it parses clean and names no
+            // instance. The plan only passes when the resulting
+            // table actually carries this alias at this URL.
+            let landed = parsed.instances.iter().any(|(a, u)| {
+                a.eq_ignore_ascii_case(alias) && same_api_url(u, &url).unwrap_or(false)
+            });
+            if !landed {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "{}: cannot add '[instances] {alias}': the entry does not land in the [instances] table; rewrite the table as a plain [instances] section and retry",
+                        path.display()
+                    ),
+                ));
+            }
+            simulated = parsed.instances;
+            simulated_text = new_text;
+        }
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
+/// One addition judged against a given instance table: the file's
+/// table, or the simulated table a batch plan has built up.
+/// Returns the outcome and the validated URL.
+fn check_add_instance_against(
+    path: &Path,
+    current: &[(String, String)],
+    alias: &str,
+    url: &str,
+    force: bool,
+) -> Result<(AddInstance, String), GeectlError> {
     let mut seen_upper = HashMap::new();
     validate_alias(alias, &mut seen_upper, path)?;
     let url = validate_endpoint_url(url, &format!("{}: '[instances] {alias}'", path.display()))?;
-    let current = load_config_at(path)?;
     // The pair collision is against the aliases already
     // configured: adding `file_server` beside `server` (or the
     // reverse) splices a file the loader refuses, so the plan
@@ -1718,19 +1795,14 @@ pub fn check_add_instance(
     // re-adding it is judged below, not as a collision with
     // itself.
     let mut seen_upper: HashMap<String, String> = current
-        .instances
         .iter()
         .filter(|(a, _)| !a.eq_ignore_ascii_case(alias))
         .map(|(a, _)| (a.to_ascii_uppercase(), a.clone()))
         .collect();
     validate_alias(alias, &mut seen_upper, path)?;
-    if let Some((_, existing_url)) = current
-        .instances
-        .iter()
-        .find(|(a, _)| a.eq_ignore_ascii_case(alias))
-    {
+    if let Some((_, existing_url)) = current.iter().find(|(a, _)| a.eq_ignore_ascii_case(alias)) {
         if same_api_url(existing_url, &url).unwrap_or(false) {
-            return Ok(AddInstance::AlreadyPresent);
+            return Ok((AddInstance::AlreadyPresent, url));
         }
         if !force {
             return Err(GeectlError::new(
@@ -1746,7 +1818,6 @@ pub fn check_add_instance(
         // for one URL, and the loader refuses that — so the plan
         // fails here, before any write in the run lands.
         if let Some((other, _)) = current
-            .instances
             .iter()
             .find(|(a, u)| !a.eq_ignore_ascii_case(alias) && same_api_url(u, &url).unwrap_or(false))
         {
@@ -1758,10 +1829,9 @@ pub fn check_add_instance(
                 ),
             ));
         }
-        return Ok(AddInstance::Replaced);
+        return Ok((AddInstance::Replaced, url));
     }
     if let Some((other, _)) = current
-        .instances
         .iter()
         .find(|(a, u)| !a.eq_ignore_ascii_case(alias) && same_api_url(u, &url).unwrap_or(false))
     {
@@ -1773,7 +1843,7 @@ pub fn check_add_instance(
             ),
         ));
     }
-    Ok(AddInstance::Added)
+    Ok((AddInstance::Added, url))
 }
 
 /// Add an instance to the config file's `[instances]` table: the
@@ -2221,6 +2291,108 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::ConfigError, "{existing} + {added}");
             assert!(err.context.contains("collide"), "{}", err.context);
             assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn check_add_instances_refuses_a_planned_file_prefixed_pair() {
+        // Neither alias is in the file yet: judged one at a time
+        // against the file, both plan as added. The batch plan
+        // judges the second against the first, either order.
+        for additions in [
+            [
+                ("server", "https://api.example.org"),
+                ("file_server", "https://gitea.example.org"),
+            ],
+            [
+                ("file_server", "https://gitea.example.org"),
+                ("server", "https://api.example.org"),
+            ],
+        ] {
+            let dir = TempDir::new();
+            let path = dir.0.join("config.toml");
+            let err = check_add_instances(&path, &additions, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(err.context.contains("collide"), "{}", err.context);
+            assert!(!path.exists());
+        }
+        // A planned pair naming one URL twice is refused the same
+        // way, and a forced replace that frees a URL lets a later
+        // planned addition take it.
+        let dir = TempDir::new();
+        let path = dir.0.join("config.toml");
+        let err = check_add_instances(
+            &path,
+            &[
+                ("one", "https://api.example.org"),
+                ("two", "https://api.example.org"),
+            ],
+            false,
+        )
+        .unwrap_err();
+        assert!(err.context.contains("already names"), "{}", err.context);
+        fs::write(&path, "[instances]\na = \"https://api.one.example\"\n").unwrap();
+        let outcomes = check_add_instances(
+            &path,
+            &[
+                ("a", "https://api.two.example"),
+                ("b", "https://api.one.example"),
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcomes, vec![AddInstance::Replaced, AddInstance::Added]);
+    }
+
+    #[test]
+    fn check_add_instances_refuses_an_unspliceable_table_at_plan_time() {
+        // The plan simulates the splice: shapes the live write
+        // would refuse must refuse in the plan, before an earlier
+        // addition in the run writes anything.
+        for (tag, text, additions, force) in [
+            (
+                "inline",
+                "instances = { a = \"https://api.one.example\" }\n",
+                vec![("b", "https://api.two.example")],
+                false,
+            ),
+            (
+                "dotted",
+                "instances.a = \"https://api.one.example\"\n",
+                vec![("b", "https://api.two.example")],
+                false,
+            ),
+            (
+                "multiline-replace",
+                "[instances]\na = \"\"\"\nhttps://api.one.example\n\"\"\"\n",
+                vec![
+                    ("b", "https://api.two.example"),
+                    ("a", "https://api.three.example"),
+                ],
+                true,
+            ),
+            (
+                "escaped-replace",
+                "[instances]\n\"\\u0061\" = \"https://api.one.example\"\n",
+                vec![
+                    ("b", "https://api.two.example"),
+                    ("a", "https://api.three.example"),
+                ],
+                true,
+            ),
+            (
+                "header-in-string",
+                "cache_dir = \"\"\"\n[instances]\n\"\"\"\n",
+                vec![("b", "https://api.two.example")],
+                false,
+            ),
+        ] {
+            let dir = TempDir::new();
+            let path = dir.0.join("config.toml");
+            fs::write(&path, text).unwrap();
+            let err = check_add_instances(&path, &additions, force).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{tag}: {}", err.context);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "{tag}");
         }
     }
 
