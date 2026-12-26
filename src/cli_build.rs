@@ -17,9 +17,9 @@
 //! the payload names the written file; with `--all` it writes every
 //! listed file into the `--output` directory and the payload names
 //! each one. `check-constraints` takes the
-//! constraints document inline (`--constraints`): the one place raw
-//! XML crosses the public API, because there is no typed constraints
-//! model (#1431). `buildconfig` returns raw text: the payload carries it as
+//! constraints document inline (`--constraints`) and parses it into
+//! the typed constraints model before any request. `buildconfig`
+//! returns raw text: the payload carries it as
 //! one string and the text renders it verbatim, like `build-log`.
 //!
 //! Coordinate header (design rule 1):
@@ -517,8 +517,9 @@ pub enum BuildCommand {
         repository: String,
         /// The architecture the package builds for.
         arch: String,
-        /// The constraints document, as authored. Without it, an
-        /// empty body is posted, which the server accepts.
+        /// The constraints document, parsed into the typed model
+        /// before any request. Without it, an empty body is
+        /// posted, which the server accepts.
         #[arg(long)]
         constraints: Option<String>,
     },
@@ -1530,12 +1531,16 @@ pub fn run_build(
             arch,
             constraints,
         } => {
+            let parsed = constraints
+                .as_deref()
+                .map(crate::obs::BuildConstraints::parse)
+                .transpose()?;
             let workers = client.check_constraints(
                 &project,
                 &package,
                 &repository,
                 &arch,
-                constraints.as_deref(),
+                parsed.as_ref(),
             )?;
             let payload = json!({
                 "project": project,

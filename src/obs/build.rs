@@ -1,3 +1,4 @@
+use super::BuildConstraints;
 use super::DownloadMaster;
 use super::DryRun;
 use super::ExpandedPin;
@@ -4796,31 +4797,22 @@ impl<'a> ObsClient<'a> {
 
     /// The worker ids that satisfy `constraints` for `package` in
     /// `repository`/`arch`: a query, not a build — it creates or
-    /// modifies nothing, so it takes no dry-run guard. `constraints`
-    /// is the package's constraints XML (`_constraints`), passed
-    /// through as authored: there is no typed constraints model yet
-    /// (#1431), so this is the one place a raw XML document crosses
-    /// the public API. None posts an empty body, which the server
-    /// accepts. An empty list means no worker satisfies the
-    /// constraints (or no worker is registered). Requires OBS
-    /// credentials.
+    /// modifies nothing, so it takes no dry-run guard.
+    /// `constraints` is the typed `_constraints` model, rendered
+    /// here; no raw XML crosses the public API. None posts an
+    /// empty body, which the server accepts. An empty list means
+    /// no worker satisfies the constraints (or no worker is
+    /// registered). Requires OBS credentials.
     pub fn check_constraints(
         &self,
         project: &str,
         package: &str,
         repository: &str,
         arch: &str,
-        constraints: Option<&str>,
+        constraints: Option<&BuildConstraints>,
     ) -> Result<Vec<String>, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
-        if let Some(constraints) = constraints
-            && constraints.is_empty()
-        {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "invalid OBS constraints: empty".to_string(),
-            ));
-        }
+        let rendered = constraints.map(BuildConstraints::to_xml);
         let url = build_url(
             &self.base,
             &["worker"],
@@ -4834,7 +4826,7 @@ impl<'a> ObsClient<'a> {
         );
         let body = self
             .http
-            .post(&url, constraints.unwrap_or(""), &self.credentials)?;
+            .post(&url, rendered.as_deref().unwrap_or(""), &self.credentials)?;
         // The response is a `<directory>` of the matching workers,
         // one `<entry name="workerid"/>` each.
         parse_directory_entry_names(&body)
@@ -15755,7 +15747,10 @@ mod tests {
 
     #[test]
     fn check_constraints_posts_the_constraints_and_reads_worker_ids() {
-        let constraints = "<constraints><hardware><disk><size unit=\"G\">10</size></disk></hardware></constraints>";
+        let constraints = BuildConstraints::parse(
+            "<constraints><hardware><disk><size unit=\"G\">10</size></disk></hardware></constraints>",
+        )
+        .unwrap();
         let http = FakeHttp::new().with_post(
             "https://api.opensuse.org/worker?cmd=checkconstraints&project=testproject&package=foo&repository=standard&arch=x86_64",
             "<directory><entry name=\"worker1\"/><entry name=\"worker2\"/></directory>",
@@ -15767,7 +15762,7 @@ mod tests {
                 "foo",
                 "standard",
                 "x86_64",
-                Some(constraints),
+                Some(&constraints),
             )
             .unwrap();
         assert_eq!(workers, vec!["worker1".to_string(), "worker2".to_string()]);
@@ -15776,7 +15771,7 @@ mod tests {
             vec![(
                 "https://api.opensuse.org/worker?cmd=checkconstraints&project=testproject&package=foo&repository=standard&arch=x86_64"
                     .to_string(),
-                constraints.to_string(),
+                constraints.to_xml(),
                 true
             )]
         );
@@ -15810,15 +15805,9 @@ mod tests {
     }
 
     #[test]
-    fn check_constraints_rejects_empty_constraints_without_http() {
-        let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(
-            client
-                .check_constraints("testproject", "foo", "standard", "x86_64", Some(""))
-                .is_err()
-        );
-        assert!(http.post_calls().is_empty());
+    fn check_constraints_empty_document_refuses_at_parse() {
+        assert!(BuildConstraints::parse("").is_err());
+        assert!(BuildConstraints::parse("<constraints/>").is_err());
     }
 
     #[test]
