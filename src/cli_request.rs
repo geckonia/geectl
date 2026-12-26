@@ -87,7 +87,7 @@ use crate::obs::{
     RequestStaleness, RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState,
     ReviewTarget, RevisionSpec, SetBugownerPayload, SourceLinkStatus, SrFiling, SrPayload,
 };
-use crate::obs_name::valid_obs_name;
+use crate::obs_name::{is_plausible_devel_target, valid_obs_name};
 use crate::output::CommandOutput;
 use crate::plan::{add_plan, add_plan_lines};
 use crate::pull_request::{
@@ -1750,22 +1750,10 @@ pub fn run_request(
         RequestCommand::File {
             file,
             explicit_target_form,
-        } => file_request(
-            debug,
-            live,
-            instance,
-            &file,
-            None,
-            explicit_target_hint(&explicit_target_form),
-        ),
-        RequestCommand::Refile { file, supersede } => file_request(
-            debug,
-            live,
-            instance,
-            &file,
-            Some(&supersede),
-            explicit_target_hint("geectl"),
-        ),
+        } => file_request(debug, live, instance, &file, None, &explicit_target_form),
+        RequestCommand::Refile { file, supersede } => {
+            file_request(debug, live, instance, &file, Some(&supersede), "geectl")
+        }
         RequestCommand::FileSetBugowner {
             target_project,
             target_package,
@@ -2386,7 +2374,7 @@ fn file_request(
     instance: Option<&str>,
     file: &FileArgs,
     supersede: Option<&str>,
-    explicit_hint: &str,
+    explicit_target_form: &str,
 ) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(
@@ -2487,7 +2475,7 @@ fn file_request(
                 &file.source_package,
                 file.target_project.as_deref(),
                 file.target_package.as_deref(),
-                explicit_hint,
+                explicit_target_form,
             )?;
             let mut resolved = file.clone();
             resolved.target_project = Some(target_project);
@@ -2539,7 +2527,7 @@ fn file_request(
                         &also.source_package,
                         also.target_project.as_deref(),
                         also.target_package.as_deref(),
-                        "name target_project in its --also-submit-json object",
+                        "also-submit",
                     )?;
                     let mut also_payload = SrPayload::new(
                         &also.source_project,
@@ -2656,32 +2644,49 @@ fn file_request(
 }
 
 /// The explicit-target form the no-recorded-devel refusal names,
-/// per caller surface: the geectl flag, or the osc shim's
-/// positional form for a bare `sr`.
-fn explicit_target_hint(form: &str) -> &'static str {
-    match form {
-        "osc-sr" => "pass the target explicitly (`sr DESTPRJ [DESTPKG]`)",
-        _ => "pass --target-project explicitly",
+/// per caller surface: the geectl flag, the osc shim's
+/// positional form for a bare `sr`, or the `--also-submit-json`
+/// object fields. When the target package must be named too —
+/// a devel source whose Factory package can carry another
+/// name — every form names the package as required, never as
+/// a default the devel name fills.
+fn explicit_target_hint(form: &str, package_required: bool) -> &'static str {
+    match (form, package_required) {
+        ("osc-sr", true) => "pass the target explicitly (`sr DESTPRJ DESTPKG`)",
+        ("osc-sr", false) => "pass the target explicitly (`sr DESTPRJ [DESTPKG]`)",
+        ("also-submit", true) => {
+            "name target_project and target_package in its --also-submit-json object"
+        }
+        ("also-submit", false) => "name target_project in its --also-submit-json object",
+        (_, true) => "pass --target-project and --target-package explicitly",
+        (_, false) => "pass --target-project explicitly",
     }
 }
 
 /// Resolve one submit pair's target for `file`: explicit values win; an
-/// omitted target package defaults to the source package, like
-/// osc; an omitted target project resolves from the recorded devel
+/// omitted target package defaults to the recorded package, else
+/// the source package, like osc; an omitted target project
+/// resolves from the recorded devel
 /// project and package of the source in openSUSE:Factory (the
 /// `remote devel-project` read the forward flow uses) — the devel
 /// project itself, or Factory when the source IS the recorded
 /// devel. The record is read for the target package — the explicit
 /// one when given, else the source package — so a rename keeps its
-/// Factory name. No recorded devel refuses with the change-devel
-/// command: the target cannot be guessed.
+/// Factory name. A renamed devel package resolves through
+/// the reverse lookup in
+/// [`ObsClient::default_submit_target`]. No recorded devel
+/// refuses: the target cannot be guessed, and a devel source
+/// with no explicit target package is never steered to a new
+/// Factory package under the devel name — the refusal names
+/// the explicit target package and recording the devel for
+/// the intended Factory package instead.
 fn resolve_submit_target(
     client: &ObsClient,
     source_project: &str,
     source_package: &str,
     target_project: Option<&str>,
     target_package: Option<&str>,
-    explicit_hint: &str,
+    explicit_target_form: &str,
 ) -> Result<(String, String), GeectlError> {
     if let Some(target_project) = target_project {
         let target_package = target_package
@@ -2700,11 +2705,33 @@ fn resolve_submit_target(
     let Some((project, package)) =
         client.default_submit_target(source_project, source_package, factory_package)?
     else {
+        // A devel source with no explicit target package: the
+        // Factory package can carry another name, and no
+        // record resolved it. Naming only the target project
+        // would default the package to the devel name and
+        // file a new Factory package under it, so the refusal
+        // requires the package explicitly and records the
+        // devel for the intended Factory package, never for a
+        // guessed `openSUSE:Factory/<devel-name>`.
+        if target_package.is_none() && is_plausible_devel_target(source_project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "no recorded devel project for {source_project}/{source_package} in openSUSE:Factory; {}",
+                    explicit_target_hint(explicit_target_form, true)
+                ),
+            )
+            .with_remediation(format!(
+                "name the intended openSUSE:Factory package explicitly, or record {source_project}/{source_package} as its devel project first"
+            )));
+        }
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
-                "no recorded devel project for openSUSE:Factory/{factory_package} for {}/{}; {explicit_hint}",
-                source_project, source_package
+                "no recorded devel project for openSUSE:Factory/{factory_package} for {}/{}; {}",
+                source_project,
+                source_package,
+                explicit_target_hint(explicit_target_form, false)
             ),
         )
         .with_remediation(change_devel_remediation(
@@ -8977,12 +9004,30 @@ mod tests {
         // The osc shim's bare `sr` refusal names the positional
         // form it takes; every other caller names the flag.
         assert_eq!(
-            explicit_target_hint("osc-sr"),
+            explicit_target_hint("osc-sr", false),
             "pass the target explicitly (`sr DESTPRJ [DESTPKG]`)"
         );
         assert_eq!(
-            explicit_target_hint("geectl"),
+            explicit_target_hint("geectl", false),
             "pass --target-project explicitly"
+        );
+        // A devel source whose Factory package can carry
+        // another name must name the package in every form.
+        assert_eq!(
+            explicit_target_hint("osc-sr", true),
+            "pass the target explicitly (`sr DESTPRJ DESTPKG`)"
+        );
+        assert_eq!(
+            explicit_target_hint("geectl", true),
+            "pass --target-project and --target-package explicitly"
+        );
+        assert_eq!(
+            explicit_target_hint("also-submit", true),
+            "name target_project and target_package in its --also-submit-json object"
+        );
+        assert_eq!(
+            explicit_target_hint("also-submit", false),
+            "name target_project in its --also-submit-json object"
         );
     }
 
@@ -9001,7 +9046,7 @@ mod tests {
                 &file.source_package,
                 file.target_project.as_deref(),
                 file.target_package.as_deref(),
-                "pass --target-project explicitly",
+                "geectl",
             )
             .unwrap(),
             ("devel:languages:python".to_string(), "foo".to_string())
@@ -9022,7 +9067,7 @@ mod tests {
                 &file.source_package,
                 file.target_project.as_deref(),
                 file.target_package.as_deref(),
-                "pass --target-project explicitly",
+                "geectl",
             )
             .unwrap(),
             ("devel:languages:python".to_string(), "bar".to_string())
@@ -9046,7 +9091,7 @@ mod tests {
                 &file.source_package,
                 file.target_project.as_deref(),
                 file.target_package.as_deref(),
-                "pass --target-project explicitly",
+                "geectl",
             )
             .unwrap(),
             (
@@ -9073,7 +9118,7 @@ mod tests {
                 &file.source_package,
                 file.target_project.as_deref(),
                 file.target_package.as_deref(),
-                "pass --target-project explicitly",
+                "geectl",
             )
             .unwrap(),
             ("openSUSE:Factory".to_string(), "foo".to_string())
@@ -9099,7 +9144,7 @@ mod tests {
                 &file.source_package,
                 file.target_project.as_deref(),
                 file.target_package.as_deref(),
-                "pass --target-project explicitly",
+                "geectl",
             )
             .unwrap(),
             ("devel:languages:python".to_string(), "bar".to_string())
@@ -9128,7 +9173,7 @@ mod tests {
                 &file.source_package,
                 file.target_project.as_deref(),
                 file.target_package.as_deref(),
-                "pass --target-project explicitly",
+                "geectl",
             )
             .unwrap(),
             ("devel:languages:python".to_string(), "foo".to_string())
@@ -9154,7 +9199,7 @@ mod tests {
             &file.source_package,
             file.target_project.as_deref(),
             file.target_package.as_deref(),
-            "pass --target-project explicitly",
+            "geectl",
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -9204,7 +9249,7 @@ mod tests {
             &file.source_package,
             file.target_project.as_deref(),
             file.target_package.as_deref(),
-            "pass --target-project explicitly",
+            "geectl",
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -9230,6 +9275,111 @@ mod tests {
         );
         assert!(
             !err.remediation().contains("file-change-devel"),
+            "remediation: {}",
+            err.remediation()
+        );
+    }
+
+    #[test]
+    fn resolve_submit_target_defaults_a_renamed_devel_to_its_factory_package() {
+        // No target named: the renamed devel package resolves
+        // to the Factory package recording it, never to a new
+        // Factory package under the devel name.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let file = file_args_for_target("devel:languages:python", "python-foo");
+        assert_eq!(
+            resolve_submit_target(
+                &client,
+                &file.source_project,
+                &file.source_package,
+                file.target_project.as_deref(),
+                file.target_package.as_deref(),
+                "geectl",
+            )
+            .unwrap(),
+            ("openSUSE:Factory".to_string(), "foo".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_submit_target_refusal_for_a_devel_source_names_no_guessed_factory_package() {
+        // No Factory package records the devel source: the
+        // refusal must not steer the filer to a new Factory
+        // package under the devel name. It names the explicit
+        // target package instead, and the remediation records
+        // the devel for the intended Factory package.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let file = file_args_for_target("devel:languages:python", "python-foo");
+        let err = resolve_submit_target(
+            &client,
+            &file.source_project,
+            &file.source_package,
+            file.target_project.as_deref(),
+            file.target_package.as_deref(),
+            "geectl",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("--target-package"),
+            "context: {}",
+            err.context
+        );
+        assert!(
+            !err.context.contains("openSUSE:Factory/python-foo"),
+            "context: {}",
+            err.context
+        );
+        assert!(
+            !err.remediation().contains("file-change-devel"),
+            "remediation: {}",
+            err.remediation()
+        );
+        assert!(
+            !err.remediation().contains("openSUSE:Factory/python-foo"),
+            "remediation: {}",
+            err.remediation()
+        );
+        assert!(
+            err.remediation().contains("intended"),
             "remediation: {}",
             err.remediation()
         );

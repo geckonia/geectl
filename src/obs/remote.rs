@@ -84,7 +84,7 @@ use crate::auth::{Credentials, OBS_BEARER_USERNAME_GUIDANCE};
 use crate::debug::{flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::{valid_obs_login, valid_obs_name};
+use crate::obs_name::{is_plausible_devel_target, valid_obs_login, valid_obs_name};
 use crate::plan::{plan_bypass_suffix, truncate_plan_text};
 use crate::spec::extract_spec_version;
 use crate::text::has_suffix_ci;
@@ -4115,26 +4115,63 @@ impl<'a> ObsClient<'a> {
     /// target carries, never assumed to be the source name. When the
     /// source IS the recorded devel project and package, the target
     /// is Factory itself — a devel filing goes to Factory, never to
-    /// itself. None when Factory records no devel for the package:
-    /// the caller names the target explicitly instead.
+    /// itself.
+    ///
+    /// A renamed devel package carries a name no Factory
+    /// package carries, so the by-name record misses it: when
+    /// the record is missing or names another devel and the
+    /// source could be a devel project, the reverse lookup
+    /// ([`ObsClient::factory_packages_developed_in`]) resolves
+    /// the source pair. One Factory dependent is the target —
+    /// a devel filing goes to Factory under the Factory name,
+    /// never to a new package under the devel name, and never
+    /// to a same-named Factory package's devel. Several
+    /// dependents prove no single target and refuse naming
+    /// them. An explicit Factory package (`factory_package`
+    /// naming a package other than the source) is the lookup
+    /// key the caller chose: the reverse result never
+    /// overrides it, so a dependent under another name leaves
+    /// the by-name record standing. None when no record
+    /// resolves: the caller names the target explicitly
+    /// instead.
     pub fn default_submit_target(
         &self,
         source_project: &str,
         source_package: &str,
         factory_package: &str,
     ) -> Result<Option<(String, String)>, GeectlError> {
-        match self.devel_project(FACTORY_PROJECT, factory_package)? {
-            Some(record)
-                if record.project == source_project && record.package == source_package =>
-            {
-                Ok(Some((
-                    FACTORY_PROJECT.to_string(),
-                    factory_package.to_string(),
-                )))
-            }
-            Some(record) => Ok(Some((record.project, record.package))),
-            None => Ok(None),
+        let record = self.devel_project(FACTORY_PROJECT, factory_package)?;
+        if let Some(record) = &record
+            && record.project == source_project
+            && record.package == source_package
+        {
+            return Ok(Some((
+                FACTORY_PROJECT.to_string(),
+                factory_package.to_string(),
+            )));
         }
+        // Only a plausible devel source can be the recorded
+        // devel the reverse lookup resolves; a home or branch
+        // source defaults through the by-name record alone.
+        if is_plausible_devel_target(source_project) && factory_package == source_package {
+            let dependents = self.factory_packages_developed_in(source_project, source_package)?;
+            match dependents.as_slice() {
+                [] => {}
+                [factory_package] => {
+                    return Ok(Some((FACTORY_PROJECT.to_string(), factory_package.clone())));
+                }
+                several => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "several openSUSE:Factory packages record devel {source_project}/{source_package}: {}; name the target explicitly",
+                            several.join(", ")
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(record.map(|record| (record.project, record.package)))
     }
 
     /// Return the devel package's Version of `package`, or None when
@@ -10048,6 +10085,156 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.devel_project("openSUSE:Factory", "foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
+    }
+
+    #[test]
+    fn default_submit_target_returns_factory_for_a_renamed_devel() {
+        // The source is the recorded devel of Factory `foo`
+        // under the renamed devel name `python-foo`, and no
+        // Factory package carries the devel name: the reverse
+        // lookup finds the Factory name, so the target is
+        // Factory `foo`, never a new `Factory/python-foo`.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .default_submit_target("devel:languages:python", "python-foo", "python-foo")
+                .unwrap(),
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+    }
+
+    #[test]
+    fn default_submit_target_renamed_devel_wins_over_a_same_named_factory_package() {
+        // A same-named Factory package recording another devel
+        // does not divert the renamed devel package: the
+        // source is the recorded devel of Factory `foo`, so
+        // the target is Factory `foo`.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                "<package name=\"python-foo\" project=\"openSUSE:Factory\"><devel project=\"devel:other\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .default_submit_target("devel:languages:python", "python-foo", "python-foo")
+                .unwrap(),
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+    }
+
+    #[test]
+    fn default_submit_target_refuses_when_several_factory_packages_record_the_devel() {
+        // Two Factory packages record the same devel package:
+        // no single target is proven, so the lookup refuses
+        // naming both instead of guessing one.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"2\"><package name=\"foo\" project=\"openSUSE:Factory\"/><package name=\"bar\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "qux devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .default_submit_target("devel:languages:python", "python-foo", "python-foo")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("bar") && err.context.contains("foo"),
+            "context: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn default_submit_target_explicit_factory_package_is_not_overridden_by_the_reverse_lookup() {
+        // The caller named Factory `bar` explicitly: its
+        // recorded devel stands, even though the source is
+        // also the recorded devel of Factory `foo`.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:other\" package=\"bar\"/></package>",
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "qux devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .default_submit_target("devel:languages:python", "python-foo", "bar")
+                .unwrap(),
+            Some(("devel:other".to_string(), "bar".to_string()))
+        );
     }
 
     #[test]
