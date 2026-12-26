@@ -16,10 +16,12 @@ on:
 permissions:
   contents: read
 
-# Monthly + manual: one pin check at a time.
+# Monthly + manual: one pin check at a time. Queued runs wait
+# instead of replacing a pending run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   toolchain-pin:
