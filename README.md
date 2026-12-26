@@ -220,7 +220,7 @@ The config file (`$XDG_CONFIG_HOME/geectl/config.toml`, default
 credential status (username only for Basic auth, never a secret
 value; a Basic resolution carries a fallback-only warning naming
 the preferred SSH form);
-`config init` writes the template and refuses to overwrite.
+`config init` writes the template under `--live` (dry-run by default) and refuses to overwrite.
 
 There is no keyring backend: it needs a platform secret service, which
 only serves interactive use. Credentials come from environment variables

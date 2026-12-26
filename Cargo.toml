@@ -13,13 +13,20 @@ categories = ["command-line-utilities"]
 # (agent instructions, CI workflows, lint and toolchain config,
 # scripts) stays out of the .crate, and a new top-level entry
 # ships only when listed here. clippy.toml ships because the
-# library test suite reads it; packaging/ ships because the
-# prune templates under it are embedded at compile time.
+# library test suite reads it; .cargo/config.toml ships because
+# the test suite needs its RUST_MIN_STACK (building the CLI
+# command tree overflows the default test-thread stack);
+# packaging/ ships because the prune templates under it are
+# embedded at compile time. The bump-version tests exercise
+# repository machinery (scripts/, crates/, a git worktree) and
+# gate on a git checkout, so the shipped suite passes from the
+# .crate without them.
 include = [
     "/Cargo.toml",
     "/LICENSE",
     "/README.md",
     "/clippy.toml",
+    "/.cargo/config.toml",
     "/src/**/*",
     "/benches/**/*",
     "/tests/**/*",

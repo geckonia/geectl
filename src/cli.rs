@@ -403,7 +403,8 @@ pub enum ConfigCommand {
         resolve_identity: bool,
     },
     /// Write the config template (endpoints only). Refuses if the
-    /// file already exists.
+    /// file already exists. Dry-run is the default (only the plan
+    /// is printed); `--live` writes the config.
     Init,
     /// Import instance mappings from an oscrc file (one-time
     /// migration). Reads the oscrc file once, on explicit request —

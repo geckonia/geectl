@@ -7055,7 +7055,7 @@ _geectl__subcmd__commit_commands() {
 _geectl__subcmd__config_commands() {
     local commands; commands=(
 'show:Show the effective config\: endpoint URLs with their source, and credential status (never a secret value)' \
-'init:Write the config template (endpoints only). Refuses if the file already exists' \
+'init:Write the config template (endpoints only). Refuses if the file already exists. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'import-oscrc:Import instance mappings from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mappings into the config \`\[instances\]\` table\: every section carrying a username, one named instance each. The password is never stored and never printed\: set the printed \`GEECTL_OBS_SSH_KEY_<ALIAS>\` variable yourself (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings → Credentials → Keys, not on the OBS profile), or the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable as a Basic fallback only, never beside the SSH key. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -7065,7 +7065,7 @@ _geectl__subcmd__config_commands() {
 _geectl__subcmd__config__subcmd__help_commands() {
     local commands; commands=(
 'show:Show the effective config\: endpoint URLs with their source, and credential status (never a secret value)' \
-'init:Write the config template (endpoints only). Refuses if the file already exists' \
+'init:Write the config template (endpoints only). Refuses if the file already exists. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'import-oscrc:Import instance mappings from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mappings into the config \`\[instances\]\` table\: every section carrying a username, one named instance each. The password is never stored and never printed\: set the printed \`GEECTL_OBS_SSH_KEY_<ALIAS>\` variable yourself (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings → Credentials → Keys, not on the OBS profile), or the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable as a Basic fallback only, never beside the SSH key. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -7779,7 +7779,7 @@ _geectl__subcmd__help__subcmd__commit_commands() {
 _geectl__subcmd__help__subcmd__config_commands() {
     local commands; commands=(
 'show:Show the effective config\: endpoint URLs with their source, and credential status (never a secret value)' \
-'init:Write the config template (endpoints only). Refuses if the file already exists' \
+'init:Write the config template (endpoints only). Refuses if the file already exists. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'import-oscrc:Import instance mappings from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mappings into the config \`\[instances\]\` table\: every section carrying a username, one named instance each. The password is never stored and never printed\: set the printed \`GEECTL_OBS_SSH_KEY_<ALIAS>\` variable yourself (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings → Credentials → Keys, not on the OBS profile), or the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable as a Basic fallback only, never beside the SSH key. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
     )
     _describe -t commands 'geectl help config commands' commands "$@"
