@@ -235,10 +235,10 @@ pub mod validators {
     pub use opensuse_source_validator::validators::{
         BaselibsValidator, ByteContentValidator, ChangelogInputs, ChangelogValidator,
         CommittedFiles, CopyrightHolderValidator, EffectivePackage, Finding,
-        PatchesAppliedValidator, RustServiceValidator, Severity, SourceFilesValidator,
-        SourceUrlValidator, SourceValidator, SpecIdentity, SpecShapeValidator, TargetKind,
-        ValidationCtx, ValidatorRegistry, ValidatorReport, VersionDowngradeValidator,
-        partition_findings, target_kind_for,
+        ForbiddenFilesPathsValidator, PatchesAppliedValidator, RustServiceValidator, Severity,
+        SourceFilesValidator, SourceUrlValidator, SourceValidator, SpecIdentity,
+        SpecShapeValidator, TargetKind, ValidationCtx, ValidatorRegistry, ValidatorReport,
+        VersionDowngradeValidator, partition_findings, target_kind_for,
     };
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::validators::{

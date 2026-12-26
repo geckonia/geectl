@@ -77,6 +77,23 @@ fn clean_package_passes_and_reports_skipped() {
 }
 
 #[test]
+fn forbidden_files_path_fails() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("foo");
+    package(
+        &dir,
+        &GOOD_SPEC.replace("%license LICENSE", "/usr/man/man1/foo.1.gz"),
+    );
+    let out = run(&[&dir]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout: {stdout}");
+    assert!(
+        stdout.contains("error: files-forbidden-path:"),
+        "forbidden path finding: {stdout}"
+    );
+}
+
+#[test]
 fn missing_source_file_fails() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path().join("foo");
