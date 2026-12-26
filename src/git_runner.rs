@@ -315,22 +315,332 @@ pub(crate) fn classify_git_failure(stderr: &str) -> ErrorKind {
     }
 }
 
-pub(crate) fn git_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
+/// The context text of a failed `git` run: the subcommand and the
+/// bounded, credential-redacted stderr. Split out of `git_error`
+/// so a caller that names the operation in its own words (the
+/// upstream lookup below) carries the same bounded text instead
+/// of re-deriving it.
+fn git_failure_context(subcommand: &str, stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     // Git names the remote URL in a failure line, so a URL with
     // embedded credentials would reach the error message verbatim:
     // redact before surfacing — and before the bound, so a
     // credential past the cut cannot leak its userinfo prefix.
-    // Classification still reads the raw text — its tokens survive
-    // redaction, and the kind must not change with the message.
     let redacted = redact_credentials_in_text(&text);
     let bounded: String = redacted.chars().take(2048).collect();
-    let message = if bounded.trim().is_empty() {
+    if bounded.trim().is_empty() {
         format!("git {subcommand} failed")
     } else {
         format!("git {subcommand} failed: {}", bounded.trim())
+    }
+}
+
+pub(crate) fn git_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
+    // Classification reads the raw text — its tokens survive
+    // redaction, and the kind must not change with the message.
+    let text = String::from_utf8_lossy(stderr);
+    GeectlError::new(
+        classify_git_failure(&text),
+        git_failure_context(subcommand, stderr),
+    )
+}
+
+/// Where `HEAD` points in `dir`: a local branch, a detached
+/// HEAD, or a non-branch ref HEAD was symref'd to by hand
+/// (`refs/remotes/origin/main` and kin). The full ref decides:
+/// the abbreviated form of a non-branch ref reads like a branch
+/// name (`origin/main`), so a caller that needs a branch must
+/// never take it for one.
+pub(crate) enum HeadBranch {
+    /// `HEAD` is symref'd to `refs/heads/<name>`.
+    Branch(String),
+    /// `HEAD` names a commit directly.
+    Detached,
+    /// `HEAD` is symref'd to a ref outside `refs/heads/`.
+    NonBranch(String),
+}
+
+/// Read where `HEAD` points in `dir`. `symbolic-ref`, not
+/// `rev-parse --abbrev-ref HEAD`: an unborn branch (no commit
+/// yet) still names its branch here, while rev-parse fails on
+/// the missing HEAD commit — and the abbreviated form misreads
+/// a non-branch symref as a branch name. Exit 1 is a detached
+/// HEAD; anything else is a checkout git cannot read, and a
+/// success with no ref is a failure too, never a detached HEAD.
+pub(crate) fn head_branch(dir: &Path) -> Result<HeadBranch, GeectlError> {
+    let out = run_git(dir, "symbolic-ref", &["--quiet", "HEAD"], &[])?;
+    if !out.success {
+        if out.code == Some(1) {
+            return Ok(HeadBranch::Detached);
+        }
+        return Err(git_error("symbolic-ref", &out.stderr));
+    }
+    let full = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if full.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "git symbolic-ref returned no ref for HEAD",
+        ));
+    }
+    match full.strip_prefix("refs/heads/") {
+        Some(branch) if !branch.is_empty() => Ok(HeadBranch::Branch(branch.to_string())),
+        _ => Ok(HeadBranch::NonBranch(full)),
+    }
+}
+
+/// The upstream head SHA (`@{u}`) of the branch checked out in
+/// `dir`: `Ok(Some(sha))` when the upstream resolves, `Ok(None)`
+/// only when the checkout genuinely has no upstream — a detached
+/// HEAD, or a branch with neither `branch.<name>.remote` nor
+/// `branch.<name>.merge` configured. An upstream that is
+/// configured but cannot be resolved (a remote-tracking ref that
+/// is gone, a remote that does not exist, half of the pair
+/// configured), like HEAD symref'd to a non-branch ref, is a
+/// lookup failure and an error, never `None`:
+/// callers lease a push against this head or skip an outdated
+/// check on `None`, so reading a failed lookup as no upstream
+/// would push unleased or skip the check silently.
+pub(crate) fn upstream_head(dir: &Path) -> Result<Option<String>, GeectlError> {
+    resolve_upstream(dir, &["@{u}"])
+}
+
+/// The upstream's full ref name (`refs/remotes/origin/<branch>`),
+/// under the same `None`-only-when-genuinely-absent rule as
+/// [`upstream_head`].
+pub(crate) fn upstream_full_ref(dir: &Path) -> Result<Option<String>, GeectlError> {
+    resolve_upstream(dir, &["--symbolic-full-name", "@{u}"])
+}
+
+/// The upstream's abbreviated ref name (`origin/<branch>`), under
+/// the same `None`-only-when-genuinely-absent rule as
+/// [`upstream_head`].
+pub(crate) fn upstream_abbrev_ref(dir: &Path) -> Result<Option<String>, GeectlError> {
+    resolve_upstream(
+        dir,
+        &["--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+    )
+}
+
+/// Resolve `@{u}` with `rev-parse` `args`, distinguishing a
+/// genuinely absent upstream from a failed lookup. The absence
+/// decision reads the branch's upstream configuration, never the
+/// `rev-parse` exit: both fail with 128, and the stderr wording
+/// is not a contract. A branch with either half of the pair
+/// configured has an upstream the lookup must resolve or refuse
+/// on; a detached HEAD has no branch to configure one on.
+fn resolve_upstream(dir: &Path, args: &[&str]) -> Result<Option<String>, GeectlError> {
+    if !upstream_configured(dir)? {
+        return Ok(None);
+    }
+    let out = run_git(dir, "rev-parse", args, &[])?;
+    if !out.success {
+        return Err(upstream_lookup_error("rev-parse", &out.stderr));
+    }
+    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if resolved.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "the checkout's upstream could not be resolved: git rev-parse returned no upstream",
+        ));
+    }
+    Ok(Some(resolved))
+}
+
+/// The upstream configuration of the branch checked out in
+/// `dir`: each half of `branch.<name>.remote` /
+/// `branch.<name>.merge` when present, an empty value included
+/// — a configured empty half is a lookup that fails, not an
+/// absent upstream. `None` only for a detached HEAD, which has
+/// no branch to configure an upstream on. HEAD symref'd to a
+/// non-branch ref, or a branch or config git cannot read, is
+/// an error, never "no upstream": that reading is what
+/// [`resolve_upstream`] refuses to conflate with a failed
+/// lookup, and a caller that only names the upstream (the
+/// update plan, whose fetch can restore a gone tracking ref)
+/// still tells the two apart.
+struct UpstreamConfig {
+    remote: Option<String>,
+    merge: Option<String>,
+}
+
+fn upstream_config(dir: &Path) -> Result<Option<UpstreamConfig>, GeectlError> {
+    let branch = match head_branch(dir)? {
+        HeadBranch::Branch(branch) => branch,
+        HeadBranch::Detached => return Ok(None),
+        HeadBranch::NonBranch(full) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "the checkout's upstream could not be resolved: HEAD points at {full}, not a branch"
+                ),
+            ));
+        }
     };
-    GeectlError::new(classify_git_failure(&text), message)
+    Ok(Some(UpstreamConfig {
+        remote: config_value(dir, &format!("branch.{branch}.remote"))?,
+        merge: config_value(dir, &format!("branch.{branch}.merge"))?,
+    }))
+}
+
+/// Whether the branch checked out in `dir` has an upstream
+/// configured: either half of the pair present, under the
+/// [`upstream_config`] rules for a detached HEAD and a
+/// non-branch symref.
+pub(crate) fn upstream_configured(dir: &Path) -> Result<bool, GeectlError> {
+    Ok(upstream_config(dir)?
+        .is_some_and(|config| config.remote.is_some() || config.merge.is_some()))
+}
+
+/// Whether `git fetch origin` can restore the checkout's
+/// upstream tracking ref, so a caller that does not fetch (the
+/// update plan) may name the rebase the live fetch would then
+/// resolve. True only for the gone-tracking-ref shape: both
+/// halves of the pair configured, the remote the live fetch
+/// fetches (`origin`, with a URL configured), a merge ref that
+/// names a branch, and an origin fetch refspec mapping that
+/// merge ref to a tracking ref. Every other configured but
+/// unresolvable upstream — an unknown remote, half of the
+/// pair, a remote the origin fetch does not restore, a
+/// malformed merge ref, no mapping fetch refspec — stays
+/// unresolvable after that fetch and reads false, so the
+/// caller refuses it like the live path refuses after
+/// fetching. A HEAD or config git cannot read is an error.
+pub(crate) fn upstream_restorable_by_origin_fetch(dir: &Path) -> Result<bool, GeectlError> {
+    let Some(config) = upstream_config(dir)? else {
+        return Ok(false);
+    };
+    let (Some(remote), Some(merge)) = (config.remote, config.merge) else {
+        return Ok(false);
+    };
+    if remote != "origin" || !merge_names_a_branch(dir, &merge)? {
+        return Ok(false);
+    }
+    if !config_values(dir, "remote.origin.url")?
+        .iter()
+        .any(|url| !url.trim().is_empty())
+    {
+        return Ok(false);
+    }
+    let refspecs = config_values(dir, "remote.origin.fetch")?;
+    // A negative refspec excludes refs from the fetch; which
+    // ones it excludes is not judged here, so its presence
+    // refuses the shape instead of promising a restore the
+    // exclusion may prevent.
+    if refspecs.iter().any(|spec| spec.starts_with('^')) {
+        return Ok(false);
+    }
+    for spec in &refspecs {
+        if let Some(dst) = fetch_refspec_destination(spec, &merge)
+            && ref_is_well_formed(dir, &dst)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a `branch.<name>.merge` value names a branch:
+/// `refs/heads/<branch>` with a well-formed ref. Anything
+/// else — a bare branch name, a tag ref, an empty value —
+/// names no branch a fetch restores a tracking ref for.
+fn merge_names_a_branch(dir: &Path, merge: &str) -> Result<bool, GeectlError> {
+    match merge.strip_prefix("refs/heads/") {
+        Some(branch) if !branch.is_empty() => ref_is_well_formed(dir, merge),
+        _ => Ok(false),
+    }
+}
+
+/// Whether git accepts `name` as a ref name under `refs/`.
+/// A name git rejects reads false; the check itself failing
+/// to run is the runner's error, never a judgement. The
+/// `refs/` prefix is judged here, never passed through: a
+/// destination outside it is no tracking ref, and a leading
+/// `-` would parse as a `check-ref-format` option instead of
+/// the name.
+fn ref_is_well_formed(dir: &Path, name: &str) -> Result<bool, GeectlError> {
+    if !name.starts_with("refs/") {
+        return Ok(false);
+    }
+    let out = run_git(dir, "check-ref-format", &[name], &[])?;
+    Ok(out.success)
+}
+
+/// The tracking ref a fetch refspec maps `merge` to, when it
+/// maps it at all: an exact source, or a single-`*` source
+/// pattern whose capture fills the destination's `*`. A
+/// refspec with no destination writes `FETCH_HEAD` only, and
+/// a source that is not the merge ref (an abbreviated branch
+/// name included) maps some other ref, so neither restores
+/// this upstream.
+fn fetch_refspec_destination(refspec: &str, merge: &str) -> Option<String> {
+    let spec = refspec.strip_prefix('+').unwrap_or(refspec);
+    let (src, dst) = spec.split_once(':')?;
+    if dst.is_empty() {
+        return None;
+    }
+    let Some((src_prefix, src_suffix)) = src.split_once('*') else {
+        return (src == merge && !dst.contains('*')).then(|| dst.to_string());
+    };
+    if src_suffix.contains('*') {
+        return None;
+    }
+    let captured = merge.strip_prefix(src_prefix)?.strip_suffix(src_suffix)?;
+    let (dst_prefix, dst_suffix) = dst.split_once('*')?;
+    if dst_suffix.contains('*') {
+        return None;
+    }
+    Some(format!("{dst_prefix}{captured}{dst_suffix}"))
+}
+
+/// One config value, `None` when the key is absent. Exit 1 is
+/// a missing key; anything else is a config git cannot read,
+/// which must not read as absent.
+fn config_value(dir: &Path, key: &str) -> Result<Option<String>, GeectlError> {
+    let out = run_git(dir, "config", &["--get", key], &[])?;
+    if out.success {
+        return Ok(Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        ));
+    }
+    if out.code == Some(1) {
+        return Ok(None);
+    }
+    Err(upstream_lookup_error("config", &out.stderr))
+}
+
+/// Every value of a multi-valued config key, empty when the
+/// key is absent, under the [`config_value`] exit rules.
+fn config_values(dir: &Path, key: &str) -> Result<Vec<String>, GeectlError> {
+    let out = run_git(dir, "config", &["--get-all", key], &[])?;
+    if out.success {
+        return Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect());
+    }
+    if out.code == Some(1) {
+        return Ok(Vec::new());
+    }
+    Err(upstream_lookup_error("config", &out.stderr))
+}
+
+/// A failed upstream lookup, in the lookup's own words with the
+/// git failure carried after them: the caller refuses, and the
+/// message never reads as a checkout with no upstream. The kind
+/// still classifies from the raw stderr, as `git_error` does.
+fn upstream_lookup_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
+    let text = String::from_utf8_lossy(stderr);
+    GeectlError::new(
+        classify_git_failure(&text),
+        format!(
+            "the checkout's upstream could not be resolved: {}",
+            git_failure_context(subcommand, stderr)
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -350,6 +660,286 @@ mod tests {
     }
 
     use super::*;
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = run_git(dir, args[0], &args[1..], &[]).unwrap();
+        assert!(
+            out.success,
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn upstream_resolution_tells_no_upstream_from_a_failed_lookup() {
+        let dir = crate::obs::test_support::TestTempDir::new("upstream-resolution");
+        let root = &dir.0;
+        git_ok(root, &["init", "--quiet", "-b", "main"]);
+        // A real origin remote: without its fetch refspec,
+        // refs/remotes/origin/main is not a remote-tracking
+        // branch and @{u} cannot resolve through it.
+        git_ok(root, &["remote", "add", "origin", root.to_str().unwrap()]);
+        git_ok(root, &["config", "--local", "user.name", "geectl"]);
+        git_ok(
+            root,
+            &["config", "--local", "user.email", "geectl@localhost"],
+        );
+        // An unborn branch has no upstream and no HEAD commit:
+        // genuinely absent, not a lookup failure.
+        assert_eq!(upstream_head(root).unwrap(), None);
+        std::fs::write(root.join("foo.spec"), "Name: foo\n").unwrap();
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "--quiet", "-m", "initial"]);
+        let head =
+            String::from_utf8_lossy(&run_git(root, "rev-parse", &["HEAD"], &[]).unwrap().stdout)
+                .trim()
+                .to_string();
+
+        // No upstream configured: genuinely absent, not an error.
+        assert_eq!(upstream_head(root).unwrap(), None);
+        assert_eq!(upstream_full_ref(root).unwrap(), None);
+        assert_eq!(upstream_abbrev_ref(root).unwrap(), None);
+        assert!(!upstream_configured(root).unwrap());
+
+        // Half of the pair configured: a lookup failure, either way.
+        git_ok(root, &["config", "--local", "branch.main.remote", "origin"]);
+        let err = upstream_head(root).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the checkout's upstream could not be resolved"),
+            "partial upstream is a lookup failure: {err}"
+        );
+        assert!(upstream_configured(root).unwrap());
+        git_ok(
+            root,
+            &["config", "--local", "--unset", "branch.main.remote"],
+        );
+        git_ok(
+            root,
+            &["config", "--local", "branch.main.merge", "refs/heads/main"],
+        );
+        assert!(upstream_head(root).is_err());
+        git_ok(root, &["config", "--local", "branch.main.remote", "origin"]);
+
+        // Both halves configured but the tracking ref is gone: a
+        // lookup failure, never no upstream.
+        let err = upstream_head(root).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the checkout's upstream could not be resolved"),
+            "gone tracking ref is a lookup failure: {err}"
+        );
+
+        // The tracking ref present: the upstream resolves.
+        git_ok(root, &["update-ref", "refs/remotes/origin/main", &head]);
+        assert_eq!(upstream_head(root).unwrap(), Some(head.clone()));
+        assert_eq!(
+            upstream_full_ref(root).unwrap(),
+            Some("refs/remotes/origin/main".to_string())
+        );
+        assert_eq!(
+            upstream_abbrev_ref(root).unwrap(),
+            Some("origin/main".to_string())
+        );
+
+        // A dotted branch name still reads its own config pair.
+        git_ok(root, &["checkout", "--quiet", "-b", "release-1.2"]);
+        git_ok(
+            root,
+            &["config", "--local", "branch.release-1.2.remote", "origin"],
+        );
+        git_ok(
+            root,
+            &[
+                "config",
+                "--local",
+                "branch.release-1.2.merge",
+                "refs/heads/main",
+            ],
+        );
+        assert_eq!(upstream_head(root).unwrap(), Some(head));
+
+        // HEAD symref'd to a non-branch ref is not a branch
+        // named after that ref: it is a lookup failure, never a
+        // checkout with no upstream.
+        git_ok(root, &["symbolic-ref", "HEAD", "refs/remotes/origin/main"]);
+        let err = upstream_head(root).unwrap_err();
+        assert!(
+            err.to_string().contains("refs/remotes/origin/main"),
+            "non-branch HEAD names the ref it points at: {err}"
+        );
+        assert!(upstream_configured(root).is_err());
+        git_ok(root, &["symbolic-ref", "HEAD", "refs/heads/release-1.2"]);
+
+        // A detached HEAD has no branch to configure an upstream
+        // on: genuinely absent.
+        git_ok(root, &["checkout", "--quiet", "--detach", "HEAD"]);
+        assert_eq!(upstream_head(root).unwrap(), None);
+        assert!(!upstream_configured(root).unwrap());
+    }
+
+    #[test]
+    fn upstream_restorable_by_origin_fetch_judges_the_gone_tracking_ref_shape() {
+        let dir = crate::obs::test_support::TestTempDir::new("upstream-restorable");
+        let root = &dir.0;
+        git_ok(root, &["init", "--quiet", "-b", "main"]);
+        git_ok(root, &["remote", "add", "origin", root.to_str().unwrap()]);
+        git_ok(root, &["remote", "add", "other", root.to_str().unwrap()]);
+        let set_pair = |remote: &str, merge: &str| {
+            git_ok(root, &["config", "--local", "branch.main.remote", remote]);
+            git_ok(root, &["config", "--local", "branch.main.merge", merge]);
+        };
+        let set_fetch = |spec: &str| {
+            git_ok(
+                root,
+                &["config", "--local", "--unset-all", "remote.origin.fetch"],
+            );
+            git_ok(root, &["config", "--local", "remote.origin.fetch", spec]);
+        };
+
+        // The gone-tracking-ref shape: both halves, origin,
+        // a branch merge ref, the standard mapping refspec.
+        set_pair("origin", "refs/heads/main");
+        assert!(upstream_restorable_by_origin_fetch(root).unwrap());
+        // A slash branch in the merge ref maps through the
+        // same wildcard.
+        set_pair("origin", "refs/heads/feature/x");
+        assert!(upstream_restorable_by_origin_fetch(root).unwrap());
+        // An exact mapping refspec restores its own branch
+        // and no other.
+        set_fetch("+refs/heads/feature/x:refs/remotes/origin/feature/x");
+        assert!(upstream_restorable_by_origin_fetch(root).unwrap());
+        set_pair("origin", "refs/heads/main");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        // A refspec with no destination, a destination that
+        // is no tracking ref, and an abbreviated source map
+        // nothing the upstream resolves through.
+        set_fetch("+refs/heads/main");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        set_fetch("+refs/heads/main:FETCH_HEAD");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        set_fetch("+refs/heads/main:--help");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        set_fetch("+main:refs/remotes/origin/main");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        // A negative refspec refuses the shape: its exclusion
+        // is not judged.
+        set_fetch("+refs/heads/*:refs/remotes/origin/*");
+        git_ok(
+            root,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.fetch",
+                "^refs/heads/main",
+            ],
+        );
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        set_fetch("+refs/heads/*:refs/remotes/origin/*");
+        assert!(upstream_restorable_by_origin_fetch(root).unwrap());
+
+        // An unknown remote, a known remote the origin fetch
+        // does not fetch, and empty halves restore nothing.
+        set_pair("nosuchremote", "refs/heads/main");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        set_pair("other", "refs/heads/main");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        set_pair("", "refs/heads/main");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        set_pair("origin", "");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        // A merge ref that names no branch.
+        set_pair("origin", "main");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        set_pair("origin", "refs/tags/v1");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        set_pair("origin", "refs/heads/a..b");
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        // Half of the pair, and no pair at all.
+        set_pair("origin", "refs/heads/main");
+        git_ok(root, &["config", "--local", "--unset", "branch.main.merge"]);
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        git_ok(
+            root,
+            &["config", "--local", "--unset", "branch.main.remote"],
+        );
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+
+        // Origin with no URL, or an empty one, is no remote
+        // the fetch can restore from.
+        set_pair("origin", "refs/heads/main");
+        git_ok(
+            root,
+            &["config", "--local", "--unset-all", "remote.origin.url"],
+        );
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        git_ok(root, &["config", "--local", "remote.origin.url", ""]);
+        assert!(!upstream_restorable_by_origin_fetch(root).unwrap());
+        git_ok(
+            root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                root.to_str().unwrap(),
+            ],
+        );
+        assert!(upstream_restorable_by_origin_fetch(root).unwrap());
+
+        // A slash branch reads its own config pair.
+        git_ok(root, &["checkout", "--quiet", "-b", "feature/x"]);
+        git_ok(
+            root,
+            &["config", "--local", "branch.feature/x.remote", "origin"],
+        );
+        git_ok(
+            root,
+            &[
+                "config",
+                "--local",
+                "branch.feature/x.merge",
+                "refs/heads/main",
+            ],
+        );
+        assert!(upstream_restorable_by_origin_fetch(root).unwrap());
+    }
+
+    #[test]
+    fn fetch_refspec_destination_maps_only_the_merge_ref() {
+        assert_eq!(
+            fetch_refspec_destination(
+                "+refs/heads/*:refs/remotes/origin/*",
+                "refs/heads/feature/x"
+            ),
+            Some("refs/remotes/origin/feature/x".to_string())
+        );
+        assert_eq!(
+            fetch_refspec_destination(
+                "refs/heads/main:refs/remotes/origin/main",
+                "refs/heads/main"
+            ),
+            Some("refs/remotes/origin/main".to_string())
+        );
+        // No destination, an empty destination, a deletion
+        // source, an abbreviated source, and a second `*`
+        // map nothing.
+        for spec in [
+            "+refs/heads/main",
+            "+refs/heads/main:",
+            "+:refs/remotes/origin/main",
+            "+main:refs/remotes/origin/main",
+            "+refs/heads/*/*:refs/remotes/origin/*",
+            "+refs/heads/*:refs/remotes/origin/main",
+            "+refs/heads/main:refs/remotes/origin/*",
+        ] {
+            assert_eq!(
+                fetch_refspec_destination(spec, "refs/heads/main"),
+                None,
+                "{spec}"
+            );
+        }
+    }
 
     #[test]
     fn git_command_disables_credential_helpers_askpass_and_signing() {

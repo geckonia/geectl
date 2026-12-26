@@ -37,7 +37,7 @@
 
 use crate::checkout_record::{git_config_get, root_commit};
 use crate::error::{ErrorKind, GeectlError};
-use crate::git_runner::run_git;
+use crate::git_runner::{run_git, upstream_abbrev_ref};
 use crate::obs::ObsClient;
 use crate::obs_name::{spelling_key, valid_obs_name};
 use std::path::{Path, PathBuf};
@@ -148,10 +148,11 @@ pub fn resolve_changelog_target(
         return working_copy_target(dir, backend.as_deref(), &obs_target);
     }
     // A plain git checkout compares against its upstream, which must
-    // exist: a checkout with no upstream — a directory that is no
-    // checkout at all, or a checkout git cannot read — has no target
-    // to compare against.
-    if let Some(upstream) = git_upstream(dir)? {
+    // exist: a checkout with no upstream — or a directory that is
+    // no checkout at all — has no target to compare against. A
+    // configured upstream that cannot be resolved is a lookup
+    // failure and refuses instead of reading as no upstream.
+    if in_repo && let Some(upstream) = git_upstream(dir)? {
         return Ok(Target::GitRef(upstream));
     }
     Err(no_target_for(dir, in_repo))
@@ -181,6 +182,9 @@ pub fn resolve_changelog_target_local(
     let in_repo = in_git_repo(dir)?;
     if git_config(dir, in_repo, "project")?.is_some() {
         return Ok(None);
+    }
+    if !in_repo {
+        return Err(no_target_for(dir, in_repo));
     }
     match git_upstream(dir)? {
         Some(upstream) => Ok(Some(Target::GitRef(upstream))),
@@ -562,22 +566,12 @@ fn working_copy_target(
 }
 
 /// The checkout's upstream ref (`@{upstream}`), when it has one.
+/// `None` only for a checkout that genuinely has no upstream; a
+/// configured upstream that cannot be resolved is a lookup
+/// failure and an error, never a silent fall-through to another
+/// target.
 fn git_upstream(dir: &Path) -> Result<Option<String>, GeectlError> {
-    let out = run_git(
-        dir,
-        "rev-parse",
-        &["--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-        &[],
-    )?;
-    if !out.success {
-        return Ok(None);
-    }
-    let upstream = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok(if upstream.is_empty() {
-        None
-    } else {
-        Some(upstream)
-    })
+    upstream_abbrev_ref(dir)
 }
 
 /// Whether the checkout in `dir` has any commit: `HEAD`
@@ -747,6 +741,39 @@ mod tests {
         assert!(
             err.to_string().contains("no target to compare"),
             "error: {err}"
+        );
+    }
+
+    #[test]
+    fn local_resolution_refuses_a_configured_upstream_that_cannot_resolve() {
+        // The clone tracks origin, then the upstream is pointed
+        // at a remote that does not exist: `@{upstream}` cannot
+        // resolve. That is a lookup failure, not a checkout with
+        // no upstream, so the resolution refuses with the lookup
+        // failure instead of the no-target refusal.
+        let (parent, _home, _home_var) = sandbox("target-local-upstream-lookup");
+        let src = TestTempDir::new("target-local-upstream-lookup-src");
+        git(&src.0, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(src.0.join("foo.spec"), "Name: foo\n").unwrap();
+        commit(&src.0, "seed");
+        git(
+            &parent.0,
+            &["clone", "--quiet", src.0.to_str().unwrap(), "pkg"],
+        );
+        let pkg = parent.0.join("pkg");
+        git(
+            &pkg,
+            &["config", "--local", "branch.main.remote", "nosuchremote"],
+        );
+        let err = resolve_changelog_target_local(&pkg, None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the checkout's upstream could not be resolved"),
+            "refusal names the lookup failure: {err}"
+        );
+        assert!(
+            !err.to_string().contains("no target to compare"),
+            "lookup failure is not reported as no target: {err}"
         );
     }
 
