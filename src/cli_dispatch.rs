@@ -2230,7 +2230,7 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn config_import_oscrc_credentialed_apiurl_is_refused_without_echo() {
-        // OCR 2c39c43 nit: a credentialed apiurl never reaches the
+        // A credentialed apiurl never reaches the
         // payload — check_add_instance refuses userinfo first — so
         // the refusal itself must name no credential.
         let dir = ImportTempDir::new("credentialed-refused");

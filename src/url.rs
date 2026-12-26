@@ -556,7 +556,7 @@ mod tests {
         ));
         // A credential-named query or fragment value counts even
         // when the value has no scheme: the sanitizer redacts it,
-        // so the gate must open for it (plusky CR on #1255).
+        // so the gate must open for it.
         assert!(value_may_carry_credentials(
             "example.org/archive?token=MARKER"
         ));
@@ -782,8 +782,8 @@ mod tests {
             ),
             "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
         );
-        // A doubly encoded value redacts the same way (OCR NO-GO
-        // Low 1 on 59b42c9): one decode leaves a still-encoded
+        // A doubly encoded value redacts the same way: one decode
+        // leaves a still-encoded
         // credentialed URL, so a single-layer check misses it.
         assert_eq!(
             sanitize_url_for_error(
@@ -934,7 +934,7 @@ mod tests {
 
     #[test]
     fn authority_encoded_userinfo_is_stripped_from_error_urls() {
-        // OCR follow-up on #1255 (head a7c9576): the authority strip
+        // The authority strip
         // keyed on a literal `@`, so a percent-encoded separator
         // (`%40`, `%2540`) left the password in the string the error
         // sanitizer returned byte-identical - the free-text gate and
@@ -1168,8 +1168,7 @@ mod tests {
 
     #[test]
     fn doubly_encoded_credentialed_segments_redact_in_error_urls() {
-        // plusky CR7 (6383867335) + CR8 (6384079529) + CR 6384340219
-        // on #1255: a path or fragment segment that decodes, one
+        // A path or fragment segment that decodes, one
         // layer at a time, to a credentialed URL must redact
         // wholesale - a single decode leaves `%3A`/`%40` in place,
         // so a single-layer check misses it and the password
@@ -1211,7 +1210,7 @@ mod tests {
 
     #[test]
     fn nested_credential_query_segments_redact_in_error_urls() {
-        // plusky CR (6384912350) on #1255: the decoded predicate
+        // The decoded predicate
         // checked only userinfo, so a nested URL carrying a
         // credential query instead of userinfo passed through:
         // `https://host/r/https%253A%252F%252Fevil%253Ftoken%253DMARKER`
@@ -1511,7 +1510,7 @@ mod tests {
 
     #[test]
     fn mailto_and_tel_password_forms_strip_in_all_sanitizers() {
-        // OCR on the libraries redo: a `:` between the scheme
+        // A `:` between the scheme
         // colon and the `@` is a `user:pass@` credential wearing
         // a `mailto:`/`tel:` prefix, not an address — a valid
         // mailto addr-spec (RFC 6068) has no `:` before the `@`,
@@ -1551,7 +1550,7 @@ mod tests {
 
     #[test]
     fn display_strips_password_for_zero_slash_non_special_schemes() {
-        // OCR on the libraries redo: the display path kept the
+        // The display path kept the
         // password for `scheme:user:pass@host/path` when the scheme
         // is non-special and carries no slashes, while the error
         // path strips the identical string. The username stays.
@@ -1565,7 +1564,7 @@ mod tests {
         }
         // A bare username on a non-special scheme has the same
         // ambiguous shape as the credential above, so it strips
-        // conservatively (plusky CR on #1264): only a username the
+        // conservatively: only a username the
         // single-slash arm kept — because it stripped a password
         // there — stays, as in the `user:MARKER@` rows above. A
         // special scheme's bare username still stays; see
@@ -1582,7 +1581,7 @@ mod tests {
 
     #[test]
     fn display_strips_bare_git_credential_and_keeps_explicit_git_control() {
-        // Plusky CR on #1264: a bare username that happens to be a
+        // A bare username that happens to be a
         // scheme name (`git:MARKER@example.org/owner/repo`) exposed
         // the credential — the first pass finds no password
         // separator after the colon, and the scp-like pass exempted
@@ -1626,7 +1625,7 @@ mod tests {
         // scheme: the schemeless head has no URL scheme for WHATWG
         // to normalize, so the corrupted spelling must not read as
         // one — the password-shaped token strips in display the
-        // same way it does in error form (OCR NO-GO on 77a3364).
+        // same way it does in error form.
         for (input, display) in [
             ("ht\ttps:user@host/path", "ht\ttps@host/path"),
             ("ht\ntps:user@host/path", "ht\ntps@host/path"),
@@ -1697,8 +1696,7 @@ mod tests {
         );
         // Display strips the password here too, keeping the
         // username — the error path strips the identical string,
-        // so the two contracts must agree (OCR on the libraries
-        // redo).
+        // so the two contracts must agree.
         assert_eq!(
             sanitize_url_for_display("ssh:user:SECRET@host/path"),
             "ssh:user@host/path"
@@ -1836,7 +1834,7 @@ mod tests {
     }
     #[test]
     fn malformed_inputs_strip_credentials_in_both_sanitizers() {
-        // plusky CR 6390438699 on the libraries redo: three
+        // Three
         // malformed-input paths that kept MARKER in both sanitizers.
         // (1) A `://` in the query must not select the scheme
         // branch: dispatch is on the leading scheme and its own
@@ -1931,7 +1929,7 @@ mod tests {
             redact_credentials_in_text("see https://example.org\\path here"),
             "see https://example.org/path here"
         );
-        // Carried OCR low: free text must find credential spellings
+        // Free text must find credential spellings
         // with no `://` at all — zero-slash, single-slash, and
         // backslash spellings.
         assert_eq!(
@@ -2143,7 +2141,7 @@ mod tests {
 
     #[test]
     fn encoded_credentialed_segments_are_redacted_in_free_text() {
-        // OCR de988a0 NO-GO: the `//` gate checked only the literal
+        // The `//` gate checked only the literal
         // authority `@` and literal credential-named pairs, so a
         // percent-encoded credentialed segment survived verbatim —
         // the rescan can only find literal `://`/`@`, which an
@@ -2160,7 +2158,7 @@ mod tests {
             redact_credentials_in_text("see //host/r/https%3A%2F%2Fevil%3Ftoken%3DMARKER end"),
             "see //host/r/[redacted] end"
         );
-        // Doubly encoded userinfo twin (the CR7/CR8 shape).
+        // Doubly encoded userinfo twin.
         assert_eq!(
             redact_credentials_in_text("see //host/r/user%253AMARKER%2540host end"),
             "see //host/r/[redacted] end"
@@ -2291,9 +2289,8 @@ mod tests {
 
     #[test]
     fn encoded_credential_pair_names_redact() {
-        // OCR GO verdict (geectl-1255-a7c9576.json, MEDIUM): a
-        // percent-encoded credential pair NAME leaks verbatim - the
-        // pair check compares the raw name, so `%74oken` never
+        // A percent-encoded credential pair NAME leaks verbatim:
+        // the pair check compares the raw name, so `%74oken` never
         // matches `token` and the secret survives both sanitizers.
         // The name must be compared decode-aware, at the shared
         // pair check, so every spelling below redacts its value
@@ -2369,7 +2366,7 @@ mod tests {
             sanitize_url_for_display("//host/r?%74oken=MARKER"),
             "//host/r?%74oken=[redacted]"
         );
-        // Boundaries the OCR probed as already redacting (D8, D5):
+        // Boundaries already redacting:
         // an encoded name over an encoded credentialed value, and
         // an encoded name inside a decoded nested URL.
         assert_eq!(
@@ -2556,7 +2553,7 @@ mod tests {
 
     #[test]
     fn xpath_match_value_with_leading_at_name_redacts() {
-        // plusky CR4-1: the first `@` in the package/project XPath
+        // The first `@` in the package/project XPath
         // is in `contains(@name,...)` before the colon of the
         // credential: scanning only to the first `@` leaves the
         // encoded match in HTTP errors and debug output.
@@ -2573,7 +2570,7 @@ mod tests {
 
     #[test]
     fn scp_fallback_never_searches_past_the_query_boundary() {
-        // plusky CR4-2: the SCP fallback bounded the authority at
+        // The SCP fallback bounded the authority at
         // the first `/` only, so an `@` in the query value stripped
         // the `?token=` name and the secret survived.
         assert_eq!(
@@ -2593,7 +2590,7 @@ mod tests {
 
     #[test]
     fn free_text_userinfo_with_equals_in_password_redacts() {
-        // plusky CR4-3: the free-text scan treated `=` as a
+        // The free-text scan treated `=` as a
         // delimiter, so `user:pa=MARKER@host` lost its colon from
         // the candidate and passed through unchanged.
         let text = "fatal: unable to access 'user:pa=MARKER@host/repo': The requested URL returned error: 404";
@@ -2614,7 +2611,7 @@ mod tests {
 
     #[test]
     fn triple_slash_scheme_urls_strip_userinfo() {
-        // OCR 194adee HIGH-1: after `://` the rest starts with a
+        // After `://` the rest starts with a
         // slash, so the authority end is 0 and the strip never runs.
         assert_eq!(
             sanitize_url_for_error("https:///user:MARKER@host/repo"),
@@ -2643,7 +2640,7 @@ mod tests {
     fn query_supplied_scheme_delimiter_does_not_hide_credentials() {
         // The nested-credential detector splits on the first `://`
         // anywhere, so a query-supplied delimiter drops the real
-        // authority from the scan (plusky CR on #1255).
+        // authority from the scan.
         assert!(url_has_nested_credential_url(
             "user:MARKER@example.org/path?next=https://other.example.org"
         ));
@@ -2670,7 +2667,7 @@ mod tests {
 
     #[test]
     fn single_slash_scheme_url_has_userinfo() {
-        // Plusky CR on #1255: `url_text_has_userinfo` returns
+        // `url_text_has_userinfo` returns
         // false when neither `//` at the start nor `://` is
         // present, so a malformed single-slash alias survives
         // loading and can reach merged output. The first segment
@@ -2681,8 +2678,7 @@ mod tests {
         assert!(url_text_has_userinfo("https:/user@example.org/path"));
         // A `://` in the query must not stand in for the scheme:
         // the query supplies the delimiter, so the check looks at
-        // the nested host instead of the original userinfo
-        // (plusky CR on #1255).
+        // the nested host instead of the original userinfo.
         assert!(url_text_has_userinfo(
             "https:/user:MARKER@example.org/path?next=https://other.example.org"
         ));
@@ -2710,7 +2706,7 @@ mod tests {
 
     #[test]
     fn nested_credentialed_url_in_path_redacts() {
-        // OCR 194adee HIGH-2: a credentialed URL nested in the
+        // A credentialed URL nested in the
         // path survives — the authority strip covers only the first
         // authority and the nested scan covers only query values.
         assert_eq!(
@@ -2770,7 +2766,7 @@ mod tests {
 
     #[test]
     fn fragment_credentialed_urls_redact() {
-        // OCR 5bea5a7 F1: the fragment got only the raw `://` span
+        // The fragment got only the raw `://` span
         // scan; the path's per-segment bare/encoded treatment was
         // missing, so every other fragment form survived.
         // Bare credentialed fragment.
@@ -2821,7 +2817,7 @@ mod tests {
 
     #[test]
     fn bracketed_passwords_redact_in_both_sanitizer_paths() {
-        // OCR 5bea5a7 F2: brackets are valid userinfo characters
+        // Brackets are valid userinfo characters
         // (RFC 3986 sub-delims), so a password holding `(`, `)`,
         // `[`, `]`, `{` or `}` must redact — they bound the span
         // start, not the token.
@@ -2870,7 +2866,7 @@ mod tests {
 
     #[test]
     fn display_sanitizer_strips_nested_and_single_slash_passwords() {
-        // OCR 5bea5a7 F3: display never handled nested credentialed
+        // Display never handled nested credentialed
         // URLs or the malformed single-slash form.
         assert_eq!(
             sanitize_url_for_display("https:/user:MARKER@host/repo"),
@@ -2893,8 +2889,8 @@ mod tests {
             sanitize_url_for_display("https://api.example.org/r/user:MARKER@evil.example/x"),
             "https://api.example.org/r/user@evil.example/x"
         );
-        // The fragment gets the same treatment (the F1 lesson: the
-        // fragment is not a second-class region).
+        // The fragment gets the same treatment: it is not a
+        // second-class region.
         assert_eq!(
             sanitize_url_for_display(
                 "https://api.example.org/r/x#https://user:MARKER@evil.example/y"
@@ -2962,10 +2958,8 @@ mod tests {
     }
 
     #[test]
-    fn plusky_cr5_cr6_nested_scheme_and_equals_colon_redact() {
-        // plusky CR5/CR6 + mimi1vx 6382621157: three cases that
-        // still retained credential text on head 76614ff, each
-        // verified to leak by probe before the fix.
+    fn nested_scheme_and_equals_colon_redact() {
+        // Three cases that must not retain credential text.
         // (1) Free text: the last colon in
         // `user:MARKER=foo:bar@host` sits after the `=`, so the
         // scan treated part of the password as a field prefix and

@@ -311,7 +311,7 @@ payload from any other source is refused cleanup, and must opt out
 with `SrPayload::without_cleanup`, which omits the `<options>`
 element: with no value given the server keeps the source, so no
 options element means the filing needs no
-source-package maintainership (#738) — an explicit
+source-package maintainership — an explicit
 `<sourceupdate>update</sourceupdate>` 403s for a filer who does
 not maintain the source package. The omission is scoped: when the
 source is the filer's branch project for the target
@@ -350,7 +350,7 @@ that files a maintenance incident does not run it. An incident files
 to the maintenance project, not Factory. The forwarded
 payload is built with `SrPayload::new_forward`. A Factory target is
 permitted from the recorded devel project and package, and the rule
-is verified live on the filing path. `request accept` accepts the
+is checked on the filing path. `request accept` accepts the
 request and forwards it afterwards unless `--no-forward` is given.
 A refused forward is reported and the work stays queued in the
 devel project; the accepted request merges. `pull-request merge`

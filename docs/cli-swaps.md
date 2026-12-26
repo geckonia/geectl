@@ -22,7 +22,7 @@ the per-group sections list only what is specific to that group.
 | `osc -r/--revision` for revisions | `--rev` for a revision number or srcmd5 (`checkout`, `update`, `remote list-files`) — a srcmd5 is the source checksum of a revision, as `remote package-log` reports it in JSON; `--revision` for the link-revision grammar (`branch set-link-rev`: `expanded`/`latest`/`pinned:<rev>`/`unset`) and the free-form revision (`branch branch-package`) | The two flags take different value grammars; one name per grammar |
 | File inputs (`osc meta -F`, `osc api -T FILE`, positional spec files) | `--from` for a file to upload (`remote upload-file`), `--from-file` for a whole meta document (`remote set-project-meta`, `remote set-package-meta`), `--spec` for the spec file (`remote update-package-meta-from-spec`), `--oscrc` for the oscrc to import (`config import-oscrc`); where the input is the checkout or the source directory, it stays positional | One flag name per input kind; the flag names the role, not the file |
 
-## `remote` — inspection and repository edits (issue #72)
+## `remote` — inspection and repository edits
 
 | osc | geectl | Why |
 |---|---|---|
@@ -64,7 +64,7 @@ the per-group sections list only what is specific to that group.
 | — | `geectl remote count-scmsync-projects URL-PREFIX` | New surface: the scmsync-prefix project count is API-only in osc |
 | — | `geectl remote list-scmsync-projects URL-PREFIX` | New surface: the scmsync-prefix project list is API-only in osc, like the count |
 
-## `request` — submit requests (issue #73)
+## `request` — submit requests
 
 | osc | geectl | Why |
 |---|---|---|
@@ -89,7 +89,7 @@ Unchanged: `geectl request show`, `geectl request log`, `geectl request accept`,
 `geectl request change-state` / `geectl request try-change-state` follow the
 kebab-case rule on the library operation names.
 
-## `branch` — branch/copy/link (issue #76)
+## `branch` — branch/copy/link
 
 Only deliberate deviations; the table lists deviations only.
 
@@ -124,7 +124,7 @@ Additions beyond osc: `geectl branch copy-project`;
 `--with-vrev` and `geectl branch link-package` exposes `--vrev` — library options
 beyond osc.
 
-## `build` — build status (issue #71)
+## `build` — build status
 
 | osc | geectl | Why |
 |---|---|---|
@@ -164,7 +164,7 @@ beyond osc.
 `geectl build dependson`, `geectl build check-constraints`, `geectl build list-binaries` — new surface, reachable in osc
 via `osc api`.
 
-## `local-build` — podman build vertical (issue #43)
+## `local-build` — podman build vertical
 
 | osc | geectl | Why |
 |---|---|---|
@@ -178,7 +178,7 @@ via `osc api`.
 `home:` projects are recorded in the build record
 (`trusted_foreign_projects`); a dry run records the flag in the plan.
 
-## `maintenance` — maintained instances + branching (issue #69)
+## `maintenance` — maintained instances + branching
 
 | osc | geectl | Why |
 |---|---|---|

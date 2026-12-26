@@ -178,18 +178,16 @@ echo "Gitea is up."
 # Scopes are the minimal set the live tests need: read the user and
 # the repo list, create a repository, read it back. (Repo creation
 # needs `write:user` as well as `write:repository` — `write:repository`
-# alone returns 403.) Phase 1 of the Gitea ops (#20) added
-# `write:organization`: the cross-org fork-refusal live test creates
-# an organization, and the token names the scope the server demands
-# (403 otherwise). Phase 2 adds no scope: repo list and branch reads
-# are `read:repository`, repo create is `write:repository` +
-# `write:user`. The global pull-request search reads the issues
-# search endpoint, which the server gates on `read:issue` (403
-# without it). Phase 3 (permissions management, #132) adds
-# `write:admin`: the collaborator and team live tests create a second
-# user through `POST /api/v1/admin/users`, which the server gates on
-# that scope. Scopes are recorded per phase here — do not widen
-# them silently.
+# alone returns 403.) `write:organization`: the cross-org
+# fork-refusal live test creates an organization, and the token
+# names the scope the server demands (403 otherwise). Repo list
+# and branch reads are `read:repository`, repo create is
+# `write:repository` + `write:user`. The global pull-request
+# search reads the issues search endpoint, which the server gates
+# on `read:issue` (403 without it). `write:admin`: the
+# collaborator and team live tests create a second user through
+# `POST /api/v1/admin/users`, which the server gates on that
+# scope. Do not widen the scopes silently.
 echo "Creating the test user and token ..."
 $CONTAINER exec -u git "$CONTAINER_NAME" \
     gitea admin user create \

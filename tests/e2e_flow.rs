@@ -2883,15 +2883,12 @@ fn e2e_flow_pool_create_from_template() {
 
 /// Flow 6 (new package from the pool template), bridge:
 /// `gitea pool-create` with `--scmsync-base` wires the
-/// backend-fetchable base and the OBS sync lands. The regression
-/// (geckonia/geectl#893, pool path): the leaf built the scmsync
-/// URL from the clone URL, which on a test instance names
-/// loopback — the OBS backend, inside its container, cannot
-/// fetch it, so the sync never lands while the leaf still
-/// reports git_backed (proven live on the 2026-12-05 diagram
-/// sweep: the push landed, the package dirs stayed empty, the
-/// backend log showed the bridge failing to connect to
-/// 127.0.0.1). With the base the package's `_scmsync.obsinfo`
+/// backend-fetchable base and the OBS sync lands. The leaf
+/// builds the scmsync URL from the base, not the clone URL:
+/// on a test instance the clone URL names loopback, which
+/// the OBS backend inside its container cannot fetch, so the
+/// sync never lands while the leaf still reports git_backed.
+/// With the base the package's `_scmsync.obsinfo`
 /// must show the created head. Skips when the bridge is not
 /// provisioned (`SCMSYNC_GITEA_URL` unset).
 #[test]
@@ -4922,7 +4919,7 @@ fn e2e_flow_maintenance_gitea_leaf_branch_syncs_to_obs_maintenance_package() {
 /// result names the repo, branch, pushed head and scmsync URL; the
 /// Gitea `main` head is the pushed head; the OBS package's
 /// `_scmsync.obsinfo` commit is the pushed head. This is the live
-/// coverage for `remote convert-to-gitea` (geckonia/geectl#872);
+/// coverage for `remote convert-to-gitea`;
 /// the parse, dry-run, refusal and sync-confirmation paths are unit
 /// tests there, not live tests here. Skips when the OBS instance,
 /// the Gitea instance, or the bridge is not provisioned.
@@ -4930,7 +4927,7 @@ fn e2e_flow_maintenance_gitea_leaf_branch_syncs_to_obs_maintenance_package() {
 /// the provision sets Gitea's ROOT_URL to the loopback URL, which
 /// the OBS backend (inside its container) cannot fetch, so the
 /// leaf wires the scmsync URL from the Gitea container's name on
-/// the shared compose network instead (geckonia/geectl#893).
+/// the shared compose network instead.
 #[test]
 fn e2e_flow_remote_convert_to_gitea_converts_package_live() {
     let Some(obs_base) = live_url() else {

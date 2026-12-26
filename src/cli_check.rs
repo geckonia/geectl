@@ -1659,7 +1659,7 @@ mod tests {
         // `#/` rename is a packager-chosen plain name and stays
         // verbatim. The whole payload and text are asserted, not
         // one field: the leak is the complete output reaching
-        // stdout (plusky CR on #1255).
+        // stdout.
         let downloader = FakeDownloader::with(vec![]);
         let entries = vec![
             SourceEntry {
@@ -1683,7 +1683,7 @@ mod tests {
                 name: None,
                 version: None,
             },
-            // OCR siblings of the pathless case: the non-http(s)
+            // Siblings of the pathless case: the non-http(s)
             // construction branch, and the encoded separators —
             // the macro-expansion fix keeps `%40` literal, so the
             // sanitizer sees the `@` and the fallback is the host.
@@ -1835,7 +1835,7 @@ mod tests {
 
     #[test]
     fn source_urls_remote_never_echoes_a_credentialed_source_url() {
-        // OCR 2c39c43 low: a Source: URL carrying userinfo for a
+        // A Source: URL carrying userinfo for a
         // private download host reached the JSON payload, the text
         // rendering, and the mismatch error verbatim. The report
         // keeps the original — the downloader fetches it — and only

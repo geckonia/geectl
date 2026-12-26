@@ -10,7 +10,7 @@
 //! The trigger is the one mutation: it runs the package's services
 //! on the server. Wait and merge stay out by the Factory filter (see
 //! `docs/cli-swaps.md`); local runs belong to the podman build
-//! vertical (issue #43). There is no osc command for either read;
+//! vertical. There is no osc command for either read;
 //! osc reaches the same data only via `osc api`.
 //!
 //! Coordinate header (design rule 1):

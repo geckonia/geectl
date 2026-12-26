@@ -8625,7 +8625,7 @@ mod tests {
         assert!(load_dotenv_at(&path).unwrap().is_none());
     }
 
-    // --- `--instance` resolution (issue #407) ---
+    // --- `--instance` resolution ---
 
     #[test]
     fn instance_flag_resolves_the_alias_token() {

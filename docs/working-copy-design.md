@@ -1,9 +1,5 @@
 # geectl working-copy layer — design
 
-Issue: https://github.com/geckonia/geectl/issues/17
-Status: implemented.
-Depends on: https://github.com/geckonia/geectl/issues/20 (Gitea ops surface), https://github.com/geckonia/geectl/issues/112 (unified pull-request surface), https://github.com/geckonia/geectl/issues/19 (services layer), https://github.com/geckonia/geectl/issues/153 (changelog layer).
-
 ## The layer, up front
 
 The 13 operation groups (`checkout`, `checkout-pr`, `update`, `status`, `diff`,
@@ -140,7 +136,7 @@ Before the push, `commit` runs the pre-push sanity checks (see "Pre-push sanity 
 
 The service run before `commit` is a hard gate: a failing service run
 blocks the commit. The run is local, before the commit reaches the server,
-and covers the services the services layer (issue #19) defines for a
+and covers the services the services layer defines for a
 pre-commit gate. The gate applies to both commit paths (OBS
 `commitfilelist` and the git flow). Server-side services run after
 `commitfilelist` as well (polled until settled, above); the local run is
@@ -218,7 +214,7 @@ commit through geectl; the directory is geectl's alone to read.
 The base revision is the root commit (OBS-native) or the synced HEAD (git-backed), so the base content is in the repository itself. The git config holds
 coordinates only.
 
-## One API per issue #23 (git vs OBS)
+## One API for git and OBS
 
 The layer exposes one operation per verb, and the backend kind leaves
 the call the agent makes unchanged:

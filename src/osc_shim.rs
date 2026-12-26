@@ -3427,8 +3427,7 @@ mod tests {
         assert!(!masked.contains("pass"), "{masked}");
         // A `://` in the query must not stand in for the scheme:
         // the query supplies the delimiter, so the check looks at
-        // the nested host instead of the original userinfo
-        // (plusky CR on #1255).
+        // the nested host instead of the original userinfo.
         let masked = line(&[
             "osc",
             "--other=https:/user:MARKER@example.org/path?next=https://other.example.org",

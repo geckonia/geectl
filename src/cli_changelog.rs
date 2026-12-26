@@ -273,7 +273,7 @@ pub fn run_changelog(
                 None
             };
             // `--author` wins over the whole chain; without it the
-            // author resolves through the identity chain (#405).
+            // author resolves through the identity chain.
             let author = match author {
                 Some(author) => Some(author),
                 None => Some(resolve_changelog_identity(
@@ -1170,7 +1170,7 @@ fn run_validate(
 
 /// Resolve the identity with the level it came from: `"config"`,
 /// `"env"`, `"obs"`, `"git"`, `"obs (unresolved)"`, or `"none"`.
-/// The levels run in the order Tom decided (#405): the config
+/// The levels run in this order: the config
 /// `[identity]` section, then the `VC_REALNAME` / `VC_MAILADDR`
 /// environment, then the OBS account's real name and email, then
 /// git identity (`user.name` / `user.email`). The OBS lookup runs
@@ -1538,8 +1538,8 @@ fn refuse_symlink_destination(path: &Path) -> Result<(), GeectlError> {
 }
 
 /// Print the resolved `.changes` entry author: the same value a
-/// bare `changelog generate` writes, from the same identity chain
-/// (#405). The text is the author line itself, so a caller can
+/// bare `changelog generate` writes, from the same identity
+/// chain. The text is the author line itself, so a caller can
 /// capture it directly; the payload carries the author and the
 /// directory the git level read from.
 fn run_identity(

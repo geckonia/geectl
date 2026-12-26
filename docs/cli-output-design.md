@@ -1,7 +1,5 @@
 # geectl CLI output — design
 
-State: the debug channel exists; text rendering exists for every command.
-
 `src/main.rs` is a thin binary entry over the library dispatch (`src/cli_dispatch.rs`, internal to the crate): parsing, command dispatch, and rendering live there, not in the binary. Global `--format` flag (JSON default, text alternative) plus the debug flags (`--debug`, `--debug-body`). Errors go to stderr in the selected format (JSON payload by default, `error:`/`remediation:` lines in text mode). The debug channel is the `log` crate facade with a bespoke backend in `src/debug.rs`, fed by the global flags and `GEECTL_DEBUG=1`. One command tree covers both backends (git and OBS).
 
 ## The decision, up front

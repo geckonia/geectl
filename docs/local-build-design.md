@@ -1,9 +1,5 @@
 # geectl local-build vertical — design
 
-Issue: https://github.com/geckonia/geectl/issues/43
-Depends on: #17 (working-copy layer — the build takes a checkout directory),
-the `_buildinfo` read, #23 (git vs OBS abstraction).
-
 ## The decision, up front
 
 Geectl has **exactly one building vertical: podman, for quick debug**.
@@ -28,7 +24,7 @@ podman container, before anything goes to the server. The server stays the
 source of truth for service results; local is for iterating fast.
 
 Local-mode service execution (`manualrun`, `run NAME`, `precommit`-style
-runs, #19) lives here, via `build-shell` + direct service binary. The
+runs) lives here, via `build-shell` + direct service binary. The
 server has three service commands (trigger, wait, merge). An agent
 debugging a service runs it in the build container with `build-shell` and
 inspects the result before committing. Tarball fetching is the same shape:
@@ -37,7 +33,7 @@ run locally so the agent can inspect the fetched sources. Spec-cleaner
 runs in the container the same way.
 
 Server-side service runs (trigger/wait/merge) live in the services
-layer (#19). `buildtime` services run on the OBS worker during the
+layer. `buildtime` services run on the OBS worker during the
 build. `runall` fires `buildtime` services locally.
 
 The container needs the service binaries present (`obs-service-*`
@@ -56,7 +52,7 @@ packages); a plain Tumbleweed image lacks them.
 | `periodic-uninstall` | Disable the scheduler entry, then remove its files; dry-run is the default, `--live` performs the uninstall. | None |
 | `periodic-status` | Show whether the daily cleanup is installed and enabled. Read-only. | None |
 
-`build` inputs: source directory (spec + sources — a checkout from #17,
+`build` inputs: source directory (spec + sources — a working-copy checkout,
 a git clone, or any dir with a spec), `repo` (explicit name, e.g.
 `standard`), `arch` (defaults to the host arch; an explicit value must equal it).
 Options: `--clean`, `--flavor` (multibuild), `--release N`,
@@ -295,16 +291,16 @@ policy and safeguards as automatic eviction.
 **Timeout and abort.** The library op is synchronous with a configurable timeout (default 3600 s), one budget for the whole op: the image pull and the engine share it — the engine gets what is left after the pull — so a `--timeout-secs 3600` build runs at most ~3600 s for pull+engine. The capped probes sit outside it, at most a minute each — and the probe count varies: a build runs the image-digest, image-size and image-listing probes, plus up to two size probes per stored image digest (the listing is taken once for the evict pre-check and again for the apply re-read) and one delete per evicted image during eviction, so the time outside the budget grows with the stored images, outside the timeout's bound. The container start and stop are one-shot probes too, outside the budget; the install, version, and engine execs run inside it, in the container. On timeout or abort it kills the build container by name (`podman kill`), which ends the exec'd engine with it, and returns `BuildTimeout` with the log path; the partial log is preserved. The drain of the engine's output is bounded too: whatever descendants do, the captured output is best-effort past a short join timeout.
 **DryRun:** prints the plan (image digest or `latest`, root path, repo/arch/flavor, the engine invocation as data) and touches nothing — same convention as the rest of the library, guard before the credentials check.
 
-## One API per issue #23 (git vs OBS)
+## One API for git and OBS
 
 The build takes a **directory**. How the directory got
-there — a #17 checkout of an OBS-native package, a git clone of a
+there — a working-copy checkout of an OBS-native package, a git clone of a
 git-backed package, an OBS `cat` materialization — is the caller's
 business and invisible to the build. The engine runs the same command
 on the same directory either way; the result shape is identical. A
 git-backed package builds from its checkout exactly like an
 OBS-native one, and the write-side refusal for scmsync packages lives
-in the working-copy layer (#17).
+in the working-copy layer.
 
 ## Scope
 

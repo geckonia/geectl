@@ -4425,7 +4425,7 @@ fn url_has_userinfo(url: &str) -> bool {
     // The `://` counts only when it is the leading scheme
     // delimiter: a query-supplied one belongs to the nested URL,
     // and splitting on it reads the nested host instead of the
-    // original authority (plusky CR on #1255).
+    // original authority.
     let Some(after_scheme) = crate::url::after_leading_scheme(url) else {
         // No `://`: a malformed single-slash scheme
         // (`http:/user:pass@host/path`) still carries its
@@ -4517,7 +4517,7 @@ fn require_credentials_transport(url: &str, credentials: &Credentials) -> Result
 pub fn is_loopback_url(url: &str) -> bool {
     // The `://` counts only when it is the leading scheme
     // delimiter: a query-supplied loopback host is not the
-    // transport host (plusky CR on #1255), and a scheme-less
+    // transport host, and a scheme-less
     // string names no host (`127.0.0.1/x` is not loopback).
     // An scp-like remote never reaches the HTTP transport guard.
     // The library owns the bracket and userinfo cases the old
@@ -10034,7 +10034,7 @@ pub(crate) mod tests {
 
     #[test]
     fn failed_request_never_echoes_package_project_xpath_match() {
-        // plusky CR4-1: the package/project search embeds the term
+        // The package/project search embeds the term
         // in a `contains(@name,'...')` XPath, so the first `@` in
         // the match expression precedes the credential's colon.
         // The wire request keeps the original encoded term while
@@ -10043,7 +10043,7 @@ pub(crate) mod tests {
         for prefix in [
             "user%3Apa%21MARKER%40host",
             "user%3AMARKER%40host",
-            // plusky CR6-1: a `=` and a second colon inside the
+            // A `=` and a second colon inside the
             // password (`user:MARKER=foo:bar@host`).
             "user%3AMARKER%3Dfoo%3Abar%40host",
         ] {
@@ -10086,7 +10086,7 @@ pub(crate) mod tests {
 
     #[test]
     fn failed_request_never_echoes_bracketed_password_match() {
-        // OCR 5bea5a7 F2, end to end: a `(` in the password must
+        // A `(` in the password must
         // redact in the HTTP error path while the wire request keeps
         // its original value.
         let server = LoopbackServer::serve_status("not found", 404);
@@ -10119,7 +10119,7 @@ pub(crate) mod tests {
 
     #[test]
     fn failed_request_never_echoes_nested_credentialed_url_in_path() {
-        // plusky CR5-3/CR6-2, end to end: a credentialed URL nested
+        // A credentialed URL nested
         // in the path of a schemeless request URL. The outer
         // sanitizer treated the nested `://` as the outer scheme
         // and copied the nested authority into the untouched head,
@@ -10466,8 +10466,8 @@ pub(crate) mod tests {
         // parser normalises it away, so the guard must see it.
         assert!(url_has_userinfo("http:/user:pass@example.com/path"));
         assert!(url_has_userinfo("http:/user@example.com/path"));
-        // A `://` in the query must not stand in for the scheme
-        // (plusky CR on #1255): the query supplies the delimiter,
+        // A `://` in the query must not stand in for the scheme:
+        // the query supplies the delimiter,
         // so the guard looks at the nested host instead of the
         // original userinfo.
         assert!(url_has_userinfo(
@@ -10897,7 +10897,7 @@ pub(crate) mod tests {
         // An encoded separator is not a delimiter: `%40` is
         // data inside the host name, so the transport host of
         // `user%40127.0.0.1` is not loopback, and neither is
-        // `user:pass%40127.0.0.1:8080` (plusky CR on #1255).
+        // `user:pass%40127.0.0.1:8080`.
         // A literal `@` still separates userinfo from the host:
         // `user%40evil@127.0.0.1` is a userinfo plus a loopback
         // host.
@@ -10923,7 +10923,7 @@ pub(crate) mod tests {
         // A `://` in the query must not stand in for the scheme:
         // a query-supplied loopback host is not the transport
         // host, so a cleartext fetch to a remote host must not
-        // pass as loopback (plusky CR on #1255).
+        // pass as loopback.
         assert!(!is_loopback_url(
             "http:/evil.example/path?next=http://127.0.0.1/x"
         ));

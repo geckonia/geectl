@@ -88,8 +88,7 @@ pub(crate) struct ParsedRemote {
 /// exception is a leading known-scheme token with no `//`
 /// (`https:example.org/...?x=://abc`): git rejects that spelling's
 /// protocol, so it is rejected rather than read as an scp-like
-/// remote with the scheme as its host (the F1 shape, OCR on the
-/// libraries redo).
+/// remote with the scheme as its host.
 pub(crate) fn parse_remote_url(url: &str) -> Option<ParsedRemote> {
     match url.find("://") {
         Some(pos) if !url[..pos].contains(['/', '?', '#']) => parse_scheme_url(url),
@@ -125,7 +124,7 @@ fn has_leading_known_scheme(url: &str) -> bool {
 /// gate and URL building — both need the scheme reading without
 /// the authority validation the parser adds, so a malformed SSH
 /// spelling errors in the caller's own authority check instead of
-/// falling through to another transport (plusky CR on #1264).
+/// falling through to another transport.
 pub(crate) fn is_ssh_scheme(scheme: &str) -> bool {
     scheme.eq_ignore_ascii_case("ssh")
         || scheme.eq_ignore_ascii_case("git+ssh")
@@ -185,7 +184,7 @@ fn parse_scheme_url(url: &str) -> Option<ParsedRemote> {
     // An encoded userinfo separator is NOT stripped here: `%40` is
     // data inside the host name for the transport guard (see
     // `is_loopback_url`: `http://user%40127.0.0.1/x` is not
-    // loopback, plusky CR on #1255), so the host this parser
+    // loopback), so the host this parser
     // returns is the raw library host — credential hygiene for the
     // host key lives in `url_host`'s pre-strip, not here.
     if authority.ends_with(':') {
@@ -397,14 +396,12 @@ mod tests {
 
     #[test]
     fn scheme_url_keeps_an_encoded_userinfo_separator_raw() {
-        // Plusky CR on #1264: routing `url_host` through this
-        // parser first regressed the decode-aware userinfo strip
-        // by stripping here — but `%40` is data inside the host
-        // name for the transport guard (`is_loopback_url`:
-        // `http://user%40127.0.0.1/x` is not loopback, plusky CR
-        // on #1255), so this parser keeps the raw library host
-        // and the credential hygiene lives in `url_host`'s
-        // pre-strip. An encoded separator fails the parse
+        // This parser keeps the raw library host: stripping here
+        // would break the decode-aware userinfo strip, and `%40`
+        // is data inside the host name for the transport guard
+        // (`is_loopback_url`: `http://user%40127.0.0.1/x` is not
+        // loopback), and the credential hygiene lives in the
+        // `url_host` pre-strip. An encoded separator fails the parse
         // outright here: the `url` crate reads no host for it.
         for bad in [
             "https://user:s3cr3t-token%40codeberg.org:443/owner/repo",
@@ -433,7 +430,7 @@ mod tests {
 
     #[test]
     fn scheme_dispatch_uses_the_leading_separator_only() {
-        // OCR on the libraries redo: a `://` in the path, query,
+        // A `://` in the path, query,
         // or fragment is not the scheme's separator, so dispatch
         // routes on the leading separator only. gix-url itself
         // refuses a `://` anywhere in an scp-like input
