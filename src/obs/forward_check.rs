@@ -820,8 +820,11 @@ impl<'a> Checker<'a> {
             // package is invisible to the reverse lookup, so
             // the recorded submit hop decides: one candidate
             // the current record verifies is the Factory
-            // name, and the devel record is re-read under
-            // it; several verified, or a candidate no
+            // name — the hop plus the current record prove
+            // the pair, so no devel record is re-read under
+            // it (the git index alone would name the
+            // Factory package, not the devel package);
+            // several verified, or a candidate no
             // current record verifies, read UNKNOWN naming
             // them — never NEW-IN-FACTORY past a plausible
             // renamed Factory package, and never WRONG-DEVEL
@@ -838,10 +841,8 @@ impl<'a> Checker<'a> {
             match candidates.verified.as_slice() {
                 [factory_package] => {
                     self.factory_package = factory_package.clone();
-                    if let Some(result) = self.cut_off_if_interrupted() {
-                        return Ok(result);
-                    }
-                    wrong_devel = self.factory_devel()?;
+                    self.factory_record_exact = true;
+                    wrong_devel = None;
                 }
                 [] if candidates.is_empty() => {}
                 [] => {
@@ -2262,11 +2263,6 @@ mod tests {
         out
     }
 
-    /// The base scenario: no own requests, the devel tree holds one
-    /// spec, no forwards, and the user maintains the package. The
-    /// Factory reads are added per test: a canned 404 shadows a
-    /// body for the same URL in the fake, so the base registers
-    /// no Factory 404 that a test would override with a body.
     /// The request-history search for the devel pair,
     /// answering no recorded hop by default.
     fn history_search_url() -> String {
@@ -2288,6 +2284,11 @@ mod tests {
         )
     }
 
+    /// The base scenario: no own requests, the devel tree holds one
+    /// spec, no forwards, and the user maintains the package. The
+    /// Factory reads are added per test: a canned 404 shadows a
+    /// body for the same URL in the fake, so the base registers
+    /// no Factory 404 that a test would override with a body.
     fn base_http() -> FakeHttp {
         // The reverse devel lookup resolves no Factory
         // dependent by default: the Factory name is the devel

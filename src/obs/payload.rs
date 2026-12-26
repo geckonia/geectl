@@ -4115,12 +4115,21 @@ fn unresolved_candidates_clause(data: &NoRecordedDevel) -> String {
 /// wording. No command is rendered: its target package
 /// would be a guess.
 fn unknown_factory_package_remediation(data: &NoRecordedDevel) -> String {
-    format!(
-        "name the intended openSUSE:Factory package explicitly, or record {}/{} as its devel project first{}",
-        data.source_project,
-        data.source_package,
-        unresolved_candidates_clause(data)
-    )
+    // A home/branch source proposes no devel project: the
+    // recording names the devel project generically, never
+    // the home project as the devel.
+    match data.proposed_devel_project() {
+        Some(_) => format!(
+            "name the intended openSUSE:Factory package explicitly, or record {}/{} as its devel project first{}",
+            data.source_project,
+            data.source_package,
+            unresolved_candidates_clause(data)
+        ),
+        None => format!(
+            "name the intended openSUSE:Factory package explicitly, or record its devel project first{}",
+            unresolved_candidates_clause(data)
+        ),
+    }
 }
 
 /// The remediation line for a change-devel refusal: the exact
@@ -4164,14 +4173,20 @@ pub(crate) fn git_devel_remediation(data: &NoRecordedDevel) -> String {
             "the devel project of {}/{} is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request",
             data.target_project, target_package
         ),
-        None => format!(
-            "the devel project of the intended openSUSE:Factory package for {}/{} is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request; record {}/{} for the intended package there{}",
-            data.source_project,
-            data.source_package,
-            data.source_project,
-            data.source_package,
-            unresolved_candidates_clause(data)
-        ),
+        None => match data.proposed_devel_project() {
+            Some(_) => format!(
+                "the devel project of the intended openSUSE:Factory package for {}/{} is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request; record {}/{} for the intended package there{}",
+                data.source_project,
+                data.source_package,
+                data.source_project,
+                data.source_package,
+                unresolved_candidates_clause(data)
+            ),
+            None => format!(
+                "the devel project of the intended openSUSE:Factory package is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request; record the devel project for the intended package there{}",
+                unresolved_candidates_clause(data)
+            ),
+        },
     }
 }
 
@@ -4256,6 +4271,13 @@ struct RecordedDevelCheck<'a> {
     /// record names the change-devel command, the target record
     /// carries none.
     meta_mismatch_remediation: Option<String>,
+    /// The remediation a git-index mismatch carries, when the
+    /// by-name Factory package is not proven to be the
+    /// intended one: the Factory-record check names the
+    /// intended package, never a guessed
+    /// `openSUSE:Factory/<devel-name>`. None names the read
+    /// package, which the caller proved (a Factory target).
+    git_index_mismatch_remediation: Option<String>,
     /// Whether a missing record falls back to the git index: always
     /// for the Factory record, only for a Factory target for the
     /// target record — the index is keyed by Factory package, so a
@@ -5427,9 +5449,7 @@ impl<'a> SrFiling<'a> {
             };
         // The no-recorded-devel outcome, recorded for the caller:
         // the live path carries it in `FiledRequest`, the dry-run
-        // path returns none, so the CLI reads it here. Only a
-        // Factory target names the command: any other target with
-        // no recorded devel proceeds with nothing to record.
+        // path returns none, so the CLI reads it here.
         // A Factory target names the source as the proposed
         // devel with the caller-named Factory package proven;
         // a non-Factory target with no verifying Factory
@@ -6017,14 +6037,18 @@ impl<'a> SrFiling<'a> {
                                         check.source, check.target, check.expected_desc
                                     ),
                                 )
-                                .with_remediation(git_devel_remediation(
-                                    &NoRecordedDevel::new(
-                                        check.expected_project,
-                                        check.expected_package,
-                                        check.meta_project,
-                                        check.meta_package,
+                                .with_remediation(
+                                    check.git_index_mismatch_remediation.clone().unwrap_or_else(
+                                        || {
+                                            git_devel_remediation(&NoRecordedDevel::new(
+                                                check.expected_project,
+                                                check.expected_package,
+                                                check.meta_project,
+                                                check.meta_package,
+                                            ))
+                                        },
                                     ),
-                                )),
+                                ),
                             ),
                         ),
                         None => Ok(TargetDevelCheck::NoRecordedDevel),
@@ -6072,6 +6096,7 @@ impl<'a> SrFiling<'a> {
                 mismatch_target: &payload.target_project,
                 expected_desc: &source,
                 meta_mismatch_remediation: None,
+                git_index_mismatch_remediation: None,
                 consult_git_index: is_factory,
             },
             || {
@@ -6501,9 +6526,15 @@ impl<'a> SrFiling<'a> {
                         &payload.target_project,
                         &payload.target_package,
                         Vec::new(),
-                    )
-                    .with_source_git_backed(Some(false)),
+                    ),
                     "change the devel project:",
+                )),
+                git_index_mismatch_remediation: Some(git_devel_remediation(
+                    &NoRecordedDevel::unknown_factory_package(
+                        &payload.target_project,
+                        &payload.target_package,
+                        Vec::new(),
+                    ),
                 )),
                 consult_git_index: true,
             },
@@ -6556,14 +6587,10 @@ impl<'a> SrFiling<'a> {
                 if !candidates.verified.is_empty() {
                     return Ok(TargetDevelCheck::FactoryRecordMatches(candidates.verified));
                 }
-                if let Some((candidate, recorded_project, recorded_package)) =
-                    candidates.mismatched.first()
-                {
+                if let Some((candidate, record)) = candidates.first_mismatched() {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
-                        format!(
-                            "refusing to submit {source} to {target}: openSUSE:Factory/{candidate} records devel {recorded_project}/{recorded_package}, not {target}"
-                        ),
+                        format!("refusing to submit {source} to {target}: {record}, not {target}"),
                     )
                     .with_remediation(change_devel_remediation(
                         &NoRecordedDevel::new(
@@ -22557,7 +22584,7 @@ mod tests {
                 .contains("file-change-devel"),
             "{err:?}"
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 4);
         assert!(http.post_calls().is_empty());
     }
 
@@ -22609,15 +22636,17 @@ mod tests {
                 .contains("file-change-devel"),
             "{err:?}"
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 4);
         assert!(http.post_calls().is_empty());
     }
 
     #[test]
     fn file_live_factory_record_without_recorded_devel_files() {
         // The Factory record names no devel at all: the filing
-        // proceeds and the filed request carries the change-devel
-        // coordinates naming the target as the proposed devel.
+        // proceeds and the filed request carries unknown
+        // Factory coordinates naming the target as the
+        // proposed devel — never a guessed
+        // `openSUSE:Factory/foo`.
         let http = with_filing_spec_versions(
             FakeHttp::new(),
             "devel:languages:python",
@@ -22652,6 +22681,10 @@ mod tests {
             "<collection matches=\"0\"></collection>",
         )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
+        .with_get(
+            &history_search_url("devel:other", "foo"),
+            "<collection matches=\"0\"></collection>",
+        )
         .with_post(
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -22666,7 +22699,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: Some(
-                    NoRecordedDevel::new("devel:other", "foo", "openSUSE:Factory", "foo",)
+                    NoRecordedDevel::unknown_factory_package("devel:other", "foo", Vec::new(),)
                         .with_source_git_backed(Some(false))
                 ),
                 freshness: FreshnessOutcome::SkippedNoClient,
@@ -22677,9 +22710,10 @@ mod tests {
         // obsinfo byte read records with the text reads, after
         // the source meta read it falls back from.
         let calls = http.whole_file_get_calls();
-        assert_eq!(calls.len(), 16);
+        assert_eq!(calls.len(), 17);
         // The reverse devel search for the target pair runs
-        // after the by-name Factory read, before the
+        // after the by-name Factory read, then the
+        // recorded-hop history search, before the
         // git-backed probe of the target.
         assert_eq!(
             calls[3],
@@ -22692,15 +22726,16 @@ mod tests {
                 true
             )
         );
+        assert_eq!(calls[4], (history_search_url("devel:other", "foo"), true));
         assert_eq!(
-            calls[4],
+            calls[5],
             (
                 "https://api.opensuse.org/source/devel:other/foo/_meta".to_string(),
                 true
             )
         );
         assert_eq!(
-            calls[5],
+            calls[6],
             (
                 "https://api.opensuse.org/source/devel:other/foo/_scmsync.obsinfo".to_string(),
                 true
@@ -22711,9 +22746,11 @@ mod tests {
 
     #[test]
     fn file_live_factory_record_without_factory_package_files() {
-        // No Factory package yet: the authenticated read 404s, so
-        // there is no record to contradict the target and the
-        // first submission proceeds.
+        // No Factory package under the devel name and no
+        // recorded hop names a renamed candidate: the
+        // authenticated read 404s, so there is no record to
+        // contradict the target and the submission proceeds
+        // without Factory-record verification.
         let http = with_filing_spec_versions(
             FakeHttp::new(),
             "devel:languages:python",
@@ -22744,6 +22781,10 @@ mod tests {
             "<collection matches=\"0\"></collection>",
         )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
+        .with_get(
+            &history_search_url("devel:other", "foo"),
+            "<collection matches=\"0\"></collection>",
+        )
         .with_post(
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -22763,7 +22804,7 @@ mod tests {
         );
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(http.post_calls().len(), 1);
     }
 

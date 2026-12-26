@@ -5969,14 +5969,10 @@ impl<'a> ObsClient<'a> {
                         });
                     }
                 }
-                if let Some((candidate, recorded_project, recorded_package)) =
-                    candidates.mismatched.first()
-                {
+                if let Some((candidate, record)) = candidates.first_mismatched() {
                     return Ok(ForwardHop::Skipped {
                         source,
-                        reason: format!(
-                            "openSUSE:Factory/{candidate} records devel {recorded_project}/{recorded_package}, not {target_project}/{target_package}"
-                        ),
+                        reason: format!("{record}, not {target_project}/{target_package}"),
                         no_recorded_devel: Some(
                             NoRecordedDevel::new(
                                 target_project,
@@ -7763,8 +7759,8 @@ mod tests {
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
         ControllableRetryClock, FILING_CHANGES_BASE, FILING_CHANGES_NEW, FILING_CHANGES_NEW_DEP,
-        FakeHttp, basic_credentials, payload, search_without_states, warnings_search_url,
-        with_allowing_osrt_config, with_filing_spec_versions,
+        FakeHttp, basic_credentials, history_search_url, payload, search_without_states,
+        warnings_search_url, with_allowing_osrt_config, with_filing_spec_versions,
     };
 
     #[test]
@@ -8652,6 +8648,10 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
+                &history_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
                 "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
             )
@@ -8668,14 +8668,13 @@ mod tests {
             result.actions,
             vec![ForwardActionResult::Skipped {
                 source: "devel:languages:python/foo".to_string(),
-                reason: "openSUSE:Factory/foo records no devel for devel:languages:python/foo"
+                reason: "no openSUSE:Factory package records devel for devel:languages:python/foo"
                     .to_string(),
                 no_recorded_devel: Some(
-                    NoRecordedDevel::new(
+                    NoRecordedDevel::unknown_factory_package(
                         "devel:languages:python",
                         "foo",
-                        "openSUSE:Factory",
-                        "foo",
+                        Vec::new(),
                     )
                     .with_source_git_backed(Some(false))
                 ),
@@ -9036,6 +9035,10 @@ mod tests {
                     "foo",
                 ),
                 "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"0\"></collection>",
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
@@ -9072,6 +9075,10 @@ mod tests {
                     "devel:languages:python",
                     "foo",
                 ),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "foo"),
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
@@ -9113,6 +9120,10 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
+                &history_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "bar devel:tools\n",
             )
@@ -9133,14 +9144,13 @@ mod tests {
             result.actions,
             vec![ForwardActionResult::Skipped {
                 source: "devel:languages:python/foo".to_string(),
-                reason: "openSUSE:Factory/foo records no devel for devel:languages:python/foo"
+                reason: "no openSUSE:Factory package records devel for devel:languages:python/foo"
                     .to_string(),
                 no_recorded_devel: Some(
-                    NoRecordedDevel::new(
+                    NoRecordedDevel::unknown_factory_package(
                         "devel:languages:python",
                         "foo",
-                        "openSUSE:Factory",
-                        "foo",
+                        Vec::new(),
                     )
                     .with_source_git_backed(Some(false))
                 ),
@@ -9352,6 +9362,10 @@ mod tests {
             "<collection matches=\"0\"></collection>",
         )
         .with_get(
+            &history_search_url("devel:languages:python", "bar"),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(
             "https://api.opensuse.org/source/devel:languages:python/bar/_meta",
             "<package name=\"bar\" project=\"devel:languages:python\"><title>Bar package</title></package>",
         )
@@ -9387,14 +9401,13 @@ mod tests {
                 },
                 ForwardActionResult::Skipped {
                     source: "devel:languages:python/bar".to_string(),
-                    reason: "openSUSE:Factory/bar records no devel for devel:languages:python/bar"
+                    reason: "no openSUSE:Factory package records devel for devel:languages:python/bar"
                         .to_string(),
                     no_recorded_devel: Some(
-                        NoRecordedDevel::new(
+                        NoRecordedDevel::unknown_factory_package(
                             "devel:languages:python",
                             "bar",
-                            "openSUSE:Factory",
-                            "bar",
+                            Vec::new(),
                         )
                         .with_source_git_backed(Some(false))
                     ),
@@ -9830,6 +9843,10 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
+                &history_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
                 "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
             )
@@ -9855,14 +9872,13 @@ mod tests {
             action,
             ForwardActionResult::Skipped {
                 source: "devel:languages:python/foo".to_string(),
-                reason: "openSUSE:Factory/foo records no devel for devel:languages:python/foo"
+                reason: "no openSUSE:Factory package records devel for devel:languages:python/foo"
                     .to_string(),
                 no_recorded_devel: Some(
-                    NoRecordedDevel::new(
+                    NoRecordedDevel::unknown_factory_package(
                         "devel:languages:python",
                         "foo",
-                        "openSUSE:Factory",
-                        "foo",
+                        Vec::new(),
                     )
                     .with_source_git_backed(Some(false))
                 ),
@@ -9896,6 +9912,10 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
+                &history_search_url("home:alice:branches:openSUSE:Factory", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/home:alice:branches:openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice:branches:openSUSE:Factory\"><title>Foo package</title></package>",
             )
@@ -9921,13 +9941,12 @@ mod tests {
             action,
             ForwardActionResult::Skipped {
                 source: "home:alice:branches:openSUSE:Factory/foo".to_string(),
-                reason: "openSUSE:Factory/foo records no devel for home:alice:branches:openSUSE:Factory/foo"
+                reason: "no openSUSE:Factory package records devel for home:alice:branches:openSUSE:Factory/foo"
                     .to_string(),
-                no_recorded_devel: Some(NoRecordedDevel::new(
+                no_recorded_devel: Some(NoRecordedDevel::unknown_factory_package(
                     "home:alice:branches:openSUSE:Factory",
                     "foo",
-                    "openSUSE:Factory",
-                    "foo",
+                    Vec::new(),
                 ).with_source_git_backed(Some(false))),
             }
         );
@@ -10921,6 +10940,10 @@ mod tests {
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
                 FORWARD_FACTORY_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "baz"),
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")

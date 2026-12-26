@@ -4059,10 +4059,12 @@ pub(crate) struct RenamedFactoryCandidates {
     /// index line. Plausible from the recorded hop, never
     /// proven current.
     pub(crate) unverified: Vec<String>,
-    /// Candidates whose current record names another devel
-    /// pair: `(candidate, recorded project, recorded
-    /// package)`.
-    pub(crate) mismatched: Vec<(String, String, String)>,
+    /// Candidates whose current record names another devel:
+    /// `(candidate, recorded project, recorded package)`.
+    /// The package is `None` when the git index answered:
+    /// the index keys the candidate to a devel project
+    /// only, so no devel package name is proven.
+    pub(crate) mismatched: Vec<(String, String, Option<String>)>,
 }
 
 impl RenamedFactoryCandidates {
@@ -4083,6 +4085,24 @@ impl RenamedFactoryCandidates {
             .collect();
         names.sort();
         names
+    }
+
+    /// The first mismatched candidate and how its current
+    /// record reads, for a refusal or skip reason: a meta
+    /// record names the devel pair, an index record names
+    /// the devel project only — the index carries no devel
+    /// package name to name.
+    pub(crate) fn first_mismatched(&self) -> Option<(&str, String)> {
+        let (candidate, recorded_project, recorded_package) = self.mismatched.first()?;
+        let record = match recorded_package {
+            Some(recorded_package) => format!(
+                "openSUSE:Factory/{candidate} records devel {recorded_project}/{recorded_package}"
+            ),
+            None => format!(
+                "openSUSE:Factory/{candidate} records devel project {recorded_project} in pkgs/_meta/devel_packages"
+            ),
+        };
+        Some((candidate, record))
     }
 }
 
@@ -7499,15 +7519,30 @@ impl<'a> ObsClient<'a> {
                 Err(err) => return Err(err),
             };
             match meta.devel {
-                Some((recorded_project, recorded_package))
-                    if recorded_project == project && recorded_package == package =>
-                {
-                    candidates.verified.push(name);
-                }
                 Some((recorded_project, recorded_package)) => {
-                    candidates
-                        .mismatched
-                        .push((name, recorded_project, recorded_package));
+                    // Both halves come from network XML and
+                    // are named in refusals: validate them
+                    // like the devel-project read does.
+                    for (label, value) in [
+                        ("project", &recorded_project),
+                        ("package", &recorded_package),
+                    ] {
+                        if !valid_obs_name(value) {
+                            return Err(GeectlError::new(
+                                ErrorKind::ServerError,
+                                format!("invalid OBS {label} name: {value:?}"),
+                            ));
+                        }
+                    }
+                    if recorded_project == project && recorded_package == package {
+                        candidates.verified.push(name);
+                    } else {
+                        candidates.mismatched.push((
+                            name,
+                            recorded_project,
+                            Some(recorded_package),
+                        ));
+                    }
                 }
                 None => match self.devel_packages_lookup(&name)? {
                     // The index keys the candidate to this
@@ -7517,10 +7552,8 @@ impl<'a> ObsClient<'a> {
                     Some((recorded_project, _)) if recorded_project == project => {
                         candidates.verified.push(name);
                     }
-                    Some((recorded_project, recorded_package)) => {
-                        candidates
-                            .mismatched
-                            .push((name, recorded_project, recorded_package));
+                    Some((recorded_project, _)) => {
+                        candidates.mismatched.push((name, recorded_project, None));
                     }
                     None => candidates.unverified.push(name),
                 },
