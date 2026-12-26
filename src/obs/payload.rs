@@ -5264,6 +5264,11 @@ impl<'a> SrFiling<'a> {
         // for a submission the check refuses; the outcome is
         // recorded in the plan.
         let target_check = self.check_target(payload)?;
+        // A Factory filing's source project must carry the
+        // required maintainer group; the check refuses (and, live,
+        // files the add_role remediation) before the dry-run
+        // branch, like the target check above.
+        self.check_required_source_maintainer(payload)?;
         // A non-Factory target that could be a devel project is
         // also verified against the Factory package meta, which
         // must record the target as the package's devel when it
@@ -5877,7 +5882,7 @@ impl<'a> SrFiling<'a> {
         }
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
-        self.verify_recorded_devel(
+        let outcome = self.verify_recorded_devel(
             RecordedDevelCheck {
                 meta_project: &payload.target_project,
                 meta_package: &payload.target_package,
@@ -5910,7 +5915,137 @@ impl<'a> SrFiling<'a> {
                     Err(probe) => Err(probe),
                 }
             },
-        )
+        )?;
+        // No recorded devel (or no target package yet) authorizes
+        // a Factory filing only from a project that could be a
+        // devel project. A home, branch, staging, release, or
+        // maintenance source is not a devel project: upstream
+        // check_source declines it ("submit the package to a
+        // devel project first"), so the filing refuses here
+        // instead of proceeding with a remediation note the
+        // decline would repeat. A plausible devel source with no
+        // record still proceeds and names the change-devel
+        // command, like before.
+        if is_factory
+            && matches!(
+                outcome,
+                TargetDevelCheck::NoRecordedDevel | TargetDevelCheck::NoTargetPackage
+            )
+            && !is_plausible_devel_target(&payload.source_project)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to submit {source} to {target}: {} records no devel project for {}, and {} is not a devel project",
+                    payload.target_project, payload.target_package, payload.source_project
+                ),
+            )
+            .with_remediation(format!(
+                "submit {} to a devel project first and file to {} from there",
+                payload.source_package, payload.target_project
+            )));
+        }
+        Ok(outcome)
+    }
+
+    /// The group Factory requires as an explicit maintainer of
+    /// every source project filed to it (upstream check_source
+    /// `required-source-maintainer` for openSUSE:Factory).
+    const FACTORY_REQUIRED_MAINTAINER_GROUP: &'static str = "factory-maintainers";
+
+    /// Refuse a Factory filing whose source project does not
+    /// carry the required maintainer group explicitly on its
+    /// project meta, filing the add_role remediation request
+    /// first on the live path — upstream check_source declines
+    /// the submission and auto-creates that add_role request, so
+    /// the refusal here carries the same correction instead of
+    /// a wasted review cycle. Inherited maintainership does not
+    /// count, matching upstream: only the source project's own
+    /// meta is read. A non-Factory target carries no configured
+    /// requirement this check knows, so it is not checked. The
+    /// check runs before the dry-run branch, like the target
+    /// check: a dry-run plan refuses a filing the live check
+    /// would refuse, but files no add_role request — its
+    /// remediation names the command instead. On the live path
+    /// an already-open add_role request for the source project
+    /// is named rather than duplicated. A source meta that
+    /// cannot be read refuses fail-closed: the requirement
+    /// cannot be proven met.
+    fn check_required_source_maintainer(&self, payload: &SrPayload) -> Result<(), GeectlError> {
+        if payload.target_project != FACTORY_PROJECT {
+            return Ok(());
+        }
+        let meta = self.obs.project_meta(&payload.source_project).map_err(|err| {
+            GeectlError::new(
+                err.kind(),
+                format!(
+                    "refusing to submit {}/{} to {}: the required-maintainer check could not read the source project meta: {}",
+                    payload.source_project,
+                    payload.source_package,
+                    payload.target_project,
+                    err.context
+                ),
+            )
+        })?;
+        let group = Self::FACTORY_REQUIRED_MAINTAINER_GROUP;
+        if meta
+            .groups
+            .iter()
+            .any(|role| role.name == group && role.role == "maintainer")
+        {
+            return Ok(());
+        }
+        let refusal = format!(
+            "refusing to submit {}/{} to {}: group {group} is not a maintainer of source project {}",
+            payload.source_project,
+            payload.source_package,
+            payload.target_project,
+            payload.source_project
+        );
+        if self.dry_run.enabled() {
+            return Err(GeectlError::new(ErrorKind::InvalidInput, refusal)
+                .with_remediation(format!(
+                    "file the add-role request first: geectl request file-add-role --target-project {} --group {} --group-role maintainer --description {} --live",
+                    shell_quote(&payload.source_project),
+                    shell_quote(group),
+                    shell_quote(&format!(
+                        "Add group {group} as maintainer of {}",
+                        payload.source_project
+                    )),
+                )));
+        }
+        let add_role = AddRolePayload::new(
+            &payload.source_project,
+            None,
+            None,
+            Some((group, "maintainer")),
+            &format!(
+                "Add group {group} as maintainer of {} (required for submissions to {})",
+                payload.source_project, payload.target_project
+            ),
+        )?;
+        match self.file_add_role(&add_role) {
+            Ok(Some(id)) => Err(GeectlError::new(ErrorKind::InvalidInput, refusal)
+                .with_remediation(format!(
+                    "created add_role request {id} for {}; file the submit request again once it is accepted",
+                    payload.source_project
+                ))),
+            Ok(None) => Err(GeectlError::new(ErrorKind::InvalidInput, refusal)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                Err(GeectlError::new(ErrorKind::InvalidInput, refusal)
+                    .with_remediation(format!(
+                        "an open add_role request already targets {}; file the submit request again once it is accepted",
+                        payload.source_project
+                    )))
+            }
+            Err(err) => Err(GeectlError::new(
+                err.kind(),
+                format!(
+                    "{refusal}; filing the add_role remediation request also failed: {}",
+                    err.context
+                ),
+            )),
+        }
     }
 
     /// Verify a non-Factory target against the Factory record: the
@@ -5975,23 +6110,27 @@ impl<'a> SrFiling<'a> {
     /// counts as none, like the branch-side rule. The check
     /// runs on the live path only, after the dry-run branch, so a
     /// dry-run plan still prints "would file" for a filing the
-    /// live check would refuse, like the freshness check. A meta
-    /// read that fails proceeds: the filing POST produces the
-    /// authoritative error, and an unreadable target must never
-    /// block a filing the server would accept. A 404 — a missing
-    /// target, a hidden project — proceeds silently; any other
-    /// failure is logged on the debug channel first, so a
-    /// transport failure is visible instead of swallowed.
+    /// live check would refuse, like the freshness check; the
+    /// dry-run plan labels the scmsync target unverified. A meta
+    /// read that fails refuses fail-closed: an unreadable target
+    /// cannot be proven not scmsync-fed, so the filing does not
+    /// proceed on an unchecked guard. A 404 — a missing target, a
+    /// hidden project — is the one proven-absent shape and
+    /// proceeds: the target check already probed the project,
+    /// and the filing POST produces the authoritative error for
+    /// a target that is not there.
     fn check_scmsync_target(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         let scmsync = match self.obs.project_meta(&payload.target_project) {
             Ok(meta) => meta.scmsync,
             Err(err) if err.status() == Some(404) => return Ok(()),
             Err(err) => {
-                self.debug.emit(&format!(
-                    "decision: proceeding without the scmsync guard for {}: the target meta read failed: {err}",
-                    payload.target_project
+                return Err(GeectlError::new(
+                    err.kind(),
+                    format!(
+                        "refusing to file a submit request to {}: the scmsync guard could not read the target project meta, so the target cannot be proven not scmsync-fed: {}",
+                        payload.target_project, err.context
+                    ),
                 ));
-                return Ok(());
             }
         };
         match scmsync.as_deref().map(str::trim) {
@@ -7905,6 +8044,7 @@ impl<'a> SrFiling<'a> {
                         )?;
                     }
                     let target_check = self.check_target(sr)?;
+                    self.check_required_source_maintainer(sr)?;
                     let factory_record_check = if sr.target_project != FACTORY_PROJECT {
                         Some(self.check_factory_record(sr)?)
                     } else {
@@ -9051,11 +9191,9 @@ mod tests {
     }
 
     #[test]
-    fn scmsync_target_unreadable_proceeds() {
-        // A meta read that fails proceeds: the filing POST
-        // produces the authoritative error, and an unreadable
-        // target never blocks a filing the server would accept.
-        // No canned meta here, so the read is a transport error.
+    fn scmsync_target_unreadable_refuses() {
+        // A meta read that fails refuses fail-closed: an
+        // unreadable target cannot be proven not scmsync-fed.
         let payload = SrPayload::new(
             "home:alice:branches:devel:tools",
             "foo",
@@ -9085,6 +9223,10 @@ mod tests {
             "foo",
             "1.0",
         )
+        .with_get_error(
+            "https://api.opensuse.org/source/devel:tools/_meta",
+            ErrorKind::NetworkError,
+        )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
@@ -9094,23 +9236,19 @@ mod tests {
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
-        assert_eq!(
-            filing.file(&payload).unwrap(),
-            Some(FiledRequest {
-                id: "1400001".to_string(),
-                superseded: vec![],
-                no_recorded_devel: None,
-                freshness: FreshnessOutcome::SkippedNoClient,
-            })
+        let err = filing.file(&payload).unwrap_err();
+        assert!(
+            err.context.contains("scmsync guard could not read"),
+            "{}",
+            err.context
         );
-        assert_eq!(http.post_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
-    fn scmsync_target_failed_meta_read_proceeds_and_logs() {
-        // A meta read that fails for any reason but a 404 proceeds —
-        // the filing POST produces the authoritative error — but the
-        // failure is logged, not swallowed silently.
+    fn scmsync_target_failed_meta_read_refuses() {
+        // A meta read that fails for any reason but a 404 refuses
+        // fail-closed, naming the guard and the read failure.
         let payload = SrPayload::new(
             "home:alice:branches:devel:tools",
             "foo",
@@ -9154,22 +9292,15 @@ mod tests {
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry).with_debug(debug);
-        assert_eq!(
-            filing.file(&payload).unwrap(),
-            Some(FiledRequest {
-                id: "1400001".to_string(),
-                superseded: vec![],
-                no_recorded_devel: None,
-                freshness: FreshnessOutcome::SkippedNoClient,
-            })
-        );
-        assert_eq!(http.post_calls().len(), 1);
-        let got: Vec<String> = lines.lock().unwrap().clone();
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
         assert!(
-            got.iter()
-                .any(|line| line.contains("proceeding without the scmsync guard for devel:tools")),
-            "the failed read is logged: {got:?}"
+            err.context.contains("scmsync guard could not read"),
+            "{}",
+            err.context
         );
+        assert!(http.post_calls().is_empty());
+        let _ = lines;
     }
 
     #[test]
@@ -9227,6 +9358,124 @@ mod tests {
             !got.iter().any(|line| line.contains("scmsync guard")),
             "a 404 logs nothing for the guard: {got:?}"
         );
+    }
+
+    /// The http for a Factory filing whose source project meta
+    /// carries no factory-maintainers maintainer: the Factory
+    /// package records the devel, so the filing reaches the
+    /// required-maintainer check.
+    fn factory_filing_without_required_maintainer_http() -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/_meta",
+                "<project name=\"devel:languages:python\"><title>Python</title><person userid=\"alice\" role=\"maintainer\"/></project>",
+            )
+    }
+
+    #[test]
+    fn factory_filing_without_required_maintainer_files_add_role_and_refuses() {
+        // Upstream check_source declines a Factory submission
+        // whose source project lacks the required maintainer and
+        // auto-creates the add_role request; the filing refuses
+        // here and files that remediation instead.
+        let search_url =
+            action_match_url("add_role", &["target/@project='devel:languages:python'"]);
+        let http = factory_filing_without_required_maintainer_http()
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("factory-maintainers is not a maintainer"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.remediation()
+                .contains("created add_role request 1400002"),
+            "{}",
+            err.remediation()
+        );
+        // Exactly one POST: the add_role remediation, never the
+        // submit request.
+        assert_eq!(http.post_calls().len(), 1);
+        assert!(http.post_calls()[0].1.contains("add_role"));
+        assert!(http.post_calls()[0].1.contains("factory-maintainers"));
+    }
+
+    #[test]
+    fn factory_filing_without_required_maintainer_dry_run_refuses_without_filing() {
+        let http = factory_filing_without_required_maintainer_http();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.remediation().contains("file-add-role"),
+            "{}",
+            err.remediation()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn factory_filing_without_required_maintainer_names_the_open_add_role() {
+        let search_url =
+            action_match_url("add_role", &["target/@project='devel:languages:python'"]);
+        let http = factory_filing_without_required_maintainer_http().with_get(
+            &search_url,
+            "<collection matches=\"1\"><request id=\"1399002\" creator=\"alice\"><action type=\"add_role\"><target project=\"devel:languages:python\" /><group name=\"factory-maintainers\" role=\"maintainer\" /></action><state name=\"review\" /></request></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert!(
+            err.remediation()
+                .contains("an open add_role request already targets"),
+            "{}",
+            err.remediation()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn factory_filing_required_maintainer_unreadable_source_meta_refuses() {
+        // Fail-closed: a source meta that cannot be read cannot
+        // prove the required maintainer is present.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/_meta",
+                ErrorKind::NetworkError,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(
+            err.context
+                .contains("required-maintainer check could not read"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -12696,7 +12945,7 @@ mod tests {
         // and listed both packages again, then the filing POST.
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -13104,7 +13353,7 @@ mod tests {
         // the Factory meta read for the new dep ran.
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
     }
 
     #[test]
@@ -14353,7 +14602,7 @@ mod tests {
         // check read both specs and listed both packages, then
         // the two Factory meta reads ran, each followed by its
         // published-binary probe.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
     }
 
     #[test]
@@ -14442,7 +14691,7 @@ mod tests {
         // packages — and no Factory meta read for `foo*` ran.
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
     }
 
     #[test]
@@ -14511,7 +14760,7 @@ mod tests {
             err.context
         );
         assert!(http.post_calls().is_empty());
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
     }
 
     #[test]
@@ -14671,7 +14920,7 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         // The doc dep costs no Factory read: it is provided by
         // the submission itself, so no meta read for it runs.
         assert!(
@@ -15796,7 +16045,7 @@ mod tests {
         // Seven reads without the validator check, plus the two
         // directory listings the source-vs-base check re-reads —
         // the spec and `.changes` reads ride the byte route.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         // The allowed dep costs no Factory read: it is filtered
         // before probing, so no meta read for it ever runs.
         assert!(
@@ -15876,7 +16125,7 @@ mod tests {
         // the Factory meta read for the new dep on the line ran,
         // followed by its published-binary probe — `bar` is
         // already in the target, so it is never read.
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert!(
             !http
                 .get_calls()
@@ -15959,7 +16208,7 @@ mod tests {
         // check read both specs and listed both packages, then
         // the Factory meta read for the new dep ran, followed by
         // its published-binary probe.
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
     }
 
     #[test]
@@ -16042,7 +16291,7 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert!(
             !http
                 .get_calls()
@@ -16203,17 +16452,19 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
-        // The only Factory meta reads are the devel check target
-        // meta read and the scmsync check project meta read: no
-        // Factory meta read runs for a dep.
+        assert_eq!(http.get_calls().len(), 10);
+        // The only meta reads are the devel check target meta,
+        // the required-maintainer source project meta, and the
+        // scmsync check target project meta: no Factory meta
+        // read runs for a dep.
         assert!(
             !http
                 .get_calls()
                 .iter()
                 .any(|(url, _)| url.contains("/_meta")
                     && !url.ends_with("openSUSE:Factory/foo/_meta")
-                    && !url.ends_with("openSUSE:Factory/_meta")),
+                    && !url.ends_with("openSUSE:Factory/_meta")
+                    && !url.ends_with("devel:languages:python/_meta")),
             "no Factory dep read: {:?}",
             http.get_calls()
         );
@@ -16299,7 +16550,7 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for the own subpackage.
@@ -16309,7 +16560,8 @@ mod tests {
                 .iter()
                 .any(|(url, _)| url.contains("/_meta")
                     && !url.ends_with("openSUSE:Factory/foo/_meta")
-                    && !url.ends_with("openSUSE:Factory/_meta")),
+                    && !url.ends_with("openSUSE:Factory/_meta")
+                    && !url.ends_with("devel:languages:python/_meta")),
             "no Factory dep read: {:?}",
             http.get_calls()
         );
@@ -16393,17 +16645,19 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
-        // The only Factory meta reads are the devel check target
-        // meta read and the scmsync check project meta read: no
-        // Factory meta read runs for a dep.
+        assert_eq!(http.get_calls().len(), 10);
+        // The only meta reads are the devel check target meta,
+        // the required-maintainer source project meta, and the
+        // scmsync check target project meta: no Factory meta
+        // read runs for a dep.
         assert!(
             !http
                 .get_calls()
                 .iter()
                 .any(|(url, _)| url.contains("/_meta")
                     && !url.ends_with("openSUSE:Factory/foo/_meta")
-                    && !url.ends_with("openSUSE:Factory/_meta")),
+                    && !url.ends_with("openSUSE:Factory/_meta")
+                    && !url.ends_with("devel:languages:python/_meta")),
             "no Factory dep read: {:?}",
             http.get_calls()
         );
@@ -16477,7 +16731,7 @@ mod tests {
         // source spec and the source listing — and the validator
         // check re-read the plain source listing, so the skip
         // returns before the target spec is read.
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
     }
 
     #[test]
@@ -16557,7 +16811,7 @@ mod tests {
         // the source spec and its listing, the missing target spec
         // and listing, then the two Factory meta reads ran, the
         // missing one followed by its published-binary probe.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
     }
 
     #[test]
@@ -17692,9 +17946,10 @@ mod tests {
     }
 
     #[test]
-    fn file_live_factory_target_without_recorded_devel_from_home_names_no_proposed_devel() {
-        // A home/branch source is not a devel project: the submit
-        // is allowed, but the outcome proposes no devel.
+    fn file_live_factory_target_without_recorded_devel_from_home_refuses() {
+        // A home/branch source is not a devel project and no
+        // devel is recorded: the submit refuses, matching
+        // upstream check_source, instead of filing with a note.
         let payload = SrPayload::new(
             "home:scarabeus_iv:branches:openSUSE:Factory",
             "foo",
@@ -17757,28 +18012,18 @@ mod tests {
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
-        assert_eq!(
-            filing.file(&payload).unwrap(),
-            Some(FiledRequest {
-                id: "1400001".to_string(),
-                superseded: vec![],
-                no_recorded_devel: Some(
-                    NoRecordedDevel::new(
-                        "home:scarabeus_iv:branches:openSUSE:Factory",
-                        "foo",
-                        "openSUSE:Factory",
-                        "foo",
-                    )
-                    .with_source_git_backed(Some(false))
-                ),
-                freshness: FreshnessOutcome::SkippedNoClient,
-            })
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("is not a devel project"),
+            "{}",
+            err.context
         );
-        assert_eq!(http.post_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
-    fn file_dry_run_factory_target_without_recorded_devel_from_home_names_no_proposed_devel() {
+    fn file_dry_run_factory_target_without_recorded_devel_from_home_refuses() {
         let payload = SrPayload::new(
             "home:scarabeus_iv:branches:openSUSE:Factory",
             "foo",
@@ -17841,26 +18086,14 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
-        assert_eq!(filing.file(&payload).unwrap(), None);
-        assert!(http.post_calls().is_empty());
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
-            dry.plan().iter().any(|line| line
-                == "[dry-run] openSUSE:Factory/foo records no devel project for home:scarabeus_iv:branches:openSUSE:Factory/foo"),
-            "plan: {:?}",
-            dry.plan()
+            err.context.contains("is not a devel project"),
+            "{}",
+            err.context
         );
-        assert_eq!(
-            filing.no_recorded_devel(),
-            Some(
-                NoRecordedDevel::new(
-                    "home:scarabeus_iv:branches:openSUSE:Factory",
-                    "foo",
-                    "openSUSE:Factory",
-                    "foo",
-                )
-                .with_source_git_backed(Some(false))
-            )
-        );
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -17919,6 +18152,10 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
                 ),
                 (
@@ -18259,6 +18496,10 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
                 ),
                 (
@@ -18623,6 +18864,10 @@ mod tests {
                     true
                 ),
                 (
+                    "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
                     true
                 ),
@@ -18857,6 +19102,10 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
                 ),
                 (
@@ -25548,8 +25797,6 @@ mod tests {
             got,
             [
                 "decision: skipping the open-pull-request warnings for devel:languages:python/foo: no Gitea client wired in".to_string(),
-                "decision: proceeding without the scmsync guard for devel:languages:python: the target meta read failed: network_error: a network error occurred (no canned GET response for https://api.opensuse.org/source/devel:languages:python/_meta)"
-                    .to_string(),
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
                 "decision: no open submit request targets foo; filing".to_string(),
@@ -25606,8 +25853,6 @@ mod tests {
             got,
             [
                 "decision: skipping the open-pull-request warnings for devel:languages:python/foo: no Gitea client wired in".to_string(),
-                "decision: proceeding without the scmsync guard for devel:languages:python: the target meta read failed: network_error: a network error occurred (no canned GET response for https://api.opensuse.org/source/devel:languages:python/_meta)"
-                    .to_string(),
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
                 "decision: filing for foo; superseding open submit request(s) 1398492 with the new request"
