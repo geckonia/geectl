@@ -42,35 +42,27 @@ Surveyed: osc's Behave suite (77 feature files, 272 scenarios) and unit suite (5
 - osc-internal frameworks: `test_models.py` (29), `test_models_xmlmodel.py`
   (10), `test_core_package.py` (14), `test_core_request.py` ordering (4).
 - Local builds: `test_build.py` (2), `behave/features/build.feature` (3) —
-  excluded (issue #43).
+  excluded.
 - Git working-copy mode: `behave/features/osc-commands-unsupported-git.feature`
   (32 scenarios) — the osc-git hybrid is excluded from geectl's scope.
 - Adoption refused (coverage exists):
   `osc token --create` — `behave/features/token.feature` covers
   create → list → trigger end-to-end, but the secret stays with the user. Secret printers (`config --dump-full`, `config pass`) are excluded: the secret stays with the user.
 
-## Reconciliation with issue #40
+## Adopted total
 
-The map states 227 adopted (120 behave / 107 unit). The verified
-adopted total is 240 (124 behave / 116 unit), re-derived item by
-item in #40 against osc @89f6bdc and the geectl tree at main
-`549f57b`. The 13 adoptions in the verified total but not in this
-map are #217 (+6 unit), #207 (+3 unit), #177 (+1 behave) and #298
-(+3 behave). The other two adoptions the issue added since the
-totals stood at 231, #232 (+1 unit) and #300 (+1 unit), are already
-counted in the map's 227: they took it from 225 to 227. #232 pins
-osc `tests/test_grabber.py::test_invalid_scheme` as
-`download_dep_ignores_a_non_http_mirror_url`; #300 pins osc
+The adopted total is 240 (124 behave / 116 unit) against osc @
+`89f6bdc`. This map itemizes 227 (120 behave / 107 unit); the
+other 13 adopted cases (+9 unit, +4 behave) are not itemized
+here. Two of the itemized adoptions pin osc
+`tests/test_grabber.py::test_invalid_scheme` as
+`download_dep_ignores_a_non_http_mirror_url` and osc
 `tests/test_gitea_api_user.py::test_object` as
-`user_search_parses_users_and_ignores_unknown_fields`. Issue #40's
-headline 246 overstates the verified total by 6: 5 behave are the
-batch-4 scenarios also counted under batch 3
+`user_search_parses_users_and_ignores_unknown_fields`. Five
+behave scenarios sit in two batches each
 (`showlinked-project-package.feature` :10/:18,
-`develproject-project-package.feature` :9/:17/:26), and the 1 unit
-has no itemization in the record — the 103 pre-sweep unit
-enumeration is verified against the osc checkout (see the
-re-derivation in #40), so it is a transcription slip in the
-pre-sweep running total.
+`develproject-project-package.feature` :9/:17/:26) and count
+once in the total.
 
 ## Osc-test quirks
 

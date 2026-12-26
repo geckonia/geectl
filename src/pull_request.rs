@@ -9695,9 +9695,9 @@ please fix this</comment></comments>"#,
         assert_eq!(comments[0].body, "One nit.");
     }
 
-    /// The staging-bot comment bodies below are verbatim live text
-    /// (perl/perl-Font-TTF#1, perl/perl-Filter#2, 2026-12-04): the
-    /// badge link names the staging project and package, the prose
+    /// The staging-bot comment bodies below are verbatim server
+    /// text: the badge link names the staging project and
+    /// package, the prose
     /// outcome names the project only.
     fn staging_comments_json() -> String {
         r#"[{"id": 7, "user": {"login": "plusky"}, "body": "One nit.", "created_at": "2026-12-04T06:00:00Z"}, {"id": 10, "user": {"login": "autogits_obs_staging_bot"}, "body": "![Build results](https://br.opensuse.org/status/home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF)\n", "created_at": "2026-12-04T07:04:32+01:00"}, {"id": 11, "user": {"login": "autogits_obs_staging_bot"}, "body": "Build successful, for more information go in https://build.opensuse.org/project/show/home:autogits_obs_staging_bot:perl:PR:1305.\n", "created_at": "2026-12-04T07:05:00+01:00"}]"#
@@ -14993,7 +14993,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
 
     #[test]
     fn resolve_forward_package_finds_a_package_tracked_by_the_scmsync_base() {
-        // The regression (geckonia/geectl#966, merge-forward path):
+        // Merge-forward path:
         // the package was created with --scmsync-base, so its meta
         // carries the container URL while the pull request's clone
         // URL names loopback — the loopback scmsync search cannot

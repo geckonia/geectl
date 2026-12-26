@@ -1,7 +1,5 @@
 # Gitea operations
 
-Tracking: https://github.com/geckonia/geectl/issues/20
-
 The Gitea surface is the git-backed half of the uniform flow: one set of
 verbs across both backends, with the backend kind recorded at checkout
 selecting the implementation underneath. The `GiteaClient` in `src/gitea.rs`

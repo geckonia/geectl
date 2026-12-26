@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn canonicalize_ref_tokens_emits_the_prefix_in_canonical_lowercase() {
-        // OCR NO-GO on 099a5cc: the prefix is emitted lowercase
+        // The prefix is emitted lowercase
         // so a re-cased id compares equal as a word, matching the
         // id sets (full_cve_ids uppercases, bug_refs lowercases).
         // Anything that is not a reference token passes through

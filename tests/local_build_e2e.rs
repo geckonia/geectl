@@ -236,7 +236,7 @@ fn copy_dir_contents(src: &Path, dst: &Path) {
 /// container, so inside the container the parent and grandparent
 /// checks see the container's own empty parents and the git branch
 /// never runs: the build succeeds whether or not the container
-/// carries git, so a regression like #684 passes CI green. A staged
+/// carries git, so a missing-git regression passes CI green. A staged
 /// checkout puts `.git` inside the mounted dir itself, so the git
 /// branch runs and the missing-git failure surfaces in CI.
 fn stage_fixture_as_git_checkout() -> TempDir {

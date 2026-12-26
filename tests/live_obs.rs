@@ -295,7 +295,7 @@ fn live_client_authed(base: &str) -> ObsClient<'_> {
 /// alone is not enough — two parallel tests can read the same
 /// nanosecond tick (the clock's granularity is coarser than a
 /// nanosecond), and the dedup guard then trips on the shared name
-/// (issue #39). The counter makes every call distinct within the
+/// The counter makes every call distinct within the
 /// process; the pid keeps it distinct across processes.
 static SUFFIX_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -5220,7 +5220,7 @@ mod tests {
     fn unique_suffix_is_distinct_across_parallel_calls() {
         // The live tests run in parallel in one process, and two calls
         // in the same clock tick returning the same suffix would trip
-        // the dedup guard (issue #39). Hammer the generator
+        // the dedup guard. Hammer the generator
         // from several threads and require every returned suffix
         // distinct.
         use std::collections::HashSet;

@@ -184,7 +184,7 @@ pub fn url_host(url: &str) -> &str {
     // The `://` counts only when it is the leading scheme
     // delimiter: a query-supplied one belongs to the nested URL,
     // and splitting on it names the nested host instead of no host
-    // at all (plusky CR on #1255).
+    // at all.
     let Some(after_scheme) = crate::url::after_leading_scheme(url) else {
         return "";
     };
@@ -2973,7 +2973,7 @@ mod tests {
         assert_eq!(url_host("not-a-url"), "");
         // A `://` in the query is not the scheme: the host is not
         // the nested URL's host, and a malformed URL with no
-        // leading scheme names no host (plusky CR on #1255).
+        // leading scheme names no host.
         assert_eq!(
             url_host("https:/user:MARKER@example.org/path?next=https://other.example.org"),
             ""
@@ -3038,7 +3038,7 @@ mod tests {
 
     #[test]
     fn redact_body_masks_triple_slash_and_nested_path_urls() {
-        // OCR 194adee HIGH-1/HIGH-2: the body preview post-pass
+        // The body preview post-pass
         // inherits the URL sanitizer, so triple-slash and nested
         // path credentials must not reach a debug line.
         let redacted =
@@ -3052,7 +3052,7 @@ mod tests {
 
     #[test]
     fn redact_body_masks_fragment_credentialed_urls() {
-        // OCR 5bea5a7 F1: the body preview inherits the URL
+        // The body preview inherits the URL
         // sanitizer, so credentialed fragment forms must not reach
         // a debug line either.
         let redacted = redact_body(

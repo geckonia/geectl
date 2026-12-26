@@ -2629,7 +2629,7 @@ scenario_concurrent_three_waiters() {
     printf '%s\n' "$dead_pid" > "/tmp/$(lock_name)/pid"
     : > "$SCENARIO_DIR/mv.pause-on-stale-rename"
     # An aged but live reclamation mutex: its mtime predates the
-    # grace period the old code removed by, and its pid file names
+    # grace period for removal, and its pid file names
     # a sleeper that is alive for the first 8s of the run.
     mutex="/tmp/$(lock_name).reclaim"
     sleep 8 &

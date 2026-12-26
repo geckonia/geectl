@@ -5,7 +5,7 @@
 //! `rpmspec` is not on PATH — no CI leg installs rpm, so
 //! in CI this skips; it runs where rpm exists (local,
 //! noisynator) and never gates portability. There it
-//! pins the boundary from geectl#1413:
+//! pins the boundary:
 //!
 //! - rpm evaluates: macros expand, `%if` resolves to the
 //!   taken branch, comments vanish, unknown tags and

@@ -1303,8 +1303,8 @@ fn gsl_obsinfo(commit: &str) -> String {
     )
 }
 
-/// The `science/gsl` obsinfo commit observed live at implementation
-/// time; the branch-head answer for the current-source test.
+/// The `science/gsl` obsinfo commit; the branch-head answer
+/// for the current-source test.
 const CLI_GSL_HEAD: &str = "2ec4b574be01c905f83a91b026682b839cfce0521a5b24d164c818d54d0880ec";
 /// A different commit: the branch-head answer for the stale test.
 const CLI_OTHER_HEAD: &str = "abcdef1234567890abcdef1234567890abcdef12";

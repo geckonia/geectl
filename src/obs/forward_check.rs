@@ -2975,12 +2975,12 @@ mod tests {
     fn forward_check_wrong_devel_spelling_list_never_drops_the_only_name_for_a_long_package() {
         // Guard for the keep-one-name invariant, not a regression
         // test: with a single spelling the loop emits the same
-        // string as the old straight format, so this passes on the
-        // old code too. It pins that the detail shows the one
+        // string as a straight format. It pins that the detail
+        // shows the one
         // spelling Factory lists — whole here, since package and
         // name together fit in 119 chars — with only the suffix
-        // truncated. The 12-name sibling test is the one that
-        // fails on the old code.
+        // truncated. The 12-name sibling test is the
+        // discriminating case.
         let package = "python-authlib-long-name";
         let one_url = search_url(
             &RequestSearch::new()
@@ -4508,10 +4508,9 @@ mod tests {
 
     #[test]
     fn forward_check_maintainers_when_reviewer_set_and_git_read_fails() {
-        // S2: the OBS reviewer Blocks before the git read is ever
+        // The OBS reviewer Blocks before the git read is ever
         // attempted, so a failing maintainership read cannot hide
-        // it behind UNKNOWN. The failing read is what the old code
-        // would have hit.
+        // it behind UNKNOWN.
         let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
             .with_get(
                 &package_meta_url(PROJECT, PACKAGE),
@@ -4592,7 +4591,7 @@ mod tests {
 
     #[test]
     fn forward_check_git_role_reads_trailing_slash_url() {
-        // V4: `.../factory/` names the same repo as `.../factory`.
+        // `.../factory/` names the same repo as `.../factory`.
         let http = git_role_http("https://src.opensuse.org/openSUSE/factory/#factory");
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Ok(GIT_ROLE_MAINTAINERSHIP), Ok(None));
@@ -4626,8 +4625,8 @@ mod tests {
 
     #[test]
     fn forward_check_git_role_never_echoes_a_credentialed_scmsync_url() {
-        // OCR 2c39c43 nit: the git_role why-strings echoed the
-        // project-meta scmsync URL verbatim. A credentialed scmsync
+        // The git_role why-strings must not echo the
+        // project-meta scmsync URL verbatim: a credentialed scmsync
         // URL must redact there while the host still names the
         // resource.
         let http = git_role_http("https://user:MARKER@github.com/openSUSE/foo#main");
@@ -4658,7 +4657,7 @@ mod tests {
 
     #[test]
     fn forward_check_git_role_reads_uppercase_scheme_and_host_url() {
-        // V4: the scheme and host match case-insensitively; the
+        // The scheme and host match case-insensitively; the
         // owner and repo keep their case.
         let http = git_role_http("HTTPS://SRC.OPENSUSE.ORG/openSUSE/factory#factory");
         let client = obs_client(&http);
@@ -4693,7 +4692,7 @@ mod tests {
 
     #[test]
     fn forward_check_git_role_reads_git_suffix_slash_url() {
-        // V4: the `.git` strip runs after the slash strip, so
+        // The `.git` strip runs after the slash strip, so
         // `.../factory.git/` normalises too.
         let http = git_role_http("https://src.opensuse.org/openSUSE/factory.git/#factory");
         let client = obs_client(&http);
@@ -4728,7 +4727,7 @@ mod tests {
 
     #[test]
     fn forward_check_git_role_unreadable_names_the_maintainership_parse_error() {
-        // N2: the parse error is threaded into the reason instead
+        // The parse error is threaded into the reason instead
         // of swallowed.
         let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
             .with_get(
@@ -4811,7 +4810,7 @@ mod tests {
 
     #[test]
     fn forward_check_checks_a_quoted_login() {
-        // Ondrej's probe, as a test: a server-valid login carrying
+        // A server-valid login carrying
         // a single quote is checked, not refused — the creator
         // filter renders the quote with concat(), so the search
         // runs and the check decides.
@@ -4833,7 +4832,7 @@ mod tests {
 
     #[test]
     fn forward_check_git_role_reads_a_percent_encoded_branch() {
-        // S4: the scmsync fragment carries the branch percent-encoded
+        // The scmsync fragment carries the branch percent-encoded
         // on the wire (`#feature%2Fx` is the branch `feature/x`);
         // the role read decodes it before validating, and reads the
         // maintainership at the decoded ref.

@@ -1064,8 +1064,7 @@ fn push_with_key_only_auth_on_http_origin_fails_before_preflight() {
 /// `commit` with a key-only credential on an HTTPS fetch URL and
 /// an SSH push URL fails closed with MissingCredentials (exit 51)
 /// before the message validates: the fetch runs first, so the
-/// gate must judge it as well as the push URL — the CR3
-/// regression at CLI level.
+/// gate must judge it as well as the push URL.
 #[test]
 fn commit_with_key_only_auth_on_https_fetch_and_ssh_push_fails_before_validation() {
     let dir = TempDir::new();
@@ -1130,8 +1129,7 @@ fn commit_with_key_only_auth_on_https_fetch_and_ssh_push_fails_before_validation
 /// `push` with a key-only credential on an HTTPS fetch URL and an
 /// SSH push URL fails closed with MissingCredentials (exit 51)
 /// before the preflight refuses the detached HEAD: the fetch runs
-/// first, so the gate must judge it as well as the push URL —
-/// the CR3 regression at CLI level.
+/// first, so the gate must judge it as well as the push URL.
 #[test]
 fn push_with_key_only_auth_on_https_fetch_and_ssh_push_fails_before_preflight() {
     let dir = TempDir::new();

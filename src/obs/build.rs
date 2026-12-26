@@ -373,8 +373,7 @@ fn url_host(url: &str) -> Option<&str> {
         })?;
     // The authority ends at the first `/`, `?`, or `#`, as in
     // `debug::url_host` and `working_copy::url_host`: a query or
-    // fragment after it is not part of the host (OCR on the
-    // libraries redo).
+    // fragment after it is not part of the host.
     Some(rest.split(['/', '?', '#']).next().unwrap_or(""))
 }
 
@@ -2905,7 +2904,7 @@ impl<'a> ObsClient<'a> {
             None
         };
         // The comparison reference: the link origin when the
-        // package has one, else the submit target (#1066). The
+        // package has one, else the submit target. The
         // link origin still feeds the sources read below — the
         // target never does. The reference is resolved only when
         // the gated origin fetch ran, so an unscoped verdict or a
@@ -3000,7 +2999,7 @@ impl<'a> ObsClient<'a> {
         // Job currency for the cells that need it: a `failed` cell
         // with no recorded job is red at once, unless the origin
         // has the same `failed` — then it waits like an `ok` cell
-        // with no job, its sources unknown (#1064). An `ok` cell
+        // with no job, its sources unknown. An `ok` cell
         // with no recorded job is undecidable, so it waits — "no
         // status yet" is one answer for an absent package and for
         // a succeeded cell with no recorded job.
@@ -3079,11 +3078,11 @@ impl<'a> ObsClient<'a> {
                 last_job_ends.insert((repository, arch), jobs.first().and_then(|job| job.endtime));
             }
         }
-        // The never-built check (#1063): for a red or `failed`
+        // The never-built check: for a red or `failed`
         // cell the reference has the cell for but with a different
         // code, the reference's job history decides whether the
         // cell ever built there — the link origin or the submit
-        // target alike (#1066). A key the reference lacks needs
+        // target alike. A key the reference lacks needs
         // no read: it is judged on its own currency, never
         // pre-existing. Stale cells wait on their own currency,
         // so they need no read either; a `failed` cell with no
@@ -4927,8 +4926,8 @@ impl<'a> ObsClient<'a> {
 
     /// Edit the project meta of `project` with `edit`, guarding the
     /// read-modify-write against concurrent edits. The OBS API
-    /// ignores `If-Match` on meta PUTs (proven live against the test
-    /// stack: a PUT with a bogus ETag still answers `<status
+    /// ignores `If-Match` on meta PUTs (a PUT with a bogus
+    /// ETag still answers `<status
     /// code="ok"/>`), so there is no server-side conditional write
     /// — the guard is a re-read before the PUT. When the re-read
     /// differs from the read the edit was applied to, the edit is
@@ -5127,7 +5126,7 @@ pub struct VerdictScope {
     pub require_all: bool,
     /// The submit target as the comparison reference when the
     /// package has no link origin: (project, package), the
-    /// package defaulting to the judged package (#1066).
+    /// package defaulting to the judged package.
     pub target: Option<(String, String)>,
 }
 
@@ -5272,8 +5271,7 @@ pub struct PreExistingCell {
     /// The origin cell's code at the same key. None when
     /// there is no origin cell to compare against: a red is
     /// pre-existing only against an origin cell the verdict
-    /// compared it with, never against a key the origin lacks
-    /// (#1063).
+    /// compared it with, never against a key the origin lacks.
     pub origin_code: Option<String>,
     /// The origin cell's detail, controls stripped and
     /// whitespace collapsed but not truncated, so the comparison
@@ -5293,8 +5291,7 @@ fn pre_existing_triples(pre_existing: &[PreExistingCell]) -> Vec<(String, String
 }
 
 /// The comparison reference a verdict judged reds against: the
-/// link origin, or the submit target when the package has no link
-/// (#1066).
+/// link origin, or the submit target when the package has no link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerdictReference {
     pub project: String,
@@ -5334,7 +5331,7 @@ pub struct VerdictOutcome {
     /// was compared with.
     pub pre_existing: Vec<PreExistingCell>,
     /// The comparison reference the reds were judged against, if
-    /// any: the link origin, or the submit target (#1066).
+    /// any: the link origin, or the submit target.
     pub reference: Option<VerdictReference>,
     /// (code, label) rows outside the judged scope, plus rows the
     /// origin does not build.
@@ -6031,7 +6028,7 @@ fn classify_verdict_cells(
                     // instead of failing the verdict at once. A
                     // red on a key the origin never built has no
                     // baseline either: "no cell in the origin" is
-                    // not "the origin never built it" (#1063), so
+                    // not "the origin never built it", so
                     // it is judged on its own currency, never
                     // pre-existing here. The never-built check —
                     // the origin has the cell but no successful
@@ -6214,8 +6211,8 @@ struct VerdictFinish {
     origin_codes: HashMap<(String, String, String), OriginCell>,
     /// The keys whose origin cell exists but whose origin job
     /// history shows no successful build: a red there is
-    /// never-built pre-existing, not this change's failure
-    /// (#1063). Computed in `check_verdict`, which reads the
+    /// never-built pre-existing, not this change's failure.
+    /// Computed in `check_verdict`, which reads the
     /// origin's job history.
     origin_never_built: HashSet<(String, String, String)>,
     /// GREEN only when every judged cell is green from the
@@ -6256,9 +6253,9 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
             // the origin has the same `failed` code, or never
             // built this cell at all. No recorded job, origin has
             // the same `failed`: the cell waits — its sources are
-            // unknown (#1064). A key the origin lacks is judged as
+            // unknown. A key the origin lacks is judged as
             // this change's red: "no cell in the origin" is not
-            // "the origin never built it" (#1063).
+            // "the origin never built it".
             _ => {
                 let key = (
                     cell.repository.clone(),
@@ -6268,7 +6265,7 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
                 // No recorded job, origin has the same `failed`:
                 // the sources it built are unknown, so the cell
                 // waits like an `ok` cell with no job — it is not
-                // a settled pre-existing entry (#1064).
+                // a settled pre-existing entry.
                 if currency.is_none()
                     && let Some(origin_cell) = input.origin_codes.get(&key)
                     && origin_cell.code == "failed"
@@ -6318,8 +6315,8 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
     // Red-code cells through the same currency check as `failed`:
     // a stale red waits, a current red — or one with no recorded
     // job — is this change's failure, unless the origin never
-    // built this cell: then it is never-built pre-existing
-    // (#1063). Pre-existing was already decided in classification
+    // built this cell: then it is never-built pre-existing.
+    // Pre-existing was already decided in classification
     // for the same code, so any other red here is red at once.
     for (cell, currency) in input.red_cells {
         match currency {
@@ -6384,7 +6381,7 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
         ));
     }
     if !green.is_empty() {
-        // --require-all (#1065): GREEN only when every judged
+        // --require-all: GREEN only when every judged
         // cell is green from the current sources, or a judged
         // pre-existing — anything still pending keeps the verdict
         // PENDING, so the wait keeps polling until the deadline.
@@ -8977,7 +8974,7 @@ mod tests {
     fn classify_verdict_missing_origin_key_is_red() {
         // A red on a key the origin never built has no baseline,
         // and "no cell in the origin" is not "the origin never
-        // built it" (#1063): the red awaits its job currency
+        // built it": the red awaits its job currency
         // instead of reading as pre-existing — whether or not
         // there is an origin at all.
         let results = verdict_matrix(&[(
@@ -9471,7 +9468,7 @@ mod tests {
     fn finish_verdict_failed_never_built_origin_is_pre_existing() {
         // A judged `failed` the origin never built — the origin
         // has the cell but no successful build in its job history
-        // — is pre-existing, even though the codes differ (#1063).
+        // — is pre-existing, even though the codes differ.
         let results = verdict_matrix(&[(
             "openSUSE_Factory",
             "x86_64",
@@ -9528,7 +9525,7 @@ mod tests {
     fn finish_verdict_failed_missing_origin_key_is_red() {
         // A judged `failed` from the current sources on a key the
         // origin lacks — a flavour or repo the change introduces —
-        // is this change's red, never pre-existing (#1063).
+        // is this change's red, never pre-existing.
         let results = verdict_matrix(&[(
             "openSUSE_Factory",
             "x86_64",
@@ -9612,7 +9609,7 @@ mod tests {
     fn finish_verdict_failed_cross_code_origin_built_before_is_red() {
         // The origin has the cell with a different code and has
         // built it successfully before: the judged `failed` is
-        // this change's red, not never-built pre-existing (#1063).
+        // this change's red, not never-built pre-existing.
         let results = verdict_matrix(&[(
             "openSUSE_Factory",
             "x86_64",
@@ -9656,7 +9653,7 @@ mod tests {
     fn finish_verdict_red_never_built_origin_is_pre_existing() {
         // A red-code cell the origin never built — the origin has
         // the cell with a different code but no successful build —
-        // is pre-existing, like a `failed` cell (#1063).
+        // is pre-existing, like a `failed` cell.
         let results = verdict_matrix(&[(
             "openSUSE_Factory",
             "x86_64",
@@ -9710,7 +9707,7 @@ mod tests {
         // A `failed` cell with no recorded job, matched by the
         // origin, is PENDING like an `ok` cell with no job: its
         // sources are unknown, so it is not a settled
-        // pre-existing entry (#1064).
+        // pre-existing entry.
         let results = verdict_matrix(&[(
             "openSUSE_Factory",
             "x86_64",
@@ -9754,7 +9751,7 @@ mod tests {
     fn finish_verdict_failed_without_a_job_matched_is_pending_beside_green() {
         // The no-job wait does not block GREEN: a green cell from
         // the current sources still returns GREEN, with the
-        // undecidable `failed` cell listed under pending (#1064).
+        // undecidable `failed` cell listed under pending.
         let results = verdict_matrix(&[
             (
                 "openSUSE_Factory",
@@ -11011,7 +11008,7 @@ mod tests {
         // pre-existing when the origin has the cell with a
         // different code but no successful build in its job
         // history: the cell never built in the origin, so the
-        // failure is not this change's (#1063). The never-built
+        // failure is not this change's. The never-built
         // read is one job-history call against the origin.
         let http = FakeHttp::new()
             .with_get(
@@ -11072,7 +11069,7 @@ mod tests {
     fn build_verdict_target_same_red_is_pre_existing() {
         // An unlinked package judges its reds against the submit
         // target: the same `failed` in the target is pre-existing,
-        // and the outcome names the target reference (#1066).
+        // and the outcome names the target reference.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
@@ -12417,7 +12414,7 @@ mod tests {
 
     #[test]
     fn url_host_ends_authority_at_query_or_fragment() {
-        // OCR on the libraries redo: a query or fragment ends the
+        // A query or fragment ends the
         // authority the same way a path does, so a credential-named
         // query value never lands in the host comparison.
         assert_eq!(
@@ -12797,9 +12794,9 @@ mod tests {
 
     #[test]
     fn parse_build_log_url_never_echoes_credentials_in_errors() {
-        // L4 (#1257 follow-up): the error paths echoed the raw
-        // pasted URL, so a credential-bearing build-log URL that
-        // fails parsing leaked its userinfo into the error. The
+        // The error paths must not echo the raw pasted URL: a
+        // credential-bearing build-log URL that fails parsing
+        // would leak its userinfo into the error. The
         // error names the sanitized URL - host and path, never the
         // userinfo - the same way `sanitize_url_for_error` strips
         // credentials elsewhere.
@@ -17064,7 +17061,7 @@ mod tests {
 
     #[test]
     fn parse_build_log_url_never_echoes_triple_slash_or_nested_userinfo() {
-        // OCR 194adee HIGH-1/HIGH-2 live proof: a triple-slash URL
+        // A triple-slash URL
         // and a credentialed URL nested in the path must not reach
         // the refusal.
         let marker = "s3cret-pw";
@@ -17086,7 +17083,7 @@ mod tests {
 
         let err = parse_build_log_url(&nested, api).unwrap_err();
         assert!(!err.context.contains(marker), "{}", err.context);
-        // plusky CR5-3/CR6-2: the same nested URL in a schemeless
+        // The same nested URL in a schemeless
         // pasted URL — the nested `://` was treated as the outer
         // scheme and the nested authority copied into the untouched
         // head of the refusal.

@@ -2596,7 +2596,7 @@ fn cleanup_with_gitea(
     }
     let pr = client.show(reference)?;
     // A deleted fork leaves the head repo empty on the server, so
-    // it refuses too — the record alone no longer authorizes a wipe.
+    // it refuses too — the record alone does not authorize a wipe.
     if pr.source.repository.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -5310,7 +5310,7 @@ mod tests {
 
     #[test]
     fn submitted_record_warning_names_the_stale_record_when_recovery_fails() {
-        // #1244 CR5: the CLI warning for a write whose recovery
+        // The CLI warning for a write whose recovery
         // clear also failed names the stale record, so it reads
         // differently from the warning for a write whose recovery
         // cleared it.

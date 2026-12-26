@@ -5,8 +5,8 @@
 # and a 45-minute shard budget inside the 60-minute job timeout:
 # at most 40 mutants a week, holding two of the organisation's
 # 20 hosted runners. The shard size is measured, not the
-# template default: on the 2026-12-24 scheduled run every shard
-# exceeded the budget at 12 mutants, with a 536-736s unmutated
+# template default: every shard exceeds the budget at 12
+# mutants, with a 536-736s unmutated
 # baseline and 241-315s a caught mutant (a rebuild plus the
 # 8054-test lib suite), so 12 mutants need 58-75 minutes a
 # shard depending on runner speed.

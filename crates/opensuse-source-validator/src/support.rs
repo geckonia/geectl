@@ -786,7 +786,7 @@ pub fn after_leading_scheme(text: &str) -> Option<&str> {
 /// A credential-named query or fragment pair (`?token=...`,
 /// `#token=...`) counts too, and so does a credential smuggled as
 /// a nested URL in a query value — the sanitizer redacts both, so
-/// the gate must open for them (plusky CR on #1255).
+/// the gate must open for them.
 #[doc(hidden)]
 pub fn value_may_carry_credentials(value: &str) -> bool {
     value.contains("://")
@@ -862,8 +862,8 @@ fn head_is_opaque_scheme_address(
     // `@` is a `user:pass@` credential wearing the scheme as a
     // prefix, so it is not an opaque address. `data` content is
     // arbitrary and a URN nss may legitimately contain `:` and
-    // `@`, so those two keep the shape-only check (OCR on the
-    // libraries redo). The scheme matched literally above, so its
+    // `@`, so those two keep the shape-only check. The scheme
+    // matched literally above, so its
     // colon sits at the same index in the decoded head.
     if matches!(scheme.to_ascii_lowercase().as_str(), "mailto" | "tel")
         && decoded[colon + 1..at].contains(&b':')
@@ -1058,8 +1058,7 @@ pub fn sanitize_url_for_display(url: &str) -> String {
         // scp-like arm must not re-read that scheme as a username
         // and drop it. Only a string the single-slash arm left
         // untouched reaches the scp-like arm, so a bare
-        // `git:MARKER@host` still strips there instead (plusky CR
-        // on #1264).
+        // `git:MARKER@host` still strips there instead.
         let stripped = strip_single_slash_scheme_password(url);
         let single_slash_stripped = stripped != url;
         let stripped = strip_scheme_relative_password(&stripped);
@@ -1236,14 +1235,13 @@ pub fn redact_credentials_in_text(text: &str) -> String {
             // URL: anything else (a `//` comment, a bare path) copies
             // past the `//` itself, so a nested `://` later in the
             // span still gets redacted. The pair check is the same
-            // userinfo-only gap as the decoded predicate (plusky CR
-            // on #1255): a `//evil?token=<redacted>` carries no `@`,
-            // so the old gate let the secret into the line. The
+            // userinfo-only gap as the decoded predicate: a
+            // `//evil?token=<redacted>` carries no `@`, so a
+            // userinfo-only gate lets the secret into the line. The
             // encoded check below closes the same gap for encoded
             // segments: the rescan can only find literal `://`/`@`,
             // which an encoded segment has none of, so a
-            // percent-encoded credentialed segment survived verbatim
-            // (OCR NO-GO on de988a0: P5/P5b/P6/P19).
+            // percent-encoded credentialed segment survives verbatim.
             let url_end = rest[pos..]
                 .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '<' || c == '>')
                 .map(|i| pos + i)
@@ -1585,7 +1583,7 @@ fn sanitize_nested_path(url: &str) -> String {
 /// query paths already do: a doubly encoded segment decodes once
 /// to a still-encoded credentialed URL (`%253A` -> `%3A`), so a
 /// single-layer check misses it and the password survives into
-/// error output (plusky CR7/CR8 on #1255).
+/// error output.
 fn redact_credentialed_segments(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for (index, segment) in path.split('/').enumerate() {
@@ -1663,8 +1661,8 @@ fn strip_single_slash_scheme_password(url: &str) -> String {
     // except when the segment holds a `user:pass@` credential:
     // `ssh:`/`git:` and the other non-special schemes have no `//`
     // form, so the password would otherwise survive into display
-    // output while the error path strips the identical string
-    // (OCR on the libraries redo). A bare username (`ssh:user@host`)
+    // output while the error path strips the identical string.
+    // A bare username (`ssh:user@host`)
     // has no password, so the strip above returns `None` and the
     // URL passes through unchanged.
     if slashes == 0 && !special && stripped.is_none() {
@@ -1860,7 +1858,7 @@ fn strip_scp_like_password(url: &str) -> String {
     // `X:BARE@host` spelling is ambiguous between a scheme with a
     // bare username and a user with a password, and the
     // conservative reading strips (`git:MARKER@host` ->
-    // `git@host`, plusky CR on #1264). The single-slash arm runs
+    // `git@host`). The single-slash arm runs
     // first and claims `scheme:user:pass@` forms, so a password
     // stripped there still keeps its username — this arm only sees
     // strings it left untouched. A bare `user:pass@host` head has
@@ -1871,7 +1869,7 @@ fn strip_scp_like_password(url: &str) -> String {
     // with a tab, CR, LF, or space (`ht\ttps:`, ` https:`) must
     // not read as special — the cleaned comparison exempted it
     // and the password-shaped token leaked into display output
-    // while the error path stripped it (OCR NO-GO on 77a3364).
+    // while the error path stripped it.
     if let Some(colon) = url[..head_end].find(':') {
         let scheme = &url[..colon];
         if matches!(
@@ -2105,8 +2103,8 @@ fn url_has_pair(url: &str, is_credential: impl Fn(&str, &str) -> bool) -> bool {
 
 /// True when the query or fragment of `url` holds a credential-named
 /// `name=value` pair: `https://evil?token=<redacted>` carries its secret
-/// in the query, not in userinfo, so a userinfo-only check misses it
-/// (plusky CR on #1255). A non-credential name with a plain value
+/// in the query, not in userinfo, so a userinfo-only check misses it.
+/// A non-credential name with a plain value
 /// (`?next=bar`) passes through unchanged. The name-only rule is
 /// what the free-text scanner gates on: there the rescan sanitizes
 /// a nested scheme in place and keeps the shape, while
@@ -2194,9 +2192,8 @@ pub fn url_has_nested_credential_url(url: &str) -> bool {
 /// is invisible to the rescan, so only an encoded one takes this
 /// gate. The authority is scanned too: an encoded userinfo separator
 /// there (`//user:pass%40host`) is invisible to the literal `@`
-/// check, and the whole-URL sanitizer now strips it, so the gate
-/// must trigger on it — that was the follow-up work on the authority
-/// strip (OCR follow-up on #1255, head a7c9576).
+/// check, and the whole-URL sanitizer strips it, so the gate
+/// must trigger on it.
 fn span_has_encoded_credential(span: &str, authority_end: usize) -> bool {
     if authority_has_userinfo(&span[2..authority_end]) {
         return true;
@@ -2278,7 +2275,7 @@ fn value_decodes_to_credential_url(value: &str, depth: usize) -> bool {
     // userinfo (`https://evil?token=<redacted>`): neither authority
     // check sees an `@`, so the segment survives into error output
     // and passes the meta validators, which compare sanitizer output
-    // to input (plusky CR on #1255). The URL shape (`://` or a
+    // to input. The URL shape (`://` or a
     // leading `//`) must be present: a bare `?token=<redacted> value
     // is not a nested URL. The pair rule here is the full one - a
     // credential-named value, or a value that percent-decodes to a
@@ -2860,7 +2857,7 @@ fn single_slash_scheme_has_userinfo(text: &str) -> bool {
 /// after the slash run, and so does this check. A `://` in the
 /// query or fragment is not the scheme delimiter: the check reads
 /// the leading scheme first, so a query-supplied delimiter cannot
-/// hide the original userinfo (plusky CR on #1255).
+/// hide the original userinfo.
 #[doc(hidden)]
 pub fn url_text_has_userinfo(text: &str) -> bool {
     // Scheme-relative (`//user:pass@host`): the authority follows
@@ -2877,7 +2874,7 @@ pub fn url_text_has_userinfo(text: &str) -> bool {
     // The `://` counts only when it is the leading scheme
     // delimiter: a query-supplied one belongs to the nested URL,
     // and splitting on it reads the nested host instead of the
-    // original authority (plusky CR on #1255).
+    // original authority.
     let Some(after_scheme) = after_leading_scheme(text) else {
         // No `://`: a malformed single-slash scheme
         // (`https:/user:pass@host/path`) still carries its

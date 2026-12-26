@@ -1342,7 +1342,7 @@ impl<'a> LocalBuild<'a> {
     /// set, else whether the host enforces SELinux. An enforcing
     /// host denies the container read access to bind-mounted host
     /// files without the relabel, so the engine reports the spec
-    /// as empty (#890); defaulting to the host state makes a fresh
+    /// as empty; defaulting to the host state makes a fresh
     /// enforcing host build out of the box, with no config edit.
     /// An explicit config value wins either way.
     fn resolve_selinux_relabel(&mut self, config: Option<bool>) {
@@ -5583,8 +5583,7 @@ impl<'a> LocalBuild<'a> {
                 self.stream_dep(req, dep, project, filename, None, dir)
             }
             // An unfetched download-on-demand binary answers 404
-            // or 401 (both proven live, SUSE:SLFO:1.2 under Leap
-            // 16.0): the buildinfo read already authenticated
+            // or 401: the buildinfo read already authenticated
             // with these credentials, so either status here is
             // the not-fetched signal and the warm listing runs.
             // The listing is the designated recovery request:
@@ -6597,9 +6596,7 @@ fn is_repo_metadata_failure(stderr: &str) -> bool {
 /// file could not be fetched from the mirror. Zypper prints
 /// the per-package download errors to stdout and only the
 /// summary (`Installation has completed with error.`) to
-/// stderr — proven live in a Tumbleweed container with the
-/// network cut after refresh, and the shape of the geectl#1277
-/// rootless e2e failure — so both streams are read, and the
+/// stderr, so both streams are read, and the
 /// summary alone never triggers: a scriptlet failure carries
 /// the same summary and must report as-is. The match is
 /// anchored to download shapes: a `Preloading:` line carrying
@@ -6650,9 +6647,7 @@ fn is_install_repo_failure(output: &std::process::Output) -> bool {
 
 /// The detail a failed container install reports: zypper
 /// prints download detail to stdout and only the summary to
-/// stderr, so a stderr-only tail hides the cause (the
-/// geectl#1277 rootless e2e failure reported nothing but
-/// `Installation has completed with error.`). Both tails,
+/// stderr, so a stderr-only tail hides the cause. Both tails,
 /// stdout first, empty streams omitted.
 fn install_failure_detail(output: &std::process::Output) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -9520,7 +9515,7 @@ fn selinux_relabel_hint(mounts: &[&Path], certain: bool) -> String {
 /// payload — the bytes from the main-header start to the end of the
 /// file. That is what the signature header's tag 1004 carries, and
 /// what the backend puts in the buildinfo: the name is misleading,
-/// the payload is included (verified against real Tumbleweed RPMs).
+/// the payload is included.
 /// The file is lead (96 bytes) + signature header + header + payload.
 ///
 /// The digest needs only the main-header *offset*, which the
@@ -20397,7 +20392,7 @@ exit 0
 
         #[test]
         fn concurrent_build_of_the_same_package_allocates_a_per_invocation_root() {
-            // A second build for the same package no longer refuses
+            // A second build for the same package does not refuse
             // with BuildInProgress: it mints a per-invocation root
             // next to the derived one and builds there, with its
             // own sccache store, so the two builds never share a
@@ -24812,8 +24807,8 @@ exit 0
 
         #[test]
         fn repo_fallback_retries_a_package_download_failure() {
-            // Live CI shape (geectl#1277 rootless e2e): zypper
-            // prints the per-package download errors to stdout
+            // Zypper prints the per-package download errors
+            // to stdout
             // and only the summary to stderr. The fallback must
             // still trigger: the mirror, not the package set,
             // failed.
@@ -25390,7 +25385,7 @@ exit 0
 
         #[test]
         fn resolve_image_reports_a_pull_timeout_as_build_timeout() {
-            // Regression (LOW-2 residual): a tiny-but-nonzero
+            // A tiny-but-nonzero
             // remaining budget still ran the pull, which timed out
             // ("command timed out after 0s") and was mapped to
             // `ImageUnavailable`, although podman and the image
@@ -33450,7 +33445,7 @@ exit 0
             // archives: a bare `.obscpio` with no matching `.obsinfo`
             // and no `tar`/`recompress` service naming it is not
             // identifiable as a source archive, so the gate passes
-            // it — the old refusal no longer fires on the bare pair.
+            // it — the refusal does not fire on the bare pair.
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();

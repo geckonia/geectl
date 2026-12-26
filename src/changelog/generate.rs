@@ -1087,7 +1087,7 @@ mod tests {
         let new = prepend_entry(old.as_bytes(), &entry).expect("prepend succeeds");
         assert!(new.content.starts_with(&entry));
         // The inherited closing blank line survives: dropping it
-        // is the unrelated bottom hunk Tom flagged on tmux 3.8a.
+        // is the unrelated bottom-hunk change in a tmux 3.8a entry.
         assert_trailing_blank_line(&new.content, "- Old");
         assert_passes_changes_file_format_end_of_file(&new.content);
     }

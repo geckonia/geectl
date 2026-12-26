@@ -20868,11 +20868,8 @@ fn cli_leaf_commands(cmd: &clap::Command) -> Vec<String> {
 
 /// `docs/cli.md` must name every leaf command the binary offers:
 /// the reference lists every command with what it does, so a leaf
-/// with no entry is a gap in the reference, not a doc nit. A rebase
-/// truncated the file from 607 to 256 lines (six request entries
-/// and sixteen sections gone) and the full gate stayed green,
-/// because no test asserted the doc's completeness; only the OCR
-/// caught it, after the merge. The guard is derived from the clap
+/// with no entry is a gap in the reference, not a doc nit. The
+/// guard is derived from the clap
 /// tree, the same source `geectl-gen` uses, so adding a leaf
 /// without documenting it fails the gate, and deleting a section
 /// fails it too. A leaf counts as documented when its backticked

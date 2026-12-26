@@ -2627,7 +2627,7 @@ fn pool_create_wire_and_verify(
     // either. A failure before the create request (invalid names,
     // invalid scmsync, missing credentials, a git-managed project,
     // an already-existing package, a failed project-meta read)
-    // carries no such signal, so the caller no longer names a
+    // carries no such signal, so the caller does not name a
     // package this run never created.
     obs.create_package_with_options(project, package, title, description, &options, dry_run)
         .map_err(|err| {
@@ -3322,9 +3322,9 @@ mod tests {
 
     #[test]
     fn pool_create_scmsync_base_wires_the_backend_fetchable_url() {
-        // The regression (geckonia/geectl#893, pool path): the
-        // leaf built the scmsync URL from the clone URL, which
-        // on a test instance names loopback — the OBS backend,
+        // Pool path: the leaf builds the scmsync URL from the
+        // base, not the clone URL, which on a test instance
+        // names loopback — the OBS backend,
         // inside its container, cannot fetch it, so the sync
         // never lands while the leaf still reports git_backed.
         // With --scmsync-base the wired URL uses the base the
@@ -4948,7 +4948,7 @@ mod tests {
     /// reading alone is not enough — two parallel tests can read
     /// the same nanosecond tick (the clock's granularity is
     /// coarser than a nanosecond), and the dedup guard then trips
-    /// on the shared name (issue #39). The counter makes every
+    /// on the shared name. The counter makes every
     /// call distinct within the process; the pid keeps it distinct
     /// across processes. Same shape as the harness
     /// (`tests/live_obs.rs` `unique_suffix`).
@@ -5131,8 +5131,8 @@ mod tests {
                 .any(|b| b.contains(source.as_str()) && b.contains(devel_link.as_str())),
             "blockers: {blockers:?}"
         );
-        // Exactly one blocker names the source package: the
-        // Factory arm no longer fires on it.
+        // Exactly one blocker names the source package; the
+        // Factory arm does not fire on it.
         assert_eq!(
             blockers
                 .iter()

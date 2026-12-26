@@ -1063,7 +1063,7 @@ fn as_instances_table(
         // fragment (`?token=...`, `#token=...`): the loaded
         // string would echo in full through the merged results
         // render, the same leak class as the userinfo refusal
-        // above (OCR M1 on #1255). The name check is
+        // above. The name check is
         // decode-aware (`%74oken` counts); a non-credential
         // name (`?next=bar`) still loads. The URL itself is
         // never echoed here: the value after the `=` is a
@@ -1080,8 +1080,8 @@ fn as_instances_table(
             ));
         }
         // The same refusal for a credentialed URL nested inside a
-        // value (`?next=https%3A%2F%2Fevil%2F%3Ftoken%3DMARKER`,
-        // OCR F1 on #1255): the name check above only sees the
+        // value (`?next=https%3A%2F%2Fevil%2F%3Ftoken%3DMARKER`):
+        // the name check above only sees the
         // outer name, so a non-credential name still loads — and
         // the render prints the loaded string verbatim, so the
         // nested credential echoes with it. The check covers the
@@ -2166,8 +2166,8 @@ mod tests {
     fn instances_query_credential_url_is_a_config_error() {
         // The same refusal as the userinfo one, for a credential
         // in the query or fragment: the loaded string would echo
-        // in full through the merged results render (OCR M1 on
-        // #1255). The failure names the file and the alias,
+        // in full through the merged results render. The failure
+        // names the file and the alias,
         // never the URL itself. The name check is decode-aware
         // and case-insensitive; a non-credential name still loads.
         for bad in [
@@ -2206,7 +2206,7 @@ mod tests {
 
     #[test]
     fn instances_nested_credential_url_is_a_config_error() {
-        // F1 (OCR on #1255, head 17b1be3): a credential nested in a
+        // A credential nested in a
         // percent-encoded value under a non-credential name loads
         // and echoes verbatim through the merged results render
         // (text, JSON payload, Gitea build comment). The refusal
@@ -2217,7 +2217,7 @@ mod tests {
         // nested query). The failure names the file and the alias,
         // never the URL itself.
         for bad in [
-            // F1 probe inputs: encoded nested credentialed URL.
+            // Encoded nested credentialed URL.
             "https://api.example.org?next=https%3A%2F%2Fevil%2F%3Ftoken%3DMARKER",
             "https://api.example.org#next=https%3A%2F%2Fevil%2F%3Ftoken%3DMARKER",
             // Doubly encoded: one decode still leaves an encoded
@@ -2315,8 +2315,8 @@ mod tests {
             "https://user%3Asecret%2540api.example.org",
             // A credential outside the `scheme://` authority: a
             // scheme-relative authority, or an empty authority
-            // with the credential in the first path segment
-            // (plusky CR on #1255). Encoded separators count
+            // with the credential in the first path segment.
+            // Encoded separators count
             // the same way, and so does a run of extra slashes.
             "//user:MARKER@example.org",
             "https:///user:MARKER@example.org",
@@ -2326,10 +2326,10 @@ mod tests {
             "https:////user:MARKER@example.org",
             "///user:MARKER@example.org",
             // A malformed single-slash scheme: the authority
-            // sits after the one slash (plusky CR on #1255).
+            // sits after the one slash.
             "https:/user:MARKER@example.org/path",
             // A `://` in the query must not stand in for the
-            // scheme (plusky CR on #1255).
+            // scheme.
             "https:/user:MARKER@example.org/path?next=https://other.example.org",
         ] {
             let text = format!("[instances]\nalpha = \"{bad}\"\n");
@@ -2374,7 +2374,7 @@ mod tests {
 
     #[test]
     fn instances_bad_port_entry_loads_and_matches_nothing() {
-        // A bad port no longer fails the load: the entry is kept
+        // A bad port does not fail the load: the entry is kept
         // trimmed and matches nothing, so it cannot duplicate
         // the valid entry either — its failure surfaces when
         // that instance is read.
@@ -2888,7 +2888,7 @@ mod tests {
             "https://api.opensuse.org#frag",
             "https://api.opensuse.org/path?x=1",
             // A malformed single-slash scheme carries its authority
-            // after the one slash (plusky CR on #1255).
+            // after the one slash.
             "https:/user:MARKER@example.org/path",
             "https:/user@example.org/path",
         ] {
@@ -3620,7 +3620,7 @@ mod tests {
             "obs_example_com"
         );
         assert_eq!(alias_from_url("https://[::1]:3001").unwrap(), "1");
-        // OCR 2c39c43: userinfo is not the host — a credentialed
+        // Userinfo is not the host — a credentialed
         // apiurl derives its alias from the host alone, so the
         // password never lands in the alias (and from there in the
         // payload, the env-var names, and the config). A password
@@ -3664,7 +3664,7 @@ mod tests {
         );
     }
 
-    // --- `--instance` base URL (issue #407) ---
+    // --- `--instance` base URL ---
 
     fn instances_config() -> Config {
         Config {

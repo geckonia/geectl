@@ -492,7 +492,7 @@ fn normalize_url_path(path: &str) -> Option<String> {
     // path, not a separator: WHATWG parsing would turn it into
     // one and then resolve dot segments across it, so
     // `/outside\..\team/repo` would look under `/team` while Git
-    // matches nothing there (plusky CR7). Refuse rather than
+    // matches nothing there. Refuse rather than
     // guess: the callers fail closed on `None`.
     if decoded.contains('\\') {
         return None;
@@ -576,11 +576,10 @@ fn path_traverses_above_root(path: &str) -> bool {
 /// separator, even when what remains ends in a slash: Git
 /// matches the configured remote before issuing the request,
 /// so a bare `/team/` remote under a `/team//` scope receives
-/// the header on GET `/team/info/refs` (plusky CR, loopback
-/// `git ls-remote` probe). The bare destination without its own
-/// trailing slash passes too: a bare `/team` remote under a
-/// `/team//` scope receives the header the same way (loopback
-/// probe, git 2.53.1 and 2.56.1), even though `git config
+/// the header on GET `/team/info/refs`. The bare destination
+/// without its own trailing slash passes too: a bare `/team`
+/// remote under a `/team//` scope receives the header the same
+/// way, even though `git config
 /// --get-urlmatch` on the bare URL exits 1. Repeated separators
 /// are never collapsed: a scope of `/team//` covers `/team//repo`
 /// and not `/team/repo` — Git withholds the header from the
@@ -786,7 +785,7 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
     // there; on Windows it classifies it as a local path, so the
     // split below would never see it — the check here states the
     // platform rule explicitly instead of relying on the library's
-    // classification (plusky CR7).
+    // classification.
     if let Some((left, _)) = url.split_once(':')
         && is_windows_drive_prefix(left)
     {
@@ -794,10 +793,10 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
     }
     // A `<helper>::` remote is not an scp-like remote: git invokes
     // the helper for it, so `ext::command` must never split as host
-    // `ext` with path `:command` (plusky CR6). Classification comes
+    // `ext` with path `:command`. Classification comes
     // from the shared parser, not from a direct `gix-url` call
-    // here; only its SSH reading falls through to the split below
-    // (plusky CR on #1264). The shared parser rewrites a
+    // here; only its SSH reading falls through to the split below.
+    // The shared parser rewrites a
     // bracketed-IPv6 scp-like host before parsing, so the split
     // below no longer rescues inputs the library cannot parse — a
     // `None` here names a genuinely unparsable remote (a Windows
@@ -2071,8 +2070,8 @@ fn pr_base_fetch_url(
     // the shared parser's (`remote_url`): its `is_ssh_scheme_url`
     // is the shared alias reading — the literal
     // `ssh://` check here refused both aliases, sending them
-    // down the HTTP fallback when an instance is recorded (plusky
-    // CR on #1264). The spelling normalizes to `ssh://`: git
+    // down the HTTP fallback when an instance is recorded. The
+    // spelling normalizes to `ssh://`: git
     // invokes the same transport for all three spellings, with
     // the same user, port, and path. The scheme reading — not the
     // parser's full parse — is deliberate: the parser also
@@ -2723,7 +2722,7 @@ pub(crate) fn commit_identity(dir: &Path) -> Result<Identity, GeectlError> {
 /// and committer keys. Git resolves an author from `author.name`
 /// before `user.name` (and a committer from `committer.name`
 /// before `user.name`), so `user.*` alone would let a configured
-/// `author.*` or `committer.*` re-author the commit (#1219).
+/// `author.*` or `committer.*` re-author the commit.
 fn identity_globals(identity: &Identity) -> Vec<String> {
     vec![
         "-c".to_string(),
@@ -8377,11 +8376,10 @@ fn snapshot_commit_inputs(
 /// files whose mode or blob moved or vanished, plus files staged
 /// since. Sorted. The shared path-difference diagnostic for the
 /// drift checks: the pre-send check below and the candidate
-/// comparison (#1225) both name the same diff, so both read it
+/// comparison both name the same diff, so both read it
 /// here instead of each looping the maps. A mode-only edit is a
 /// difference: the map carries (mode, blob SHA), and the staged
 /// tree changes with the mode even when the blob does not.
-/// (#1226)
 fn index_moved_paths(
     before: &std::collections::HashMap<String, (String, String)>,
     now: &std::collections::HashMap<String, (String, String)>,
@@ -8437,7 +8435,7 @@ fn refuse_when_commit_inputs_moved(
 /// live `:path`, which a restage between verification and upload
 /// could retarget at different bytes. A name the snapshot never
 /// held left the index during the commit: refuse instead of falling
-/// back to a live read, which would send unvalidated bytes. (#1232)
+/// back to a live read, which would send unvalidated bytes.
 fn snapshot_content(
     wc: &WorkingCopy,
     snapshot: &CommitSnapshot,
@@ -8531,7 +8529,7 @@ fn run_changelog_gate(
     // this gate can neither be missed by the gate nor validated
     // from a stale list, and the content is read by the captured
     // blob SHA, never by a live `:path` — the gate sees exactly
-    // what the candidate sends. (#1225)
+    // what the candidate sends.
     let base = wc.base_commit()?;
     let base_entries = ls_tree_entries(&wc.root, &base)?;
     let changed = index_diff_names(index, &base_entries);
@@ -10074,7 +10072,7 @@ fn git_link_error() -> GeectlError {
 /// both compare against the snapshot, which is already the drifted
 /// one. The snapshot's captured blob is the `_link` the commit
 /// sends, so the refusal judges that one, with the same exemptions
-/// (branch link, pinned PTF copy link) as the live check. (#1225)
+/// (branch link, pinned PTF copy link) as the live check.
 fn refuse_link_from_snapshot(
     wc: &WorkingCopy,
     snapshot: &CommitSnapshot,
@@ -10281,7 +10279,6 @@ fn commit_obs(
     // added after capture changes nothing the commit sends, so it
     // must not flip keeplink — and an intent-to-add placeholder,
     // which the snapshot excludes, is not a sent link either.
-    // (#1233)
     let keeplink = snapshot.index.contains_key("_link");
     // One validate pass: learn what the server lacks and any sha256
     // challenges. A validate pass with a complete file list commits
@@ -10319,7 +10316,7 @@ fn commit_obs(
         None => {
             // The staged PUTs send the snapshot's bytes, never the
             // live index: a restage past the check above cannot
-            // change what goes out. (#1232)
+            // change what goes out.
             refuse_when_commit_inputs_moved(wc, &snapshot)?;
             for name in &answer.hash_challenge {
                 let content = snapshot_content(wc, &snapshot, name)?;
@@ -10755,7 +10752,7 @@ fn check_gitea_auth_for_origin<'a, 'b>(
         // only, so a backslash-delimited `..` never resolves
         // there — while git treats a literal backslash as an
         // ordinary character and matches nothing under the
-        // scope for such a URL (plusky CR7) — and a
+        // scope for such a URL — and a
         // slash-delimited `..` (or its `%2e%2e` spelling)
         // that leaves the scope is the same class. The check
         // runs before coverage, like main's helper: coverage
@@ -11424,7 +11421,7 @@ fn commit_git(
         // set is derived from the same state as the candidate
         // index, so a file restaged between two reads can never
         // drop out of the staged set while its blob stays in the
-        // index map. (#1225)
+        // index map.
         let index = ls_files_index(wc)?;
         let head_entries = ls_tree_entries(&wc.root, "HEAD")?;
         let staged = index_diff_names(&index, &head_entries);
@@ -13261,8 +13258,7 @@ fn update_git(
                                 // refused both aliases, so a
                                 // key-only checkout over an alias
                                 // origin failed the base-fetch gate
-                                // with MissingCredentials (plusky CR
-                                // on #1264). The scheme reading —
+                                // with MissingCredentials. The scheme reading —
                                 // not the parser's full parse — is
                                 // deliberate: the parser also
                                 // validates the authority, and a
@@ -14324,7 +14320,7 @@ mod tests {
     /// the same pair the other fixture builders write. The author
     /// and committer keys are pinned too: like the per-invocation
     /// identity, a `user.*`-only pair would let a configured
-    /// global `author.*` re-author the fixture commit (#1219).
+    /// global `author.*` re-author the fixture commit.
     fn fixture_identity(dir: &Path) {
         for (key, value) in [
             ("user.name", "geectl"),
@@ -14385,7 +14381,7 @@ mod tests {
     /// an author from `author.name` before `user.name` (and a
     /// committer from `committer.name` before `user.name`), so the
     /// pair is what a plain commit there would use — and what the
-    /// per-invocation identity must beat (#1219).
+    /// per-invocation identity must beat.
     fn set_global_identity_with_author(
         home: &Path,
         name: &str,
@@ -14583,7 +14579,7 @@ mod tests {
         // git takes the email from `EMAIL`, and with no name at
         // all it falls back to the system account and hostname —
         // so on a host where either supplies an identity, the
-        // plain commit succeeds (#1219). The test stages that
+        // plain commit succeeds. The test stages that
         // shape — a local `user.name` and `EMAIL` in the
         // environment — and pins `user.useConfigOnly=true` for
         // this one spawn, so the refusal is deterministic: only
@@ -14691,7 +14687,7 @@ mod tests {
         // only `-c user.*` comes out authored by the configured
         // author. The per-invocation identity pins the author
         // and committer keys too, so the synthesized commit is
-        // geectl whatever the config holds (#1219).
+        // geectl whatever the config holds.
         let (_home, _guard) = populated_home_guard("git-identity-precedence", |home| {
             set_global_identity_with_author(
                 home,
@@ -14740,7 +14736,7 @@ mod tests {
         // different global `author.*` configured, the resolved
         // identity is the `user.*` pair, and the commit is
         // authored with it — not with the `author.*` pair git
-        // would otherwise prefer (#1219).
+        // would otherwise prefer.
         let (_home, _guard) = populated_home_guard("git-identity-resolved-precedence", |home| {
             set_global_identity_with_author(
                 home,
@@ -14846,7 +14842,7 @@ mod tests {
     const NEW_HEADER: &str = "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>";
     const NEW_BODY: &str = "- Update to 2.0\n  * Fix a crash (boo#123456)";
     const OLD_BODY: &str = "- Initial package";
-    /// Real history headers from the pure-ftpd repro (issue #834).
+    /// Real history headers from a pure-ftpd package.
     const UTC_2025: &str = "Tue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>";
     const UTC_2020: &str = "Tue Jun 16 07:57:50 UTC 2020 - Peter Simons <psimons@suse.com>";
     const CET_2012: &str = "Thu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz";
@@ -22996,7 +22992,7 @@ mod tests {
                 let staged = sent_files(wc);
                 // A concurrent edit lands after the candidate is
                 // built: the base version is restored in the index
-                // for the gate, exactly as plusky reproduced it.
+                // for the gate.
                 git(&dir.path, "reset", &["-q", "--", "foo.changes"], &[]).unwrap();
                 Ok(((), staged, index))
             },
@@ -23269,7 +23265,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         // Sanity: the fixture really is a three-stage conflict, and
-        // `git show :path` refuses it, as plusky reproduced.
+        // `git show :path` refuses it.
         let raw = git(dir, "ls-files", &["-s", "--", path], &[]).unwrap();
         assert_eq!(raw.lines().count(), 3, "test setup: {raw}");
         assert!(
@@ -23287,7 +23283,7 @@ mod tests {
 
     #[test]
     fn commit_gates_refuse_a_conflict_introduced_after_the_initial_check() {
-        // plusky's repro: a three-stage foo.spec
+        // A three-stage foo.spec
         // appears after `refuse_on_conflicts` but before candidate
         // capture, with a staged changelog the gate would accept on
         // the "theirs" side. The captured index must refuse the
@@ -23455,7 +23451,7 @@ mod tests {
 
     #[test]
     fn commit_candidate_preserves_both_changes_across_a_restage() {
-        // #1225, plusky's sequence at the candidate builder:
+        // At the candidate builder:
         // stage changes to a and b, unstage a, restage the same
         // a — the candidate built before the sequence and the
         // candidate built after it are identical, so both changes
@@ -23608,8 +23604,8 @@ mod tests {
 
     #[test]
     fn commit_candidate_never_disagrees_with_its_index_state() {
-        // #1225: the changed set is derived from the same index
-        // read as the blobs, so no interleaving of plusky's
+        // The changed set is derived from the same index
+        // read as the blobs, so no interleaving of the
         // sequence can leave the candidate disagreeing with its
         // own index state. A mutator thread churns the sequence —
         // unstage a, restage the same a — while the production
@@ -25615,8 +25611,8 @@ mod tests {
 
     #[test]
     fn refuse_unsupported_push_destinations_rejects_a_helper_mixed_pair_in_both_orders() {
-        // Plusky CR6: `ext::command` fell through to SCP parsing as
-        // host `ext` and passed the same-transport check alongside
+        // `ext::command` must not parse as SCP host `ext` and
+        // pass the same-transport check alongside
         // `ssh://ext/repo`. A helper transport is not a URL git can
         // authenticate, so the mixed pair refuses whichever order
         // the destinations hold.
@@ -25637,7 +25633,7 @@ mod tests {
     #[test]
     fn refuse_unsupported_push_destinations_rejects_above_root_traversal_with_a_valid_second_destination()
      {
-        // Plusky CR6: `/gitea/../../gitea/repo` only looks under
+        // `/gitea/../../gitea/repo` only looks under
         // the scope — Git exits 128 on it — so the set refuses it
         // in either position, while two valid destinations pass.
         // The second destination is a valid push URL: the test
@@ -25672,7 +25668,7 @@ mod tests {
 
     #[test]
     fn refuse_unsupported_push_destinations_rejects_a_backslash_destination() {
-        // Plusky CR7: a literal backslash is an ordinary character
+        // A literal backslash is an ordinary character
         // in a Git URL path, not a separator — WHATWG parsing would
         // resolve `/outside\..\gitea` to `/gitea` and pass the scope
         // check while Git matches nothing there (probed with `git
@@ -25702,11 +25698,11 @@ mod tests {
 
     #[test]
     fn git_urlmatch_probes_pin_scope_normalization() {
-        // The behaviour probes plusky CR6/CR7 ground the fix in: git
+        // Behaviour probes: git
         // exits 128 on a `..` above the root, matches an unreserved
         // escape under the scope, and resolves an encoded `..`
         // within the root to a path outside it, and matches nothing
-        // with a literal backslash in the path (plusky CR7). These
+        // with a literal backslash in the path. These
         // pin git's
         // semantics, not geectl's implementation of them.
         let dir = TempDirGuard::new("git-urlmatch-probes");
@@ -25744,13 +25740,12 @@ mod tests {
         assert_eq!(backslash_raw_under.status.code(), Some(1));
 
         // A scope ending in repeated separators covers only
-        // destinations that keep them (plusky CR on #1248): Git
+        // destinations that keep them: Git
         // matches `/team//repo` under `/team//` and nothing under
         // it from `/team/repo`. The bare `/team/` destination
         // matches too: Git matches the configured remote before
         // issuing the request, so the header is sent on GET
-        // `/team/info/refs` (plusky CR, loopback `git ls-remote`
-        // probe). A separate `--get-urlmatch` probe of that
+        // `/team/info/refs`. A separate `--get-urlmatch` probe of that
         // derived request URL exits 1, but it does not simulate
         // the request Git issues for the configured remote, so
         // it must not ground a refusal here.
@@ -25782,7 +25777,7 @@ mod tests {
 
     #[test]
     fn refuse_unsupported_push_destinations_rejects_a_repeated_separator_scope_mismatch() {
-        // Plusky CR: a `/team//` token scope covers `/team//repo`
+        // A `/team//` token scope covers `/team//repo`
         // but not `/team/repo` — Git withholds the header from the
         // second (`git config --get-urlmatch` exits 1) — so the set
         // refuses it in either position, before the first
@@ -25829,7 +25824,7 @@ mod tests {
 
     #[test]
     fn token_scope_bare_destination_matches_git_transport() {
-        // Plusky CR on #1239: a bare `/team` origin under a
+        // A bare `/team` origin under a
         // `/team//` scope receives the scoped header — Git matches
         // the configured remote before issuing the request — so
         // the gate must cover it, even though `git config
@@ -25885,7 +25880,7 @@ mod tests {
 
     #[test]
     fn refuse_unsupported_push_destinations_never_names_a_url() {
-        // Plusky CR4 finding 1: the refusal names destinations by
+        // The refusal names destinations by
         // index, never by URL — a push URL can embed credentials,
         // and the marker in the userinfo must not appear in the
         // error context, in the JSON rendering of the error, or
@@ -25941,7 +25936,7 @@ mod tests {
 
     #[test]
     fn refuse_unsupported_push_destinations_enforces_the_token_scope() {
-        // Plusky CR4 finding 2: the token header is scoped to the
+        // The token header is scoped to the
         // configured instance URL, path included — a second
         // destination outside that scope would push without the
         // token, so the set refuses.
@@ -26027,8 +26022,7 @@ mod tests {
         // A reserved escape with different hex case is the same
         // scope: git matches `%2f` and `%2F` spellings, so a token
         // for `foo%2fbar` covers destinations under `foo%2Fbar/`
-        // (mimi1vx CR 6398596579, B5: the older matcher compared
-        // the raw spellings and refused the set).
+        // (a raw-spelling comparison would refuse the set).
         let pct_scope = Some("https://forge.example/foo%2fbar");
         assert!(
             refuse_unsupported_push_destinations(
@@ -26045,7 +26039,7 @@ mod tests {
 
     #[test]
     fn fetch_and_push_gate_refuses_a_destination_that_escapes_the_token_scope_when_normalized() {
-        // Plusky CR finding 2: a destination whose raw path looks
+        // A destination whose raw path looks
         // under the token scope but whose normalized path escapes
         // it receives no token — Git matches the scoped header
         // against the normalized path — so the gate refuses before
@@ -26110,7 +26104,7 @@ mod tests {
 
     #[test]
     fn fetch_and_push_gate_refuses_a_destination_outside_the_token_scope() {
-        // Plusky CR4 finding 2, at the gate: a token scoped to
+        // A token scoped to
         // the `/gitea` instance path does not cover a second push
         // destination under `/other`, so the gate refuses before
         // anything is planned.
@@ -26183,7 +26177,7 @@ mod tests {
 
     #[test]
     fn fetch_and_push_gate_refuses_a_single_destination_outside_the_token_scope() {
-        // OCR on the port (LOW-1): the multi-destination scope
+        // The multi-destination scope
         // check never sees a single destination, and the gate
         // judged the fetch URL only for escapes — so a token
         // scoped to `/gitea` cleared a lone push destination (or
@@ -26254,7 +26248,7 @@ mod tests {
 
     #[test]
     fn update_git_with_key_only_auth_on_http_helper_origin_fails_before_parsing() {
-        // Plusky CR4 finding 3, fetch-only gate: `https::https://`
+        // `https::https://`
         // invokes the HTTPS helper, so a key-only credential must
         // fail the gate before the malformed --rev parses — the
         // same ordering as the plain `https://` origin.
@@ -26311,7 +26305,7 @@ mod tests {
 
     #[test]
     fn commit_with_key_only_auth_on_http_helper_origin_fails_before_validating_message() {
-        // Plusky CR4 finding 3, fetch-and-push gate: the same
+        // The same
         // `https::` origin must fail the commit gate before the
         // empty message validates.
         let dir = TempDirGuard::new("git-commit-key-only-helper");
@@ -26383,7 +26377,7 @@ mod tests {
 
     #[test]
     fn fetch_and_push_gate_judges_both_transports() {
-        // Plusky CR3 finding 1: both live paths fetch origin
+        // Both live paths fetch origin
         // first, so the gate must judge the fetch URL as well as
         // the push URL — a key-only credential clears an SSH
         // push but cannot authenticate a private HTTPS fetch.
@@ -26399,7 +26393,7 @@ mod tests {
             ssh_key: None,
         };
         // HTTPS fetch, SSH push, key-only: refuses naming the
-        // token — the regression the push-only gate missed.
+        // token.
         let dir = TempDirGuard::new("fetch-push-gate-https-fetch");
         let wc = git_submit_checkout(&dir);
         git_ok(
@@ -26517,7 +26511,7 @@ mod tests {
 
     #[test]
     fn fetch_and_push_gate_refuses_unsupported_destinations() {
-        // Plusky CR3 finding 2: the gate refuses multiple push
+        // The gate refuses multiple push
         // destinations that cannot be authenticated as one set,
         // before any credential is judged.
         let key = Path::new("/home/user/.ssh/id_example");
@@ -26742,7 +26736,7 @@ mod tests {
 
     #[test]
     fn require_gitea_auth_for_origin_matches_git_escape_normalization() {
-        // The CR5 probe cases, through the shared gate: a token
+        // Through the shared gate: a token
         // for `foo%252Fbar` (a literal `%2F` in the name) does
         // not cover an origin at `foo%2Fbar` — git sends no
         // header there — so the gate refuses it as missing
@@ -26806,7 +26800,7 @@ mod tests {
 
     #[test]
     fn require_gitea_auth_for_origin_refuses_backslash_scope_escape() {
-        // Plusky CR7, through the single-origin gate: a literal
+        // Through the single-origin gate: a literal
         // backslash is an ordinary character in a Git URL path,
         // not a separator, so git matches nothing under the scope
         // for `gitea/bob\..\other` — but the byte-level coverage
@@ -36734,7 +36728,7 @@ mod tests {
 
     #[test]
     fn origin_repo_reads_a_git_plus_ssh_remote() {
-        // Plusky CR on #1264: the shared parser classifies
+        // The shared parser classifies
         // `git+ssh://` as SSH and `parse_origin_repo` accepts it,
         // but the checkout lookup called `url_host` first and its
         // separate scheme match refused the alias before repository
@@ -37202,7 +37196,7 @@ mod tests {
             Some("ssh://[::1]".to_string())
         );
         // `git+ssh://` and `ssh+git://` are SSH aliases the shared
-        // parser classifies as SSH (plusky CR on #1264): the host
+        // parser classifies as SSH: the host
         // key is the `ssh://` one, with the default port folded.
         // The PR-base lookup takes them over SSH too: its scheme
         // match is the shared `is_ssh_scheme_url`.
@@ -37279,7 +37273,7 @@ mod tests {
         assert_eq!(url_host("ext::https://forge.example.org/owner/repo"), None);
         assert_eq!(url_host("/srv/mirror::foo.git"), None);
         // A `<helper>::` remote never keys as an SSH host: git
-        // invokes the helper for it (plusky CR6). `git@host::cmd`
+        // invokes the helper for it. `git@host::cmd`
         // still keys as SSH — git invokes SSH for that spelling.
         assert_eq!(url_host("ext::command"), None);
         assert_eq!(url_host("ext::/bin/true"), None);
@@ -37300,7 +37294,7 @@ mod tests {
         assert_eq!(url_host("https://host:#/owner/repo"), None);
         // A query or fragment ends the authority the same way a
         // path does: a credential-named query value must never
-        // land in the host key (OCR on the libraries redo).
+        // land in the host key.
         assert_eq!(
             url_host("https://host?token=MARKER123"),
             Some("https://host".to_string())
@@ -37632,7 +37626,7 @@ mod tests {
         // The SSH aliases (`git+ssh://`, `ssh+git://`) fetch the
         // base over SSH too, normalized to `ssh://`: git invokes
         // the same transport for all three spellings, with the
-        // same user, port, and path (plusky CR on #1264).
+        // same user, port, and path.
         assert_eq!(
             pr_base_fetch_url(
                 Some("git+ssh://git@src.opensuse.org:2222/alice/foo.git"),
@@ -37842,23 +37836,22 @@ mod tests {
         assert_eq!(split_scp_like(":owner/repo"), None);
         // A one-letter drive prefix with a plain relative path is
         // a drive-relative Windows path on Windows, and an scp-like
-        // remote with a one-letter host everywhere else (plusky
-        // CR7: the Windows job failed the Unix assertion because
-        // gix-url classifies it as a local path there).
+        // remote with a one-letter host everywhere else
+        // (gix-url classifies it as a local path on Windows).
         if cfg!(windows) {
             assert_eq!(split_scp_like("c:repo"), None);
         } else {
             assert_eq!(split_scp_like("c:repo"), Some(("c", "repo")));
         }
-        // A `<helper>::` remote is not an scp-like remote (plusky
-        // CR6): it never splits as a host. `git@host::cmd` still
+        // A `<helper>::` remote is not an scp-like remote: it
+        // never splits as a host. `git@host::cmd` still
         // splits — git invokes SSH for that spelling.
         assert_eq!(split_scp_like("ext::command"), None);
         assert_eq!(split_scp_like("ext::/bin/true"), None);
         assert_eq!(split_scp_like("host::cmd"), None);
         assert_eq!(split_scp_like("127.0.0.1::/bin/true"), None);
         assert_eq!(split_scp_like("git@host::cmd"), Some(("host", ":cmd")));
-        // A `[` in the path is path text, not a host (area audit):
+        // A `[` in the path is path text, not a host:
         // the bracket only names a host when it sits in the
         // authority, before the first `:`.
         assert_eq!(
@@ -38006,10 +37999,9 @@ mod tests {
             "https://codeberg.org/owner/repo@2"
         );
         assert_eq!(strip_url_userinfo("/tmp/origin"), "/tmp/origin");
-        // plusky CR6 (area audit): the old local `find("://")`
-        // treated a nested scheme as the outer scheme, so these
-        // schemeless forms passed through with the password
-        // intact. A nested scheme in the path sanitizes as a
+        // A nested scheme is not the outer scheme: schemeless
+        // forms must not pass through with the password intact.
+        // A nested scheme in the path sanitizes as a
         // nested span; a nested scheme in the query does not win
         // over the outer schemeless authority; a bare username
         // strips too, per the error contract.
@@ -38212,7 +38204,7 @@ mod tests {
     /// change what other tests in the shared process read from a
     /// missing-key `--get`. Run directly it does nothing.
     ///
-    /// #1244 CR4: `git config --unset` exits 5 on a duplicated key
+    /// `git config --unset` exits 5 on a duplicated key
     /// and leaves both values in place, so the clear reported
     /// success while the handle survived. The unset removes every
     /// value for the key, so a duplicated handle clears with its
@@ -38439,7 +38431,7 @@ mod tests {
 
     #[test]
     fn record_submitted_pull_request_reports_a_failed_recovery_clear() {
-        // #1244 CR5: the pull-request writer has the same shape
+        // The pull-request writer has the same shape
         // as the OBS one — a stale config lock blocks the
         // provenance write and the recovery clear alike, so the
         // diagnostic names both failures and marks the record
@@ -38623,7 +38615,7 @@ mod tests {
 
     #[test]
     fn record_submitted_request_reports_a_failed_recovery_clear() {
-        // #1244 CR5: a config write that fails while a stale
+        // A config write that fails while a stale
         // record stands, and whose recovery clear fails the same
         // way, must not report only the write failure. A stale
         // config lock blocks both the set and the unset, so the
@@ -41347,7 +41339,7 @@ mod tests {
 
     #[test]
     fn update_git_pr_base_fetch_needs_a_token_not_just_a_key() {
-        // Carried OCR low (a27deef verdict L1): the pull-request
+        // The pull-request
         // base fetch is always an HTTPS fetch under the configured
         // instance URL, so a key-only credential must fail closed
         // with MissingCredentials before the fetch — not late with
@@ -41665,7 +41657,7 @@ mod tests {
     }
     #[test]
     fn checked_submitted_merged_pr_keeps_a_repointed_record() {
-        // #1247 (OCR NO-GO on 83916b8): the resolver decides from
+        // The resolver decides from
         // the checked record but clears the record on disk — if the
         // record was re-pointed after the preflight, the clear must
         // not drop the new record: only the decided record clears,
@@ -41734,7 +41726,7 @@ mod tests {
 
     #[test]
     fn checked_submitted_non_gitea_record_is_refused_from_the_passed_value() {
-        // #1247 (OCR nit on 83916b8): a preflighted non-Gitea
+        // A preflighted non-Gitea
         // record reaches the plan and the resolver as the passed
         // value, and both refuse it exactly as they would a fresh
         // read — the dry-run plan here, the live resolver below.
@@ -41768,7 +41760,7 @@ mod tests {
 
     #[test]
     fn checked_submitted_non_gitea_record_is_refused_by_the_live_resolver() {
-        // #1247 (OCR nit on 83916b8): the live resolver refuses a
+        // The live resolver refuses a
         // preflighted non-Gitea record from the passed value, before
         // any fetch — the reader is never invoked.
         let dir = TempDirGuard::new("git-update-checked-submitted-non-gitea-live");
@@ -42248,7 +42240,7 @@ mod tests {
         // The origin spelling is the scheme under test: `ssh` by
         // default, `git+ssh` / `ssh+git` for the alias variants —
         // git invokes the same transport for all three, with the
-        // same user, port, and path (plusky CR on #1264).
+        // same user, port, and path.
         let scheme =
             crate::env::var("GEectl_PR_BASE_ORIGIN_SCHEME").unwrap_or_else(|_| "ssh".to_string());
         let ssh_url = format!("{scheme}://git@src.opensuse.org{}", origin.path.display());
@@ -43900,8 +43892,7 @@ esac
             // A literal backslash is an ordinary character in a
             // Git URL path, not a separator: `outside\..\team` is
             // a path outside the scope, and `team\..\other` never
-            // reaches `/other` either (plusky CR7; verified
-            // against `git config --get-urlmatch`).
+            // reaches `/other` either.
             (
                 "https://scope.invalid/team",
                 "https://scope.invalid/outside\\..\\team/repo",
@@ -44487,7 +44478,7 @@ esac
 
     #[test]
     fn adopt_dry_run_note_sanitizes_a_credentialed_stored_scmsync() {
-        // OCR on #1255: the adopt dry-run note echoes the discovered
+        // The adopt dry-run note echoes the discovered
         // stored scmsync verbatim, so a pre-existing credentialed
         // obsinfo URL echoes in the plan.
         let http = FakeHttp::new()

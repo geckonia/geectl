@@ -2,7 +2,7 @@
 # Stubbed-command tests for the shared compose-engine helper and for
 # the engine selection / recording / verification in the live scripts.
 #
-# What this covers (plusky CR on geectl #1251):
+# What this covers:
 #   - the engine probe is engine-backed (`compose -f <file> ps`
 #     through the engine API): a provider that prints its version
 #     without reaching the engine does NOT select that engine;
@@ -465,7 +465,7 @@ export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
 expect_eq "$(resolve_compose_command "$LIVE_DIR/docker-compose.yml")" "podman compose" "A1 resolve"
 
 scenario "A2 podman version ok but probe fails, docker answers -> docker"
-# The exact case plusky named: a plugin-only provider prints its
+# A plugin-only provider prints its
 # version without reaching the Podman socket, so `version` must not
 # select podman; the failed probe must fall through to docker.
 reset_scenario_env

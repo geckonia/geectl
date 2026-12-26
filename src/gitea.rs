@@ -6702,11 +6702,11 @@ impl<'a> GiteaClient<'a> {
 
     /// Read every page of a list endpoint (`page`/`limit` query)
     /// into one typed list. Gitea answers a JSON `null` body for
-    /// an empty list — verified live on the branches endpoint of
-    /// an empty repo (`pool/systemd` before its first commit).
+    /// an empty list, as on the branches endpoint of an
+    /// empty repo.
     /// Parse as an optional list so a null page is an empty page,
-    /// not a server error. Any other shape still fails with the
-    /// same message as before. The wrapped search endpoints use
+    /// not a server error. Any other shape still fails. The
+    /// wrapped search endpoints use
     /// `search_paged` instead.
     fn list_paged<T>(
         &self,
@@ -8225,7 +8225,7 @@ pub(crate) fn convert_scmsync_url(
     // scheme or an empty authority — a `://` in the query is not
     // the scheme delimiter, so a query-supplied delimiter cannot
     // hide the original userinfo, and a scheme with no `://` at
-    // all is not missed by splitting on one (plusky CR on #1255).
+    // all is not missed by splitting on one.
     // None of them is left to the parse's shape error.
     if crate::url::url_text_has_userinfo(clone_url) {
         return Err(GeectlError::new(
@@ -10817,9 +10817,8 @@ mod tests {
     #[test]
     fn branch_list_null_page_is_an_empty_list() {
         // Gitea answers a JSON `null` body for an empty list —
-        // verified live on the branches endpoint of the empty
-        // `pool/systemd` fixture repo. The list is empty, not an
-        // error.
+        // as on the branches endpoint of an empty repo. The
+        // list is empty, not an error.
         let http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50",
             "null",
@@ -16529,7 +16528,7 @@ mod tests {
 
     #[test]
     fn expected_head_for_scmsync_other_host_refuses_without_echoing_a_credentialed_url() {
-        // OCR on #1255: the foreign-host refusal echoes the stored
+        // The foreign-host refusal echoes the stored
         // scmsync verbatim, so a pre-existing credentialed value
         // echoes even though new writes refuse it.
         let http = FakeHttp::new();
@@ -17962,11 +17961,11 @@ mod tests {
         }
         // A `://` in the query must not stand in for the scheme:
         // the query supplies the delimiter, so the check looks at
-        // the nested host instead of the original userinfo
-        // (plusky CR on #1255). The single-slash shape with no
-        // query is missed the same way: there is no `://` at all,
-        // so the old check never fires — and neither is the empty
-        // authority, where the credential sits one slash past.
+        // the nested host instead of the original userinfo.
+        // The single-slash shape with no query is missed the
+        // same way: there is no `://` at all. The empty-authority
+        // shape is missed too, where the credential sits one
+        // slash past.
         for clone in [
             "https:/user:MARKER@example.org/alice/foo.git?next=https://other.example.org",
             "https:/user:MARKER@example.org/alice/foo.git",
@@ -23062,7 +23061,7 @@ mod tests {
 
     #[test]
     fn branch_refuses_a_repo_on_another_host_without_echoing_a_credentialed_scmsync() {
-        // OCR on #1255: the fork-path foreign-host refusal echoes
+        // The fork-path foreign-host refusal echoes
         // the stored scmsync verbatim — the same stored-URL echo
         // as the convert refusals, from the meta read.
         let gitea_http = FakeHttp::new();

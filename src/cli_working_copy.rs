@@ -2667,7 +2667,7 @@ mod tests {
 
     #[test]
     fn gate_leaf_judges_every_transport_for_fetch_and_push_leaves() {
-        // Plusky CR3 finding 1 at the CLI gate: `commit` and
+        // `commit` and
         // `push` fetch origin before they push, so their gate
         // must judge the fetch URL as well as the push URLs;
         // `update` and `pull` only fetch. The library gate

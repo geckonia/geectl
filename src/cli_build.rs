@@ -2559,7 +2559,7 @@ fn verdict_scope(
     };
     // The submit target as PROJECT[/PACKAGE]: the package
     // defaults to the judged package, and both names must be
-    // valid OBS names (#1066). A second `/` lands in the package
+    // valid OBS names. A second `/` lands in the package
     // and fails the validation, so `PROJECT/A/B` is rejected.
     let target = match target {
         Some(target) => {
