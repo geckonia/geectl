@@ -240,11 +240,12 @@ pub mod validators {
     pub use opensuse_source_validator::validators::{
         BaselibsValidator, ByteContentValidator, ChangelogInputs, ChangelogValidator,
         CommittedFiles, CopyrightHolderValidator, DirCommitted, EffectivePackage, Finding,
-        ListingCommitted, PatchesAppliedValidator, RustServiceValidator, ServiceUrlOutcome,
-        Severity, SourceFilesValidator, SourceUrlValidator, SourceValidator, SpecIdentity,
-        SpecShapeValidator, TargetKind, UrlDownloader, ValidationCtx, ValidatorRegistry,
-        ValidatorReport, VersionDowngradeValidator, has_pending_url_downloads,
-        is_byte_judged_file, partition_findings, signed_file_name, target_kind_for,
+        ForbiddenFilesPathsValidator, ListingCommitted, PatchesAppliedValidator,
+        RustServiceValidator, ServiceUrlOutcome, Severity, SourceFilesValidator,
+        SourceUrlValidator, SourceValidator, SpecIdentity, SpecShapeValidator, TargetKind,
+        UrlDownloader, ValidationCtx, ValidatorRegistry, ValidatorReport,
+        VersionDowngradeValidator, has_pending_url_downloads, is_byte_judged_file,
+        partition_findings, signed_file_name, target_kind_for,
     };
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::validators::{
