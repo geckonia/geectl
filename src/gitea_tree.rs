@@ -702,6 +702,10 @@ mod tests {
         )
     }
 
+    // The blob SHAs in these fixtures are the real git blob
+    // hashes of the contents they fetch (`SPEC`, `CHANGES`, the
+    // patch, the minisign key and signature): the blob read
+    // verifies the content hash against the tree entry's SHA.
     const SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n%changelog\n";
     const CHANGES: &str = "-------------------------------------------------------------------\nMon Nov 23 00:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n";
 
@@ -715,13 +719,13 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
                             "foo.changes",
                             "blob",
-                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "83448e246e798b4bbf4b747b00fd97213505b7f8",
                             "100644",
                         ),
                         (
@@ -738,17 +742,17 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "cccccccccccccccccccccccccccccccccccccccc",
+                    "83448e246e798b4bbf4b747b00fd97213505b7f8",
                 ),
-                &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
+                &blob_json("83448e246e798b4bbf4b747b00fd97213505b7f8", CHANGES),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert_eq!(
@@ -789,13 +793,13 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
                             "fix.patch",
                             "blob",
-                            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "5043669adb9e4bde28d6076c4a8b8e3459b44c40",
                             "100644",
                         ),
                         (
@@ -812,17 +816,17 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "5043669adb9e4bde28d6076c4a8b8e3459b44c40",
                 ),
-                &blob_json("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", patch),
+                &blob_json("5043669adb9e4bde28d6076c4a8b8e3459b44c40", patch),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert_eq!(view.package.file_bytes("fix.patch"), Some(patch.as_bytes()));
@@ -848,13 +852,13 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
                             "fix.patch",
                             "blob",
-                            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                             "120000",
                         ),
                     ],
@@ -865,9 +869,9 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert!(view.package.names().contains(&"fix.patch"));
@@ -910,10 +914,10 @@ mod tests {
             .with_get(
                 &tree_url("openSUSE", "geectl"),
                 &tree_json_sized(&[
-                    ("foo.spec", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 100),
+                    ("foo.spec", "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", 100),
                     (
                         "fix.patch",
-                        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                        "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                         oversized,
                     ),
                 ]),
@@ -922,9 +926,9 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             );
         let err = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
@@ -941,18 +945,18 @@ mod tests {
             .with_get(
                 &tree_url("openSUSE", "geectl"),
                 &tree_json_sized(&[
-                    ("foo.spec", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 100),
-                    ("a.patch", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", each),
-                    ("b.patch", "ffffffffffffffffffffffffffffffffffffffff", each),
+                    ("foo.spec", "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", 100),
+                    ("a.patch", "ca05e05fc0726679aab5e21b42f32ed5dd3ce132", each),
+                    ("b.patch", "9a85d070921fb2b85f68e15e5fc16a118415078c", each),
                 ]),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             );
         let err = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -966,14 +970,14 @@ mod tests {
         let mut owned: Vec<(String, String, String, String)> = vec![(
             "foo.spec".to_string(),
             "blob".to_string(),
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0".to_string(),
             "100644".to_string(),
         )];
         for index in 0..513 {
             owned.push((
                 format!("fix-{index}.patch"),
                 "blob".to_string(),
-                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
+                "ca05e05fc0726679aab5e21b42f32ed5dd3ce132".to_string(),
                 "100644".to_string(),
             ));
         }
@@ -1006,6 +1010,7 @@ mod tests {
     /// payload blob is stubbed only when `stub_payload`, so a
     /// read of a payload that must stay unread fails the test.
     fn signed_payload_http(payload: &[u8], payload_mode: &str, stub_payload: bool) -> FakeHttp {
+        let payload_sha = crate::gitea::git_blob_sha1(payload);
         let mut http = FakeHttp::new()
             .with_get(
                 &tree_url("openSUSE", "geectl"),
@@ -1014,25 +1019,20 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
-                        (
-                            "foo-2.0.tar.gz",
-                            "blob",
-                            "dddddddddddddddddddddddddddddddddddddddd",
-                            payload_mode,
-                        ),
+                        ("foo-2.0.tar.gz", "blob", payload_sha.as_str(), payload_mode),
                         (
                             "foo-2.0.tar.gz.minisig",
                             "blob",
-                            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                             "100644",
                         ),
                         (
                             "foo.keyring",
                             "blob",
-                            "ffffffffffffffffffffffffffffffffffffffff",
+                            "9a85d070921fb2b85f68e15e5fc16a118415078c",
                             "100644",
                         ),
                     ],
@@ -1043,34 +1043,30 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                 ),
-                &blob_bytes_json("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", MINISIG_SIG),
+                &blob_bytes_json("ca05e05fc0726679aab5e21b42f32ed5dd3ce132", MINISIG_SIG),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "ffffffffffffffffffffffffffffffffffffffff",
+                    "9a85d070921fb2b85f68e15e5fc16a118415078c",
                 ),
-                &blob_bytes_json("ffffffffffffffffffffffffffffffffffffffff", MINISIG_KEY),
+                &blob_bytes_json("9a85d070921fb2b85f68e15e5fc16a118415078c", MINISIG_KEY),
             );
         if stub_payload {
             http = http.with_get(
-                &blob_url(
-                    "openSUSE",
-                    "geectl",
-                    "dddddddddddddddddddddddddddddddddddddddd",
-                ),
-                &blob_bytes_json("dddddddddddddddddddddddddddddddddddddddd", payload),
+                &blob_url("openSUSE", "geectl", &payload_sha),
+                &blob_bytes_json(&payload_sha, payload),
             );
         }
         http
@@ -1144,7 +1140,7 @@ mod tests {
             .with_get(
                 &tree_url("openSUSE", "geectl"),
                 &tree_json_sized(&[
-                    ("foo.spec", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 100),
+                    ("foo.spec", "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", 100),
                     (
                         "foo-2.0.tar.gz",
                         "dddddddddddddddddddddddddddddddddddddddd",
@@ -1152,12 +1148,12 @@ mod tests {
                     ),
                     (
                         "foo-2.0.tar.gz.minisig",
-                        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                        "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                         300,
                     ),
                     (
                         "foo.keyring",
-                        "ffffffffffffffffffffffffffffffffffffffff",
+                        "9a85d070921fb2b85f68e15e5fc16a118415078c",
                         100,
                     ),
                 ]),
@@ -1166,25 +1162,25 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                 ),
-                &blob_bytes_json("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", MINISIG_SIG),
+                &blob_bytes_json("ca05e05fc0726679aab5e21b42f32ed5dd3ce132", MINISIG_SIG),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "ffffffffffffffffffffffffffffffffffffffff",
+                    "9a85d070921fb2b85f68e15e5fc16a118415078c",
                 ),
-                &blob_bytes_json("ffffffffffffffffffffffffffffffffffffffff", MINISIG_KEY),
+                &blob_bytes_json("9a85d070921fb2b85f68e15e5fc16a118415078c", MINISIG_KEY),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert_eq!(view.package.file_bytes("foo-2.0.tar.gz"), None);
@@ -1210,19 +1206,19 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "30d74d258442c7c65512eafab474568dd706c430",
                             "100644",
                         ),
                         (
                             "foo.spec.minisig",
                             "blob",
-                            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                             "100644",
                         ),
                         (
                             "foo.keyring",
                             "blob",
-                            "ffffffffffffffffffffffffffffffffffffffff",
+                            "9a85d070921fb2b85f68e15e5fc16a118415078c",
                             "100644",
                         ),
                     ],
@@ -1233,25 +1229,25 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "30d74d258442c7c65512eafab474568dd706c430",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "test"),
+                &blob_json("30d74d258442c7c65512eafab474568dd706c430", "test"),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                 ),
-                &blob_bytes_json("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", MINISIG_SIG),
+                &blob_bytes_json("ca05e05fc0726679aab5e21b42f32ed5dd3ce132", MINISIG_SIG),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "ffffffffffffffffffffffffffffffffffffffff",
+                    "9a85d070921fb2b85f68e15e5fc16a118415078c",
                 ),
-                &blob_bytes_json("ffffffffffffffffffffffffffffffffffffffff", MINISIG_KEY),
+                &blob_bytes_json("9a85d070921fb2b85f68e15e5fc16a118415078c", MINISIG_KEY),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert_eq!(
@@ -1274,7 +1270,7 @@ mod tests {
             (
                 "foo.spec".to_string(),
                 "blob".to_string(),
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0".to_string(),
                 "100644".to_string(),
             ),
             (
@@ -1286,13 +1282,13 @@ mod tests {
             (
                 "foo-2.0.tar.gz.minisig".to_string(),
                 "blob".to_string(),
-                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
+                "ca05e05fc0726679aab5e21b42f32ed5dd3ce132".to_string(),
                 "100644".to_string(),
             ),
             (
                 "foo.keyring".to_string(),
                 "blob".to_string(),
-                "ffffffffffffffffffffffffffffffffffffffff".to_string(),
+                "9a85d070921fb2b85f68e15e5fc16a118415078c".to_string(),
                 "100644".to_string(),
             ),
         ];
@@ -1300,7 +1296,7 @@ mod tests {
             owned.push((
                 format!("fix-{index}.patch"),
                 "blob".to_string(),
-                "1111111111111111111111111111111111111111".to_string(),
+                "5043669adb9e4bde28d6076c4a8b8e3459b44c40".to_string(),
                 "100644".to_string(),
             ));
         }
@@ -1321,33 +1317,33 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "1111111111111111111111111111111111111111",
+                    "5043669adb9e4bde28d6076c4a8b8e3459b44c40",
                 ),
-                &blob_json("1111111111111111111111111111111111111111", patch),
+                &blob_json("5043669adb9e4bde28d6076c4a8b8e3459b44c40", patch),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                 ),
-                &blob_bytes_json("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", MINISIG_SIG),
+                &blob_bytes_json("ca05e05fc0726679aab5e21b42f32ed5dd3ce132", MINISIG_SIG),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "ffffffffffffffffffffffffffffffffffffffff",
+                    "9a85d070921fb2b85f68e15e5fc16a118415078c",
                 ),
-                &blob_bytes_json("ffffffffffffffffffffffffffffffffffffffff", MINISIG_KEY),
+                &blob_bytes_json("9a85d070921fb2b85f68e15e5fc16a118415078c", MINISIG_KEY),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert_eq!(view.package.file_bytes("foo-2.0.tar.gz"), None);
@@ -1420,13 +1416,13 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
                             "fix.patch",
                             "blob",
-                            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "5043669adb9e4bde28d6076c4a8b8e3459b44c40",
                             "100644",
                         ),
                     ],
@@ -1437,17 +1433,17 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "5043669adb9e4bde28d6076c4a8b8e3459b44c40",
                 ),
-                &blob_json("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", patch),
+                &blob_json("5043669adb9e4bde28d6076c4a8b8e3459b44c40", patch),
             );
         let mut view =
             GiteaTreeView::build_listing(&client(&http), "openSUSE", "geectl", HEAD_SHA, None)
@@ -1501,13 +1497,13 @@ mod tests {
                         (
                             "000release-packages",
                             "tree",
-                            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                             "040000",
                         ),
                         (
                             "other",
                             "tree",
-                            "ffffffffffffffffffffffffffffffffffffffff",
+                            "9a85d070921fb2b85f68e15e5fc16a118415078c",
                             "040000",
                         ),
                     ],
@@ -1518,14 +1514,14 @@ mod tests {
                 &tree_url_for(
                     "openSUSE",
                     "Leap",
-                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                 ),
                 &tree_json(
                     &[
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
@@ -1542,9 +1538,9 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "Leap",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             );
         let view = build(
             &client(&http),
@@ -1564,7 +1560,7 @@ mod tests {
         // on page two of the commit tree, past the first page of
         // siblings, and the walk still finds it instead of
         // reading the missing subdir as an empty view.
-        let subdir_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let subdir_sha = "ca05e05fc0726679aab5e21b42f32ed5dd3ce132";
         let http = FakeHttp::new()
             .with_get(
                 &tree_url("openSUSE", "Leap"),
@@ -1572,7 +1568,7 @@ mod tests {
                     &[(
                         "other",
                         "tree",
-                        "ffffffffffffffffffffffffffffffffffffffff",
+                        "9a85d070921fb2b85f68e15e5fc16a118415078c",
                         "040000",
                     )],
                     true,
@@ -1592,7 +1588,7 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
@@ -1609,9 +1605,9 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "Leap",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             );
         let view = build(
             &client(&http),
@@ -1651,13 +1647,13 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
                             "foo.changes",
                             "blob",
-                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "83448e246e798b4bbf4b747b00fd97213505b7f8",
                             "100644",
                         ),
                     ],
@@ -1668,17 +1664,17 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "cccccccccccccccccccccccccccccccccccccccc",
+                    "83448e246e798b4bbf4b747b00fd97213505b7f8",
                 ),
-                &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
+                &blob_json("83448e246e798b4bbf4b747b00fd97213505b7f8", CHANGES),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert_eq!(
@@ -1719,7 +1715,7 @@ mod tests {
                 &[(
                     "other",
                     "tree",
-                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                     "040000",
                 )],
                 false,
@@ -1748,7 +1744,7 @@ mod tests {
                 &[(
                     "000release-packages",
                     "tree",
-                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                     "040000",
                 )],
                 false,
@@ -1759,7 +1755,7 @@ mod tests {
                 tree_url_for(
                     "openSUSE",
                     "Leap",
-                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                 )
             } else {
                 format!(
@@ -1767,7 +1763,7 @@ mod tests {
                     tree_url_for(
                         "openSUSE",
                         "Leap",
-                        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                        "ca05e05fc0726679aab5e21b42f32ed5dd3ce132"
                     )
                 )
             };
@@ -1799,19 +1795,19 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
                             "tests",
                             "tree",
-                            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                             "040000",
                         ),
                         (
                             "vendor",
                             "commit",
-                            "1111111111111111111111111111111111111111",
+                            "5043669adb9e4bde28d6076c4a8b8e3459b44c40",
                             "160000",
                         ),
                     ],
@@ -1822,9 +1818,9 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         // The submodule is excluded, like a directory.
@@ -1846,13 +1842,13 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "120000",
                         ),
                         (
                             "foo.changes",
                             "blob",
-                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "83448e246e798b4bbf4b747b00fd97213505b7f8",
                             "100644",
                         ),
                         (
@@ -1869,9 +1865,9 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "cccccccccccccccccccccccccccccccccccccccc",
+                    "83448e246e798b4bbf4b747b00fd97213505b7f8",
                 ),
-                &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
+                &blob_json("83448e246e798b4bbf4b747b00fd97213505b7f8", CHANGES),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert_eq!(view.package.names(), vec!["foo-2.0.tar.gz", "foo.changes"]);
@@ -1888,6 +1884,7 @@ mod tests {
         // `ü` rides as one raw byte in the blob.
         let mut changes = CHANGES.as_bytes().to_vec();
         changes.extend_from_slice(b"- J\xfcrgen update\n");
+        let changes_sha = crate::gitea::git_blob_sha1(&changes);
         let http = FakeHttp::new()
             .with_get(
                 &tree_url("openSUSE", "geectl"),
@@ -1896,15 +1893,10 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
-                        (
-                            "foo.changes",
-                            "blob",
-                            "cccccccccccccccccccccccccccccccccccccccc",
-                            "100644",
-                        ),
+                        ("foo.changes", "blob", changes_sha.as_str(), "100644"),
                     ],
                     false,
                 ),
@@ -1913,17 +1905,13 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
-                &blob_url(
-                    "openSUSE",
-                    "geectl",
-                    "cccccccccccccccccccccccccccccccccccccccc",
-                ),
-                &blob_bytes_json("cccccccccccccccccccccccccccccccccccccccc", &changes),
+                &blob_url("openSUSE", "geectl", &changes_sha),
+                &blob_bytes_json(&changes_sha, &changes),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         let content = view
@@ -1946,6 +1934,7 @@ mod tests {
         // rides in the effective package alone.
         let mut changes = CHANGES.as_bytes().to_vec();
         changes.extend_from_slice(b"- J\xfcrgen update\n");
+        let changes_sha = crate::gitea::git_blob_sha1(&changes);
         let http = FakeHttp::new()
             .with_get(
                 &tree_url("openSUSE", "geectl"),
@@ -1954,15 +1943,10 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
-                        (
-                            "foo.changes",
-                            "blob",
-                            "cccccccccccccccccccccccccccccccccccccccc",
-                            "100644",
-                        ),
+                        ("foo.changes", "blob", changes_sha.as_str(), "100644"),
                     ],
                     false,
                 ),
@@ -1971,17 +1955,13 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
-                &blob_url(
-                    "openSUSE",
-                    "geectl",
-                    "cccccccccccccccccccccccccccccccccccccccc",
-                ),
-                &blob_bytes_json("cccccccccccccccccccccccccccccccccccccccc", &changes),
+                &blob_url("openSUSE", "geectl", &changes_sha),
+                &blob_bytes_json(&changes_sha, &changes),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         let decoded = view
@@ -2016,13 +1996,13 @@ mod tests {
                         (
                             "_link",
                             "blob",
-                            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "ca05e05fc0726679aab5e21b42f32ed5dd3ce132",
                             "100644",
                         ),
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                     ],
@@ -2033,7 +2013,7 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
                 ErrorKind::ServerError,
             );
@@ -2064,7 +2044,7 @@ mod tests {
                         (
                             "foo.changes",
                             "blob",
-                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "83448e246e798b4bbf4b747b00fd97213505b7f8",
                             "100644",
                         ),
                         (
@@ -2081,7 +2061,7 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "cccccccccccccccccccccccccccccccccccccccc",
+                    "83448e246e798b4bbf4b747b00fd97213505b7f8",
                 ),
                 ErrorKind::ServerError,
             );
@@ -2105,7 +2085,7 @@ mod tests {
                         (
                             "foo.changes",
                             "blob",
-                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "83448e246e798b4bbf4b747b00fd97213505b7f8",
                             "100644",
                         ),
                         (
@@ -2122,9 +2102,9 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "cccccccccccccccccccccccccccccccccccccccc",
+                    "83448e246e798b4bbf4b747b00fd97213505b7f8",
                 ),
-                &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
+                &blob_json("83448e246e798b4bbf4b747b00fd97213505b7f8", CHANGES),
             );
         let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, false).unwrap();
         assert!(!view.has_spec());
@@ -2153,13 +2133,13 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
                             "foo.changes",
                             "blob",
-                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "83448e246e798b4bbf4b747b00fd97213505b7f8",
                             "100644",
                         ),
                     ],
@@ -2170,7 +2150,7 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
                 ErrorKind::ServerError,
             );
@@ -2201,13 +2181,13 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
                             "foo.changes",
                             "blob",
-                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "83448e246e798b4bbf4b747b00fd97213505b7f8",
                             "100644",
                         ),
                     ],
@@ -2218,17 +2198,17 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "cccccccccccccccccccccccccccccccccccccccc",
+                    "83448e246e798b4bbf4b747b00fd97213505b7f8",
                 ),
-                &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
+                &blob_json("83448e246e798b4bbf4b747b00fd97213505b7f8", CHANGES),
             );
         let mut view =
             GiteaTreeView::build_listing(&client(&http), "openSUSE", "geectl", HEAD_SHA, None)
@@ -2296,7 +2276,7 @@ mod tests {
         // view. A third call after the successful retry is a
         // no-op, so the view is never rebuilt over fetched
         // contents.
-        let blob_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let blob_sha = "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0";
         let http = FakeHttp::new()
             .with_get(
                 &tree_url("openSUSE", "geectl"),
@@ -2361,7 +2341,7 @@ mod tests {
         // pending list stays intact, so a second call re-attempts
         // the fetch instead of returning success over an
         // unfetched view.
-        let blob_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let blob_sha = "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0";
         let big = vec![b'x'; MAX_TREE_CONTENT_BYTES + 1];
         let http = FakeHttp::new()
             .with_get(
@@ -2439,13 +2419,13 @@ mod tests {
                         (
                             "foo.spec",
                             "blob",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                             "100644",
                         ),
                         (
                             "foo.changes",
                             "blob",
-                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "83448e246e798b4bbf4b747b00fd97213505b7f8",
                             "100644",
                         ),
                     ],
@@ -2456,17 +2436,17 @@ mod tests {
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0",
                 ),
-                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+                &blob_json("0a9232154ab8a177f16277ebd6bd41a01a0d4dc0", SPEC),
             )
             .with_get(
                 &blob_url(
                     "openSUSE",
                     "geectl",
-                    "cccccccccccccccccccccccccccccccccccccccc",
+                    "83448e246e798b4bbf4b747b00fd97213505b7f8",
                 ),
-                &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
+                &blob_json("83448e246e798b4bbf4b747b00fd97213505b7f8", CHANGES),
             );
         let mut view =
             GiteaTreeView::build_listing(&client(&http), "openSUSE", "geectl", HEAD_SHA, None)
@@ -2481,7 +2461,7 @@ mod tests {
                     blob_url(
                         "openSUSE",
                         "geectl",
-                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                        "0a9232154ab8a177f16277ebd6bd41a01a0d4dc0"
                     ),
                     transport_cap(MAX_TREE_CONTENT_BYTES),
                     true,
@@ -2490,7 +2470,7 @@ mod tests {
                     blob_url(
                         "openSUSE",
                         "geectl",
-                        "cccccccccccccccccccccccccccccccccccccccc"
+                        "83448e246e798b4bbf4b747b00fd97213505b7f8"
                     ),
                     transport_cap(MAX_TREE_CONTENT_BYTES - SPEC.len()),
                     true,
