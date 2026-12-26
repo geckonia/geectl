@@ -2410,13 +2410,14 @@ impl<'a> PullRequestClient<'a> {
     /// request action the comment is created on and the diff
     /// position it is anchored to, and is refused on a Gitea ref:
     /// issue comments carry no diff position. A diff anchor is
-    /// verified by re-read (`ObsClient::add_comment`): a server
+    /// checked by re-read (`ObsClient::add_comment`): a server
     /// without diff-comment create ignores the anchor parameters
     /// and creates a plain request comment, and the post fails
-    /// instead of reporting an anchored comment. An action-only
-    /// anchor cannot be verified from the comment list and
-    /// posts unverified. Returns the created comment, or `None`
-    /// in dry-run.
+    /// instead of reporting an anchored comment. An anchor the
+    /// comment list cannot fully render (index-named file,
+    /// revision pins, action-id selection, target without its
+    /// package, or no diff position) posts unverified. Returns
+    /// the created comment, or `None` in dry-run.
     pub fn comment(
         &self,
         reference: &PullRequestRef,

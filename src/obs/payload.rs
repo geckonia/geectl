@@ -5964,12 +5964,9 @@ impl<'a> SrFiling<'a> {
         {
             let config = self.check_source_config(&payload.target_project)?;
             let member = !config.devel_project_enforce
-                || config.devel_whitelist.contains(&payload.source_project)
                 || self
                     .obs
-                    .devel_packages_index()?
-                    .values()
-                    .any(|devel| devel.as_deref() == Some(payload.source_project.as_str()));
+                    .is_known_factory_devel_project(&payload.source_project)?;
             if !member {
                 if is_plausible_devel_target(&payload.source_project) {
                     return Err(GeectlError::new(
@@ -6025,18 +6022,43 @@ impl<'a> SrFiling<'a> {
     }
 
     /// Whether check_source reviews filings to this target, so
-    /// its config carries routing requirements: the Factory
-    /// and its ports, Leap, Backports, and SUSE
-    /// targets, with or without a version suffix.
+    /// its config carries routing requirements. Exact shapes
+    /// only: the Factory and its ports, a Leap release (and
+    /// its ARM port), a Backports SLE target, and the SLE
+    /// targets. Staging, update, maintenance, and other
+    /// subprojects of those families are not reviewed targets:
+    /// reading their config on every filing would refuse on a
+    /// config transport failure check_source never causes.
     fn check_source_reviewed_target(target_project: &str) -> bool {
-        target_project == FACTORY_PROJECT
-            || target_project.starts_with("openSUSE:Factory:ARM")
-            || target_project.starts_with("openSUSE:Factory:PowerPC")
-            || target_project.starts_with("openSUSE:Factory:zSystems")
-            || target_project.starts_with("openSUSE:Factory:RISCV")
-            || target_project.starts_with("openSUSE:Leap")
-            || target_project.starts_with("openSUSE:Backports")
-            || target_project.starts_with("SUSE:")
+        if matches!(
+            target_project,
+            FACTORY_PROJECT
+                | "openSUSE:Factory:ARM"
+                | "openSUSE:Factory:PowerPC"
+                | "openSUSE:Factory:zSystems"
+                | "openSUSE:Factory:RISCV"
+                | "SUSE:Factory"
+                | "SUSE:Factory:ARM"
+                | "SUSE:Factory:PowerPC"
+                | "SUSE:Factory:zSystems"
+                | "SUSE:Factory:RISCV"
+        ) {
+            return true;
+        }
+        if let Some(version) = target_project.strip_prefix("openSUSE:Leap:") {
+            let version = version.strip_suffix(":ARM").unwrap_or(version);
+            return !version.is_empty()
+                && version.chars().any(|c| c.is_ascii_digit())
+                && version.chars().all(|c| c.is_ascii_digit() || c == '.');
+        }
+        if let Some(rest) = target_project.strip_prefix("openSUSE:Backports:SLE-") {
+            return !rest.is_empty() && !rest.contains(':');
+        }
+        if let Some(rest) = target_project.strip_prefix("SUSE:SLE-") {
+            let rest = rest.strip_suffix(":GA").unwrap_or(rest);
+            return !rest.is_empty() && !rest.contains(':');
+        }
+        false
     }
 
     /// Check a filing's source project carries the target
@@ -6045,9 +6067,10 @@ impl<'a> SrFiling<'a> {
     /// submission and auto-creates an add_role request, so the
     /// refusal here carries the same correction instead of a
     /// wasted review cycle. Factory defaults to
-    /// `factory-maintainers`; a Leap/Backports target is
-    /// checked only when its own config names a group, never
-    /// on a guessed name. Inherited maintainership does not
+    /// `factory-maintainers`; its ports and Leap/Backports
+    /// targets are checked only when their own config names a
+    /// group, never on a guessed name. Inherited
+    /// maintainership does not
     /// count, matching upstream: only the source project's
     /// own meta is read. A source meta that cannot be read
     /// refuses fail-closed: the requirement cannot be proven
@@ -10417,6 +10440,77 @@ mod tests {
             "devel:languages:python",
             "foo",
             "openSUSE:Leap:16.0",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup();
+        assert!(
+            filing
+                .check_required_source_maintainer(&payload)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn check_source_reviewed_target_exact_shapes_only() {
+        for target in [
+            "openSUSE:Factory",
+            "openSUSE:Factory:ARM",
+            "openSUSE:Factory:PowerPC",
+            "openSUSE:Factory:zSystems",
+            "openSUSE:Factory:RISCV",
+            "openSUSE:Leap:16.0",
+            "openSUSE:Leap:16.0:ARM",
+            "openSUSE:Backports:SLE-16.0",
+            "openSUSE:Backports:SLE-15-SP6",
+            "SUSE:SLE-15-SP6:GA",
+            "SUSE:Factory",
+        ] {
+            assert!(
+                SrFiling::check_source_reviewed_target(target),
+                "{target} is reviewed"
+            );
+        }
+        for target in [
+            "openSUSE:Factory:ARM:Staging",
+            "openSUSE:Factory:Staging",
+            "openSUSE:Leap:16.0:Staging",
+            "openSUSE:Leap:16.0:Update",
+            "openSUSE:Leap",
+            "openSUSE:LeapFoo",
+            "openSUSE:Backports:SLE-16.0:Update",
+            "openSUSE:Backports",
+            "SUSE:Factory:Staging",
+            "SUSE:Maintenance:1234",
+            "devel:languages:python",
+            "home:alice",
+        ] {
+            assert!(
+                !SrFiling::check_source_reviewed_target(target),
+                "{target} is not reviewed"
+            );
+        }
+    }
+
+    #[test]
+    fn factory_arm_without_configured_required_maintainer_is_not_checked() {
+        // No guessed group for a Factory port: a config naming
+        // no group leaves the requirement absent, like Leap.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory:ARM/_attribute/OSRT:Config",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = False\n</value></attribute></attributes>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = SrPayload::new(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory:ARM",
             "foo",
             "Update foo to 2.0",
             "- Update to version 2.0.\n",

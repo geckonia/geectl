@@ -111,9 +111,11 @@ use std::time::{Duration, Instant};
 /// server without diff-comment create
 /// (openSUSE/open-build-service#20687, still open) ignores the
 /// anchor parameters and creates a plain request comment: a
-/// diff anchor is verified by re-read and fails then, while an
-/// action-only anchor cannot be verified from the comment list
-/// and reports unverified.
+/// diff anchor is checked by re-read and fails then when no
+/// new comment carries the rendered target, file, and line,
+/// while an anchor the list cannot fully render (index-named
+/// file, revision pins, action-id selection, target without
+/// its package, or no diff position) reports unverified.
 #[derive(Debug, Clone, Default, Args)]
 pub(crate) struct CommentAnchorArgs {
     /// The target project of the request action the comment is
@@ -123,9 +125,12 @@ pub(crate) struct CommentAnchorArgs {
     /// not both. The anchor flags need a server with
     /// diff-comment create; a server without it ignores them and
     /// creates a plain request comment. A diff anchor is then
-    /// caught by the verification re-read and fails; an
-    /// action-only anchor (no diff position) cannot be verified
-    /// and reports unverified.
+    /// caught by the verification re-read and fails when no
+    /// new comment carries the rendered target, file, and
+    /// line; an anchor the list cannot fully render (an
+    /// index-named file, revision pins, an action-id
+    /// selection, a target without its package, or no diff
+    /// position) reports unverified.
     #[arg(long)]
     pub(crate) target_project: Option<String>,
     /// The target package of the request action the comment is
@@ -220,26 +225,34 @@ pub(crate) fn comment_anchor_json(anchor: Option<&CommentAnchor>) -> Value {
     }
 }
 
-/// Whether the anchor's landing was verified by the re-read:
-/// `true` for a live diff anchor (the post fails when the
-/// re-read carries no such anchor), `false` for an action-only
-/// anchor and in dry-run, `null` when there is no anchor.
+/// Whether the anchor's landing was fully verified by the
+/// re-read: `true` only for a live anchor the comment list
+/// renders in full (named file, no revision pins, target
+/// project and package named; the post fails when the re-read
+/// carries no such anchor), `false` for an anchor checked
+/// only in part, an action-only anchor, and in dry-run,
+/// `null` when there is no anchor.
 pub(crate) fn comment_anchor_verified_json(
     anchor: Option<&CommentAnchor>,
     dry_run: &DryRun,
 ) -> Value {
     match anchor {
         None => Value::Null,
-        Some(anchor) => json!(!dry_run.enabled() && anchor.diff.is_some()),
+        Some(anchor) => {
+            json!(!dry_run.enabled() && anchor.diff_anchor_fully_verifiable())
+        }
     }
 }
 
-/// The unverified-landing note for a live action-only anchor:
-/// the comment list carries no action placement, and a server
-/// without diff-comment create creates a plain request comment,
-/// so the success text must not claim the anchor landed. Empty
-/// for a diff anchor (verified by re-read), no anchor, and
-/// dry-run.
+/// The unverified-landing note for a live anchor the comment
+/// list cannot fully render: an action-only anchor carries no
+/// checkable placement, and a diff anchor with an index-named
+/// file, revision pins, an action-id selection, or a target
+/// without its package is checked only on the rendered
+/// target, file, and line. A server without diff-comment
+/// create creates a plain request comment, so the success
+/// text must not claim the whole anchor landed. Empty for a
+/// fully verifiable diff anchor, no anchor, and dry-run.
 pub(crate) fn comment_anchor_unverified_note(
     anchor: Option<&CommentAnchor>,
     dry_run: &DryRun,
@@ -247,6 +260,9 @@ pub(crate) fn comment_anchor_unverified_note(
     match anchor {
         Some(anchor) if !dry_run.enabled() && anchor.diff.is_none() => {
             " (anchor unverified: the comment list carries no action placement, and a server without diff-comment create creates a plain request comment)"
+        }
+        Some(anchor) if !dry_run.enabled() && !anchor.diff_anchor_fully_verifiable() => {
+            " (anchor unverified: the comment list renders target, file, and line only, so the rest of the anchor was not verified)"
         }
         _ => "",
     }

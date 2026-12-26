@@ -2904,11 +2904,16 @@ fn validate_diff_rev(label: &str, rev: Option<&str>) -> Result<Option<String>, G
 /// The anchor parameters are the server's diff-comment create
 /// parameters (openSUSE/open-build-service#20687, still open): a
 /// server without them ignores the parameters and creates a
-/// plain request comment. A diff anchor is verified by re-read
-/// after the post and fails then; an action-only anchor (target
-/// or action id, no diff position) cannot be verified, because
-/// the comment list carries no action placement, so its landing
-/// is unverified and callers must report it so.
+/// plain request comment. A diff anchor is checked by re-read
+/// after the post and fails then when no new comment carries
+/// the rendered target, file, and line; the list renders those
+/// three only, so an index-named file, revision pins, an
+/// action-id selection, and a target without its package are
+/// not fully verifiable ([`CommentAnchor::diff_anchor_fully_verifiable`])
+/// and callers must report such an anchor unverified. An
+/// action-only anchor (target or action id, no diff position)
+/// cannot be verified at all, because the comment list carries
+/// no action placement.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommentAnchor {
     /// The target project of the action the comment is created
@@ -3035,7 +3040,35 @@ impl CommentAnchor {
         {
             return false;
         }
+        if let (Some(project), None) = (&self.target_project, &self.target_package)
+            && diff.target != *project
+            && !diff.target.starts_with(&format!("{project}/"))
+        {
+            return false;
+        }
         true
+    }
+
+    /// Whether the comment list renders every part of this
+    /// anchor, so a re-read match verifies the whole landing:
+    /// a diff position naming its file by name, no revision
+    /// pins, and the target project and package both named.
+    /// An index-named file, a revision pin, an action-id
+    /// selection, a target without its package, and a diff
+    /// position with no target are checked only in part by
+    /// the re-read (rendered target, file, and line) and are
+    /// not fully verifiable; an action-only anchor is not
+    /// verifiable at all.
+    pub fn diff_anchor_fully_verifiable(&self) -> bool {
+        let Some(diff) = &self.diff else {
+            return false;
+        };
+        matches!(diff.file, DiffFile::Name(_))
+            && diff.source_rev.is_none()
+            && diff.target_rev.is_none()
+            && self.target_project.is_some()
+            && self.target_package.is_some()
+            && self.action_id.is_none()
     }
 
     /// The anchor as a short phrase for logs and dry-run plans,
