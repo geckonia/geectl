@@ -412,6 +412,7 @@ pub use self::types::TokenOperation;
 pub use self::types::WipeBinariesOptions;
 pub use self::types::WipeCode;
 pub use self::types::changelog_names_cve;
+pub use crate::obs_name::is_plausible_devel_target;
 
 #[cfg(test)]
 mod tests {
