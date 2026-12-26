@@ -5,8 +5,8 @@
 //! `detect_mentioned_patches`); entry-sequence, changes-file-belongs-to-package,
 //! files-referenced-in-spec and version-tag the source validator service;
 //! entry-needs-detail, license-matches-spec, changes-file-format, bug-references,
-//! upstream-releases, entry-author-matches-submitter, spec-change-coverage and
-//! entry-claims-match-diff the review-team rules. entry-needs-detail is a heuristic,
+//! upstream-releases, entry-author-matches-submitter, spec-change-coverage,
+//! entry-claims-match-diff and future-entry-date the review-team rules. entry-needs-detail is a heuristic,
 //! the rest are exact. upstream-releases is a port of the skill's
 //! `changes-range.py`, simplified where the script prints an undated release as
 //! `None`: here it prints `release`. Where a rule is already owned by the packaging
@@ -55,6 +55,7 @@ pub enum Rule {
     EntryAuthorMatchesSubmitter,
     SpecChangeCoverage,
     EntryClaimsMatchDiff,
+    FutureEntryDate,
 }
 
 impl Rule {
@@ -77,6 +78,7 @@ impl Rule {
             Rule::EntryAuthorMatchesSubmitter => "entry-author-matches-submitter",
             Rule::SpecChangeCoverage => "spec-change-coverage",
             Rule::EntryClaimsMatchDiff => "entry-claims-match-diff",
+            Rule::FutureEntryDate => "future-entry-date",
         }
     }
 }
@@ -724,6 +726,13 @@ pub struct ValidateOptions<'a> {
     /// instead of refusing. Default false — a release target, or
     /// an unknown one, refuses a downgrade as before.
     pub downgrade_allowed: bool,
+    /// The current time as Unix seconds, for future-entry-date:
+    /// an entry header dated after it refuses. Injected, never
+    /// read from the system clock here, so a validation run is
+    /// deterministic in its inputs; production callers pass
+    /// [`system_now`]. `None` (the default) skips the rule with
+    /// a reason, never passes it silently.
+    pub now: Option<i64>,
     /// The version validator owns the downgrade verdict on this
     /// target (a known release target): the upstream-releases OLDER
     /// finding is skipped with a reason instead of refusing, so
@@ -749,11 +758,24 @@ impl Default for ValidateOptions<'_> {
             news_section: None,
             releases: None,
             expected_author: None,
+            now: None,
             downgrade_allowed: false,
             downgrade_deferred: false,
             tarball_present: false,
             news_lookup_failed: false,
         }
+    }
+}
+
+/// The current time as Unix seconds: the clock production
+/// callers inject as [`ValidateOptions::now`], so the
+/// future-entry-date rule judges against the system time while
+/// the validation itself stays deterministic in its inputs. A
+/// system clock before the epoch reads as the negative offset.
+pub fn system_now() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+        Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
     }
 }
 
@@ -1159,10 +1181,24 @@ pub fn validate_prepared(
         }
     }
 
-    // entry-sequence (file-global) and changes-file-format (newest N entries, plus the file
-    // ending), per `.changes` file.
+    // entry-sequence (file-global), future-entry-date
+    // (file-global, against the injected clock) and
+    // changes-file-format (newest N entries, plus the file
+    // ending), per `.changes` file. With no clock supplied the
+    // future-date rule cannot run: skipped with a reason once,
+    // never passed silently.
+    if options.now.is_none() && !parsed.changes.is_empty() {
+        report.skipped.push(Skipped {
+            rule: Rule::FutureEntryDate,
+            reason: "no clock supplied — entry dates were not compared against the current time"
+                .to_string(),
+        });
+    }
     for (changes_name, file) in &parsed.changes {
         check_sequence(changes_name, file, &mut report);
+        if let Some(now) = options.now {
+            check_future_entry_dates(changes_name, file, now, &mut report);
+        }
         check_entry_format(changes_name, file, entries, &mut report);
         if let Some(text) = local.files.get(changes_name) {
             check_file_ending(changes_name, file, text, &mut report);
@@ -1392,6 +1428,46 @@ fn check_sequence(changes_name: &str, file: &ParsedChanges<'_>, report: &mut Val
                     });
                 }
             }
+        }
+    }
+}
+
+/// future-entry-date: an entry header dated after the injected
+/// `now` refuses — the source validator declines a future-dated
+/// entry at submission, so the gate names it first. File-global
+/// like entry-sequence; submission scoping drops a finding in
+/// frozen history the submission does not touch. An unparsable
+/// header carries no date to compare: entry-sequence already
+/// refuses it, so this rule stays quiet there. The message
+/// spells the parsed date fields, never the raw header, so an
+/// author string cannot carry terminal controls into the
+/// diagnostic.
+fn check_future_entry_dates(
+    changes_name: &str,
+    file: &ParsedChanges<'_>,
+    now: i64,
+    report: &mut ValidationReport,
+) {
+    for entry in &file.entries {
+        let Some(header) = &entry.header else {
+            continue;
+        };
+        if header.timestamp > now {
+            report.findings.push(Finding {
+                rule: Rule::FutureEntryDate,
+                file: changes_name.to_string(),
+                line: entry.header_line,
+                upper_line: None,
+                message: format!(
+                    "entry is dated {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC, in the future — a .changes entry cannot be dated after the current time",
+                    header.year,
+                    header.month,
+                    header.day,
+                    header.hour,
+                    header.minute,
+                    header.second
+                ),
+            });
         }
     }
 }
@@ -5890,8 +5966,9 @@ mod tests {
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(report.passed(), "findings: {:?}", report.findings);
         // Local-only mode skips the target-relative rules, plus
-        // entry-author-matches-submitter (no identity passed).
-        assert_eq!(report.skipped.len(), 8);
+        // entry-author-matches-submitter (no identity passed) and
+        // future-entry-date (no clock passed).
+        assert_eq!(report.skipped.len(), 9);
     }
 
     #[test]
@@ -5934,6 +6011,94 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule == Rule::EntrySequence)
+        );
+    }
+
+    #[test]
+    fn future_entry_date_refuses_a_header_after_the_injected_now() {
+        // changes_file's newest entry is Wed May 27 16:31:48 UTC
+        // 2026 (timestamp 1779899508); the older is May 26.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        // One second before the newest header: that entry is in
+        // the future, the older is not.
+        let options = ValidateOptions {
+            now: Some(1_779_899_507),
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, None, &options);
+        let future: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::FutureEntryDate)
+            .collect();
+        assert_eq!(future.len(), 1, "findings: {:?}", report.findings);
+        assert_eq!(future[0].file, "foo.changes");
+        assert_eq!(future[0].line, 2);
+        assert!(
+            future[0].message.contains("2026-05-27 16:31:48 UTC"),
+            "message: {}",
+            future[0].message
+        );
+        assert!(
+            !report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::FutureEntryDate),
+            "a supplied clock runs the rule, never skips it: {:?}",
+            report.skipped
+        );
+        // Exactly at the header, and after it: no finding. The
+        // boundary is strictly after now.
+        for now in [1_779_899_508, 1_779_899_509] {
+            let options = ValidateOptions {
+                now: Some(now),
+                ..ValidateOptions::default()
+            };
+            let report = validate(&local, None, &options);
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::FutureEntryDate),
+                "now {now} passes: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn future_entry_date_skips_without_a_clock() {
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::FutureEntryDate),
+            "no clock, no finding: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::FutureEntryDate && s.reason.contains("no clock supplied")),
+            "the skip is recorded, never silent: {:?}",
+            report.skipped
         );
     }
 
@@ -6357,6 +6522,7 @@ mod tests {
                 news_section: None,
                 releases: None,
                 expected_author: None,
+                now: None,
                 downgrade_allowed: false,
                 downgrade_deferred: false,
                 tarball_present: true,

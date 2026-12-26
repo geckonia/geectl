@@ -8586,7 +8586,10 @@ fn run_changelog_gate(
     let report = validate(
         &PackageSnapshot { files },
         None,
-        &ValidateOptions::default(),
+        &ValidateOptions {
+            now: Some(crate::changelog::validate::system_now()),
+            ..ValidateOptions::default()
+        },
     );
     let staged: std::collections::HashSet<&str> =
         staged_changes.iter().map(String::as_str).collect();

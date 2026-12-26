@@ -56,7 +56,7 @@ pub mod validate {
     pub(crate) use opensuse_source_validator::changelog::validate::proc_fd_listing_error;
     pub use opensuse_source_validator::changelog::validate::{
         ExpectedRefs, Finding, MAX_VALIDATOR_FILE_BYTES, PackageSnapshot, Rule, Skipped,
-        ValidateOptions, ValidationReport, parse_expected_bug_ref, validate,
+        ValidateOptions, ValidationReport, parse_expected_bug_ref, system_now, validate,
         validate_with_expected_refs,
     };
     #[doc(hidden)]

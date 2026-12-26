@@ -13,4 +13,5 @@ pub use crate::version;
 pub use upstream::{Release, UpstreamReleases, UpstreamSource};
 pub use validate::{
     ExpectedRefs, Finding, PackageSnapshot, Rule, Skipped, ValidateOptions, ValidationReport,
+    system_now,
 };
