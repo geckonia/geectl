@@ -381,10 +381,11 @@ impl PackageSnapshot {
 
     /// Read a directory into a snapshot plus the raw bytes of
     /// its byte-judged files (patches, zips, signatures,
-    /// keyrings — the set `crate::validators` judges by bytes)
-    /// and of every file a detached signature in the directory
-    /// signs, so signature verification judges the signed
-    /// bytes and not only the signature,
+    /// keyrings, `baselibs.conf`, `_service` — the set
+    /// `crate::validators` judges by bytes) and of every file
+    /// a detached signature in the directory signs, so
+    /// signature verification judges the signed bytes and not
+    /// only the signature,
     /// for [`crate::validators::EffectivePackage::with_file_bytes`].
     /// The byte reads carry the same bound and symlink refusal
     /// as the `.spec`/`.changes` reads
@@ -9778,6 +9779,27 @@ mod tests {
         assert!(!report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
         ));
+    }
+
+    #[test]
+    fn from_dir_with_bytes_reads_baselibs_and_service() {
+        // The byte view carries baselibs.conf and _service for
+        // their validators; the plain load reads neither.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foo.spec"), SPEC).unwrap();
+        std::fs::write(dir.path().join("baselibs.conf"), "foo\n").unwrap();
+        std::fs::write(dir.path().join("_service"), "<services/>\n").unwrap();
+        std::fs::write(dir.path().join("foo-2.0.tar.gz"), "binary").unwrap();
+        let (snapshot, bytes) = PackageSnapshot::from_dir_with_bytes(dir.path()).unwrap();
+        assert_eq!(bytes["baselibs.conf"], b"foo\n");
+        assert_eq!(bytes["_service"], b"<services/>\n");
+        assert!(
+            !bytes.contains_key("foo-2.0.tar.gz"),
+            "tarball bytes are not read"
+        );
+        assert_eq!(snapshot.files["baselibs.conf"], "");
+        let plain = PackageSnapshot::from_dir(dir.path()).unwrap();
+        assert!(plain.files.contains_key("_service"));
     }
 
     #[test]

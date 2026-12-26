@@ -12,7 +12,12 @@
 //! `check source-files` both-directions check, plus the invalid
 //! filename rule), the byte-content check (empty/non-validating
 //! patch, encrypted zip, signature verification over the bytes
-//! the view carries), the patches-applied check (every defined patch
+//! the view carries), the baselibs check (a `baselibs.conf`
+//! package reference the spec does not build refuses), the
+//! rust-service check (a rust build requirement without
+//! `cargo_audit` in `_service` refuses; no `_service`, and
+//! `cargo_vendor` without `update=true`, warn), the
+//! patches-applied check (every defined patch
 //! applied, every applied patch defined), the spec-shape check
 //! (`Name:`/`Version:` shape and the deprecated `rust-packaging`
 //! build requirement), the version-downgrade guard (a filed EVR
@@ -342,6 +347,8 @@ impl ValidatorRegistry {
                 &ChangelogValidator,
                 &SourceFilesValidator,
                 &ByteContentValidator,
+                &BaselibsValidator,
+                &RustServiceValidator,
                 &PatchesAppliedValidator,
                 &SpecShapeValidator,
                 &VersionDowngradeValidator,
@@ -478,8 +485,10 @@ impl EffectivePackage {
     }
 
     /// Carry raw file bytes beside the name-and-content view:
-    /// the byte-judging rules (patch, zip, signature verification) read
-    /// these, and a byte-judged file without bytes here reports
+    /// the byte-judging rules (patch, zip, signature
+    /// verification, `baselibs.conf` references, the rust
+    /// `_service` check) read these, and a byte-judged file
+    /// without bytes here reports
     /// itself skipped instead of passing silently. Sorted by
     /// name like the files; a repeated name keeps its last
     /// bytes. Additive: a view built without bytes judges
@@ -1082,14 +1091,24 @@ fn dedupe_findings(findings: Vec<Finding>) -> Vec<Finding> {
         .collect()
 }
 
-/// Whether a file's bytes are judged by [`ByteContentValidator`]:
-/// patches (`.patch`/`.diff`/`.dif`), zip archives, and signature
-/// and keyring files. One predicate for the validator and the
-/// directory loader that supplies the bytes, so the set read from
-/// disk is the set judged — a suffix added to one side alone
+/// Whether a file's bytes are judged by a byte-reading
+/// validator: the byte-content files (patches, zips, signatures,
+/// keyrings), plus `baselibs.conf` and `_service`, whose content
+/// the baselibs and rust-service checks judge. One predicate for
+/// the directory loader that supplies the bytes, so the set read
+/// from disk is the set judged — a name added to one side alone
 /// would read bytes nobody judges, or judge bytes nobody read.
-/// Suffixes match case-insensitively, like the rest of the view.
 pub(crate) fn is_byte_judged_file(name: &str) -> bool {
+    is_byte_content_file(name) || name == "baselibs.conf" || name == "_service"
+}
+
+/// Whether a file's bytes are judged by [`ByteContentValidator`]
+/// itself: patches (`.patch`/`.diff`/`.dif`), zip archives, and
+/// signature and keyring files. `baselibs.conf` and `_service`
+/// ride the same byte view but belong to their own validators,
+/// never to the signature verification judge. Suffixes match
+/// case-insensitively, like the rest of the view.
+fn is_byte_content_file(name: &str) -> bool {
     [
         ".patch", ".diff", ".dif", ".zip", ".sig", ".sign", ".asc", ".minisig", ".keyring",
     ]
@@ -1138,7 +1157,7 @@ fn byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutcome)> {
     let signatures = SignatureContext::new(new_files);
     let mut outcomes = Vec::new();
     for name in new_files.names() {
-        if !is_byte_judged_file(name) {
+        if !is_byte_content_file(name) {
             continue;
         }
         let outcome = match new_files.file_bytes(name) {
@@ -2111,6 +2130,676 @@ impl SourceValidator for ByteContentValidator {
                 ByteOutcome::Findings(_) => None,
             })
             .collect()
+    }
+}
+
+/// The packages the view's specs build: every spec `Name:` and
+/// subpackage, across every `.spec` file. `unjudgeable` names
+/// why the set cannot be trusted complete — no spec, a
+/// macro-built name, an inexact spec context, a `_multibuild`
+/// flavor suffix the plain names do not carry — so a reference
+/// outside the set is then reported skipped, never refused on
+/// a set that may be missing the package it names.
+struct BuiltPackages {
+    names: HashSet<String>,
+    unjudgeable: Option<String>,
+}
+
+fn built_packages(view: &EffectivePackage) -> BuiltPackages {
+    let mut names = HashSet::new();
+    let mut unjudgeable = None;
+    if view.names().contains(&"_multibuild") {
+        unjudgeable =
+            Some("the package is multibuild, so built names carry flavor suffixes".to_string());
+    }
+    let mut saw_spec = false;
+    for (file, content) in view.files() {
+        if !has_suffix_ci(file, ".spec") {
+            continue;
+        }
+        saw_spec = true;
+        let parsed = parse_spec(content);
+        if parsed.context_inexact && unjudgeable.is_none() {
+            unjudgeable = Some(format!(
+                "{file} has an inexact spec context, so later subpackages are unjudged"
+            ));
+        }
+        if parsed.name.as_deref().is_none_or(str::is_empty) && unjudgeable.is_none() {
+            unjudgeable = Some(format!("{file} carries no Name: tag"));
+        }
+        let mut record = |name: &str, names: &mut HashSet<String>| {
+            if name.contains('%') || name.contains('<') {
+                if unjudgeable.is_none() {
+                    unjudgeable = Some(format!(
+                        "{file} builds a macro-named package ({})",
+                        echo_spec_token(name)
+                    ));
+                }
+            } else if !name.is_empty() {
+                names.insert(name.to_string());
+            }
+        };
+        if let Some(name) = &parsed.name {
+            record(name, &mut names);
+        }
+        for sub in &parsed.subpackages {
+            record(sub, &mut names);
+        }
+        for other in &parsed.other_names {
+            record(other, &mut names);
+        }
+    }
+    if !saw_spec && unjudgeable.is_none() {
+        unjudgeable = Some("the view carries no .spec file".to_string());
+    }
+    BuiltPackages { names, unjudgeable }
+}
+
+/// The `baselibs.conf` check: the upstream `70-baselibs` rule.
+/// A package reference naming a package the spec does not build
+/// is stale — the server declines the submission over it, so
+/// the gate refuses it first, one error per stale name. The
+/// judged shapes are the plausible ones: an unindented package
+/// name (a leading `+` allowed), and the `package <name>`
+/// segment of an `arch`/`targetarch`/`targettype` directive.
+/// Comments and blank lines are ignored; indented lines are
+/// directives for the package above them (`requires`,
+/// `provides`, `+/path`, ...) and name no built package;
+/// `arch`/`targettype`/`targetarch`/`targetname` lines are
+/// configuration, not references. Anything else unindented —
+/// a multi-token line, a placeholder or macro name — is
+/// reported skipped with its line, never silently passed and
+/// never guessed at. A view carrying `baselibs.conf` without
+/// its bytes, non-UTF-8 content, and a built-package set that
+/// cannot be trusted complete likewise report skipped.
+pub struct BaselibsValidator;
+
+/// One baselibs outcome: the findings, and the reasons parts
+/// of the file could not be judged. The shared walk behind
+/// `validate` and `skipped`, so a reference cannot be both
+/// refused and reported unjudged.
+fn baselibs_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
+    if !view.names().contains(&"baselibs.conf") {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(bytes) = view.file_bytes("baselibs.conf") else {
+        return (
+            Vec::new(),
+            vec![
+                "skipped: baselibs: baselibs.conf: the view carries no bytes for this file"
+                    .to_string(),
+            ],
+        );
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return (
+            Vec::new(),
+            vec![
+                "skipped: baselibs: baselibs.conf: content is not UTF-8 text, so package references were not judged"
+                    .to_string(),
+            ],
+        );
+    };
+    let (references, mut skipped) = baselibs_references(text);
+    if references.is_empty() {
+        return (Vec::new(), skipped);
+    }
+    let built = built_packages(view);
+    if let Some(reason) = built.unjudgeable {
+        skipped.push(format!(
+            "skipped: baselibs: baselibs.conf: {reason}, so package references were not judged"
+        ));
+        return (Vec::new(), skipped);
+    }
+    let mut findings = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (line, name) in &references {
+        if built.names.contains(name.as_str()) || !seen.insert(name.as_str()) {
+            continue;
+        }
+        findings.push(Finding::error(
+            "baselibs-stale-package",
+            format!(
+                "baselibs.conf:{line}: {} is not a package the spec builds — remove the stale baselibs.conf entry or restore the subpackage",
+                echo_spec_token(name)
+            ),
+        ));
+    }
+    (findings, skipped)
+}
+
+/// The package references of a `baselibs.conf` text, with
+/// 1-based line numbers, and the skipped lines for shapes this
+/// check does not judge. See [`BaselibsValidator`] for the
+/// judged shapes.
+fn baselibs_references(text: &str) -> (Vec<(usize, String)>, Vec<String>) {
+    let mut references = Vec::new();
+    let mut skipped = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        // An indented line is a directive for the package named
+        // above it; it references no built package itself.
+        if line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // A trailing comment is not part of the reference: a
+        // package name carries no `#`.
+        let code = match trimmed.find(" #") {
+            Some(at) => trimmed[..at].trim_end(),
+            None => trimmed,
+        };
+        let tokens: Vec<&str> = code.split_whitespace().collect();
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        if matches!(*first, "arch" | "targettype" | "targetarch" | "targetname") {
+            // Configuration, not a reference — except the
+            // `package <name>` segment, which names the package
+            // the directive configures.
+            if let Some(at) = tokens.iter().position(|token| *token == "package") {
+                match tokens.get(at + 1) {
+                    Some(name) if is_package_name_shape(name) => {
+                        references.push((line_no, name.to_string()));
+                    }
+                    _ => skipped.push(format!(
+                        "skipped: baselibs: baselibs.conf:{line_no}: the package segment names no plain package, so it was not judged"
+                    )),
+                }
+            }
+            continue;
+        }
+        if tokens.len() == 1 {
+            let name = first.strip_prefix('+').unwrap_or(first);
+            if is_package_name_shape(name) {
+                references.push((line_no, name.to_string()));
+            } else {
+                skipped.push(format!(
+                    "skipped: baselibs: baselibs.conf:{line_no}: {} is not a plain package name, so it was not judged",
+                    echo_spec_token(first)
+                ));
+            }
+        } else {
+            skipped.push(format!(
+                "skipped: baselibs: baselibs.conf:{line_no}: a multi-token line outside the arch/targettype/targetarch/targetname directives was not judged"
+            ));
+        }
+    }
+    (references, skipped)
+}
+
+/// Whether a token is shaped like a plain package name: the
+/// RPM name characters, no macro, placeholder, path, or quote
+/// a judge would have to guess at.
+fn is_package_name_shape(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '~' | '^'))
+}
+
+impl SourceValidator for BaselibsValidator {
+    fn name(&self) -> &'static str {
+        "baselibs"
+    }
+
+    fn validate(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<Finding> {
+        baselibs_outcome(new_files).0
+    }
+
+    fn skipped(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<String> {
+        baselibs_outcome(new_files).1
+    }
+}
+
+/// The rust `_service` check: the upstream
+/// `80-rust-enforce-audit-capability` rule. A spec build-
+/// requiring `rust`, `cargo`, or `cargo-packaging` needs the
+/// audit capability configured: no `_service` file warns (the
+/// audit cannot run), a `_service` carrying no `cargo_audit`
+/// service refuses, and a `cargo_vendor` service without
+/// `update=true` warns. The deprecated `rust-packaging`
+/// requirement is the spec-shape check's refusal and does not
+/// trigger this one. Service presence is judged by name, like
+/// upstream; the service mode is not judged. A `_service` the
+/// view carries without bytes reports skipped; a `_service`
+/// that does not parse as the services document refuses,
+/// because `cargo_audit` presence is then unproven — fail
+/// closed, never a silent pass. A package with no rust build
+/// requirement is not judged here at all, malformed `_service`
+/// included.
+pub struct RustServiceValidator;
+
+/// One rust-service outcome: findings and skipped reasons, the
+/// shared walk behind `validate` and `skipped`.
+fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
+    let rust_specs: Vec<&str> = view
+        .files()
+        .iter()
+        .filter(|(name, _)| has_suffix_ci(name, ".spec"))
+        .filter(|(_, content)| {
+            parse_spec(content).build_requires.iter().any(|value| {
+                value
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .any(|token| {
+                        ["rust", "cargo", "cargo-packaging"]
+                            .iter()
+                            .any(|name| build_requires_token_names(token, name))
+                    })
+            })
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if rust_specs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if !view.has_service_file() {
+        return (
+            rust_specs
+                .iter()
+                .map(|spec| {
+                    Finding::warning(
+                        "rust-service-missing",
+                        format!(
+                            "{spec}: rust build requirement but the package carries no _service file, so cargo_audit cannot run"
+                        ),
+                    )
+                })
+                .collect(),
+            Vec::new(),
+        );
+    }
+    let Some(bytes) = view.file_bytes("_service") else {
+        return (
+            Vec::new(),
+            vec![
+                "skipped: rust-service: _service: the view carries no bytes for this file"
+                    .to_string(),
+            ],
+        );
+    };
+    let services = match parse_service_entries(bytes) {
+        Ok(services) => services,
+        Err(reason) => {
+            return (
+                vec![Finding::error(
+                    "rust-service-unparsable",
+                    format!("_service: {reason}, so cargo_audit presence cannot be judged"),
+                )],
+                Vec::new(),
+            );
+        }
+    };
+    let has_audit = services.iter().any(|service| service.name == "cargo_audit");
+    let vendor: Vec<&ServiceEntry> = services
+        .iter()
+        .filter(|service| service.name == "cargo_vendor")
+        .collect();
+    let vendor_updates = vendor.iter().any(|service| {
+        service
+            .params
+            .iter()
+            .any(|(name, value)| name == "update" && value.trim() == "true")
+    });
+    let mut findings = Vec::new();
+    for spec in &rust_specs {
+        if !has_audit {
+            findings.push(Finding::error(
+                "rust-cargo-audit-missing",
+                format!(
+                    "{spec}: rust build requirement but _service carries no cargo_audit service"
+                ),
+            ));
+        }
+        if !vendor.is_empty() && !vendor_updates {
+            findings.push(Finding::warning(
+                "rust-cargo-vendor-update",
+                format!("{spec}: cargo_vendor service in _service does not set update=true"),
+            ));
+        }
+    }
+    (findings, Vec::new())
+}
+
+/// One `<service>` of a `_service` file: its name and its
+/// `<param>` name/value pairs, entity-resolved.
+struct ServiceEntry {
+    name: String,
+    params: Vec<(String, String)>,
+}
+
+/// Parse a `_service` file into its service entries, strictly:
+/// one unqualified `<services>` root, plain `<service>`
+/// children, plain `<param>` children holding text. Tokenizing
+/// is `quick-xml`'s, configured strict (end names and comments
+/// checked, no dangling `&`, no unmatched end tags); comments
+/// and processing instructions are ignored, so a commented-out
+/// `cargo_audit` never counts. Anything else — a DOCTYPE, a
+/// namespace-qualified name, a missing service or param name,
+/// stray text, a second root, non-UTF-8 content — is an error
+/// naming the construct, never a partial list: the caller
+/// refuses on it instead of guessing the audit state.
+fn parse_service_entries(bytes: &[u8]) -> Result<Vec<ServiceEntry>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "content is not UTF-8 text".to_string())?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    fn echo(name: &str) -> String {
+        format!("{:?}", echo_spec_token(name))
+    }
+    fn attributes(
+        start: &quick_xml::events::BytesStart<'_>,
+        element: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut attrs = Vec::new();
+        for attr in start.attributes() {
+            let attr = attr.map_err(|err| {
+                format!(
+                    "bad attribute on <{element}>: {}",
+                    echo_spec_token(&err.to_string())
+                )
+            })?;
+            let key = attr.key.as_ref();
+            if key == "xmlns" || key.contains(':') {
+                return Err(format!(
+                    "namespace-qualified attribute {} on <{element}>",
+                    echo(key)
+                ));
+            }
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map_err(|err| {
+                    format!(
+                        "bad value of attribute {} on <{element}>: {}",
+                        echo(key),
+                        echo_spec_token(&err.to_string())
+                    )
+                })?
+                .into_owned();
+            attrs.push((key.to_string(), value));
+        }
+        Ok(attrs)
+    }
+    fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+    #[derive(PartialEq)]
+    enum State {
+        BeforeRoot,
+        InRoot,
+        InService,
+        InParam,
+        AfterRoot,
+    }
+    let mut reader = quick_xml::reader::Reader::from_str(text);
+    {
+        let config = reader.config_mut();
+        config.trim_text(false);
+        config.check_end_names = true;
+        config.check_comments = true;
+        config.allow_dangling_amp = false;
+        config.allow_unmatched_ends = false;
+    }
+    let mut state = State::BeforeRoot;
+    let mut services: Vec<ServiceEntry> = Vec::new();
+    let mut current: Option<ServiceEntry> = None;
+    let mut param: Option<(String, String)> = None;
+    let mut seen_event = false;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|err| format!("not well-formed XML: {}", echo_spec_token(&err.to_string())))?;
+        let first_event = !seen_event;
+        seen_event = true;
+        let empty_element = matches!(event, quick_xml::events::Event::Empty(_));
+        match event {
+            quick_xml::events::Event::Eof => {
+                return match state {
+                    State::AfterRoot => Ok(services),
+                    State::BeforeRoot => Err("no <services> root element".to_string()),
+                    _ => Err("the document ends inside the <services> root".to_string()),
+                };
+            }
+            quick_xml::events::Event::Decl(decl) => {
+                if !first_event {
+                    return Err(
+                        "an XML declaration stands away from the start of the file".to_string()
+                    );
+                }
+                let version = decl.version().map_err(|err| {
+                    format!("bad XML declaration: {}", echo_spec_token(&err.to_string()))
+                })?;
+                if version != "1.0" {
+                    return Err(format!(
+                        "XML version {} is not supported: only 1.0",
+                        echo(&version)
+                    ));
+                }
+                if let Some(encoding) = decl.encoding() {
+                    let encoding = encoding.map_err(|err| {
+                        format!("bad XML declaration: {}", echo_spec_token(&err.to_string()))
+                    })?;
+                    if !encoding.eq_ignore_ascii_case("UTF-8") {
+                        return Err(format!(
+                            "the XML declaration names encoding {}, not UTF-8",
+                            echo(&encoding)
+                        ));
+                    }
+                }
+            }
+            quick_xml::events::Event::DocType(_) => {
+                return Err(
+                    "a DOCTYPE stands in the file: its entities could spell a service the file does not plainly carry"
+                        .to_string(),
+                );
+            }
+            quick_xml::events::Event::Comment(_) | quick_xml::events::Event::PI(_) => {}
+            quick_xml::events::Event::Text(text_event) => {
+                let content = text_event.xml10_content();
+                match state {
+                    State::InParam => {
+                        if let Some((_, value)) = param.as_mut() {
+                            value.push_str(&content);
+                        }
+                    }
+                    _ if content
+                        .chars()
+                        .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) => {}
+                    _ => {
+                        return Err(
+                            "stray character data stands where only elements belong".to_string()
+                        );
+                    }
+                }
+            }
+            quick_xml::events::Event::CData(cdata) => {
+                let content = cdata.xml10_content();
+                match state {
+                    State::InParam => {
+                        if let Some((_, value)) = param.as_mut() {
+                            value.push_str(&content);
+                        }
+                    }
+                    _ if content
+                        .chars()
+                        .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) => {}
+                    _ => {
+                        return Err(
+                            "stray character data stands where only elements belong".to_string()
+                        );
+                    }
+                }
+            }
+            quick_xml::events::Event::GeneralRef(reference) => {
+                let spelled = format!("&{};", reference.xml10_content());
+                let resolved = quick_xml::escape::unescape_with(&spelled, |entity| {
+                    quick_xml::escape::resolve_xml_entity(entity)
+                })
+                .map_err(|err| {
+                    format!(
+                        "bad entity reference {}: {}",
+                        echo(&spelled),
+                        echo_spec_token(&err.to_string())
+                    )
+                })?;
+                match state {
+                    State::InParam => {
+                        if let Some((_, value)) = param.as_mut() {
+                            value.push_str(&resolved);
+                        }
+                    }
+                    _ if resolved
+                        .chars()
+                        .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) => {}
+                    _ => {
+                        return Err(
+                            "stray character data stands where only elements belong".to_string()
+                        );
+                    }
+                }
+            }
+            quick_xml::events::Event::Start(start) | quick_xml::events::Event::Empty(start) => {
+                let empty = empty_element;
+                let name_binding = start.name();
+                let name = name_binding.as_ref();
+                match state {
+                    State::BeforeRoot => {
+                        if name != "services" {
+                            return Err(format!(
+                                "the root element is <{}>, not <services>",
+                                echo(name)
+                            ));
+                        }
+                        attributes(&start, name)?;
+                        state = if empty {
+                            State::AfterRoot
+                        } else {
+                            State::InRoot
+                        };
+                    }
+                    State::InRoot => {
+                        if name != "service" {
+                            return Err(format!(
+                                "the root carries a <{}> element, not a plain <service>",
+                                echo(name)
+                            ));
+                        }
+                        let attrs = attributes(&start, name)?;
+                        let Some(service_name) =
+                            attr(&attrs, "name").filter(|name| !name.is_empty())
+                        else {
+                            return Err("a <service> carries no name".to_string());
+                        };
+                        let entry = ServiceEntry {
+                            name: service_name.to_string(),
+                            params: Vec::new(),
+                        };
+                        if empty {
+                            services.push(entry);
+                        } else {
+                            current = Some(entry);
+                            state = State::InService;
+                        }
+                    }
+                    State::InService => {
+                        if name != "param" {
+                            return Err(format!(
+                                "a <service> carries a <{}> element, not a plain <param>",
+                                echo(name)
+                            ));
+                        }
+                        let attrs = attributes(&start, name)?;
+                        let Some(param_name) = attr(&attrs, "name").filter(|name| !name.is_empty())
+                        else {
+                            return Err("a <param> carries no name".to_string());
+                        };
+                        if empty {
+                            if let Some(entry) = current.as_mut() {
+                                entry.params.push((param_name.to_string(), String::new()));
+                            }
+                        } else {
+                            param = Some((param_name.to_string(), String::new()));
+                            state = State::InParam;
+                        }
+                    }
+                    State::InParam => {
+                        return Err(format!(
+                            "a <param> carries a <{}> element: a parameter value is text",
+                            echo(name)
+                        ));
+                    }
+                    State::AfterRoot => {
+                        return Err(format!(
+                            "a <{}> element stands after the <services> root",
+                            echo(name)
+                        ));
+                    }
+                }
+            }
+            quick_xml::events::Event::End(end) => {
+                let name = end.name().as_ref().to_string();
+                match (&state, name.as_str()) {
+                    (State::InRoot, "services") => state = State::AfterRoot,
+                    (State::InService, "service") => {
+                        if let Some(entry) = current.take() {
+                            services.push(entry);
+                        }
+                        state = State::InRoot;
+                    }
+                    (State::InParam, "param") => {
+                        if let Some(param) = param.take()
+                            && let Some(entry) = current.as_mut()
+                        {
+                            entry.params.push(param);
+                        }
+                        state = State::InService;
+                    }
+                    _ => {
+                        return Err(format!("unexpected closing tag </{}>", echo(&name)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl SourceValidator for RustServiceValidator {
+    fn name(&self) -> &'static str {
+        "rust-service"
+    }
+
+    fn validate(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<Finding> {
+        rust_service_outcome(new_files).0
+    }
+
+    fn skipped(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<String> {
+        rust_service_outcome(new_files).1
     }
 }
 
@@ -4986,15 +5675,16 @@ fn downgrade_verdict(new_spec: &SpecIdentity, base: &SpecIdentity) -> DowngradeV
     }
 }
 
-/// Whether a `BuildRequires:` token names `rust-packaging`:
-/// the bare name, a capability form (`rust-packaging(...)`), an
-/// attached comparison (`rust-packaging>=1`), or a boolean
-/// spelling (`(rust-packaging or cargo-packaging)`) — never a
-/// longer name that merely starts with it
-/// (`rust-packaging-foo`, `rust-packagingfoo>=1`).
-fn is_rust_packaging_token(token: &str) -> bool {
+/// Whether a `BuildRequires:` token names `name`: the bare
+/// name, a capability form (`name(...)`), an attached
+/// comparison (`name>=1`), or a boolean spelling
+/// (`(name or other)`) — never a longer name that merely
+/// starts with it (`name-foo`, `namefoo>=1`). One matcher for
+/// the deprecated `rust-packaging` refusal and the rust-service
+/// trigger, so the two cannot disagree about a token.
+fn build_requires_token_names(token: &str, name: &str) -> bool {
     let token = token.trim_start_matches('(').trim_end_matches([',', ')']);
-    let Some(rest) = token.strip_prefix("rust-packaging") else {
+    let Some(rest) = token.strip_prefix(name) else {
         return false;
     };
     rest.is_empty()
@@ -5111,7 +5801,7 @@ impl SourceValidator for SpecShapeValidator {
             let rust_packaging = parsed.build_requires.iter().any(|value| {
                 value
                     .split(|c: char| c.is_whitespace() || c == ',')
-                    .any(is_rust_packaging_token)
+                    .any(|token| build_requires_token_names(token, "rust-packaging"))
             });
             if rust_packaging {
                 findings.push(Finding::error(
@@ -13753,5 +14443,262 @@ mod byte_content_tests {
             findings.iter().any(|finding| finding.rule == "patch-empty"),
             "{findings:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod baselibs_rust_tests {
+    use super::*;
+
+    const SPEC: &str = "Name: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%package devel\nSummary: devel\n%package -n libfoo1\nSummary: lib\n%changelog\n";
+
+    fn view(files: &[(&str, &str)], bytes: &[(&str, &[u8])]) -> EffectivePackage {
+        EffectivePackage::new(
+            files
+                .iter()
+                .map(|(name, content)| (name.to_string(), content.to_string()))
+                .collect(),
+        )
+        .with_file_bytes(
+            bytes
+                .iter()
+                .map(|(name, content)| (name.to_string(), content.to_vec())),
+        )
+    }
+
+    fn baselibs(spec: &str, conf: Option<&[u8]>) -> (Vec<Finding>, Vec<String>) {
+        let files = [("foo.spec", spec), ("baselibs.conf", "")];
+        let bytes: Vec<(&str, &[u8])> = conf
+            .map(|conf| vec![("baselibs.conf", conf)])
+            .unwrap_or_default();
+        let view = view(&files, &bytes);
+        (
+            BaselibsValidator.validate(&view, None, ValidationCtx::default()),
+            BaselibsValidator.skipped(&view, None, ValidationCtx::default()),
+        )
+    }
+
+    #[test]
+    fn baselibs_built_packages_and_directives_pass() {
+        // Keywords, comments, indented directives, and the
+        // package segment of an arch directive are judged as
+        // configuration; the plain names are the built packages.
+        let conf = b"# 32-bit libraries\narch i586 x86_64\ntargettype 32bit\ntargetname <name>-<targettype>\nfoo\n\t+/etc/foo.conf\n\trequires \"libfoo1-<targettype> = <version>\"\nlibfoo1\nfoo-devel\narch ppc package foo-devel\n";
+        let (findings, skipped) = baselibs(SPEC, Some(conf));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn baselibs_stale_package_refuses_once() {
+        let conf = b"foo\nlibgone\nlibgone\narch ppc package alsogone\n";
+        let (findings, skipped) = baselibs(SPEC, Some(conf));
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.rule == "baselibs-stale-package" && f.severity == Severity::Error)
+        );
+        assert!(
+            findings[0].message.contains("baselibs.conf:2:"),
+            "{findings:?}"
+        );
+        assert!(findings[0].message.contains("libgone"), "{findings:?}");
+        assert!(findings[1].message.contains("alsogone"), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn baselibs_missing_bytes_skip_never_pass_silently() {
+        let (findings, skipped) = baselibs(SPEC, None);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].starts_with("skipped: baselibs:"), "{skipped:?}");
+        assert!(skipped[0].contains("no bytes"), "{skipped:?}");
+    }
+
+    #[test]
+    fn baselibs_exotic_shapes_skip_with_reason() {
+        // A placeholder name and a multi-token directive outside
+        // the keyword set are unjudged, reported, never refused
+        // and never silently passed.
+        let conf = b"foo-<targettype>\nrequires \"libfoo1 = <version>\"\n-excluded\n";
+        let (findings, skipped) = baselibs(SPEC, Some(conf));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        assert!(
+            skipped
+                .iter()
+                .all(|line| line.starts_with("skipped: baselibs:")),
+            "{skipped:?}"
+        );
+    }
+
+    #[test]
+    fn baselibs_macro_built_names_skip_the_judgement() {
+        let spec = "Name: foo%{?flavor}\nVersion: 1.0\n%changelog\n";
+        let (findings, skipped) = baselibs(spec, Some(b"bar\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("macro-named"), "{skipped:?}");
+        // No Name: tag: the built set is incomplete, so the
+        // reference is skipped, not refused.
+        let (findings, skipped) = baselibs("Version: 1.0\n%changelog\n", Some(b"bar\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("no Name: tag"), "{skipped:?}");
+    }
+
+    #[test]
+    fn baselibs_non_utf8_skips_with_reason() {
+        let (findings, skipped) = baselibs(SPEC, Some(b"foo\xff\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("not UTF-8"), "{skipped:?}");
+    }
+
+    #[test]
+    fn byte_content_does_not_judge_baselibs_or_service() {
+        // The byte view carries both files for their own
+        // validators; the signature-shape judge must not read
+        // them as signature files.
+        let view = view(
+            &[("foo.spec", SPEC), ("baselibs.conf", ""), ("_service", "")],
+            &[
+                ("baselibs.conf", b"foo\n".as_slice()),
+                ("_service", b"<services/>\n".as_slice()),
+            ],
+        );
+        assert!(
+            ByteContentValidator
+                .validate(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+        assert!(
+            ByteContentValidator
+                .skipped(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+    }
+
+    fn rust(spec: &str, service: Option<Option<&[u8]>>) -> (Vec<Finding>, Vec<String>) {
+        // service: None = no _service file; Some(None) = present
+        // without bytes; Some(Some(bytes)) = present with bytes.
+        let mut files = vec![("foo.spec", spec)];
+        let mut bytes: Vec<(&str, &[u8])> = Vec::new();
+        if let Some(content) = service {
+            files.push(("_service", ""));
+            if let Some(content) = content {
+                bytes.push(("_service", content));
+            }
+        }
+        let view = view(&files, &bytes);
+        (
+            RustServiceValidator.validate(&view, None, ValidationCtx::default()),
+            RustServiceValidator.skipped(&view, None, ValidationCtx::default()),
+        )
+    }
+
+    const RUST_SPEC: &str = "Name: foo\nVersion: 1.0\nBuildRequires: cargo-packaging\n%changelog\n";
+    const AUDIT_SERVICE: &[u8] =
+        b"<services>\n  <service name=\"cargo_audit\" mode=\"manual\"/>\n</services>\n";
+
+    #[test]
+    fn rust_without_service_warns() {
+        let (findings, skipped) = rust(RUST_SPEC, None);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "rust-service-missing");
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn rust_service_without_audit_refuses() {
+        let service = b"<services><service name=\"cargo_vendor\"><param name=\"update\">true</param></service></services>";
+        let (findings, _) = rust(RUST_SPEC, Some(Some(service)));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "rust-cargo-audit-missing");
+        assert_eq!(findings[0].severity, Severity::Error);
+        // A commented-out audit service is not an audit service.
+        let commented = b"<services><!-- <service name=\"cargo_audit\"/> --></services>";
+        let (findings, _) = rust(RUST_SPEC, Some(Some(commented)));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "rust-cargo-audit-missing");
+    }
+
+    #[test]
+    fn rust_vendor_without_update_warns() {
+        for service in [
+            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"/></services>"[..],
+            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\">false</param></service></services>"[..],
+        ] {
+            let (findings, _) = rust(RUST_SPEC, Some(Some(service)));
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].rule, "rust-cargo-vendor-update");
+            assert_eq!(findings[0].severity, Severity::Warning);
+        }
+        // update=true, CDATA-spelled, passes clean with audit.
+        let service = b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\"><![CDATA[true]]></param></service></services>";
+        let (findings, skipped) = rust(RUST_SPEC, Some(Some(service)));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (findings, _) = rust(RUST_SPEC, Some(Some(AUDIT_SERVICE)));
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn rust_trigger_token_forms() {
+        for requires in [
+            "rust",
+            "cargo >= 1.70",
+            "cargo-packaging>=1",
+            "(rust or cargo)",
+            "pkgconfig, cargo",
+        ] {
+            let spec = format!("Name: foo\nVersion: 1.0\nBuildRequires: {requires}\n%changelog\n");
+            let (findings, _) = rust(&spec, None);
+            assert_eq!(findings.len(), 1, "{requires}: {findings:?}");
+            assert_eq!(findings[0].rule, "rust-service-missing");
+        }
+        for requires in ["rust-packaging", "rustc", "cargo-packaging-foo", "gcc"] {
+            let spec = format!("Name: foo\nVersion: 1.0\nBuildRequires: {requires}\n%changelog\n");
+            let (findings, skipped) = rust(&spec, None);
+            assert!(findings.is_empty(), "{requires}: {findings:?}");
+            assert!(skipped.is_empty(), "{requires}: {skipped:?}");
+        }
+    }
+
+    #[test]
+    fn rust_service_missing_bytes_skip() {
+        let (findings, skipped) = rust(RUST_SPEC, Some(None));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].starts_with("skipped: rust-service:"),
+            "{skipped:?}"
+        );
+    }
+
+    #[test]
+    fn rust_service_unparsable_refuses() {
+        for service in [
+            &b"not xml"[..],
+            &b"<services><service/></services>"[..],
+            &b"<!DOCTYPE services><services/>"[..],
+            &b"<services><link/></services>"[..],
+            // A duplicated name attribute cannot spoof the
+            // audit service past the parser.
+            &b"<services><service name=\"cargo_audit\" name=\"x\"/></services>"[..],
+        ] {
+            let (findings, _) = rust(RUST_SPEC, Some(Some(service)));
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].rule, "rust-service-unparsable");
+            assert_eq!(findings[0].severity, Severity::Error);
+        }
+        // No rust requirement: a malformed _service is not this
+        // check's judgement.
+        let (findings, skipped) = rust(SPEC, Some(Some(b"not xml")));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
     }
 }
