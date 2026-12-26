@@ -48,10 +48,10 @@
 //! The scheduled live run proves the real engine + image + cache end
 //! to end.
 //!
-//! Known limits, recorded here rather than hidden:
-//! - The library transport caps response bodies at 100 MiB, so a dep
-//!   RPM over the cap fails closed with a structured error: streaming
-//!   downloads are not supported yet. Small dep sets build end to end.
+//! Dep downloads read in memory under the transport's 100 MiB
+//! body cap and stream to disk past it, capped during the
+//! stream at the cache bound: a large dep RPM neither fills
+//! memory nor writes unbounded to the cache volume.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -4690,7 +4690,15 @@ impl<'a> LocalBuild<'a> {
                 .emit("local-build: no OBS client configured; dropping the preinstall image");
             return false;
         };
-        if let Err(e) = obs.download_binary_to_file(project, package, repo, arch, filename, &tmp) {
+        if let Err(e) = obs.download_binary_to_file_capped(
+            project,
+            package,
+            repo,
+            arch,
+            filename,
+            &tmp,
+            self.streamed_download_cap(),
+        ) {
             let _ = fs::remove_file(&tmp);
             self.debug.emit(&format!(
                 "local-build: preinstall image download failed ({e}); dropping the image"
@@ -5583,12 +5591,16 @@ impl<'a> LocalBuild<'a> {
                 }
             }
         }
-        match self
-            .require_obs()?
-            .download_binary(project, package, repo, arch, filename)
-        {
+        match self.require_obs()?.download_binary_capped(
+            project,
+            package,
+            repo,
+            arch,
+            filename,
+            crate::http::MAX_BODY_BYTES,
+        ) {
             Ok(bytes) => Ok(DownloadedDep::InMemory(bytes, None)),
-            Err(e) if is_transport_cap_error(&e) => {
+            Err(e) if e.kind() == ErrorKind::ContentTooLarge => {
                 self.stream_dep(req, dep, project, filename, None, dir)
             }
             // An unfetched download-on-demand binary answers 404
@@ -5669,17 +5681,21 @@ impl<'a> LocalBuild<'a> {
                         }
                         let mut last_err = None;
                         for name in &candidates {
-                            match self
-                                .require_obs()?
-                                .warmed_download_binary(project, package, repo, arch, name)
-                            {
+                            match self.require_obs()?.warmed_download_binary_capped(
+                                project,
+                                package,
+                                repo,
+                                arch,
+                                name,
+                                crate::http::MAX_BODY_BYTES,
+                            ) {
                                 Ok(bytes) => {
                                     return Ok(DownloadedDep::InMemory(
                                         bytes,
                                         warmed.and_then(|version| version.hdrmd5.clone()),
                                     ));
                                 }
-                                Err(err) if is_transport_cap_error(&err) => {
+                                Err(err) if err.kind() == ErrorKind::ContentTooLarge => {
                                     return self.stream_dep(
                                         req,
                                         dep,
@@ -5844,7 +5860,8 @@ impl<'a> LocalBuild<'a> {
     /// `StreamedVerified` result instead of hashing the same
     /// bytes again. The stream is capped at
     /// `MAX_MIRROR_RPM_BYTES`: a body over the cap fails, and the
-    /// caller falls back to the API, which streams uncapped.
+    /// caller falls back to the API, which streams capped at
+    /// the cache bound.
     /// A failure of the mirror itself — transport, 5xx, timeout,
     /// redirect, over-cap — marks the (project, repo) mirror dead
     /// for the rest of the build, so the next dep does not pay
@@ -5920,11 +5937,23 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
+    /// The byte cap for a streamed download into the cache:
+    /// the cache cap itself, floored at the mirror bound. A
+    /// single dep or image past the whole cache budget cannot
+    /// stay cached, so the stream refuses it during the read
+    /// instead of filling the volume and failing eviction
+    /// after; the floor keeps a small configured cache cap
+    /// from refusing a dep the mirror bound already accepts.
+    fn streamed_download_cap(&self) -> u64 {
+        self.cache_cap_bytes.max(crate::http::MAX_MIRROR_RPM_BYTES)
+    }
+
     /// Stream one dep RPM to a temp file in the cache directory: the
     /// over-cap fallback for `download_dep`, as the designated
     /// recovery download: parallel workers' binary 401s can
     /// exhaust the auth breaker's in-process bound before the
-    /// streamed completion starts. On success the caller
+    /// streamed completion starts. The stream is capped at
+    /// the cache bound during the read. On success the caller
     /// verifies it and renames it into the cache.
     fn stream_dep(
         &self,
@@ -5939,8 +5968,11 @@ impl<'a> LocalBuild<'a> {
         let repo = Self::dep_repo(dep, req);
         let arch = Self::dep_arch(dep, req);
         let obs = self.require_obs()?;
+        let cap = self.streamed_download_cap();
         let tmp = self.stream_to_temp(dir, |tmp| {
-            obs.download_binary_to_file_recovery(project, package, repo, arch, filename, tmp)
+            obs.download_binary_to_file_capped_recovery(
+                project, package, repo, arch, filename, tmp, cap,
+            )
         })?;
         Ok(DownloadedDep::Streamed(tmp, warmed_hdrmd5))
     }
@@ -6334,17 +6366,6 @@ impl<'a> LocalBuild<'a> {
         }
         Ok(kept)
     }
-}
-
-/// Whether `e` is the transport's over-cap rejection: the response
-/// body exceeded the 100 MiB read cap (`MAX_BODY_BYTES` in
-/// `src/http.rs`, whose message reads "response body exceeds the
-/// N-byte limit"). The match is on the message because the
-/// transport reports the cap as a plain `ServerError`; it is the
-/// full phrase, not the bare "exceeds the" — any other error
-/// containing those words must not be misreported as a cap refusal.
-fn is_transport_cap_error(e: &GeectlError) -> bool {
-    e.context.contains("response body exceeds the")
 }
 
 fn req_timeout(req: &BuildRequest) -> u64 {
@@ -16186,24 +16207,6 @@ mod tests {
         assert_eq!(rpm_package_name("foo-1.0-1.nosrc.rpm"), None);
         assert_eq!(rpm_package_name("not-an-rpm"), None);
         assert_eq!(rpm_package_name("foo.rpm"), None);
-    }
-
-    #[test]
-    fn is_transport_cap_error_matches_the_cap_message_only() {
-        let cap = GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "response body exceeds the {}-byte limit",
-                crate::http::MAX_BODY_BYTES
-            ),
-        );
-        assert!(is_transport_cap_error(&cap));
-        let other = GeectlError::new(ErrorKind::ServerError, "status 500 from the server");
-        assert!(!is_transport_cap_error(&other));
-        // The bare substring "exceeds the" in another message is
-        // not the cap error.
-        let bare = GeectlError::new(ErrorKind::ServerError, "the build exceeds the limit");
-        assert!(!is_transport_cap_error(&bare));
     }
 
     #[test]
