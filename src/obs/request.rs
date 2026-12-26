@@ -7170,7 +7170,7 @@ mod tests {
     use crate::obs::test_support::{
         ControllableRetryClock, FILING_CHANGES_BASE, FILING_CHANGES_NEW, FILING_CHANGES_NEW_DEP,
         FakeHttp, basic_credentials, payload, search_without_states, warnings_search_url,
-        with_filing_spec_versions,
+        with_allowing_osrt_config, with_filing_spec_versions,
     };
 
     #[test]
@@ -7446,6 +7446,7 @@ mod tests {
             FORWARD_CREATE_URL,
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
@@ -7551,6 +7552,7 @@ mod tests {
         FORWARD_CREATE_URL,
         "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
     );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
@@ -7653,6 +7655,7 @@ mod tests {
                 "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
             ],
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
@@ -7762,6 +7765,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
@@ -7837,6 +7841,7 @@ mod tests {
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
@@ -8106,6 +8111,7 @@ mod tests {
             FORWARD_CREATE_URL,
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
@@ -8712,6 +8718,7 @@ mod tests {
             FORWARD_CREATE_URL,
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
@@ -9007,6 +9014,7 @@ mod tests {
             FORWARD_CREATE_URL,
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let action = client
@@ -9291,6 +9299,7 @@ mod tests {
             FORWARD_CREATE_URL,
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let action = client
@@ -9918,6 +9927,7 @@ mod tests {
             FORWARD_CREATE_URL,
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
@@ -10005,6 +10015,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 "<package name=\"baz\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"baz\"/></package>",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
@@ -10106,6 +10117,7 @@ mod tests {
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "qux devel:tools\n",
             );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client

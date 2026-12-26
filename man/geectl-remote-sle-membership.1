@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-sle-membership 1  "geectl-remote-sle-membership 0.5.3" 
+.SH NAME
+geectl\-remote\-sle\-membership \- Show whether a package submitted to a target project would be declined as SLE\-base or SLFO (the target\*(Aqs OSRT:Config routing): SLE\-base packages submit through the SLE workflow to the SLE project, SLFO packages update through a Leap feature request. Meta (00*/_*) and patchinfo.* packages are never declined. A malformed or unreadable config is an error, never a not\-sle verdict
+.SH SYNOPSIS
+\fBgeectl remote sle\-membership\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+.SH DESCRIPTION
+Show whether a package submitted to a target project would be declined as SLE\-base or SLFO (the target\*(Aqs OSRT:Config routing): SLE\-base packages submit through the SLE workflow to the SLE project, SLFO packages update through a Leap feature request. Meta (00*/_*) and patchinfo.* packages are never declined. A malformed or unreadable config is an error, never a not\-sle verdict
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The target project (for example openSUSE:Leap:16.0)
+.TP
+<\fIPACKAGE\fR>
+The package to look up
+.SH VERSION
+v0.5.3
