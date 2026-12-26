@@ -1388,9 +1388,11 @@ fn config_show_refuses_a_credential_in_the_config_file() {
 }
 
 #[test]
-fn config_init_creates_the_template_0600_and_refuses_to_overwrite() {
+fn config_init_is_dry_run_by_default_and_live_creates_the_template_0600() {
     let dir = TempDir::new();
     let path = dir.0.join("geectl").join("config.toml");
+    // Dry-run is the default, like every mutation: the plan is
+    // reported and nothing is written.
     let out = geectl_isolated(&dir)
         .args(["config", "init"])
         .output()
@@ -1402,7 +1404,50 @@ fn config_init_creates_the_template_0600_and_refuses_to_overwrite() {
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["created"], false);
+    assert_eq!(value["live"], false);
+    assert_eq!(value["written"], false);
+    assert_eq!(
+        value["config_file"].as_str().unwrap(),
+        path.to_str().unwrap()
+    );
+    assert!(
+        !path.exists(),
+        "dry-run config init wrote {}",
+        path.display()
+    );
+    let out = geectl_isolated(&dir)
+        .args(["--format", "text", "config", "init"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!(
+            "dry-run: would create {} (pass --live to write)",
+            path.display()
+        )
+    );
+    assert!(
+        !path.exists(),
+        "dry-run config init wrote {}",
+        path.display()
+    );
+    // `--live` writes the template.
+    let out = geectl_isolated(&dir)
+        .args(["--live", "config", "init"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
     assert_eq!(value["created"], true);
+    assert_eq!(value["live"], true);
+    assert_eq!(value["written"], true);
     // The exact path, not a suffix: a suffix check passes for a
     // config file in the wrong directory.
     assert_eq!(
@@ -1418,14 +1463,14 @@ fn config_init_creates_the_template_0600_and_refuses_to_overwrite() {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "config file must be 0600 from the first byte");
     }
-    // A second init refuses to overwrite.
-    let out = geectl_isolated(&dir)
-        .args(["config", "init"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    // A second init refuses to overwrite, in dry-run and live
+    // alike: the dry-run plan must not promise a refused write.
+    for args in [vec!["config", "init"], vec!["--live", "config", "init"]] {
+        let out = geectl_isolated(&dir).args(&args).output().unwrap();
+        assert!(!out.status.success(), "{args:?} overwrote the config");
+        assert_eq!(out.status.code(), Some(9));
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    }
 }
 
 #[test]

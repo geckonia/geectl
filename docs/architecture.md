@@ -618,7 +618,7 @@ All input arrives via flags. Missing required input fails fast with a structured
 
 One config file: `$XDG_CONFIG_HOME/geectl/config.toml` (default `~/.config/geectl/config.toml`). Explicit precedence, documented in one place: flag > environment variable > config file > built-in default. The built-in defaults are `https://api.opensuse.org` (OBS) and `https://src.opensuse.org` (Gitea).
 A `config show` command prints the effective configuration with the source of each value. Two config files found is an error.
-A `config init` command writes the template (endpoints only) and fails when the file exists.
+A `config init` command writes the template (endpoints only) under `--live` (dry-run by default) and fails when the file exists.
 
 ## Testing
 
