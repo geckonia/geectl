@@ -252,6 +252,33 @@ cargo run -- version
 cargo run -- --help
 ```
 
+## Library example
+
+Build a request URL through the one URL builder: path segments
+and query values are encoded per context, and a non-https base
+is refused:
+
+```rust
+use geectl::error::GeectlError;
+use geectl::url::UrlBuilder;
+
+fn main() -> Result<(), GeectlError> {
+    let url = UrlBuilder::new("https://api.opensuse.org")?
+        .segment("source")
+        .segment("devel:tools")
+        .segment("geectl")
+        .query("view", "info+meta")
+        .build();
+    assert_eq!(
+        url,
+        "https://api.opensuse.org/source/devel:tools/geectl?view=info%2Bmeta"
+    );
+    // An http:// base is refused: credentials never ride cleartext.
+    assert!(UrlBuilder::new("http://api.opensuse.org").is_err());
+    Ok(())
+}
+```
+
 ## Live tests
 
 Beyond the per-PR fixture tests, a `live` workflow runs
