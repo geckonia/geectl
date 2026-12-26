@@ -306,6 +306,8 @@ Windows (x86_64) on the GitHub release page; unpack and put `geectl` on
 version; `rust-version` in `Cargo.toml` moves with it, so older
 toolchains are not supported).
 
+Every tarball also carries the checked-in geectl man pages and shell
+completions under `man/` and `completions/`, beside the binary.
 The release tarballs also carry `opensuse-source-check`, the standalone
 sibling binary: it runs the source validators over a local package
 directory before submission, without geectl, an OBS client, or auth.

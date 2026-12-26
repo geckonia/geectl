@@ -7,8 +7,11 @@
 # building anything. A manual workflow_dispatch run only builds
 # (dry-run): artifacts land on the run, no release is created. Each
 # tarball carries both shipped binaries (geectl and the standalone
-# opensuse-source-check), the opensuse-source-check man page,
-# LICENSE and README.md. The Linux tarballs also carry the
+# opensuse-source-check), the checked-in geectl man pages and shell
+# completions under man/ and completions/, the opensuse-source-check
+# man page, LICENSE and README.md. The man pages and completions
+# ride every leg, Windows included: the tarball can carry them
+# there as on Linux. The Linux tarballs also carry the
 # source_validator OBS source service binary with its man page
 # and service definition; the service install surface is
 # /usr/lib/obs/service, so the Windows tarball omits them. After a release is published, the
@@ -173,9 +176,17 @@ jobs:
           cp LICENSE README.md \
             crates/opensuse-source-validator/man/opensuse-source-check.1 \
             "$stage/"
+          # The checked-in, drift-guarded geectl assets ship
+          # beside the binary on every leg. The globs fail the
+          # step when a directory is empty or missing, so a
+          # tarball without them cannot publish silently.
+          mkdir -p "$stage/man" "$stage/completions"
+          cp man/*.1 "$stage/man/"
+          cp completions/geectl.* "$stage/completions/"
           out="geectl-${version}-${target}.tar.gz"
           tar -czf "$out" -C "$stage" "$bin" "$check_bin" \
             opensuse-source-check.1 LICENSE README.md \
+            man completions \
             "${service_files[@]}"
           sha256sum "$out" > "$out.sha256"
           echo "asset=$out" >> "$GITHUB_OUTPUT"
