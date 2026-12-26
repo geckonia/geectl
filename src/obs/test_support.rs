@@ -247,6 +247,7 @@ pub(crate) struct FakeHttp {
     mirror_error_writes: Mutex<HashMap<String, Vec<u8>>>,
     mirror_calls: Mutex<Vec<(String, bool)>>,
     get_bytes_calls: Mutex<Vec<(String, bool)>>,
+    get_bytes_capped_calls: Mutex<Vec<(String, usize, bool)>>,
     get_bytes_with_headers_calls: Mutex<Vec<CappedBytesCall>>,
     /// Hold each `get_bytes` call this long before answering, so a
     /// test can tell parallel calls apart from sequential ones.
@@ -323,6 +324,7 @@ impl FakeHttp {
             mirror_error_writes: Mutex::new(HashMap::new()),
             mirror_calls: Mutex::new(Vec::new()),
             get_bytes_calls: Mutex::new(Vec::new()),
+            get_bytes_capped_calls: Mutex::new(Vec::new()),
             get_bytes_with_headers_calls: Mutex::new(Vec::new()),
             get_bytes_delay: std::time::Duration::ZERO,
             get_bytes_in_flight: AtomicUsize::new(0),
@@ -1028,6 +1030,11 @@ impl FakeHttp {
         self.get_bytes_calls.lock().unwrap().clone()
     }
 
+    /// The plain capped byte reads in order: URL, cap, authed.
+    pub(crate) fn get_bytes_capped_calls(&self) -> Vec<(String, usize, bool)> {
+        self.get_bytes_capped_calls.lock().unwrap().clone()
+    }
+
     pub(crate) fn get_bytes_with_headers_calls(&self) -> Vec<CappedBytesCall> {
         self.get_bytes_with_headers_calls.lock().unwrap().clone()
     }
@@ -1388,6 +1395,102 @@ impl FakeHttp {
     }
 }
 
+impl FakeHttp {
+    /// The shared byte read, whole or caller-capped: one canned
+    /// body per URL whichever shape reads it, the cap enforced
+    /// here mirroring the transport — a canned body over the
+    /// cap, and a canned cap error on the capped shape, refuse
+    /// with the typed kind; the whole read's cap error keeps
+    /// the transport's `ServerError` shape.
+    fn get_bytes_inner(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, GeectlError> {
+        let authed = !matches!(credentials, Credentials::None);
+        if let Some(max_bytes) = max_bytes {
+            self.get_bytes_capped_calls
+                .lock()
+                .unwrap()
+                .push((url.to_string(), max_bytes, authed));
+        }
+        self.get_bytes_calls
+            .lock()
+            .unwrap()
+            .push((url.to_string(), authed));
+        self.whole_file_get_calls
+            .lock()
+            .unwrap()
+            .push((url.to_string(), authed));
+        let in_flight = self.get_bytes_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.get_bytes_max_in_flight
+            .fetch_max(in_flight, Ordering::SeqCst);
+        let _guard = InFlightGuard(&self.get_bytes_in_flight);
+        if !self.get_bytes_delay.is_zero() {
+            std::thread::sleep(self.get_bytes_delay);
+        }
+        if self.get_bytes_cap_errors.lock().unwrap().contains(url) {
+            return Err(match max_bytes {
+                Some(max_bytes) => GeectlError::new(
+                    ErrorKind::ContentTooLarge,
+                    format!("response body exceeds the {max_bytes}-byte limit"),
+                ),
+                None => GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!("response body exceeds the {MAX_BODY_BYTES}-byte limit"),
+                ),
+            });
+        }
+        if let Some(kind) = self
+            .get_bytes_error_sequences
+            .lock()
+            .unwrap()
+            .get_mut(url)
+            .and_then(|queue| queue.pop_front())
+        {
+            return Err(canned_error(kind, format!("canned GET error for {url}")));
+        }
+        // A canned sequence or error for the URL answers here
+        // too: one canned response per URL, whichever GET shape
+        // reads it, so a poll fixture canned as text answers the
+        // byte read a file now arrives through.
+        if let Some(result) = self.canned_get_sequence_or_error(url) {
+            return result
+                .map(String::into_bytes)
+                .and_then(|bytes| Self::enforce_byte_cap(bytes, max_bytes));
+        }
+        if let Some(bytes) = self.get_bytes.lock().unwrap().get(url).cloned() {
+            return Self::enforce_byte_cap(bytes, max_bytes);
+        }
+        // A canned string body is the same response: the byte read
+        // returns its bytes, so a test that cans a `.spec` or
+        // `.changes` read as text keeps working now that the file
+        // reads decode from bytes. Explicit byte cans win.
+        if let Some(body) = self.gets.lock().unwrap().get(url).cloned() {
+            return Self::enforce_byte_cap(body.into_bytes(), max_bytes);
+        }
+        Err(GeectlError::new(
+            ErrorKind::NetworkError,
+            format!("no canned GET bytes response for {url}"),
+        ))
+    }
+
+    /// Refuse a canned body over the caller cap with the typed
+    /// kind, mirroring the transport's capped read.
+    fn enforce_byte_cap(bytes: Vec<u8>, max_bytes: Option<usize>) -> Result<Vec<u8>, GeectlError> {
+        if let Some(max_bytes) = max_bytes
+            && bytes.len() > max_bytes
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ContentTooLarge,
+                format!("response body exceeds the {max_bytes}-byte limit"),
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
 impl HttpClient for FakeHttp {
     fn get(&self, url: &str) -> Result<String, GeectlError> {
         self.get_with(url, &Credentials::None)
@@ -1470,58 +1573,16 @@ impl HttpClient for FakeHttp {
     }
 
     fn get_bytes(&self, url: &str, credentials: &Credentials) -> Result<Vec<u8>, GeectlError> {
-        let authed = !matches!(credentials, Credentials::None);
-        self.get_bytes_calls
-            .lock()
-            .unwrap()
-            .push((url.to_string(), authed));
-        self.whole_file_get_calls
-            .lock()
-            .unwrap()
-            .push((url.to_string(), authed));
-        let in_flight = self.get_bytes_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        self.get_bytes_max_in_flight
-            .fetch_max(in_flight, Ordering::SeqCst);
-        let _guard = InFlightGuard(&self.get_bytes_in_flight);
-        if !self.get_bytes_delay.is_zero() {
-            std::thread::sleep(self.get_bytes_delay);
-        }
-        if self.get_bytes_cap_errors.lock().unwrap().contains(url) {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!("response body exceeds the {MAX_BODY_BYTES}-byte limit"),
-            ));
-        }
-        if let Some(kind) = self
-            .get_bytes_error_sequences
-            .lock()
-            .unwrap()
-            .get_mut(url)
-            .and_then(|queue| queue.pop_front())
-        {
-            return Err(canned_error(kind, format!("canned GET error for {url}")));
-        }
-        // A canned sequence or error for the URL answers here
-        // too: one canned response per URL, whichever GET shape
-        // reads it, so a poll fixture canned as text answers the
-        // byte read a file now arrives through.
-        if let Some(result) = self.canned_get_sequence_or_error(url) {
-            return result.map(String::into_bytes);
-        }
-        if let Some(bytes) = self.get_bytes.lock().unwrap().get(url).cloned() {
-            return Ok(bytes);
-        }
-        // A canned string body is the same response: the byte read
-        // returns its bytes, so a test that cans a `.spec` or
-        // `.changes` read as text keeps working now that the file
-        // reads decode from bytes. Explicit byte cans win.
-        if let Some(body) = self.gets.lock().unwrap().get(url).cloned() {
-            return Ok(body.into_bytes());
-        }
-        Err(GeectlError::new(
-            ErrorKind::NetworkError,
-            format!("no canned GET bytes response for {url}"),
-        ))
+        self.get_bytes_inner(url, credentials, None)
+    }
+
+    fn get_bytes_capped(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.get_bytes_inner(url, credentials, Some(max_bytes))
     }
 
     fn get_bytes_with_headers(

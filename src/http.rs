@@ -994,6 +994,50 @@ pub trait HttpClient: Sync {
     ) -> Result<Vec<u8>, GeectlError> {
         self.get_bytes(url, credentials)
     }
+    /// GET a URL and return the raw response bytes, capped at
+    /// `max_bytes`: the caller-budget form of
+    /// [`HttpClient::get_bytes`]. The cap is enforced during
+    /// the read — at most `max_bytes + 1` bytes are pulled —
+    /// and a body over it fails with
+    /// [`ErrorKind::ContentTooLarge`], so a caller enforcing a
+    /// byte budget refuses an oversized body at read time
+    /// instead of downloading it whole and discarding it. No
+    /// `Range` header is sent and no range or identity proof
+    /// is demanded: the cap bounds the body as read, which is
+    /// the bound a memory budget needs, and it serves bodies
+    /// a range cannot slice (a JSON document carrying encoded
+    /// content). The cap must be between 1 and
+    /// `MAX_BODY_BYTES`; a larger body belongs to the streamed
+    /// read ([`HttpClient::get_to_file_capped`]). The default
+    /// implementation refuses, like [`HttpClient::get_bytes`].
+    /// [`UreqClient`] overrides it.
+    fn get_bytes_capped(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        let _ = (url, credentials, max_bytes);
+        Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "this HTTP client cannot download capped binary bodies",
+        ))
+    }
+    /// [`HttpClient::get_bytes_capped`] as the designated
+    /// recovery request, like
+    /// [`HttpClient::get_bytes_recovery`]: the capped
+    /// completion of a download parallel workers' 401s must
+    /// not refuse at the auth breaker's in-process bound. The
+    /// default is a plain [`HttpClient::get_bytes_capped`].
+    /// [`UreqClient`] overrides it.
+    fn get_bytes_capped_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.get_bytes_capped(url, credentials, max_bytes)
+    }
     /// GET a URL carrying extra request headers and return the raw
     /// response bytes, capped at `max_bytes`. The byte counterpart
     /// of [`HttpClient::get_with_headers`]: same extra headers, but
@@ -1103,6 +1147,24 @@ pub trait HttpClient: Sync {
             ErrorKind::InternalError,
             "this HTTP client cannot stream capped downloads to disk",
         ))
+    }
+
+    /// [`HttpClient::get_to_file_capped`] as the designated
+    /// recovery request, like
+    /// [`HttpClient::get_to_file_recovery`]: the capped
+    /// streamed completion of a download parallel workers'
+    /// 401s must not refuse at the auth breaker's in-process
+    /// bound. The default is a plain
+    /// [`HttpClient::get_to_file_capped`]. [`UreqClient`]
+    /// overrides it.
+    fn get_to_file_capped_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<u64, GeectlError> {
+        self.get_to_file_capped(url, credentials, path, max_bytes)
     }
 
     /// GET a URL and return the response body as a streaming
@@ -1995,14 +2057,21 @@ impl UreqClient {
         self.auth_breaker.record_admission(admission, status);
     }
 
-    /// One byte GET, ordinary or designated recovery: the
-    /// shared body of [`HttpClient::get_bytes`] and
-    /// [`HttpClient::get_bytes_recovery`].
+    /// One byte GET, ordinary or designated recovery, whole or
+    /// caller-capped: the shared body of
+    /// [`HttpClient::get_bytes`],
+    /// [`HttpClient::get_bytes_recovery`],
+    /// [`HttpClient::get_bytes_capped`], and
+    /// [`HttpClient::get_bytes_capped_recovery`]. A caller cap
+    /// refuses over-cap with [`ErrorKind::ContentTooLarge`];
+    /// the transport cap refuses with `ServerError`, like
+    /// every whole-body read.
     fn get_bytes_inner(
         &self,
         url: &str,
         credentials: &Credentials,
         recovery: bool,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<u8>, GeectlError> {
         self.get_with_body(
             url,
@@ -2012,9 +2081,23 @@ impl UreqClient {
             false,
             false,
             recovery,
-            |resp, _attempt| read_body_bytes_capped(resp.into_body().into_reader()),
+            |resp, _attempt| match max_bytes {
+                Some(max_bytes) => read_body_bytes_capped_at(
+                    resp.into_body().into_reader(),
+                    max_bytes,
+                    ErrorKind::ContentTooLarge,
+                ),
+                None => read_body_bytes_capped(resp.into_body().into_reader()),
+            },
             None,
-            MAX_BODY_BYTES,
+            // A capped read bounds its error diagnosis too:
+            // the caller budget is not honoured by buffering a
+            // transport-sized error body to name a failure.
+            if max_bytes.is_some() {
+                ERROR_BODY_DIAGNOSTIC_CAP
+            } else {
+                MAX_BODY_BYTES
+            },
         )
     }
 
@@ -2107,7 +2190,7 @@ impl UreqClient {
                         break;
                     }
                     if let Some(max_bytes) = max_bytes
-                        && bytes + n as u64 > max_bytes
+                        && stream_chunk_exceeds_cap(bytes, n, max_bytes)
                     {
                         // The chunk that crosses the cap is not
                         // written: the partial file stays bounded
@@ -2132,7 +2215,13 @@ impl UreqClient {
                 Ok(bytes)
             },
             None,
-            MAX_BODY_BYTES,
+            // A capped stream bounds its error diagnosis too,
+            // like the capped byte read.
+            if max_bytes.is_some() {
+                ERROR_BODY_DIAGNOSTIC_CAP
+            } else {
+                MAX_BODY_BYTES
+            },
         )
     }
 
@@ -3023,7 +3112,7 @@ impl UreqClient {
                         if n == 0 {
                             break;
                         }
-                        if bytes + n as u64 > max_bytes {
+                        if stream_chunk_exceeds_cap(bytes, n, max_bytes) {
                             return Err(GeectlError::new(
                                 ErrorKind::ServerError,
                                 format!(
@@ -3650,6 +3739,27 @@ fn redirect_error(status: u16, location: Option<&str>) -> GeectlError {
     )
 }
 
+/// Validate a caller byte cap for an in-memory capped read:
+/// between 1 and `MAX_BODY_BYTES`. The capped reads add one
+/// to the cap, so an unchecked cap overflows for
+/// `usize::MAX` (a panic in debug builds, a silent empty
+/// read in release); a cap past the transport limit is not
+/// a bigger read — it is a request the transport cannot
+/// serve, and the streamed capped read is its form. A
+/// caller-side refusal is still the call returning an
+/// error: it counts like an executor error (see
+/// [`crate::metrics`]), with no request sent.
+fn validate_byte_cap(max_bytes: usize) -> Result<(), GeectlError> {
+    if max_bytes == 0 || max_bytes > MAX_BODY_BYTES {
+        metrics::global().record_http_error();
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("byte cap must be between 1 and {MAX_BODY_BYTES}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Read a response body with a cap, as raw bytes. Reads at most
 /// `MAX_BODY_BYTES + 1` bytes; a body longer than the cap fails with
 /// `ServerError` instead of growing the process without bound. The
@@ -3661,6 +3771,16 @@ fn redirect_error(status: u16, location: Option<&str>) -> GeectlError {
 /// error, not a transport failure.
 fn read_body_bytes_capped(reader: impl Read) -> Result<Vec<u8>, GeectlError> {
     read_body_bytes_capped_at(reader, MAX_BODY_BYTES, ErrorKind::ServerError)
+}
+
+/// Whether one streamed chunk of `chunk` bytes crosses a
+/// `max_bytes` cap with `bytes` already written: the shared
+/// cap check of the streamed reads. The subtraction form
+/// cannot overflow: `bytes` never passes the cap (the chunk
+/// that would cross it is refused unwritten), and a cap at
+/// `u64::MAX` refuses nothing instead of wrapping.
+fn stream_chunk_exceeds_cap(bytes: u64, chunk: usize, max_bytes: u64) -> bool {
+    chunk as u64 > max_bytes.saturating_sub(bytes)
 }
 
 /// Read a response body with a caller-supplied cap: at most
@@ -4680,7 +4800,7 @@ impl HttpClient for UreqClient {
     }
 
     fn get_bytes(&self, url: &str, credentials: &Credentials) -> Result<Vec<u8>, GeectlError> {
-        self.get_bytes_inner(url, credentials, false)
+        self.get_bytes_inner(url, credentials, false, None)
     }
 
     fn get_bytes_recovery(
@@ -4688,7 +4808,27 @@ impl HttpClient for UreqClient {
         url: &str,
         credentials: &Credentials,
     ) -> Result<Vec<u8>, GeectlError> {
-        self.get_bytes_inner(url, credentials, true)
+        self.get_bytes_inner(url, credentials, true, None)
+    }
+
+    fn get_bytes_capped(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        validate_byte_cap(max_bytes)?;
+        self.get_bytes_inner(url, credentials, false, Some(max_bytes))
+    }
+
+    fn get_bytes_capped_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        validate_byte_cap(max_bytes)?;
+        self.get_bytes_inner(url, credentials, true, Some(max_bytes))
     }
 
     fn get_bytes_with_headers(
@@ -4698,22 +4838,7 @@ impl HttpClient for UreqClient {
         headers: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<Vec<u8>, GeectlError> {
-        // The cap is validated here, at the public entry point:
-        // the capped read below adds one to it, so an unchecked
-        // cap overflows for `usize::MAX` (a panic in debug builds,
-        // a silent empty read in release). A cap past the transport
-        // limit is not a bigger read — it is a request the transport
-        // cannot serve.
-        if max_bytes == 0 || max_bytes > MAX_BODY_BYTES {
-            // A caller-side refusal is still this call returning
-            // an error: count it like an executor error (see
-            // [`crate::metrics`]), with no request sent.
-            metrics::global().record_http_error();
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("byte cap must be between 1 and {MAX_BODY_BYTES}"),
-            ));
-        }
+        validate_byte_cap(max_bytes)?;
         // The slot is fresh for this call, so the recording is
         // this call's alone (see `get_bytes_with_headers_on_slot`).
         self.get_bytes_with_headers_on_slot(
@@ -4751,6 +4876,16 @@ impl HttpClient for UreqClient {
         max_bytes: u64,
     ) -> Result<u64, GeectlError> {
         self.get_to_file_inner(url, credentials, path, false, Some(max_bytes))
+    }
+
+    fn get_to_file_capped_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<u64, GeectlError> {
+        self.get_to_file_inner(url, credentials, path, true, Some(max_bytes))
     }
 
     fn get_event_stream(
@@ -5953,6 +6088,64 @@ pub(crate) mod tests {
         let over_cap = std::io::Cursor::new(vec![b'a'; 9]);
         let err = read_body_bytes_capped_at(over_cap, 8, ErrorKind::ContentTooLarge).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+    }
+
+    #[test]
+    fn get_bytes_capped_refuses_over_the_caller_cap_at_read_time() {
+        // The plain capped byte read: a body at the cap reads
+        // whole, a body over it refuses with the typed kind on
+        // the first attempt — no range is negotiated and the
+        // over-cap body is not downloaded again.
+        let body = vec![b'a'; 9];
+        let (port, count, server) = serve_download(body, DownloadBehavior::AlwaysOk);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = format!("http://127.0.0.1:{port}/blob.json");
+        let err = client
+            .get_bytes_capped(&url, &Credentials::None, 8)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        server.join().expect("server thread");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        let body = vec![b'a'; 8];
+        let (port, _count, server) = serve_download(body, DownloadBehavior::AlwaysOk);
+        let url = format!("http://127.0.0.1:{port}/blob.json");
+        assert_eq!(
+            client
+                .get_bytes_capped(&url, &Credentials::None, 8)
+                .unwrap(),
+            vec![b'a'; 8]
+        );
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn get_bytes_capped_refuses_an_out_of_range_cap_without_http() {
+        // A zero cap and a cap past the transport limit are
+        // caller errors, refused before any request: the
+        // loopback URL has no server behind it, so a sent
+        // request would fail as a network error instead.
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        for cap in [0, MAX_BODY_BYTES + 1, usize::MAX] {
+            let err = client
+                .get_bytes_capped("http://127.0.0.1/blob.json", &Credentials::None, cap)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "cap {cap}");
+        }
+    }
+
+    #[test]
+    fn stream_chunk_cap_check_cannot_overflow() {
+        // The streamed cap check at its edges: a chunk landing
+        // exactly on the cap passes, one byte past it refuses,
+        // and a cap at `u64::MAX` refuses nothing instead of
+        // wrapping the sum.
+        assert!(!stream_chunk_exceeds_cap(8, 0, 8));
+        assert!(!stream_chunk_exceeds_cap(0, 8, 8));
+        assert!(stream_chunk_exceeds_cap(8, 1, 8));
+        assert!(stream_chunk_exceeds_cap(0, 9, 8));
+        assert!(!stream_chunk_exceeds_cap(u64::MAX - 8, 8, u64::MAX));
+        assert!(stream_chunk_exceeds_cap(u64::MAX, 1, u64::MAX));
     }
 
     #[test]
