@@ -3100,10 +3100,12 @@ impl<'a> ObsClient<'a> {
     ///
     /// When the copy fails, the failure is triaged from the package's
     /// link state, because the common cause is a broken link: when
-    /// the link is broken and its target is gone, the link is dropped
-    /// instead (the expanded sources are already lost with the
-    /// target, so there is nothing to keep) and the detach still
-    /// succeeds. A package that is not a link at all is refused —
+    /// the link is broken and its target is proven gone, the link is
+    /// dropped instead (the expanded sources are already lost with
+    /// the target, so there is nothing to keep) and the detach still
+    /// succeeds. A target that may only be hidden from this caller
+    /// is not proven gone, so its link is never dropped on that
+    /// reading. A package that is not a link at all is refused —
     /// there is nothing to detach — and any other copy failure
     /// propagates unchanged.
     pub fn detach_branch(
@@ -3166,9 +3168,9 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Triage a failed detach copy from the package's link state. A
-    /// broken link whose target is gone is dropped instead; a package
-    /// that is not a link is refused; anything else keeps the
-    /// original copy error.
+    /// broken link whose target is proven gone is dropped instead;
+    /// a package that is not a link is refused; anything else keeps
+    /// the original copy error.
     fn detach_branch_on_copy_failure(
         &self,
         project: &str,
@@ -3204,21 +3206,38 @@ impl<'a> ObsClient<'a> {
             &["source", target_project, target_package, "_meta"],
             &[],
         );
-        match self.http.get_with(&target_meta_url, &self.credentials) {
-            Ok(_) => Err(copy_err),
-            // 404 or 410 both prove the target is gone — the one
-            // reading where gone is the condition itself, not an
-            // absence to create over. A kind-only error proves
-            // neither and keeps the copy error.
-            Err(err) if matches!(err.status(), Some(404 | 410)) => {
-                // The link target is gone: the expanded sources are
-                // already lost with it, so drop the link. The API's
-                // file delete reports only status-ok, not a revision,
-                // so the detach reports no revision here.
-                self.delete_file_unchecked(project, package, "_link")?;
-                Ok(None)
+        // Only a proven-gone target drops the link. A 410 is
+        // gone for good. A 404 alone proves nothing: the target
+        // may exist but be hidden from this caller (an
+        // access-disabled project answers 404), and dropping the
+        // link then would lose the expanded sources the copy
+        // could not materialise. A 404 with the target project
+        // itself visible proves the package absent from a
+        // project this caller can see, and a 410 project proves
+        // the target gone with it; every other reading keeps the
+        // copy error. A kind-only error proves neither.
+        let proven_gone = match self.http.get_with(&target_meta_url, &self.credentials) {
+            Ok(_) => false,
+            Err(err) if err.status() == Some(410) => true,
+            Err(err) if err.status() == Some(404) => {
+                let target_project_url =
+                    build_url(&self.base, &["source", target_project, "_meta"], &[]);
+                match self.http.get_with(&target_project_url, &self.credentials) {
+                    Ok(_) => true,
+                    Err(project_err) => project_err.status() == Some(410),
+                }
             }
-            Err(_) => Err(copy_err),
+            Err(_) => false,
+        };
+        if proven_gone {
+            // The link target is gone: the expanded sources are
+            // already lost with it, so drop the link. The API's
+            // file delete reports only status-ok, not a revision,
+            // so the detach reports no revision here.
+            self.delete_file_unchecked(project, package, "_link")?;
+            Ok(None)
+        } else {
+            Err(copy_err)
         }
     }
 }
@@ -6405,7 +6424,15 @@ mod tests {
             .with_get(
                 "https://api.example.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
-            ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
+            ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>")
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.example.org",
+                    "test:target",
+                    "test-pkgA",
+                ),
+                "<collection matches=\"0\"></collection>",
+            );
         let (source, target) = cross_instance_clients(&http);
         let result = source
             .copy_package_to_instance(
@@ -9268,6 +9295,18 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/pkgA/_meta",
                 "<package name=\"pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:other\" package=\"pkgA\"/></package>",
             )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "test:factory",
+                    "pkgA",
+                ),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
             .with_get_error(
                 "https://api.opensuse.org/source/test:factory/pkgB/_link",
                 ErrorKind::NotFound,
@@ -9300,7 +9339,7 @@ mod tests {
         // no link is read twice: a second pkgA `_link` read
         // would show up here.
         let gets = http.get_calls();
-        assert_eq!(gets.len(), 5);
+        assert_eq!(gets.len(), 7);
         assert_eq!(gets[0].0, "https://api.opensuse.org/source/test:factory");
         assert_eq!(
             gets[1].0,
@@ -9312,10 +9351,15 @@ mod tests {
         );
         assert_eq!(
             gets[3].0,
+            FakeHttp::devel_package_search_url("https://api.opensuse.org", "test:factory", "pkgA")
+        );
+        assert_eq!(gets[4].0, crate::obs::devel_packages::DEVEL_PACKAGES_URL);
+        assert_eq!(
+            gets[5].0,
             "https://api.opensuse.org/source/test:factory/pkgB/_link"
         );
         assert_eq!(
-            gets[4].0,
+            gets[6].0,
             "https://api.opensuse.org/source/srcprj/srcpkg?rev=latest"
         );
     }
@@ -9689,6 +9733,10 @@ mod tests {
                 "https://api.opensuse.org/source/srcprj/srcpkg/_meta",
                 ErrorKind::NotFound,
             )
+            .with_get(
+                "https://api.opensuse.org/source/srcprj/_meta",
+                "<project name=\"srcprj\"><title>Source</title></project>",
+            )
             .with_delete(
                 "https://api.opensuse.org/source/osctest/simple/_link?comment=removed%20_link",
                 "<status code=\"ok\"/>",
@@ -9714,6 +9762,85 @@ mod tests {
             "https://api.opensuse.org/source/osctest/simple/_link?comment=removed%20_link"
         );
         assert!(deletes[0].1);
+    }
+
+    #[test]
+    fn detach_branch_copy_failure_broken_link_hidden_target_propagates() {
+        // The target package meta 404s and its project meta 404s
+        // too: the target may exist but be hidden from this
+        // caller, so its absence is not proven and the link is
+        // never dropped on that reading.
+        let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"404 package 'srcprj/srcpkg' does not exist\"/></directory>";
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest")
+            .with_post(
+                "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
+                "<status code=\"ok\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/osctest/simple?rev=latest",
+                directory,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/srcprj/srcpkg/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/srcprj/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/osctest/simple/_link?comment=removed%20_link",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .detach_branch(
+                "osctest",
+                "simple",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn detach_branch_copy_failure_broken_link_gone_target_drops_the_link() {
+        // A 410 proves the target is gone for good: the link is
+        // dropped without a project-visibility read.
+        let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"410 package 'srcprj/srcpkg' is gone\"/></directory>";
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest")
+            .with_post(
+                "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
+                "<status code=\"ok\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/osctest/simple?rev=latest",
+                directory,
+            )
+            .with_get_error_status(
+                "https://api.opensuse.org/source/srcprj/srcpkg/_meta",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/osctest/simple/_link?comment=removed%20_link",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .detach_branch(
+                    "osctest",
+                    "simple",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(http.delete_calls().len(), 1);
     }
 
     #[test]
