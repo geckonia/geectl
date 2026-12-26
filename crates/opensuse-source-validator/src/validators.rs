@@ -46,7 +46,8 @@ use crate::error::{Error, ErrorKind};
 use crate::spec::{
     MacroClosers, ParserDirectiveKind, ScanStep, ScannerState, SectionKind, ShellKind, TagNumber,
     colon_value, extract_spec_version, is_conditional_directive, is_parser_directive,
-    numbered_tag_definition, parse_macro_definition,
+    numbered_tag_definition, parse_macro_definition, parse_macro_definition_argument,
+    parse_macro_undefinition,
 };
 use crate::support::md5_of_file;
 use crate::text::has_suffix_ci;
@@ -6004,6 +6005,114 @@ impl ForbiddenFilesScan {
 /// passed over. A line whose context is inexact is not judged
 /// by its fallback section reading; the scan reports the spec
 /// unjudgeable instead.
+/// The argument of a brace construct: the text up to the
+/// brace closing the construct, counting nested `%{...}`
+/// spans, or `None` when it never closes.
+fn brace_argument(rest: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    let mut index = 0;
+    while index < rest.len() {
+        if rest[index..].starts_with("%{") {
+            depth += 1;
+            index += 2;
+        } else if rest[index..].starts_with('}') {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&rest[..index]);
+            }
+            index += 1;
+        } else {
+            index += rest[index..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    None
+}
+
+/// `text` cut at the first `}` closing no `%{...}` span
+/// opened inside it: the end of a definition body inside
+/// an enclosing conditional.
+fn truncate_at_unmatched_brace(text: &str) -> &str {
+    let mut depth = 0usize;
+    let mut index = 0;
+    while index < text.len() {
+        if text[index..].starts_with("%{") {
+            depth += 1;
+            index += 2;
+        } else if text[index..].starts_with('}') {
+            if depth == 0 {
+                return &text[..index];
+            }
+            depth -= 1;
+            index += 1;
+        } else {
+            index += text[index..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    text
+}
+
+/// The value a definition carries for the scan: `None`
+/// (unjudgeable when used) for a parametric definition or
+/// a continuation join over budget, else the body with an
+/// assignment `=` stripped.
+fn definition_value(body: &str, options: Option<&str>, truncated: bool) -> Option<String> {
+    if options.is_some() || truncated {
+        None
+    } else {
+        Some(body.strip_prefix('=').unwrap_or(body).trim().to_string())
+    }
+}
+
+/// Record one collected definition: a directory macro
+/// voids its distro value, any other macro expands to its
+/// value, and a differing redefinition (conditional
+/// branches included) has no single value.
+fn record_files_definition(
+    name: &str,
+    value: Option<String>,
+    redefined: &mut Vec<String>,
+    defined: &mut Vec<(String, Option<String>)>,
+) {
+    if FILES_DIR_MACROS
+        .iter()
+        .any(|(macro_name, _)| *macro_name == name)
+    {
+        if !redefined.iter().any(|known| known == name) {
+            redefined.push(name.to_string());
+        }
+    } else {
+        match defined.iter_mut().find(|(known, _)| known == name) {
+            Some((_, known)) if *known != value => *known = None,
+            Some(_) => {}
+            None => defined.push((name.to_string(), value)),
+        }
+    }
+}
+
+/// Record one collected undefinition: an undefined
+/// directory macro voids its distro value like a
+/// redefined one; an undefined spec-local macro has no
+/// value to expand.
+fn record_files_undefinition(
+    name: &str,
+    redefined: &mut Vec<String>,
+    defined: &mut Vec<(String, Option<String>)>,
+) {
+    if FILES_DIR_MACROS
+        .iter()
+        .any(|(macro_name, _)| *macro_name == name)
+    {
+        if !redefined.iter().any(|known| known == name) {
+            redefined.push(name.to_string());
+        }
+    } else {
+        match defined.iter_mut().find(|(known, _)| known == name) {
+            Some((_, known)) => *known = None,
+            None => defined.push((name.to_string(), None)),
+        }
+    }
+}
+
 fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
     let mut scan = ForbiddenFilesScan {
         forbidden: Vec::new(),
@@ -6017,47 +6126,135 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
     // /usr/man` cannot hide the path it names. A parametric
     // definition has no single value and is unjudgeable
     // when used.
-    let mut redefined: Vec<&str> = Vec::new();
-    let mut defined: Vec<(&str, Option<&str>)> = Vec::new();
-    for line in &document.lines {
-        let text = line.text.trim();
-        for keyword in ["%define", "%global"] {
-            if let Some(rest) = text
-                .strip_prefix(keyword)
-                .filter(|rest| rest.starts_with([' ', '\t']))
-                .map(str::trim_start)
+    let mut redefined: Vec<String> = Vec::new();
+    let mut defined: Vec<(String, Option<String>)> = Vec::new();
+    // Lines carrying a definition construct, with their
+    // backslash continuations joined, bounded by the
+    // expansion budget: a continued value is the whole
+    // value, never its first line alone. Only a single
+    // trailing backslash continues: an escaped `\\` or a
+    // backslash before trailing space ends the line, and
+    // the next definition stands on its own. A join over
+    // budget keeps the name and marks the value
+    // unjudgeable. Comment and changelog lines define
+    // nothing.
+    let mut logical: Vec<(String, bool)> = Vec::new();
+    let mut lines = document.lines.iter();
+    while let Some(line) = lines.next() {
+        if line.text.trim_start().starts_with('#')
+            || line
+                .section
+                .is_some_and(|section| section.kind == SectionKind::Changelog)
+        {
+            continue;
+        }
+        let mut text = line.text.trim().to_string();
+        if ![
+            "%define",
+            "%global",
+            "%{define:",
+            "%{global:",
+            "%undefine",
+            "%{undefine:",
+        ]
+        .iter()
+        .any(|keyword| text.contains(keyword))
+        {
+            continue;
+        }
+        let mut raw = line.text;
+        let mut truncated = false;
+        while raw.ends_with('\\') && !raw.ends_with("\\\\") {
+            if text.len() > FILES_ENTRY_EXPANSION_BUDGET {
+                truncated = true;
+                break;
+            }
+            let Some(next) = lines.next() else { break };
+            text.pop();
+            text.push(' ');
+            text.push_str(next.text.trim());
+            raw = next.text;
+        }
+        logical.push((text, truncated));
+    }
+    // Collect every definition construct on those lines,
+    // wherever it stands: line-start, inside a conditional
+    // (`%{!?mydir:%define mydir /usr/man}`, the common
+    // conditional-define idiom), a brace form after a tag
+    // value or beside another definition, with a trailing
+    // comment. The spec model's reader parses each
+    // construct, so the option spellings collect as rpm
+    // reads them; `%global` with options (rpm errors, but
+    // the name must not hide) retries through `%define`.
+    for (text, truncated) in &logical {
+        for (at, _) in text.match_indices('%') {
+            let rest = &text[at..];
+            // `%%define` is a literal percent, not a construct.
+            if at > 0 && text[..at].ends_with('%') {
+                continue;
+            }
+            if let Some((argument, global)) = [("%{define:", false), ("%{global:", true)]
+                .iter()
+                .find_map(|(prefix, global)| {
+                    rest.strip_prefix(prefix)
+                        .and_then(brace_argument)
+                        .map(|argument| (argument, *global))
+                })
             {
-                let name_len = rest
-                    .bytes()
-                    .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                    .count();
-                if name_len == 0 {
-                    continue;
-                }
-                let name = &rest[..name_len];
-                let tail = &rest[name_len..];
-                if FILES_DIR_MACROS
-                    .iter()
-                    .any(|(macro_name, _)| *macro_name == name)
+                if let Some(definition) = parse_macro_definition_argument(argument, global)
+                    .or_else(|| parse_macro_definition_argument(argument, false))
                 {
-                    if !redefined.contains(&name) {
-                        redefined.push(name);
-                    }
-                } else {
-                    let value = if tail.starts_with('(') {
-                        None
-                    } else {
-                        Some(tail.trim())
-                    };
-                    match defined.iter_mut().find(|(known, _)| *known == name) {
-                        // A differing redefinition (conditional
-                        // branches included) has no single
-                        // value; entries using it are
-                        // unjudgeable.
-                        Some((_, known)) if *known != value => *known = None,
-                        Some(_) => {}
-                        None => defined.push((name, value)),
-                    }
+                    record_files_definition(
+                        definition.name,
+                        definition_value(definition.body, definition.options, *truncated),
+                        &mut redefined,
+                        &mut defined,
+                    );
+                }
+                continue;
+            }
+            if let Some(argument) = rest.strip_prefix("%{undefine:").and_then(brace_argument) {
+                if let Some(name) = argument
+                    .trim()
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .filter(|name| !name.is_empty())
+                {
+                    record_files_undefinition(name, &mut redefined, &mut defined);
+                }
+                continue;
+            }
+            if rest.starts_with("%undefine") {
+                if let Some(name) = parse_macro_undefinition(truncate_at_unmatched_brace(rest)) {
+                    record_files_undefinition(name, &mut redefined, &mut defined);
+                }
+                continue;
+            }
+            if rest.starts_with("%define") || rest.starts_with("%global") {
+                // The retry owns its text, so the definition
+                // borrows from whichever string parsed.
+                let retried;
+                let definition = match parse_macro_definition(rest) {
+                    Some(definition) => Some(definition),
+                    None => match rest.strip_prefix("%global") {
+                        Some(tail) => {
+                            retried = format!("%define{tail}");
+                            parse_macro_definition(&retried)
+                        }
+                        None => None,
+                    },
+                };
+                if let Some(definition) = definition {
+                    // The body runs to the end of the line or
+                    // the closing brace of an enclosing
+                    // conditional, whichever comes first.
+                    let body = truncate_at_unmatched_brace(definition.body);
+                    record_files_definition(
+                        definition.name,
+                        definition_value(body, definition.options, *truncated),
+                        &mut redefined,
+                        &mut defined,
+                    );
                 }
             }
         }
@@ -6079,6 +6276,19 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
             {
                 scan.add_unjudgeable("a %files -f listfile carries the entries");
             }
+            continue;
+        }
+        // An %include/%load anywhere pulls definitions or
+        // entries from outside the view: the macros it
+        // defines, and any %files section it carries, are
+        // not judged here.
+        if let LineKind::ParserDirective(parser) = &line.kind
+            && matches!(
+                parser.kind,
+                ParserDirectiveKind::Include | ParserDirectiveKind::Load
+            )
+        {
+            scan.add_unjudgeable("an %include/%load outside the view carries definitions");
             continue;
         }
         if !in_files {
@@ -6114,8 +6324,8 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
 /// `%doc` / `%license` tokens may be build-directory-relative.
 fn judge_files_line(
     text: &str,
-    redefined: &[&str],
-    defined: &[(&str, Option<&str>)],
+    redefined: &[String],
+    defined: &[(String, Option<String>)],
     scan: &mut ForbiddenFilesScan,
 ) {
     let mut rest = text;
@@ -6173,7 +6383,10 @@ fn judge_files_line(
 
 /// Split a `%files` line's entries on whitespace, keeping a
 /// double-quoted entry (rpm quoting for paths with spaces)
-/// whole and stripping its quotes.
+/// whole, quotes retained: the expanded entry is split again
+/// with this same function, so a quoted entry a macro value
+/// introduces stays one entry and its quotes are stripped
+/// only when the final entry is judged.
 fn split_files_entries(rest: &str) -> Vec<String> {
     let mut entries = Vec::new();
     let mut current = String::new();
@@ -6194,9 +6407,7 @@ fn split_files_entries(rest: &str) -> Vec<String> {
             }
             _ => {}
         }
-        if ch != '"' || brace_depth > 0 {
-            current.push(ch);
-        }
+        current.push(ch);
         prev = ch;
     }
     if !current.is_empty() {
@@ -6265,6 +6476,87 @@ fn conditional_literal_forbidden(text: &str) -> bool {
         || text.contains(":/usr/bin}/X11")
 }
 
+/// The most text one `%files` entry may expand to. The pass
+/// limit bounds iteration count, not allocated bytes: a
+/// definition referencing itself several times multiplies the
+/// replacement text on every pass, so expansion enforces this
+/// output budget while constructing each replacement and an
+/// entry over budget is unjudgeable before any oversized
+/// allocation.
+const FILES_ENTRY_EXPANSION_BUDGET: usize = 64 * 1024;
+
+/// `text.replace(needle, value)`, or `None` when the result
+/// would exceed the expansion budget — checked from the match
+/// count before allocating the replacement.
+fn replace_within_budget(text: &str, needle: &str, value: &str) -> Option<String> {
+    let count = text.matches(needle).count();
+    let projected = text
+        .len()
+        .checked_sub(count.checked_mul(needle.len())?)?
+        .checked_add(count.checked_mul(value.len())?)?;
+    if projected > FILES_ENTRY_EXPANSION_BUDGET {
+        return None;
+    }
+    Some(text.replace(needle, value))
+}
+
+/// Replace the bare macro spelling `%name` — only where the
+/// macro name ends there, so a longer name sharing the prefix
+/// stays whole — or `None` when the result would exceed the
+/// expansion budget, checked before allocating the rebuild.
+fn replace_bare_macro_within_budget(text: &str, bare: &str, value: &str) -> Option<String> {
+    let ends_name = |after: &str| {
+        after.is_empty() || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut projected = text.len();
+    let mut rest = text;
+    while let Some(at) = rest.find(bare) {
+        let after = &rest[at + bare.len()..];
+        if ends_name(after) {
+            projected = projected
+                .checked_sub(bare.len())?
+                .checked_add(value.len())?;
+            if projected > FILES_ENTRY_EXPANSION_BUDGET {
+                return None;
+            }
+        }
+        rest = after;
+    }
+    let mut rebuilt = String::with_capacity(projected);
+    let mut rest = text;
+    while let Some(at) = rest.find(bare) {
+        let after = &rest[at + bare.len()..];
+        rebuilt.push_str(&rest[..at]);
+        if ends_name(after) {
+            rebuilt.push_str(value);
+        } else {
+            rebuilt.push_str(bare);
+        }
+        rest = after;
+    }
+    rebuilt.push_str(rest);
+    Some(rebuilt)
+}
+
+/// Whether `text` references a directory macro the spec
+/// itself redefines, in braced, conditional (`%{?_mandir}`),
+/// parametric-call, or bare spelling: the distro value no
+/// longer holds, so the entry is unjudgeable.
+fn uses_redefined_dir_macro(text: &str, redefined: &[String]) -> bool {
+    redefined.iter().any(|name| {
+        let bare = format!("%{name}");
+        text.contains(&format!("%{{{name}}}"))
+            || text.contains(&format!("%{{?{name}}}"))
+            || text.contains(&format!("%{{{name} "))
+            || text.contains(&format!("%{{{name}\t"))
+            || text.match_indices(&bare).any(|(at, _)| {
+                let after = &text[at + bare.len()..];
+                after.is_empty()
+                    || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+    })
+}
+
 /// Judge one `%files` entry token against the anchored
 /// forbidden set: the installed path starts `usr/man`,
 /// `usr/info`, or `usr/bin/X11` — the bare `/usr/man`
@@ -6286,23 +6578,14 @@ fn conditional_literal_forbidden(text: &str) -> bool {
 fn judge_files_entry(
     entry: &str,
     doc_relative: bool,
-    redefined: &[&str],
-    defined: &[(&str, Option<&str>)],
+    redefined: &[String],
+    defined: &[(String, Option<String>)],
 ) -> FilesEntryVerdict {
-    for name in redefined {
-        let braced = format!("%{{{name}}}");
-        let bare = format!("%{name}");
-        if (entry.contains(&braced)
-            || entry.contains(&format!("%{{{name} "))
-            || entry.contains(&format!("%{{{name}\t")))
-            || entry.match_indices(&bare).any(|(at, _)| {
-                let after = &entry[at + bare.len()..];
-                after.is_empty()
-                    || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            })
-        {
-            return FilesEntryVerdict::Unjudgeable;
-        }
+    if entry.len() > FILES_ENTRY_EXPANSION_BUDGET {
+        return FilesEntryVerdict::Unjudgeable;
+    }
+    if uses_redefined_dir_macro(entry, redefined) {
+        return FilesEntryVerdict::Unjudgeable;
     }
     // A literal forbidden path inside a conditional macro
     // (`%{?with_x:/usr/man/...}`) names it exactly when the
@@ -6320,8 +6603,14 @@ fn judge_files_entry(
         let mut changed = false;
         for (name, value) in defined {
             let braced = format!("%{{{name}}}");
+            // The conditional reference `%{?name}` expands to
+            // the defined value exactly as `%{name}` does; the
+            // conditional-literal form `%{?name:value}` is a
+            // different shape and stays for its own check.
+            let conditional = format!("%{{?{name}}}");
             let bare = format!("%{name}");
             let uses_braced = expanded.contains(&braced)
+                || expanded.contains(&conditional)
                 || expanded.contains(&format!("%{{{name} "))
                 || expanded.contains(&format!("%{{{name}\t"));
             let uses_bare = expanded.match_indices(&bare).any(|(at, _)| {
@@ -6335,28 +6624,23 @@ fn judge_files_entry(
             let Some(value) = value else {
                 return FilesEntryVerdict::Unjudgeable;
             };
-            if uses_braced && !expanded.contains(&braced) {
+            if expanded.contains(&format!("%{{{name} "))
+                || expanded.contains(&format!("%{{{name}\t"))
+            {
                 // A parametric call `%{mydir x}` of a plain
                 // definition has no single expansion here.
                 return FilesEntryVerdict::Unjudgeable;
             }
-            expanded = expanded.replace(&braced, value);
-            let mut rebuilt = String::with_capacity(expanded.len());
-            let mut rest = expanded.as_str();
-            while let Some(at) = rest.find(&bare) {
-                let after = &rest[at + bare.len()..];
-                rebuilt.push_str(&rest[..at]);
-                if after.is_empty()
-                    || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    rebuilt.push_str(value);
-                } else {
-                    rebuilt.push_str(&bare);
-                }
-                rest = after;
-            }
-            rebuilt.push_str(rest);
-            expanded = rebuilt;
+            let Some(next) = replace_within_budget(&expanded, &braced, value) else {
+                return FilesEntryVerdict::Unjudgeable;
+            };
+            let Some(next) = replace_within_budget(&next, &conditional, value) else {
+                return FilesEntryVerdict::Unjudgeable;
+            };
+            let Some(next) = replace_bare_macro_within_budget(&next, &bare, value) else {
+                return FilesEntryVerdict::Unjudgeable;
+            };
+            expanded = next;
             changed = true;
         }
         if !changed {
@@ -6365,6 +6649,7 @@ fn judge_files_entry(
     }
     if defined.iter().any(|(name, _)| {
         expanded.contains(&format!("%{{{name}}}"))
+            || expanded.contains(&format!("%{{?{name}}}"))
             || expanded.contains(&format!("%{{{name} "))
             || expanded.contains(&format!("%{{{name}\t"))
     }) {
@@ -6373,19 +6658,8 @@ fn judge_files_entry(
     // The pre-expansion checks reapply to the expanded
     // entry: a defined value can itself name a redefined
     // directory macro or carry a conditional literal.
-    for name in redefined {
-        let bare = format!("%{name}");
-        if (expanded.contains(&format!("%{{{name}}}"))
-            || expanded.contains(&format!("%{{{name} "))
-            || expanded.contains(&format!("%{{{name}\t")))
-            || expanded.match_indices(&bare).any(|(at, _)| {
-                let after = &expanded[at + bare.len()..];
-                after.is_empty()
-                    || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            })
-        {
-            return FilesEntryVerdict::Unjudgeable;
-        }
+    if uses_redefined_dir_macro(&expanded, redefined) {
+        return FilesEntryVerdict::Unjudgeable;
     }
     if conditional_literal_forbidden(&expanded) {
         return FilesEntryVerdict::Forbidden;
@@ -6400,27 +6674,18 @@ fn judge_files_entry(
         return FilesEntryVerdict::Unjudgeable;
     }
     for (name, value) in FILES_DIR_MACROS {
-        expanded = expanded.replace(&format!("%{{{name}}}"), value);
-        // The bare spelling, `%_prefix/...`: only where a slash
-        // or the end of the entry ends the macro name, so a
-        // longer macro name sharing the prefix stays whole.
-        let bare = format!("%{name}");
-        let mut rebuilt = String::with_capacity(expanded.len());
-        let mut rest = expanded.as_str();
-        while let Some(at) = rest.find(&bare) {
-            let after = &rest[at + bare.len()..];
-            rebuilt.push_str(&rest[..at]);
-            if after.is_empty()
-                || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            {
-                rebuilt.push_str(value);
-            } else {
-                rebuilt.push_str(&bare);
-            }
-            rest = after;
-        }
-        rebuilt.push_str(rest);
-        expanded = rebuilt;
+        let Some(next) = replace_within_budget(&expanded, &format!("%{{{name}}}"), value) else {
+            return FilesEntryVerdict::Unjudgeable;
+        };
+        let Some(next) = replace_within_budget(&next, &format!("%{{?{name}}}"), value) else {
+            return FilesEntryVerdict::Unjudgeable;
+        };
+        // The bare spelling, `%_prefix/...`, ends the macro
+        // name at a slash or the end of the entry.
+        let Some(next) = replace_bare_macro_within_budget(&next, &format!("%{name}"), value) else {
+            return FilesEntryVerdict::Unjudgeable;
+        };
+        expanded = next;
     }
     // The conditional-literal check reapplies after distro
     // expansion (`%{?with_x:%{_prefix}/man}`), with any
@@ -6429,8 +6694,100 @@ fn judge_files_entry(
     if conditional_literal_forbidden(&expanded) {
         return FilesEntryVerdict::Forbidden;
     }
+    // Expansion can introduce entry boundaries the line split
+    // could not see (`%define paths /usr/share/foo
+    // /usr/man/bar`): re-tokenize the expanded text with the
+    // same quote handling and judge every entry it carries.
+    // A quote that does not wrap a whole entry leaves the
+    // boundaries ambiguous and is unjudgeable.
+    let macro_led = entry.trim_start_matches('"').starts_with('%');
+    let mut verdict = FilesEntryVerdict::Clean;
+    // A macro value can also introduce the directives that
+    // prefix an entry (`%exclude /usr/man/...` names a path
+    // the package does not ship); they bind the entry after
+    // them exactly as on the written line. An unknown `%word`
+    // token is a macro call whose expansion carries entries.
+    let mut excluded_next = false;
+    let mut doc_next = false;
+    for introduced in split_files_entries(&expanded) {
+        // A shell expansion carries text this scan cannot
+        // see (`%(echo /usr/man)`).
+        if introduced.contains("%(") {
+            return FilesEntryVerdict::Unjudgeable;
+        }
+        match introduced.as_str() {
+            "%exclude" => {
+                excluded_next = true;
+                continue;
+            }
+            "%doc" | "%license" | "%readme" => {
+                doc_next = true;
+                continue;
+            }
+            "%dir" | "%ghost" | "%config" | "%artifact" | "%missingok" => continue,
+            _ => {}
+        }
+        // An unknown macro call token — bare `%word`, a
+        // parenthesized call `%word(...)`, or a suffixed
+        // `%word.txt` — carries entries this scan cannot see,
+        // exactly as on the written line. A `%word/...` token
+        // is a path under a macro prefix and judges by its
+        // segments; known file directives with arguments
+        // (`%attr(...)`, `%config(noreplace)`) bind the entry
+        // after them.
+        if let Some(word) = introduced.strip_prefix('%') {
+            let name_len = word
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            let (name, tail) = word.split_at(name_len);
+            if !name.is_empty()
+                && !tail.starts_with('/')
+                && !matches!(
+                    name,
+                    "attr" | "defattr" | "verify" | "caps" | "lang" | "config"
+                )
+            {
+                return FilesEntryVerdict::Unjudgeable;
+            }
+        }
+        let introduced = if let Some(inner) = introduced
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+        {
+            if inner.contains('"') {
+                return FilesEntryVerdict::Unjudgeable;
+            }
+            inner
+        } else if introduced.contains('"') {
+            return FilesEntryVerdict::Unjudgeable;
+        } else {
+            introduced.as_str()
+        };
+        if excluded_next {
+            excluded_next = false;
+            doc_next = false;
+            continue;
+        }
+        let entry_doc_relative = doc_relative || doc_next;
+        doc_next = false;
+        match judge_expanded_files_entry(introduced, entry_doc_relative, macro_led) {
+            FilesEntryVerdict::Forbidden => return FilesEntryVerdict::Forbidden,
+            FilesEntryVerdict::Unjudgeable => verdict = FilesEntryVerdict::Unjudgeable,
+            FilesEntryVerdict::Clean => {}
+        }
+    }
+    verdict
+}
+
+/// Judge one fully expanded `%files` entry against the
+/// anchored forbidden set, as `judge_files_entry` documents.
+fn judge_expanded_files_entry(
+    expanded: &str,
+    doc_relative: bool,
+    macro_led: bool,
+) -> FilesEntryVerdict {
     let absolute = expanded.starts_with('/');
-    let macro_led = entry.starts_with('%');
     if doc_relative && !absolute && !macro_led {
         return FilesEntryVerdict::Clean;
     }
@@ -6438,16 +6795,24 @@ fn judge_files_entry(
     for segment in expanded.split('/') {
         match segment {
             "" | "." => {}
-            ".." => {
-                if segments
-                    .last()
-                    .is_some_and(|last| !last.contains(['%', '*', '?', '[']))
-                {
-                    segments.pop();
-                } else {
-                    segments.push(segment);
+            ".." => match segments.last() {
+                // Parent traversal clamps at the absolute
+                // root: `/../usr/man/...` names `/usr/man/...`.
+                // A relative entry keeps its leading `..`: it
+                // escapes the build root and names no anchored
+                // path.
+                None if absolute => {}
+                None => segments.push(segment),
+                Some(&"..") => segments.push(segment),
+                // A macro or glob segment above `..` has no
+                // known depth to traverse from.
+                Some(last) if last.contains(['%', '*', '?', '[']) => {
+                    return FilesEntryVerdict::Unjudgeable;
                 }
-            }
+                Some(_) => {
+                    segments.pop();
+                }
+            },
             _ => segments.push(segment),
         }
     }
@@ -13271,11 +13636,16 @@ mod tests {
             "%doc /usr/man/man1/foo.1.gz",
             "%ghost /usr/bin/X11/foo",
             "%{_prefix}/man/man1/foo.1.gz",
+            "%{?_prefix}/man/man1/foo.1.gz",
             "%{_bindir}/X11/foo",
             "usr/man/man1/foo.1.gz",
             "/usr//man/man1/foo.1.gz",
             "/usr/./man/man1/foo.1.gz",
             "/usr/share/../man/man1/foo.1.gz",
+            "/../usr/man/man1/foo.1.gz",
+            "/../../usr/info/foo.info.gz",
+            "/a/../../usr/man/man1/foo.1.gz",
+            "/usr/share/../../usr/man/man1/foo.1.gz",
             "%artifact /usr/man/man1/foo.1.gz",
             "\"/usr/man/man1/foo bar.1.gz\"",
             "%{buildroot}/usr/man/man1/foo.1.gz",
@@ -13354,6 +13724,109 @@ mod tests {
                 "{define}: {skipped_lines:?}"
             );
         }
+        // A macro value carrying several entries judges each
+        // entry it introduces, braced and bare, quoted or not.
+        for (define, entry) in [
+            ("%define paths /usr/share/foo /usr/man/bar", "%{paths}"),
+            (
+                "%define paths /usr/share/foo /usr/man/bar",
+                "/usr/share/foo %paths",
+            ),
+            (
+                "%define paths \"/usr/share/foo bar\" /usr/man/baz",
+                "%{paths}",
+            ),
+            ("%define paths /usr/share/foo /usr/bin/X11/bar", "%{paths}"),
+            // The conditional reference expands to the value.
+            ("%define paths /usr/share/foo /usr/man/bar", "%{?paths}"),
+            ("%define mydir /usr/man", "%{?mydir}/foo.1.gz"),
+            (
+                "%define inner /usr/man/bar\n%define paths %{?inner}",
+                "%{paths}",
+            ),
+            ("%define mydir /usr/man", "%{?mydir}"),
+        ] {
+            let spec = format!("{define}\n{FILES_SPEC_HEAD}%files\n{entry}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                "{define} via {entry} errors: {rules:?}"
+            );
+        }
+        // A quoted entry a macro introduces stays one entry.
+        let spec = format!(
+            "%define paths \"/usr/share/foo bar\" /usr/share/baz\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "files-forbidden-path"),
+            "quoted macro entries pass: {rules:?}"
+        );
+        let skipped = skipped_lines(&spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            !skipped
+                .iter()
+                .any(|line| line.contains("forbidden-files-paths")),
+            "quoted macro entries judged, not skipped: {skipped:?}"
+        );
+        // Every definition spelling rpm reads collects:
+        // options, brace forms, assignment, continuation.
+        for define in [
+            "%define -e mydir /usr/man",
+            "%define -eg mydir /usr/man",
+            "%define-eg mydir /usr/man",
+            "%define -g mydir /usr/man",
+            "%global -e mydir /usr/man",
+            "%{define:mydir /usr/man}",
+            "%{global:mydir /usr/man}",
+            "%define mydir=/usr/man",
+            "%define mydir \\\n /usr/man",
+        ] {
+            let spec = format!("{define}\n{FILES_SPEC_HEAD}%files\n%{{mydir}}/foo.1.gz\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                "{define} errors: {rules:?}"
+            );
+        }
+        let spec = format!(
+            "%define paths /usr/share/foo \\\n /usr/man/bar\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "files-forbidden-path"),
+            "continued definition value errors: {rules:?}"
+        );
+        // Definitions collect wherever they stand: inside a
+        // conditional, beside another definition, after a
+        // tag value, before a trailing comment.
+        for define in [
+            "%{!?mydir:%define mydir /usr/man}",
+            "%{!?mydir:%global mydir /usr/man}",
+            "%define with_x 1\n%{?with_x:%define mydir /usr/man}",
+            "%{define:mydir /usr/man} # comment",
+            "%{define:other /usr/share} %{define:mydir /usr/man}",
+            "Summary: Foo %{define:mydir /usr/man}",
+            "%define paths /usr/share/foo\\\\\n%define mydir /usr/man",
+            "%define paths /usr/share/foo\\ \n%define mydir /usr/man",
+        ] {
+            let spec = format!("{define}\n{FILES_SPEC_HEAD}%files\n%{{mydir}}/foo.1.gz\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                "{define} errors: {rules:?}"
+            );
+        }
+        // A directive a macro introduces binds the entry
+        // after it: an excluded forbidden path is not shipped.
+        let spec = format!(
+            "%define paths %exclude /usr/man/bar /usr/share/foo\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "files-forbidden-path"),
+            "macro-introduced %exclude passes: {rules:?}"
+        );
         // A subpackage %files section judges the same way.
         let spec = format!(
             "{FILES_SPEC_HEAD}%package bar\nSummary: bar\n%files bar\n/usr/info/bar.info\n"
@@ -13369,6 +13842,7 @@ mod tests {
     fn allowed_files_paths_pass() {
         for entry in [
             "%{_mandir}/man1/foo.1.gz",
+            "%{?_mandir}/man1/foo.1.gz",
             "%{_infodir}/foo.info.gz",
             "%{_bindir}/foo",
             "/usr/share/man/man1/foo.1.gz",
@@ -13385,6 +13859,7 @@ mod tests {
             "%{?with_x:%{_datadir}}/man/foo.1.gz",
             "%{?with_x:/usr/share/man}/foo.1.gz",
             "%doc usr/man/foo.md",
+            "../usr/man/man1/foo.1.gz",
         ] {
             let spec = format!("{FILES_SPEC_HEAD}%files\n{entry}\n");
             let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
@@ -13465,6 +13940,62 @@ mod tests {
                     "%define _mandir /usr/man\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/man1/foo.1.gz\n"
                 ),
             ),
+            (
+                "include in the preamble",
+                format!("%include macros.inc\n{FILES_SPEC_HEAD}%files\n%{{_bindir}}/foo\n"),
+            ),
+            (
+                "load in the preamble",
+                format!("%load macros.inc\n{FILES_SPEC_HEAD}%files\n%{{_bindir}}/foo\n"),
+            ),
+            (
+                "shell expansion in a defined value",
+                format!(
+                    "%define mydir %(echo /usr/man)\n{FILES_SPEC_HEAD}%files\n%{{mydir}}/foo.1.gz\n"
+                ),
+            ),
+            (
+                "shell expansion in an entry",
+                format!("{FILES_SPEC_HEAD}%files\n%(echo /usr/man)/foo.1.gz\n"),
+            ),
+            (
+                "redefined dir macro, option spelling",
+                format!(
+                    "%define -e _mandir /usr/man\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n"
+                ),
+            ),
+            (
+                "undefined dir macro",
+                format!("%undefine _mandir\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n"),
+            ),
+            (
+                "redefined dir macro, conditional reference",
+                format!(
+                    "%define _mandir /usr/man\n{FILES_SPEC_HEAD}%files\n%{{?_mandir}}/foo.1.gz\n"
+                ),
+            ),
+            (
+                "macro-introduced unknown call with arguments",
+                format!(
+                    "%define paths %foo_files(x) /usr/share/foo\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n"
+                ),
+            ),
+            (
+                "macro-introduced unknown suffixed macro",
+                format!(
+                    "%define paths %foo_files.txt /usr/share/foo\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n"
+                ),
+            ),
+            (
+                "macro-introduced unknown directive",
+                format!(
+                    "%define paths %foo_files /usr/share/foo\n{FILES_SPEC_HEAD}%files\n%{{paths}}\n"
+                ),
+            ),
+            (
+                "parent traversal after a macro segment",
+                format!("{FILES_SPEC_HEAD}%files\n%{{foo_dir}}/../usr/man/man1/foo.1.gz\n"),
+            ),
         ] {
             let skipped = skipped_lines(&spec, &["foo-1.0.tar.gz"]);
             assert!(
@@ -13472,6 +14003,39 @@ mod tests {
                     .iter()
                     .any(|line| line.starts_with("skipped: forbidden-files-paths:")),
                 "{label} reports skipped: {skipped:?}"
+            );
+        }
+        // An expansion multiplying past the output budget is
+        // unjudgeable, braced and bare alike, even when every
+        // entry it would introduce is clean.
+        for braced in [true, false] {
+            let reference = |name: &str| {
+                if braced {
+                    format!("%{{{name}}}")
+                } else {
+                    format!("%{name}")
+                }
+            };
+            let mut defines = String::from("%define leaf /usr/share/foo\n");
+            let mut previous = "leaf".to_string();
+            for level in 1..=4 {
+                let name = format!("level{level}");
+                defines.push_str(&format!(
+                    "%define {name} {}\n",
+                    vec![reference(&previous); 16].join(" ")
+                ));
+                previous = name;
+            }
+            let spec = format!(
+                "{defines}{FILES_SPEC_HEAD}%files\n{}\n",
+                reference(&previous)
+            );
+            let skipped = skipped_lines(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                skipped
+                    .iter()
+                    .any(|line| line.starts_with("skipped: forbidden-files-paths:")),
+                "over-budget expansion (braced={braced}) reports skipped: {skipped:?}"
             );
         }
     }
