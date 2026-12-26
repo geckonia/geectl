@@ -25,6 +25,11 @@ jobs:
       # suite. Other jobs (beta, macOS) do not set this and skip
       # the live tests quietly.
       GEECTL_GITEA_EXPECTED: "1"
+      # The rpmspec differential oracle expects rpm in this job
+      # (installed below): a missing rpmspec fails here instead
+      # of silently skipping the oracle. Other jobs do not set
+      # this and skip the oracle where rpm is absent.
+      GEECTL_RPMSPEC_EXPECTED: "1"
     steps:
       # Pinned to the v4 tag's commit so the action cannot move under us;
       # Dependabot tracks SHA pins and proposes updates.
@@ -101,6 +106,19 @@ jobs:
           cache: "true"
           checks: check
           check-args: --workspace --all-targets --features gen --locked
+      # rpm for the rpmspec differential oracle
+      # (crates/opensuse-spec-model/tests/differential_rpmspec.rs):
+      # without it the oracle skips, so this job installs it and
+      # asserts rpmspec runs; GEECTL_RPMSPEC_EXPECTED above makes
+      # a missing rpmspec fail the suite rather than skip. Before
+      # provisioning Gitea, so the instance does not sit through
+      # the apt install either.
+      - name: Install rpm for the rpmspec differential oracle
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          rpmspec --version
       # Live Gitea tests (tests/gitea.rs) run in this job, against a
       # disposable Gitea container provisioned here. They are fast
       # (~20s end to end: a single prebuilt image), so they gate like
