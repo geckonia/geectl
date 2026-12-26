@@ -4768,6 +4768,44 @@ impl<'a> GiteaClient<'a> {
     /// the one asked for, like `pr_get`'s number check: a server
     /// that answers for another blob is a server error.
     pub fn repo_blob(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
+        self.repo_blob_inner(owner, repo, sha, None)
+    }
+
+    /// Read one git blob by its SHA with a `max_bytes` cap on
+    /// the decoded bytes: the capped form of
+    /// [`GiteaClient::repo_blob`], for a caller enforcing a
+    /// byte budget. The budget is enforced at read time, not
+    /// after the download: the JSON body is read through the
+    /// transport's capped byte read with a transport cap
+    /// derived from the decoded cap (the base64 content of a
+    /// blob at the cap, plus a bounded allowance for the JSON
+    /// envelope), so an oversized blob refuses with
+    /// [`ErrorKind::ContentTooLarge`] while it is read instead
+    /// of being fetched and hashed only to be discarded. A
+    /// blob whose advertised size passes the cap refuses
+    /// before its content is decoded, and decoded bytes past
+    /// the cap refuse even inside the envelope allowance. The
+    /// cap must be at least 1; a cap past the transport limit
+    /// still reads bounded by that limit, so a blob whose
+    /// encoded form passes it refuses as over-cap. Same
+    /// validation and response checks as `repo_blob`.
+    pub fn repo_blob_capped(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.repo_blob_inner(owner, repo, sha, Some(max_bytes))
+    }
+
+    fn repo_blob_inner(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, GeectlError> {
         validate_scmsync_owner_name(owner)?;
         validate_gitea_name(repo, "repo")?;
         if !looks_like_full_commit_sha(sha) {
@@ -4776,13 +4814,43 @@ impl<'a> GiteaClient<'a> {
                 format!("invalid Gitea blob SHA: {sha:?} (expected a 40- or 64-hex-digit SHA)"),
             ));
         }
+        if max_bytes == Some(0) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "byte cap must be at least 1",
+            ));
+        }
         let url = build_url(
             &self.base,
             &["api", "v1", "repos", owner, repo, "git", "blobs", sha],
             &[],
         );
-        let body = self.http.get_with(&url, &self.credentials)?;
-        parse_blob(&body, owner, repo, sha)
+        let Some(max_bytes) = max_bytes else {
+            let body = self.http.get_with(&url, &self.credentials)?;
+            return parse_blob(&body, owner, repo, sha, None);
+        };
+        let body = self
+            .http
+            .get_bytes_capped(&url, &self.credentials, blob_transport_cap(max_bytes))
+            .map_err(|e| {
+                if e.kind() == ErrorKind::ContentTooLarge {
+                    e.with_context(format!(
+                        "blob {owner}/{repo}@{sha} exceeds the {max_bytes}-byte cap"
+                    ))
+                } else {
+                    e
+                }
+            })?;
+        // The capped read returns the JSON document as bytes:
+        // a body that is not UTF-8 is a server error, like the
+        // text read's refusal, never a lossy decode.
+        let body = String::from_utf8(body).map_err(|_| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected Gitea blob response for {owner}/{repo}@{sha}: not UTF-8"),
+            )
+        })?;
+        parse_blob(&body, owner, repo, sha, Some(max_bytes))
     }
 
     /// List a commit's statuses (`GET
@@ -8715,7 +8783,34 @@ fn parse_branch(
 /// match it: a blob above the server's cap answers with omitted
 /// content and a nonzero size, which must never read as an
 /// empty file.
-fn parse_blob(body: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
+/// The JSON envelope allowance in a capped blob read's
+/// transport cap: the field names, the blob SHA, the size,
+/// and the encoding around the base64 content, with room
+/// for whitespace. A response padding its envelope past the
+/// allowance refuses as over-cap: the read fails closed
+/// rather than growing the bound to fit the padding.
+const BLOB_JSON_ENVELOPE_BYTES: usize = 4096;
+
+/// The transport cap for a capped blob read: the base64
+/// length of a blob at the decoded cap (four characters per
+/// three bytes, rounded up) plus the JSON envelope
+/// allowance, bounded by the transport limit. Saturating
+/// arithmetic keeps a cap near `usize::MAX` at the
+/// transport limit instead of wrapping to a small read.
+fn blob_transport_cap(max_bytes: usize) -> usize {
+    let encoded = max_bytes.div_ceil(3).saturating_mul(4);
+    encoded
+        .saturating_add(BLOB_JSON_ENVELOPE_BYTES)
+        .min(crate::http::MAX_BODY_BYTES)
+}
+
+fn parse_blob(
+    body: &str,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>, GeectlError> {
     let parsed: GiteaBlob = serde_json::from_str(body).map_err(|err| {
         GeectlError::new(
             ErrorKind::ServerError,
@@ -8740,6 +8835,18 @@ fn parse_blob(body: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>,
             ),
         ));
     }
+    // A capped read refuses on the advertised size before
+    // decoding: an oversized blob — including one whose
+    // content the server omitted past its own cap — is over
+    // the caller's budget whatever bytes arrived.
+    if let (Some(max_bytes), Some(size)) = (max_bytes, parsed.size)
+        && size > max_bytes as u64
+    {
+        return Err(GeectlError::new(
+            ErrorKind::ContentTooLarge,
+            format!("blob {owner}/{repo}@{sha} is {size} bytes, over the {max_bytes}-byte cap"),
+        ));
+    }
     use base64::Engine as _;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(&parsed.content)
@@ -8755,6 +8862,17 @@ fn parse_blob(body: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>,
     // reporting a nonzero size: without the check the read
     // becomes an empty file. When the server supplies a size,
     // the decoded bytes must match it.
+    if let Some(max_bytes) = max_bytes
+        && decoded.len() > max_bytes
+    {
+        return Err(GeectlError::new(
+            ErrorKind::ContentTooLarge,
+            format!(
+                "blob {owner}/{repo}@{sha} decodes to {} bytes, over the {max_bytes}-byte cap",
+                decoded.len()
+            ),
+        ));
+    }
     if let Some(size) = parsed.size
         && decoded.len() as u64 != size
     {
@@ -12232,6 +12350,85 @@ mod tests {
         );
         let bytes = client(&http).repo_blob("openSUSE", "Leap", sha).unwrap();
         assert_eq!(bytes, b"hello");
+    }
+
+    #[test]
+    fn repo_blob_capped_reads_a_blob_at_the_cap() {
+        // A blob exactly at the decoded cap reads whole, and
+        // the transport cap recorded for the read is the
+        // derived JSON bound, not the decoded cap itself.
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let url = format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}");
+        let http = FakeHttp::new().with_get(&url, &blob_json(sha, "hello"));
+        let bytes = client(&http)
+            .repo_blob_capped("openSUSE", "Leap", sha, 5)
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+        assert_eq!(
+            http.get_bytes_capped_calls(),
+            vec![(url, blob_transport_cap(5), true)]
+        );
+    }
+
+    #[test]
+    fn repo_blob_capped_refuses_a_blob_over_the_cap() {
+        // A blob over the decoded cap refuses with the typed
+        // kind naming the blob and the cap: the caller's
+        // budget verdict, not a server error.
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let url = format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}");
+        let http = FakeHttp::new().with_get(&url, &blob_json(sha, "hello world"));
+        let err = client(&http)
+            .repo_blob_capped("openSUSE", "Leap", sha, 5)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(err.to_string().contains("5-byte cap"), "{err}");
+    }
+
+    #[test]
+    fn repo_blob_capped_refuses_on_the_advertised_size() {
+        // Content the server omitted past its own cap still
+        // carries the advertised size: over the caller's cap
+        // it refuses as over-cap, never as an empty blob or a
+        // size mismatch.
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let url = format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}");
+        let http = FakeHttp::new().with_get(
+            &url,
+            &format!(
+                "{{\"sha\": \"{sha}\", \"size\": 100000, \"content\": \"\", \"encoding\": \"base64\"}}"
+            ),
+        );
+        let err = client(&http)
+            .repo_blob_capped("openSUSE", "Leap", sha, 5)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(err.to_string().contains("100000 bytes"), "{err}");
+    }
+
+    #[test]
+    fn repo_blob_capped_refuses_a_zero_cap_without_http() {
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let http = FakeHttp::new();
+        let err = client(&http)
+            .repo_blob_capped("openSUSE", "Leap", sha, 0)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_bytes_capped_calls().is_empty());
+    }
+
+    #[test]
+    fn blob_transport_cap_bounds_the_encoded_form() {
+        // The derived transport cap covers the base64 form of
+        // a blob at the cap plus the envelope, and saturates
+        // at the transport limit for a cap past it.
+        assert_eq!(blob_transport_cap(3), 4 + BLOB_JSON_ENVELOPE_BYTES);
+        assert_eq!(blob_transport_cap(4), 8 + BLOB_JSON_ENVELOPE_BYTES);
+        assert_eq!(blob_transport_cap(usize::MAX), crate::http::MAX_BODY_BYTES);
+        assert_eq!(
+            blob_transport_cap(crate::http::MAX_BODY_BYTES),
+            crate::http::MAX_BODY_BYTES
+        );
     }
 
     #[test]
