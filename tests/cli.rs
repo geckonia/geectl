@@ -1505,6 +1505,37 @@ fn config_init_dry_run_refuses_when_the_config_path_cannot_be_stated() {
 }
 
 #[test]
+#[cfg(unix)]
+fn config_init_dry_run_refuses_a_read_only_parent() {
+    // A read-only config directory: the live write cannot
+    // create the template there, so the dry-run plan refuses
+    // instead of promising the create, and writes nothing.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let parent = dir.0.join("geectl");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let out = geectl_isolated(&dir)
+        .args(["--format", "json", "config", "init"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        !out.status.success(),
+        "dry-run promised a create in a read-only directory"
+    );
+    assert_eq!(out.status.code(), Some(9));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    let context = value["error"]["context"].as_str().unwrap();
+    assert!(context.contains("not writable"), "{stderr}");
+    assert!(context.contains(&parent.display().to_string()), "{stderr}");
+    assert!(!parent.join("config.toml").exists());
+}
+
+#[test]
 fn config_show_text_format_renders_urls_and_sources() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)

@@ -1408,31 +1408,155 @@ gitea_url = "https://src.opensuse.org"
 # buildcrab_distro_release = "16.0"
 "#;
 
-/// Refuse when anything already sits at `path`, or when the path
-/// cannot be stat'ed at all. Only `NotFound` means absent: a
-/// parent-as-file (`ENOTDIR`), a permission wall (`EACCES`), or a
-/// symlink loop (`ELOOP`) must refuse with the stat error named,
-/// never read as absent — a dry-run plan built on that reading
-/// would promise a create the live write cannot perform.
-/// `symlink_metadata`, not `exists`, so a dangling symlink at
-/// `path` also refuses instead of slipping past to the write.
+/// Refuse when anything already sits at `path`, when the path
+/// cannot be stat'ed at all, or when the directory the live
+/// write would create the file in is not writable. Only
+/// `NotFound` means absent: a parent-as-file (`ENOTDIR`), a
+/// permission wall (`EACCES`), or a symlink loop (`ELOOP`) must
+/// refuse with the stat error named, never read as absent — a
+/// dry-run plan built on that reading would promise a create
+/// the live write cannot perform. `symlink_metadata`, not
+/// `exists`, so a dangling symlink at `path` also refuses
+/// instead of slipping past to the write. The writability
+/// probe writes nothing: the live write creates any missing
+/// parent chain, so the nearest existing ancestor of the
+/// parent must be a writable, searchable directory; a missing
+/// component that is really a dangling symlink refuses instead
+/// of probing past it.
 pub(crate) fn ensure_config_absent(path: &Path) -> Result<(), GeectlError> {
     match path.symlink_metadata() {
-        Ok(_) => Err(GeectlError::new(
+        Ok(_) => {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "{} already exists; refusing to overwrite it",
+                    path.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "{}: cannot check whether the config file exists: {e}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    ensure_parent_writable(path)
+}
+
+/// The no-write writability probe behind
+/// [`ensure_config_absent`]: walk from the parent directory up
+/// to the nearest existing ancestor and require it to be a
+/// directory this process can write and search. Anything the
+/// probe cannot judge — a stat error other than `NotFound`, a
+/// dangling symlink in the missing chain, a non-directory
+/// ancestor — refuses, so the dry-run plan never promises a
+/// create on an unproven parent.
+fn ensure_parent_writable(path: &Path) -> Result<(), GeectlError> {
+    let parent = parent_dir(path).ok_or_else(|| {
+        GeectlError::new(
             ErrorKind::ConfigError,
-            format!(
-                "{} already exists; refusing to overwrite it",
-                path.display()
-            ),
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!(
-                "{}: cannot check whether the config file exists: {e}",
-                path.display()
-            ),
-        )),
+            format!("{}: no parent directory", path.display()),
+        )
+    })?;
+    for ancestor in parent.ancestors() {
+        // A relative parent's chain ends at the empty path,
+        // which names the current directory.
+        let ancestor = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match fs::metadata(ancestor) {
+            Ok(metadata) => {
+                if !metadata.is_dir() {
+                    return Err(GeectlError::new(
+                        ErrorKind::ConfigError,
+                        format!(
+                            "{}: {} is not a directory; cannot create the config file there",
+                            path.display(),
+                            ancestor.display()
+                        ),
+                    ));
+                }
+                return check_dir_writable(path, ancestor, &metadata);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Missing, or a dangling symlink: the link itself
+                // stats fine while its target does not, and the
+                // live directory creation refuses on it.
+                if ancestor.symlink_metadata().is_ok() {
+                    return Err(GeectlError::new(
+                        ErrorKind::ConfigError,
+                        format!(
+                            "{}: {} is a dangling symlink; cannot create the config file there",
+                            path.display(),
+                            ancestor.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "{}: cannot check whether {} is writable: {e}",
+                        path.display(),
+                        ancestor.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Err(GeectlError::new(
+        ErrorKind::ConfigError,
+        format!(
+            "{}: no existing parent directory; cannot create the config file there",
+            path.display()
+        ),
+    ))
+}
+
+/// Require `dir` to be writable and searchable by this process
+/// without writing anything. On unix that is `access(2)` with
+/// `W_OK | X_OK` through `rustix` (the crate forbids
+/// `unsafe_code`, so no direct libc call), which judges the
+/// real credentials, ACLs, and a read-only mount — the
+/// permission bits alone would promise a create on a read-only
+/// filesystem. Elsewhere the readonly flag is the available
+/// signal.
+fn check_dir_writable(path: &Path, dir: &Path, metadata: &fs::Metadata) -> Result<(), GeectlError> {
+    #[cfg(unix)]
+    {
+        let _ = metadata;
+        rustix::fs::access(
+            dir,
+            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+        )
+        .map_err(|e| {
+            GeectlError::new(
+                ErrorKind::ConfigError,
+                format!("{}: {} is not writable: {e}", path.display(), dir.display()),
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        if metadata.permissions().readonly() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "{}: {} is not writable: directory is read-only",
+                    path.display(),
+                    dir.display()
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -3124,6 +3248,75 @@ mod tests {
             err.context
         );
         assert!(!err.context.contains("already exists"), "{}", err.context);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn config_absent_check_refuses_a_read_only_parent() {
+        // The dry-run plan must not promise a create the live
+        // write cannot perform: a read-only parent directory
+        // refuses at plan time, and nothing is written.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let parent = dir.0.join("geectl");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let path = parent.join("config.toml");
+        let err = ensure_config_absent(&path).unwrap_err();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("not writable"), "{}", err.context);
+        assert!(
+            err.context.contains(&parent.display().to_string()),
+            "{}",
+            err.context
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn config_absent_check_refuses_a_missing_parent_under_a_read_only_ancestor() {
+        // The live write creates the missing parent chain, so the
+        // plan probes the nearest existing ancestor: read-only
+        // there refuses before promising the create.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o500)).unwrap();
+        let path = dir.0.join("geectl").join("config.toml");
+        let err = ensure_config_absent(&path).unwrap_err();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("not writable"), "{}", err.context);
+        assert!(!dir.0.join("geectl").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn config_absent_check_refuses_a_dangling_symlink_parent() {
+        // A dangling symlink where the parent belongs stats as
+        // NotFound through the link, but the live directory
+        // creation refuses on it; the plan refuses too instead
+        // of probing past it to the writable ancestor.
+        let dir = TempDir::new();
+        let parent = dir.0.join("geectl");
+        std::os::unix::fs::symlink(dir.0.join("nowhere"), &parent).unwrap();
+        let path = parent.join("config.toml");
+        let err = ensure_config_absent(&path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains(&parent.display().to_string()),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn config_absent_check_accepts_a_missing_parent_under_a_writable_ancestor() {
+        let dir = TempDir::new();
+        let path = dir.0.join("geectl").join("config.toml");
+        ensure_config_absent(&path).unwrap();
+        assert!(!dir.0.join("geectl").exists(), "probe must not write");
     }
 
     #[test]

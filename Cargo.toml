@@ -135,6 +135,13 @@ ureq = { version = "3", default-features = false, features = ["rustls", "socks-p
 url = "2.5.9"
 zstd = { version = "0.14", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# Safe `access(2)` for the config-init parent-writability probe
+# (see `check_dir_writable` in `src/config.rs`): the crate
+# forbids `unsafe_code`, so the libc call goes through the
+# dedicated wrapper. Already in the tree transitively.
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+
 [dev-dependencies]
 # Benchmarks (benches/hot_paths.rs). Default features off: the
 # plotters/rayon tree is not needed to time the parsers, and the

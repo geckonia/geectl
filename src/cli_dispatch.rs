@@ -706,9 +706,11 @@ fn credentials_status(credentials: Result<Credentials, GeectlError>) -> serde_js
 /// mutation: without `--live` only the plan is reported and
 /// nothing is written. An existing file refuses in both modes —
 /// the dry-run plan must not promise a write the live run would
-/// refuse — and so does a path that cannot be stat'ed at all
-/// (parent-as-file, permission wall, symlink loop): only
-/// `NotFound` reads as absent. The live write itself is
+/// refuse — and so do a path that cannot be stat'ed at all
+/// (parent-as-file, permission wall, symlink loop; only
+/// `NotFound` reads as absent) and a parent directory (or the
+/// nearest existing ancestor of a missing one) that is not
+/// writable. The live write itself is
 /// `write_config_template`, which refuses to overwrite atomically.
 fn config_init_payload(live: bool) -> Result<serde_json::Value, GeectlError> {
     let path = config::config_path()?;
