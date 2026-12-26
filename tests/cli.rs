@@ -13808,11 +13808,31 @@ fn git_in(dir: &std::path::Path, args: &[&str]) {
     );
 }
 
+/// The repo root for the bump-version tests, or `None` outside a
+/// git checkout. The tests run `scripts/bump-version.sh` on a
+/// scratch worktree: repository machinery that the published
+/// .crate does not ship (no `scripts/`, `crates/`, or `.git`), so
+/// from the .crate they skip. In a checkout the machinery must be
+/// present and a missing script or workflow fails the test.
+#[cfg(unix)]
+fn bump_test_repo() -> Option<PathBuf> {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if repo.join(".git").exists() {
+        Some(repo)
+    } else {
+        eprintln!("skipping bump-version test: not a git checkout");
+        None
+    }
+}
+
 /// Stale check scopes to release surfaces: docs copy fails,
 /// unrelated workflow occurrence does not.
 #[test]
 #[cfg(unix)]
 fn bump_version_stale_check_scopes_to_release_surfaces() {
+    let Some(repo) = bump_test_repo() else {
+        return;
+    };
     let current = env!("CARGO_PKG_VERSION");
     let mut parts: Vec<u64> = current
         .split('.')
@@ -13822,7 +13842,6 @@ fn bump_version_stale_check_scopes_to_release_surfaces() {
     parts[2] += 1;
     let next = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
 
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dir = TempDir::new();
     fs::remove_dir(&dir.0).expect("remove temp dir for worktree");
     let wt = dir.0.to_str().expect("temp path is UTF-8");
@@ -20811,6 +20830,9 @@ fn service_srcdir_count(service: &str, name: &str, needle: &str) -> usize {
 #[test]
 #[cfg(unix)]
 fn bump_version_regenerates_assets() {
+    let Some(repo) = bump_test_repo() else {
+        return;
+    };
     let current = env!("CARGO_PKG_VERSION");
     let mut parts: Vec<u64> = current
         .split('.')
@@ -20820,7 +20842,6 @@ fn bump_version_regenerates_assets() {
     parts[2] += 1;
     let next = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
 
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     // Scratch worktree: a cheap hardlinked checkout, clean by
     // construction (the script refuses a dirty tree). TempDir creates
     // the dir; `git worktree add` wants the path gone.
@@ -21071,6 +21092,9 @@ fn cli_md_has_a_section_for_every_command_group() {
 #[test]
 #[cfg(unix)]
 fn bump_version_service_verification_is_per_service() {
+    let Some(repo) = bump_test_repo() else {
+        return;
+    };
     let current = env!("CARGO_PKG_VERSION");
     let mut parts: Vec<u64> = current
         .split('.')
@@ -21080,7 +21104,6 @@ fn bump_version_service_verification_is_per_service() {
     parts[2] += 1;
     let next = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
 
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let git = |args: &[&str]| -> std::process::Output {
         Command::new("git")
             .args([
