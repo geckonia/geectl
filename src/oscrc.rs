@@ -445,6 +445,15 @@ fn merge_section(
     aliases: Option<String>,
     path: &Path,
 ) -> Result<(), GeectlError> {
+    // A credentialed apiurl refuses: a section name or apiurl
+    // value can embed userinfo, and the public section surface
+    // returns no password. The error names no credential.
+    if crate::url::url_has_credentials(&apiurl) {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("{}: oscrc apiurl must not contain userinfo", path.display()),
+        ));
+    }
     // Spelling variants of one instance (host case, default
     // port, trailing slash) merge under the same identity the
     // resolvers use, so a conflict cannot hide behind spelling.
@@ -544,6 +553,26 @@ pass = fake-password-9ZQ4
             Some("fakeuser@example.com")
         );
         assert!(!format!("{sections:?}").contains("fake-password"));
+    }
+
+    #[test]
+    fn parse_oscrc_refuses_userinfo_in_the_apiurl_without_echo() {
+        for text in [
+            "[general]
+apiurl = https://user:fake-secret-1@api.example.com
+",
+            "[https://other:fake-secret-2@obs.example.com]
+user = otheruser
+",
+        ] {
+            let err = parse_oscrc(text, &oscrc_path()).unwrap_err();
+            assert!(
+                err.context.contains("must not contain userinfo"),
+                "{}",
+                err.context
+            );
+            assert!(!err.context.contains("fake-secret"), "{}", err.context);
+        }
     }
 
     #[test]

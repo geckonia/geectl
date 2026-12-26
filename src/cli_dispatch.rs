@@ -2262,10 +2262,8 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn config_import_oscrc_duplicate_alias_never_echoes_a_credentialed_apiurl() {
-        // Two sections on one host derive the same alias: the
-        // duplicate-alias refusal must name the sanitized apiurls,
-        // never the credentials. The clean section plans first; the
-        // credentialed one collides with it.
+        // A credentialed section refuses at parse, before alias
+        // planning, and the refusal names no credential.
         let dir = ImportTempDir::new("credentialed-dup");
         let config_path = import_config_path(&dir);
         let oscrc = write_import_oscrc(
@@ -2277,12 +2275,7 @@ pass = fake-password-9ZQ4
                 .unwrap_err();
         assert!(!err.context.contains("MARKER"), "{}", err.context);
         assert!(
-            err.context.contains("both derive the alias"),
-            "{}",
-            err.context
-        );
-        assert!(
-            err.context.contains("https://api.example.org"),
+            err.context.contains("must not contain userinfo"),
             "{}",
             err.context
         );
