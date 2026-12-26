@@ -10199,6 +10199,22 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         base_tree: &str,
         base_files: &[(&str, &str, &str)],
     ) -> FakeHttp {
+        // The blob read verifies the content hash against the
+        // tree entry's SHA, so each file's placeholder SHA is
+        // rewritten to the content's real blob SHA in its tree
+        // and its blob read alike.
+        let rewrite = |tree: &str, files: &[(&str, &str, &str)]| {
+            let mut tree = tree.to_string();
+            let mut blobs = Vec::new();
+            for (_path, sha, content) in files {
+                let real = crate::gitea::git_blob_sha1(content.as_bytes());
+                tree = tree.replace(sha, &real);
+                blobs.push((real, content.to_string()));
+            }
+            (tree, blobs)
+        };
+        let (head_tree, head_blobs) = rewrite(head_tree, head_files);
+        let (base_tree, base_blobs) = rewrite(base_tree, base_files);
         let mut http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
             pr_json,
@@ -10207,9 +10223,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             &format!(
                 "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{TREE_HEAD_SHA}"
             ),
-            head_tree,
+            &head_tree,
         );
-        for (_path, sha, content) in head_files {
+        for (sha, content) in &head_blobs {
             http = http.with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/blobs/{sha}"
@@ -10221,9 +10237,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             &format!(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/trees/{TREE_BASE_SHA}"
             ),
-            base_tree,
+            &base_tree,
         );
-        for (_path, sha, content) in base_files {
+        for (sha, content) in &base_blobs {
             http = http.with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/blobs/{sha}"),
                 &blob_json(sha, content),
@@ -10274,6 +10290,23 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 "dddddddddddddddddddddddddddddddddddddddd",
             ),
         ]
+    }
+
+    /// A package subtree body whose spec and changes entries
+    /// carry the real blob SHAs of the given contents: the
+    /// subtree read is registered outside
+    /// `tree_validation_http`, so its placeholder SHAs are
+    /// rewritten here like the helper rewrites its own trees.
+    fn package_subtree_json(entries: &[(&str, &str, &str)], spec: &str, changes: &str) -> String {
+        tree_json(entries, false)
+            .replace(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                &crate::gitea::git_blob_sha1(spec.as_bytes()),
+            )
+            .replace(
+                "cccccccccccccccccccccccccccccccccccccccc",
+                &crate::gitea::git_blob_sha1(changes.as_bytes()),
+            )
     }
 
     #[test]
@@ -11016,11 +11049,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         )
         .with_get(
             &format!("https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{subdir}"),
-            &tree_json(&package_tree_entries_21(), false),
+            &package_subtree_json(
+                &package_tree_entries_21(),
+                TREE_SPEC_PLAIN_21,
+                TREE_CHANGES_TWO,
+            ),
         )
         .with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/trees/{subdir}"),
-            &tree_json(&package_tree_entries(), false),
+            &package_subtree_json(&package_tree_entries(), TREE_SPEC_PLAIN, TREE_CHANGES_ONE),
         );
         let obs = obs_client(&http);
         let gitea = gitea_client(&http);
@@ -11085,11 +11122,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         .with_get_sequence(meta_url, &[meta_aaa.as_str(), meta_bbb.as_str()])
         .with_get(
             &format!("https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{subdir}"),
-            &tree_json(&package_tree_entries_21(), false),
+            &package_subtree_json(
+                &package_tree_entries_21(),
+                TREE_SPEC_PLAIN_21,
+                TREE_CHANGES_TWO,
+            ),
         )
         .with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/trees/{subdir}"),
-            &tree_json(&package_tree_entries(), false),
+            &package_subtree_json(&package_tree_entries(), TREE_SPEC_PLAIN, TREE_CHANGES_ONE),
         );
         let obs = obs_client(&http);
         let gitea = gitea_client(&http);
@@ -11155,11 +11196,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         )
         .with_get(
             &format!("https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{subdir}"),
-            &tree_json(&package_tree_entries_21(), false),
+            &package_subtree_json(
+                &package_tree_entries_21(),
+                TREE_SPEC_PLAIN_21,
+                TREE_CHANGES_TWO,
+            ),
         )
         .with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/trees/{subdir}"),
-            &tree_json(&package_tree_entries(), false),
+            &package_subtree_json(&package_tree_entries(), TREE_SPEC_PLAIN, TREE_CHANGES_ONE),
         );
         let obs = obs_client(&http);
         let gitea = gitea_client(&http);
@@ -11544,11 +11589,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         )
         .with_get(
             &format!("https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{subdir}"),
-            &tree_json(&package_tree_entries_21(), false),
+            &package_subtree_json(
+                &package_tree_entries_21(),
+                TREE_SPEC_PLAIN_21,
+                TREE_CHANGES_TWO,
+            ),
         )
         .with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/trees/{subdir}"),
-            &tree_json(&package_tree_entries(), false),
+            &package_subtree_json(&package_tree_entries(), TREE_SPEC_PLAIN, TREE_CHANGES_ONE),
         );
         let obs = obs_client(&http);
         let gitea = gitea_client(&http);
@@ -11779,7 +11828,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         )
         .with_get(
             &format!("https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{subdir}"),
-            &tree_json(&package_tree_entries_21(), false),
+            &package_subtree_json(
+                &package_tree_entries_21(),
+                TREE_SPEC_PLAIN_21,
+                TREE_CHANGES_TWO,
+            ),
         );
         let obs = obs_client(&http);
         let gitea = gitea_client(&http);
