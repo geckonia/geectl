@@ -12,7 +12,6 @@ use super::RevisionSpec;
 use super::SourceUpdate;
 use super::SrFiling;
 use super::SrPayload;
-use super::collection_has_duplicate_attr;
 use super::common::map_maintenance_permission_denied;
 use super::common::status_data;
 use super::parse_created_request;
@@ -47,11 +46,12 @@ use crate::validators::{Finding, ValidatorRegistry};
 use crate::xml::XmlChild;
 use crate::xml::XmlChildren;
 use crate::xml::find_attr_raw;
-use crate::xml::find_tag_end;
 use crate::xml::scan_tag;
 use crate::xml::skip_xml_prolog;
+use crate::xml::xml_descendant_spans;
 use crate::xml::xml_element_span;
 use crate::xml::xml_escape;
+use crate::xml::xml_root_element;
 use crate::xml::xml_unescape;
 use std::fmt;
 
@@ -195,11 +195,14 @@ fn child_elements(xml: &str) -> Option<Vec<Element<'_>>> {
                 } else {
                     (attrs, &xml[tag_end..close_start])
                 };
-                elements.push(Element {
-                    name,
-                    attrs: attrs.trim_end(),
-                    inner,
-                });
+                let attrs = attrs.trim_end();
+                // A duplicate or malformed attribute refuses:
+                // the element's values are never read
+                // first-wins.
+                if tag_has_duplicate_attr(attrs) {
+                    return None;
+                }
+                elements.push(Element { name, attrs, inner });
             }
             _ => return None,
         }
@@ -1593,18 +1596,22 @@ fn parse_root<'a>(xml: &'a str, name: &'a str) -> Option<Element<'a>> {
         if !xml[tag_end..].trim().is_empty() {
             return None;
         }
+        let attrs = attrs
+            .trim_end()
+            .strip_suffix('/')
+            .unwrap_or(attrs)
+            .trim_end();
+        if tag_has_duplicate_attr(attrs) {
+            return None;
+        }
         return Some(Element {
             name,
-            attrs: attrs
-                .trim_end()
-                .strip_suffix('/')
-                .unwrap_or(attrs)
-                .trim_end(),
+            attrs,
             inner: "",
         });
     }
     let (close, elem_end) = xml_element_span(xml, 0, name)?;
-    if !xml[elem_end..].trim().is_empty() {
+    if !xml[elem_end..].trim().is_empty() || tag_has_duplicate_attr(attrs) {
         return None;
     }
     Some(Element {
@@ -2669,7 +2676,10 @@ pub(crate) fn parse_request_collection_page(body: &str, limit: usize) -> Option<
 
 /// The shared collection parse: `exact` requires exactly
 /// `min(matches, limit)` rows, the page form accepts up to that
-/// many.
+/// many. The collection is judged as the root document and its
+/// request rows read through the shared descendant walk, so a
+/// request hidden in a comment is not a row and a request nested
+/// in a request reads as the outer row whole.
 fn parse_request_collection_checked(
     body: &str,
     limit: Option<usize>,
@@ -2681,39 +2691,31 @@ fn parse_request_collection_checked(
     if limit == Some(0) {
         return None;
     }
-    let stripped = strip_xml_comments(body);
-    let body = &*stripped;
-    if collection_has_duplicate_attr(body) {
+    let root = xml_root_element(body, "collection")?;
+    if tag_has_duplicate_attr(root.open_tag) {
         return None;
     }
     let matches = parse_search_matches(body)?;
+    let inner = root.inner.unwrap_or_default();
+    let spans = xml_descendant_spans(inner, "request").ok()?;
     let mut requests = Vec::new();
-    let mut parsed = 0usize;
-    let mut rest = body;
-    while let Some(pos) = rest.find("<request") {
-        let after_tag = &rest[pos + "<request".len()..];
-        let first = after_tag.chars().next()?;
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        let end = find_tag_end(after_tag)?;
-        let tag = &after_tag[..end];
-        if tag_has_duplicate_attr(&format!("<request{tag}>")) {
+    for &(start, tag_end, _, elem_end, self_closing) in &spans {
+        let tag = &inner[start + 1 + "request".len()..tag_end - 1];
+        if tag_has_duplicate_attr(tag) {
             return None;
         }
-        parsed += 1;
-        if tag.trim_end().ends_with('/') {
+        if self_closing {
             // Self-closing: no children, so not a whole request.
             return None;
         }
-        let inner = &after_tag[end + 1..];
-        let close = inner.find("</request>")?;
-        let block = &inner[..close];
-        let element = format!("<request{tag}>{block}</request>");
+        // Comments inside a request are not elements the request
+        // parser carries; the shared strip removes them as the
+        // walk classifies them, and a construct inside a tag
+        // stands as written for the parser to refuse.
+        let element = strip_xml_comments(&inner[start..elem_end]);
         requests.push(parse_request(&element)?);
-        rest = &inner[close + "</request>".len()..];
     }
+    let parsed = requests.len();
     let expected = match limit {
         Some(limit) => (matches as usize).min(limit),
         None => matches as usize,
@@ -16199,6 +16201,45 @@ description</description>
     }
 
     #[test]
+    fn request_parsers_judge_duplicate_attributes() {
+        // Duplicate attributes on the root, an action, its
+        // source/target, and a comment refuse, never
+        // first-wins.
+        let action = "<action type=\"submit\"><source project=\"a\" package=\"foo\"/><target project=\"b\" package=\"foo\"/></action><state name=\"new\"/>";
+        assert!(
+            parse_request(&format!(
+                "<request id=\"1\" id=\"2\" creator=\"alice\">{action}</request>"
+            ))
+            .is_none()
+        );
+        assert!(
+            parse_request(
+                "<request id=\"1\" creator=\"alice\"><action type=\"submit\" type=\"delete\"><source project=\"a\" package=\"foo\"/><target project=\"b\" package=\"foo\"/></action><state name=\"new\"/></request>"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_request(
+                "<request id=\"1\" creator=\"alice\"><action type=\"submit\"><source project=\"a\" project=\"x\" package=\"foo\"/><target project=\"b\" package=\"foo\"/></action><state name=\"new\"/></request>"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_request(
+                "<request id=\"1\" creator=\"alice\"><action type=\"submit\"><source project=\"a\" package=\"foo\"/><target project=\"b\" package=\"foo\" package=\"bar\"/></action><state name=\"new\"/></request>"
+            )
+            .is_none()
+        );
+        assert!(parse_comments("<comments request=\"42\" request=\"43\"></comments>").is_none());
+        assert!(
+            parse_comments(
+                "<comments request=\"42\"><comment who=\"user1\" who=\"user2\" when=\"2010-12-29T10:00:00\" id=\"1\">hi</comment></comments>"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn parse_root_strips_only_a_well_formed_xml_prolog() {
         // A well-formed prolog is stripped.
         assert_eq!(
@@ -17259,6 +17300,29 @@ description</description>
         // expected; see `parse_request_collection_limited`.
         let collection = format!("<collection matches=\"2\">\n{REQUEST1_XML}\n</collection>");
         assert_eq!(parse_request_collection(&collection), None);
+    }
+
+    #[test]
+    fn parse_request_collection_ignores_a_comment_hidden_request() {
+        // A request inside a comment is not a row, and a
+        // collection nested in another document is not a
+        // collection: both fail the count, never parse hidden
+        // rows.
+        let collection = format!("<collection matches=\"1\"><!-- {REQUEST1_XML} --></collection>");
+        assert_eq!(parse_request_collection(&collection), None);
+        let nested =
+            format!("<wrapper><collection matches=\"1\">{REQUEST1_XML}</collection></wrapper>");
+        assert_eq!(parse_request_collection(&nested), None);
+        // A comment inside a real request row is misc, not an
+        // element: the row still parses.
+        let commented = format!(
+            "<collection matches=\"1\">{}</collection>",
+            REQUEST1_XML.replace("<action", "<!-- note --><action")
+        );
+        assert_eq!(
+            parse_request_collection(&commented).map(|rows| rows.len()),
+            Some(1)
+        );
     }
 
     #[test]

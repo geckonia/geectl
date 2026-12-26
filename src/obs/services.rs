@@ -29,6 +29,7 @@ use crate::xml::find_tag_end;
 use crate::xml::xml_child_elements;
 use crate::xml::xml_direct_comments;
 use crate::xml::xml_element_span;
+use crate::xml::xml_pi_name_reserved;
 use crate::xml::xml_unescape;
 
 /// A service definition from the stored `_service` file: one
@@ -734,15 +735,11 @@ pub fn parse_service_defs(text: &str) -> Result<Vec<ServiceDef>, GeectlError> {
                 }
             }
             quick_xml::events::Event::PI(pi) => {
-                let content = pi.content();
-                let target = content
-                    .split(|c: char| c.is_whitespace())
-                    .next()
-                    .unwrap_or_default();
-                if target.eq_ignore_ascii_case("xml") {
-                    return Err(malformed(
-                        "a processing instruction carries the reserved target \"xml\"".to_string(),
-                    ));
+                let target = pi.target();
+                if xml_pi_name_reserved(target) {
+                    return Err(malformed(format!(
+                        "a processing instruction carries the reserved target {target:?}"
+                    )));
                 }
             }
             quick_xml::events::Event::Text(text_event) => {
@@ -2066,6 +2063,10 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             (
                 "undefined entity in attribute",
                 "<services><service name=\"abc\" mode=\"&foo;\"/></services>",
+            ),
+            (
+                "reserved pi target",
+                "<?xmlfoo?><services><service name=\"abc\"/></services>",
             ),
             (
                 "doctype entity mode",

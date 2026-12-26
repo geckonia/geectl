@@ -32,6 +32,7 @@ use crate::xml::xml_content_blank;
 use crate::xml::xml_element_span;
 use crate::xml::xml_elements;
 use crate::xml::xml_escape;
+use crate::xml::xml_has_duplicate_descendant;
 use crate::xml::xml_reject_stray_text;
 use crate::xml::xml_unescape;
 use regex::Regex;
@@ -1707,7 +1708,7 @@ pub(crate) fn parse_repositories(body: &str) -> Result<Vec<Repository>, GeectlEr
             // has no defined kept value, and the meta write
             // path refuses the duplicate too.
             let master_elements = xml_elements(download_inner, "master")?;
-            if master_elements.len() > 1 {
+            if xml_has_duplicate_descendant(download_inner, "master") == Some(true) {
                 return Err(GeectlError::new(
                     ErrorKind::ServerError,
                     "unexpected OBS repositories response: duplicate <master> in <download>",
@@ -7052,6 +7053,19 @@ mod tests {
     const RESULTS_FIXTURE: &str = "<resultlist state=\"f1cfebfd13354bcb8e792cb85f6218d8\">\n  <result project=\"testproject\" repository=\"openSUSE_Leap_42.3\" arch=\"x86_64\" code=\"published\" state=\"published\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n  <result project=\"testproject\" repository=\"openSUSE_Leap_15.0\" arch=\"x86_64\" code=\"published\" state=\"published\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n  <result project=\"testproject\" repository=\"SLE_12_SP4\" arch=\"x86_64\" code=\"published\" state=\"published\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n  <result project=\"testproject\" repository=\"SLE_12_SP3\" arch=\"x86_64\" code=\"published\" state=\"published\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n</resultlist>";
 
     const RESULTS_DIRTY_FIXTURE: &str = "<resultlist state=\"c57e2ee592dbbf26ebf19cc4f1bc1e83\">\n  <result project=\"testproject\" repository=\"openSUSE_Leap_42.3\" arch=\"x86_64\" code=\"published\" state=\"published\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n  <result project=\"testproject\" repository=\"openSUSE_Leap_15.0\" arch=\"x86_64\" code=\"broken\" state=\"broken\" details=\"repository 'inheritedproject/openSUSE_Leap_15.0' is unavailable\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n  <result project=\"testproject\" repository=\"SLE_12_SP4\" arch=\"x86_64\" code=\"publishing\" state=\"publishing\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n  <result project=\"testproject\" repository=\"SLE_12_SP3\" arch=\"x86_64\" code=\"blocked\" state=\"blocked\" details=\"suspendproject\" dirty=\"true\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n</resultlist>";
+
+    #[test]
+    fn parse_build_results_judges_duplicate_attributes() {
+        // Duplicate attributes on the root, a result row, and
+        // a status row refuse, never first-wins.
+        for body in [
+            "<resultlist state=\"a\" state=\"b\"/>",
+            "<resultlist><result project=\"p\" repository=\"r\" arch=\"x86_64\" code=\"succeeded\" code=\"failed\"/></resultlist>",
+            "<resultlist><result project=\"p\" repository=\"r\" arch=\"x86_64\" code=\"succeeded\"><status package=\"foo\" code=\"succeeded\" code=\"failed\"/></result></resultlist>",
+        ] {
+            assert!(parse_build_results(body).is_err(), "{body}");
+        }
+    }
 
     #[test]
     fn parse_build_results_reads_the_matrix() {
