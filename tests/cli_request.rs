@@ -3907,6 +3907,16 @@ fn pull_request_merge_obs_live_no_link_parent_forwards_nothing() {
     );
 }
 
+/// The Factory OSRT:Config route naming devel:tools in the
+/// devel-whitelist: the known-devel membership a
+/// no-recorded-devel Factory filing from devel:tools requires.
+fn factory_devel_tools_whitelist_route() -> (String, String) {
+    (
+        "/source/openSUSE:Factory/_attribute/OSRT:Config".to_string(),
+        "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>devel-whitelist = devel:tools\n</value></attribute></attributes>".to_string(),
+    )
+}
+
 /// The `request file` flags for an OBS-native `foo` source to
 /// openSUSE:Factory. A non-home source opts out of cleanup, as a
 /// real filing from one must; a home source keeps the default.
@@ -3938,6 +3948,7 @@ fn factory_file_flags(source_project: &'static str) -> Vec<&'static str> {
 #[test]
 fn request_file_live_factory_target_without_recorded_devel_names_the_command() {
     let (obs_addr, obs_seen) = serve_routes(vec![
+        factory_devel_tools_whitelist_route(),
         (
             "/source/devel:tools/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"devel:tools\"></package>".to_string(),
@@ -4085,6 +4096,7 @@ fn request_file_live_factory_target_without_recorded_devel_from_home_refuses() {
 #[test]
 fn request_file_dry_run_factory_target_without_recorded_devel_names_the_command_in_the_plan() {
     let (obs_addr, _) = serve_routes(vec![
+        factory_devel_tools_whitelist_route(),
         (
             "/source/openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
@@ -4152,6 +4164,7 @@ fn request_file_dry_run_factory_target_without_recorded_devel_names_the_command_
 #[test]
 fn request_refile_dry_run_factory_target_without_recorded_devel_names_the_command_in_the_plan() {
     let (obs_addr, _) = serve_routes(vec![
+        factory_devel_tools_whitelist_route(),
         (
             "/source/openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
@@ -4203,6 +4216,7 @@ fn request_refile_dry_run_factory_target_without_recorded_devel_names_the_comman
 #[test]
 fn request_file_dry_run_factory_target_unknown_git_backed_names_no_command_in_the_plan() {
     let (obs_addr, _) = serve_routes(vec![
+        factory_devel_tools_whitelist_route(),
         (
             "/source/openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
