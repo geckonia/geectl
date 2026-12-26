@@ -9151,11 +9151,18 @@ mod tests {
     #[test]
     fn resolve_submit_target_returns_factory_for_the_recorded_devel() {
         // The source IS the recorded devel project and package:
-        // the target is Factory, never the source itself.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
-        );
+        // the target is Factory, never the source itself. No
+        // recorded hop names a second, git-backed Factory
+        // package.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"0\"></collection>",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file = file_args_for_target("devel:languages:python", "foo");
         assert_eq!(
@@ -9348,6 +9355,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                "<collection matches=\"0\"></collection>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file = file_args_for_target("devel:languages:python", "python-foo");
