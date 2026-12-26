@@ -45,14 +45,11 @@ on:
 permissions:
   contents: read
 
-# A newer main-push run cancels the superseded run on the same
-# ref. Scheduled and manual runs get a per-run group, so they
-# never cancel or queue behind another run.
+# Main-push, scheduled, and manual runs get a per-run group,
+# so they never cancel or queue behind another run.
 concurrency:
-  group: >-
-    ${{ github.workflow }}-${{ github.ref }}-${{
-    (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'shared' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   local-build-live:

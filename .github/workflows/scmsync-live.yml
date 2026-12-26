@@ -36,9 +36,11 @@ permissions:
 
 # One run at a time: two runs would share the loopback ports and the
 # compose project, so a dispatched run waits for the weekly one.
+# Queued runs wait instead of replacing a pending run.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   scmsync-live:

@@ -56,14 +56,14 @@ on:
 permissions:
   contents: read
 
-# A newer pull request or main-push run cancels the superseded
-# run on the same ref. Scheduled and manual runs get a per-run
+# A newer pull request run cancels the superseded run on the
+# same ref. Main-push, scheduled, and manual runs get a per-run
 # group, so they never cancel or queue behind another run.
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.ref }}-${{
-    (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'shared' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    github.event_name == 'pull_request' && 'shared' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   live:
