@@ -108,6 +108,32 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 
+/// Validate a local file an upload or stage will stream: it
+/// must open and be a regular file. Checked before the
+/// dry-run plan, so a plan never promises an upload whose
+/// file is missing; the transport re-checks per attempt.
+fn validate_upload_path(path: &Path) -> Result<(), GeectlError> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot read {}: {e}", path.display()),
+        )
+    })?;
+    let metadata = file.metadata().map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot read {}: {e}", path.display()),
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot read {}: not a regular file", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// Releasing to an explicit target needs one source repository and
 /// one target repository to be unambiguous, and a target repository
 /// needs its target project: refuse the ambiguous combination
@@ -4802,8 +4828,10 @@ impl<'a> ObsClient<'a> {
     /// guard, same revision-document success — but the content is
     /// bytes, not text, so a binary file (a tarball, an RPM) uploads
     /// instead of failing the UTF-8 check a text upload would hit.
-    /// Binary content is why this exists: the cross-instance copy
-    /// downloads each file as bytes and uploads it the same way.
+    /// Binary content is why this exists: a caller holding
+    /// bytes (a generated tarball, a patched binary) uploads
+    /// them without the UTF-8 check; a caller holding a file
+    /// streams it with [`ObsClient::upload_file_from_path`].
     /// Returns the new revision number, like `upload_file`.
     pub fn upload_file_bytes(
         &self,
@@ -4832,6 +4860,40 @@ impl<'a> ObsClient<'a> {
         self.upload_file_bytes_unchecked(project, package, filename, content, dry_run, bypass)
     }
 
+    /// Upload the file at `path` as `filename` into package
+    /// `package` in project `project`, streaming it from disk
+    /// instead of buffering it: the file counterpart of
+    /// [`ObsClient::upload_file_bytes`], so a source tarball
+    /// past the in-memory body cap uploads whole. Same
+    /// validation, same guards, same dry-run guard, same
+    /// revision-document success. The local file is validated
+    /// before the guards and the plan: a missing or
+    /// non-regular file is an input error naming the path,
+    /// in dry-run too — a plan for an upload that cannot run
+    /// would be a lie. The caller must not mutate the file
+    /// while the upload runs.
+    pub fn upload_file_from_path(
+        &self,
+        project: &str,
+        package: &str,
+        filename: &str,
+        path: &Path,
+        dry_run: &DryRun,
+        bypass: DevelGuardBypass,
+    ) -> Result<Option<u64>, GeectlError> {
+        validate_project_package(project, package)?;
+        if !valid_obs_filename(filename) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS filename: {filename:?}"),
+            ));
+        }
+        validate_upload_path(path)?;
+        refuse_maintained_product_target(self, project, "upload-file", dry_run)?;
+        refuse_devel_project_target(self, project, package, "upload-file", bypass)?;
+        self.upload_file_from_path_unchecked(project, package, filename, path, dry_run, bypass)
+    }
+
     /// Upload file `filename` with binary `content` into package
     /// `package` in project `project`, without the guards: an internal
     /// step — the cross-instance copy uploads each file after its
@@ -4853,13 +4915,52 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         bypass: DevelGuardBypass,
     ) -> Result<Option<u64>, GeectlError> {
+        self.upload_file_unchecked_inner(project, package, filename, dry_run, bypass, |url| {
+            self.http.put_bytes(url, content, &self.credentials)
+        })
+    }
+
+    /// [`ObsClient::upload_file_bytes_unchecked`] streaming
+    /// the file at `path` from disk: the cross-instance copy
+    /// uploads each downloaded temp file this way, so a file
+    /// past the in-memory body cap copies whole. The caller
+    /// owns the guards, like the byte form, and must not
+    /// mutate the file while the upload runs.
+    pub(crate) fn upload_file_from_path_unchecked(
+        &self,
+        project: &str,
+        package: &str,
+        filename: &str,
+        path: &Path,
+        dry_run: &DryRun,
+        bypass: DevelGuardBypass,
+    ) -> Result<Option<u64>, GeectlError> {
+        self.upload_file_unchecked_inner(project, package, filename, dry_run, bypass, |url| {
+            self.http.put_file_path(url, path, &self.credentials)
+        })
+    }
+
+    /// The shared unchecked upload: filename validation, the
+    /// dry-run guard, the PUT, and the revision-document
+    /// success. The caller supplies only the PUT itself
+    /// (bytes or file path).
+    fn upload_file_unchecked_inner(
+        &self,
+        project: &str,
+        package: &str,
+        filename: &str,
+        dry_run: &DryRun,
+        bypass: DevelGuardBypass,
+        put: impl FnOnce(&str) -> Result<String, GeectlError>,
+    ) -> Result<Option<u64>, GeectlError> {
         if !valid_obs_filename(filename) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid OBS filename: {filename:?}"),
             ));
         }
-        // plan and nothing is uploaded — Without this, a dry-run caller
+        // The dry-run guard: in dry-run the upload is recorded in the
+        // plan and nothing is uploaded — without this, a dry-run caller
         // invoking upload directly would mutate the server.
         if !dry_run.allow(&format!(
             "upload file {project}/{package}/{filename}{} (unverified: dry-run does not check the package exists)",
@@ -4868,7 +4969,7 @@ impl<'a> ObsClient<'a> {
             return Ok(None);
         }
         let url = build_url(&self.base, &["source", project, package, filename], &[]);
-        let body = self.http.put_bytes(&url, content, &self.credentials)?;
+        let body = put(&url)?;
         match parse_revision(&body) {
             Some(rev) => Ok(Some(rev)),
             None => Err(GeectlError::new(
@@ -4919,6 +5020,28 @@ impl<'a> ObsClient<'a> {
     ) -> Result<Option<()>, GeectlError> {
         self.put_file_staged_inner(project, package, filename, dry_run, |url| {
             self.http.put_bytes(url, content, &self.credentials)
+        })
+    }
+
+    /// Stage the file at `path` without creating a revision,
+    /// streaming it from disk: the file counterpart of
+    /// [`ObsClient::put_file_staged_bytes`], so a tarball past
+    /// the in-memory body cap stages whole. Same validation,
+    /// same dry-run guard, same staged answer. The local file
+    /// is validated before the plan, like
+    /// [`ObsClient::upload_file_from_path`], and the caller
+    /// must not mutate it while the stage runs.
+    pub fn put_file_staged_from_path(
+        &self,
+        project: &str,
+        package: &str,
+        filename: &str,
+        path: &Path,
+        dry_run: &DryRun,
+    ) -> Result<Option<()>, GeectlError> {
+        validate_upload_path(path)?;
+        self.put_file_staged_inner(project, package, filename, dry_run, |url| {
+            self.http.put_file_path(url, path, &self.credentials)
         })
     }
 
@@ -15104,6 +15227,94 @@ mod tests {
         assert_eq!(puts[0].0, BLOB_TAR_GZ_PUT_URL);
         assert_eq!(puts[0].1, vec![0, 1, 2, 3]);
         assert!(puts[0].2);
+    }
+
+    #[test]
+    fn upload_file_from_path_streams_the_file_and_returns_revision() {
+        // The file counterpart of the byte upload: the bytes
+        // land verbatim and the revision document is the
+        // success, exactly like `upload_file_bytes`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob.tar.gz");
+        std::fs::write(&path, [0, 1, 2, 3]).unwrap();
+        let http = FakeHttp::new().with_put_bytes(
+            "https://api.opensuse.org/source/home:alice/foo/blob.tar.gz",
+            "<revision rev=\"7\" vrev=\"1\" srcmd5=\"abc\" />",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .upload_file_from_path(
+                    "home:alice",
+                    "foo",
+                    "blob.tar.gz",
+                    &path,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap(),
+            Some(7)
+        );
+        let puts = http.put_bytes_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].1, vec![0, 1, 2, 3]);
+        assert!(puts[0].2);
+    }
+
+    #[test]
+    fn put_file_staged_from_path_stages_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob.tar.gz");
+        std::fs::write(&path, [0, 1, 2, 3]).unwrap();
+        let http = FakeHttp::new().with_put_bytes(
+            BLOB_TAR_GZ_PUT_URL,
+            "<revision rev=\"repository\">\n  <srcmd5>empty</srcmd5>\n</revision>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .put_file_staged_from_path(
+                    "home:alice",
+                    "foo",
+                    "blob.tar.gz",
+                    &path,
+                    &DryRun::new(false),
+                )
+                .unwrap(),
+            Some(())
+        );
+        let puts = http.put_bytes_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].0, BLOB_TAR_GZ_PUT_URL);
+        assert_eq!(puts[0].1, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn upload_and_stage_from_path_refuse_a_missing_file_in_dry_run() {
+        // The local file is validated before the plan: a
+        // dry-run must not promise an upload whose file is
+        // missing, and nothing is planned or sent.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.tar.gz");
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let err = client
+            .upload_file_from_path(
+                "home:alice",
+                "foo",
+                "missing.tar.gz",
+                &missing,
+                &dry,
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = client
+            .put_file_staged_from_path("home:alice", "foo", "missing.tar.gz", &missing, &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.put_bytes_calls().is_empty());
     }
 
     #[test]

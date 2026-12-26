@@ -13,6 +13,7 @@ use super::LinkOptions;
 use super::LinkRevision;
 use super::MaintenanceBranchOptions;
 use super::ObsClient;
+use super::RevisionSpec;
 use super::SourceFile;
 use super::common::map_maintenance_permission_denied;
 use super::is_md5;
@@ -41,6 +42,8 @@ use crate::xml::find_attr;
 use crate::xml::xml_escape;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 /// Parse the revision number out of a backend `<revision>` document
 /// (the response to a file upload). Returns the revision number, or
@@ -329,6 +332,88 @@ fn repair_link_doc(doc: &mut XmlDoc, new_baserev: Option<&str>) -> Result<bool, 
 /// outdated-base refusal.
 type TargetListingIdentity = (Option<String>, Option<String>);
 
+/// The cross-instance copy's download pin: the listing's
+/// `srcmd5` when it carries one — the pin reads exactly the
+/// files listed — else the requested revision, else the
+/// latest. Parsed once, before the target is touched: a
+/// malformed listing srcmd5 is the server's fault
+/// (`ServerError`), a malformed requested revision is the
+/// caller's (`InvalidInput`), and a git SHA is refused like
+/// every OBS revision position.
+fn copied_file_pin(
+    srcmd5: Option<&str>,
+    revision: &Option<String>,
+) -> Result<Option<RevisionSpec>, GeectlError> {
+    if let Some(srcmd5) = srcmd5 {
+        return match RevisionSpec::parse(srcmd5) {
+            Ok(pin @ RevisionSpec::Md5(_)) => Ok(Some(pin)),
+            _ => Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the source listing carries a malformed srcmd5 {srcmd5:?}; refusing to copy from it"
+                ),
+            )),
+        };
+    }
+    match revision {
+        // `latest` is the caller's spelling of no pin: the
+        // listing read accepts it, and a download without a
+        // `rev` reads the latest revision the same way.
+        Some(revision) if revision == "latest" => Ok(None),
+        Some(revision) => match RevisionSpec::parse(revision)? {
+            RevisionSpec::Sha(_) => Err(RevisionSpec::sha_not_obs_revision(
+                "a copy revision must be a revision number or md5",
+            )),
+            pin => Ok(Some(pin)),
+        },
+        None => Ok(None),
+    }
+}
+
+/// The md5 and sha256 of the file at `path`, computed in one
+/// streamed pass: the commented copy's commit list and hash
+/// challenge, without buffering the file. A read failure is
+/// the local disk's, not the server's (`InternalError`).
+fn hash_copied_file(path: &Path) -> Result<(String, String), GeectlError> {
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!(
+                "cannot read the downloaded temp file {}: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    let mut md5 = md5::Context::new();
+    let mut sha256 = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "cannot read the downloaded temp file {}: {e}",
+                        path.display()
+                    ),
+                ));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        md5.consume(&buf[..n]);
+        sha256.update(&buf[..n]);
+    }
+    let mut sha256_hex = String::with_capacity(64);
+    for byte in sha256.finalize() {
+        sha256_hex.push_str(&format!("{byte:02x}"));
+    }
+    Ok((format!("{:x}", md5.finalize()), sha256_hex))
+}
+
 /// Classify the source files of a commented cross-instance copy:
 /// identical files are skipped without a download, the rest are
 /// copied. A duplicate name or a malformed listing md5 is
@@ -412,9 +497,9 @@ fn read_commented_copy_target(
     Ok((parse_directory(&body)?.entries, (rev, srcmd5)))
 }
 
-/// Refuse when the commented-copy target's listing identity moved
-/// since the commit list was built from it. A target deleted in
-/// the meantime moved too. Run after staging, before every
+/// Refuse when the commented-copy target's listing identity
+/// differs from the one the commit list was built from; a
+/// deleted target differs too. Run after staging, before every
 /// commit pass: the validate pass can commit, and the final
 /// passes follow a restage.
 fn refuse_if_commented_copy_target_moved(
@@ -1031,8 +1116,11 @@ impl<'a> ObsClient<'a> {
     /// ANOTHER OBS instance (`target`): the cross-instance copy
     /// (`osc copypac --to-apiurl`). A server-side copy cannot span
     /// instances, so the transfer is client-side: the source's
-    /// expanded file listing is read, each file is downloaded as
-    /// bytes from the source and uploaded to the target. The copy is
+    /// expanded file listing is read, each file is streamed
+    /// through a temp file from the source and uploaded to the
+    /// target from that file, so no file is buffered in memory
+    /// and a source tarball past the transport's in-memory body
+    /// cap copies whole. The copy is
     /// always expanded: a link package copies as its resolved
     /// files, never as a link — a kept link would point at the
     /// source instance. The source is read through the authenticated
@@ -1088,10 +1176,10 @@ impl<'a> ObsClient<'a> {
     /// download cannot slip into the copy, and capped at the
     /// listing's size when it carries one: a body larger than
     /// its listing fails with `ContentTooLarge` during the
-    /// read instead of being buffered whole. The copy buffers
-    /// each file in memory, so a file over the transport's
-    /// body cap fails the copy with the same typed kind; a
-    /// size-less listing reads whole under that cap.
+    /// streamed read, leaving at most the listed size on disk.
+    /// A size-less listing has no trustworthy bound and streams
+    /// whole to the temp file. The temp file is removed when
+    /// the file's transfer finishes, on failure too.
     ///
     /// Returns the target revision after the copy, and how many
     /// files were copied and skipped. The revision is None when
@@ -1230,6 +1318,11 @@ impl<'a> ObsClient<'a> {
         let source_meta = self.package_meta(source_project, source_package)?;
         let listing =
             self.expanded_source_listing(source_project, source_package, &options.revision)?;
+        // The download pin, parsed once before the target is
+        // touched: the listing's srcmd5, else the requested
+        // revision. A malformed pin refuses here instead of
+        // after the target package is created.
+        let download_pin = copied_file_pin(listing.srcmd5.as_deref(), &options.revision)?;
         // The target's files, read on the authenticated route: the
         // public route cannot see a private target package, and a
         // package the public route cannot see must not read as
@@ -1308,8 +1401,7 @@ impl<'a> ObsClient<'a> {
                 source_package,
                 target_project,
                 target_package,
-                options,
-                &listing,
+                download_pin.as_ref(),
                 &target_files,
                 target_identity,
                 &to_copy,
@@ -1337,19 +1429,17 @@ impl<'a> ObsClient<'a> {
                 skipped += 1;
                 continue;
             }
-            let bytes = self.download_source_file(
+            let (_temp_dir, temp_file) = self.download_copied_file(
                 source_project,
                 source_package,
-                &entry.name,
-                entry.size,
-                listing.srcmd5.as_deref(),
-                &options.revision,
+                entry,
+                download_pin.as_ref(),
             )?;
-            let revision = target.upload_file_bytes_unchecked(
+            let revision = target.upload_file_from_path_unchecked(
                 target_project,
                 target_package,
                 &entry.name,
-                &bytes,
+                &temp_file,
                 dry_run,
                 options.force,
             )?;
@@ -1381,8 +1471,7 @@ impl<'a> ObsClient<'a> {
         source_package: &str,
         target_project: &str,
         target_package: &str,
-        options: &CopyOptions,
-        listing: &DirectoryListing,
+        download_pin: Option<&RevisionSpec>,
         target_files: &[SourceFile],
         target_identity: Option<TargetListingIdentity>,
         to_copy: &[&SourceFile],
@@ -1465,7 +1554,8 @@ impl<'a> ObsClient<'a> {
         };
         // Stage every copied file: no revision is created until
         // the commit below. The sha256 of each is kept for the
-        // server's hash challenge; the bytes are dropped.
+        // server's hash challenge; each temp file is dropped
+        // once its stage lands.
         let mut sha256s: HashMap<String, String> = HashMap::new();
         for entry in to_copy {
             let (md5, sha256) = self.stage_copied_file(
@@ -1475,8 +1565,7 @@ impl<'a> ObsClient<'a> {
                 target_project,
                 target_package,
                 entry,
-                listing.srcmd5.as_deref(),
-                options,
+                download_pin,
                 dry_run,
             )?;
             sha256s.insert(entry.name.clone(), sha256);
@@ -1568,8 +1657,7 @@ impl<'a> ObsClient<'a> {
                     target_project,
                     target_package,
                     entry,
-                    listing.srcmd5.as_deref(),
-                    options,
+                    download_pin,
                     dry_run,
                 )?;
                 sha256s.insert(name.clone(), sha256);
@@ -1624,9 +1712,11 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// Download one copied file from the source, verify it against
-    /// the listing's md5, and stage it on the target without a
-    /// revision. Returns the file's md5 and sha256: the md5 goes
+    /// Download one copied file from the source into a temp
+    /// file, verify it against the listing's md5, and stage
+    /// it on the target without a revision, streaming from
+    /// the temp file. Returns the file's md5 and sha256,
+    /// computed from the temp file in one pass: the md5 goes
     /// into the commit file list, the sha256 answers a hash
     /// challenge. A download whose md5 is not the listing's is
     /// refused before staging: the commit list would otherwise
@@ -1640,19 +1730,12 @@ impl<'a> ObsClient<'a> {
         target_project: &str,
         target_package: &str,
         entry: &SourceFile,
-        srcmd5: Option<&str>,
-        options: &CopyOptions,
+        download_pin: Option<&RevisionSpec>,
         dry_run: &DryRun,
     ) -> Result<(String, String), GeectlError> {
-        let bytes = self.download_source_file(
-            source_project,
-            source_package,
-            &entry.name,
-            entry.size,
-            srcmd5,
-            &options.revision,
-        )?;
-        let md5 = format!("{:x}", md5::compute(&bytes));
+        let (_temp_dir, temp_file) =
+            self.download_copied_file(source_project, source_package, entry, download_pin)?;
+        let (md5, sha256) = hash_copied_file(&temp_file)?;
         if let Some(listed) = &entry.md5
             && *listed != md5
         {
@@ -1664,15 +1747,11 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        let mut sha256 = String::with_capacity(64);
-        for byte in Sha256::digest(&bytes) {
-            sha256.push_str(&format!("{byte:02x}"));
-        }
-        target.put_file_staged_bytes(
+        target.put_file_staged_from_path(
             target_project,
             target_package,
             &entry.name,
-            &bytes,
+            &temp_file,
             dry_run,
         )?;
         Ok((md5, sha256))
@@ -1691,55 +1770,57 @@ impl<'a> ObsClient<'a> {
         self.expanded_directory_listing(project, package, revision.as_deref())
     }
 
-    /// Download one source file as bytes, pinned to the listing's
-    /// `srcmd5` when the listing carries one: the pin reads exactly
-    /// the files listed, never a newer revision that landed between
-    /// the listing and the download. Without a srcmd5, the requested
-    /// revision (or the latest) is used. The read is capped at
-    /// the listing's `size` when it carries one, so a body
-    /// larger than its listing refuses during the read; a
-    /// size-less listing reads whole. Either way the copy
-    /// buffers the file, so the transport's body cap bounds
-    /// the read and a file past it fails with
-    /// `ContentTooLarge`. An authenticated read, like the
-    /// listing.
-    fn download_source_file(
+    /// Download one copied file into a fresh temp file,
+    /// pinned to `download_pin` (the listing's `srcmd5`, else
+    /// the requested revision): the pin reads exactly the
+    /// files listed, never a newer revision that landed
+    /// between the listing and the download. The streamed
+    /// read is capped at the listing's `size` when it carries
+    /// one, so a body larger than its listing refuses with
+    /// `ContentTooLarge` during the read and at most the
+    /// listed size reaches disk; a size-less listing streams
+    /// whole. Either way nothing is buffered, so a file past
+    /// the transport's in-memory body cap downloads whole.
+    /// Returns the temp directory (kept alive by the caller
+    /// until the upload lands; dropping it removes the file,
+    /// on failure too) and the file's path inside it. An
+    /// authenticated read, like the listing.
+    fn download_copied_file(
         &self,
         project: &str,
         package: &str,
-        file: &str,
-        size: Option<u64>,
-        srcmd5: Option<&str>,
-        revision: &Option<String>,
-    ) -> Result<Vec<u8>, GeectlError> {
-        let mut query: Vec<(&str, &str)> = Vec::new();
-        if let Some(srcmd5) = srcmd5 {
-            query.push(("rev", srcmd5));
-        } else if let Some(revision) = revision {
-            query.push(("rev", revision.as_str()));
+        entry: &SourceFile,
+        download_pin: Option<&RevisionSpec>,
+    ) -> Result<(tempfile::TempDir, PathBuf), GeectlError> {
+        let temp_dir = tempfile::tempdir().map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot create a temp directory for the cross-instance copy: {e}"),
+            )
+        })?;
+        let temp_file = temp_dir.path().join("file");
+        match entry.size {
+            Some(size) => {
+                self.download_source_to_file_capped(
+                    project,
+                    package,
+                    &entry.name,
+                    download_pin,
+                    &temp_file,
+                    size,
+                )?;
+            }
+            None => {
+                self.download_source_to_file(
+                    project,
+                    package,
+                    &entry.name,
+                    download_pin,
+                    &temp_file,
+                )?;
+            }
         }
-        let url = build_url(&self.base, &["source", project, package, file], &query);
-        let Some(size) = size else {
-            return self.http.get_bytes(&url, &self.credentials);
-        };
-        // The capped in-memory read takes a cap between 1 and
-        // the transport limit: a listed size past the limit
-        // caps at the limit (the copy buffers the file, so
-        // past it the copy cannot proceed), and a listed
-        // empty file reads one byte so the check below — not
-        // the cap's own validation — refuses a non-empty body.
-        let cap = size.clamp(1, crate::http::MAX_BODY_BYTES as u64) as usize;
-        let bytes = self.http.get_bytes_capped(&url, &self.credentials, cap)?;
-        if bytes.len() as u64 > size {
-            return Err(GeectlError::new(
-                ErrorKind::ContentTooLarge,
-                format!(
-                    "download of {file} from {project}/{package} is {} bytes, over its listed size of {size} bytes",
-                    bytes.len()
-                ),
-            ));
-        }
-        Ok(bytes)
+        Ok((temp_dir, temp_file))
     }
 
     /// Copy project `source_project` to project `target_project` on OBS
@@ -5021,7 +5102,7 @@ mod tests {
         // Both files are downloaded pinned to the listing's srcmd5 —
         // and the service-generated file is never downloaded.
         assert_eq!(
-            http.get_bytes_calls(),
+            http.get_to_file_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef"
@@ -5037,7 +5118,7 @@ mod tests {
         );
         // Each download is capped at its listed size.
         assert_eq!(
-            http.get_bytes_capped_calls(),
+            http.get_to_file_capped_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef"
@@ -5147,7 +5228,7 @@ mod tests {
         // The staged downloads are capped at their listed
         // sizes, like the uncommented copy's.
         assert_eq!(
-            http.get_bytes_capped_calls()
+            http.get_to_file_capped_calls()
                 .iter()
                 .map(|(_, cap, _)| *cap)
                 .collect::<Vec<_>>(),
@@ -5166,7 +5247,7 @@ mod tests {
         // A body larger than its listing refuses during the
         // download with the typed kind, before anything is
         // uploaded: the listing size is the bound the copy
-        // budgets memory by.
+        // budgets the temp file by.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
@@ -5198,6 +5279,132 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
         assert!(http.put_bytes_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_caps_the_stream_at_a_listed_size_past_the_body_cap() {
+        // A listed size past the transport's in-memory body
+        // cap caps the streamed download at the listed size,
+        // never clamped to the cap: clamping was the ceiling
+        // that failed large-source copies.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.tar.gz\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"200000000\" mtime=\"1700000001\"/></directory>",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef",
+                &[0xED, 0xAB, 0xEE, 0xDB],
+            );
+        let http = cross_instance_target_missing(http).with_get(
+            &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let (source, target) = cross_instance_clients(&http);
+        let result = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(result.copied_files, 1);
+        assert_eq!(
+            http.get_to_file_capped_calls(),
+            vec![(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef"
+                    .to_string(),
+                200_000_000,
+                true
+            )]
+        );
+        assert_eq!(http.put_bytes_calls()[0].1, vec![0xED, 0xAB, 0xEE, 0xDB]);
+    }
+
+    #[test]
+    fn copy_package_to_instance_streams_a_size_less_listing_whole() {
+        // No listed size, no trustworthy bound: the download
+        // streams whole to the temp file instead of buffering
+        // under the transport cap.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef",
+                b"Name: foo\nVersion: 1.0\n",
+            );
+        let http = cross_instance_target_missing(http).with_get(
+            &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let (source, target) = cross_instance_clients(&http);
+        let result = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(result.copied_files, 1);
+        assert_eq!(http.get_to_file_calls().len(), 1);
+        assert!(http.get_to_file_capped_calls().is_empty());
+        assert_eq!(
+            http.put_bytes_calls()[0].1,
+            b"Name: foo\nVersion: 1.0\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn copy_package_to_instance_refuses_a_malformed_listing_srcmd5_before_creating() {
+        // The download pin is parsed before the target is
+        // touched: a malformed listing srcmd5 refuses with
+        // nothing created and nothing downloaded.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"not-an-md5\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(http.put_calls().is_empty());
+        assert!(http.get_to_file_calls().is_empty());
     }
 
     #[test]
@@ -5264,7 +5471,7 @@ mod tests {
         // spec is neither downloaded nor uploaded.
         assert!(http.put_calls().is_empty());
         assert_eq!(
-            http.get_bytes_calls(),
+            http.get_to_file_calls(),
             vec![(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef"
                     .to_string(),
@@ -5314,7 +5521,7 @@ mod tests {
                 true
             )]
         );
-        assert!(http.get_bytes_calls().is_empty());
+        assert!(http.get_to_file_calls().is_empty());
         assert!(http.put_calls().is_empty());
         assert!(http.put_bytes_calls().is_empty());
     }
@@ -5388,7 +5595,7 @@ mod tests {
         // all, so no empty package is left behind.
         assert!(http.put_calls().is_empty());
         assert!(http.put_bytes_calls().is_empty());
-        assert!(http.get_bytes_calls().is_empty());
+        assert!(http.get_to_file_calls().is_empty());
     }
 
     #[test]
@@ -5446,7 +5653,7 @@ mod tests {
         );
         // Only the tarball is downloaded and staged; the identical
         // spec is neither.
-        assert_eq!(http.get_bytes_calls().len(), 2);
+        assert_eq!(http.get_to_file_calls().len(), 2);
         let posts = http.post_calls();
         assert_eq!(posts.len(), 2);
         assert_eq!(
@@ -5680,7 +5887,7 @@ mod tests {
         );
         assert!(http.post_calls().is_empty());
         assert!(http.put_bytes_calls().is_empty());
-        assert!(http.get_bytes_calls().is_empty());
+        assert!(http.get_to_file_calls().is_empty());
     }
 
     #[test]
@@ -5832,7 +6039,7 @@ mod tests {
         assert!(err.to_string().contains("extra.txt"), "{err}");
         assert!(http.put_bytes_calls().is_empty());
         assert!(http.post_calls().is_empty());
-        assert!(http.get_bytes_calls().is_empty());
+        assert!(http.get_to_file_calls().is_empty());
     }
 
     #[test]
@@ -5937,7 +6144,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "case {label}");
             assert!(http.get_calls().is_empty(), "case {label}");
-            assert!(http.get_bytes_calls().is_empty(), "case {label}");
+            assert!(http.get_to_file_calls().is_empty(), "case {label}");
             assert!(http.put_calls().is_empty(), "case {label}");
             assert!(http.put_bytes_calls().is_empty(), "case {label}");
         }
@@ -5973,7 +6180,7 @@ mod tests {
         // Three reads plus the one guard lookup: the per-file
         // uploads run unchecked, so the guard reads once per copy.
         assert_eq!(http.get_calls().len(), 4);
-        assert_eq!(http.get_bytes_calls().len(), 2);
+        assert_eq!(http.get_to_file_calls().len(), 2);
         // The target package is created with title and description
         // only: no scmsync marker is carried over, so the target
         // never syncs from git.
@@ -6018,7 +6225,7 @@ mod tests {
         assert!(err.to_string().contains("_link"), "{err}");
         assert!(http.put_calls().is_empty());
         assert!(http.put_bytes_calls().is_empty());
-        assert!(http.get_bytes_calls().is_empty());
+        assert!(http.get_to_file_calls().is_empty());
     }
     #[test]
     fn copy_package_to_instance_pins_download_to_the_requested_revision_without_a_srcmd5() {
@@ -6056,9 +6263,58 @@ mod tests {
             .unwrap();
         assert_eq!(result.copied_files, 1);
         assert_eq!(
-            http.get_bytes_calls(),
+            http.get_to_file_calls(),
             vec![(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=2".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn copy_package_to_instance_latest_revision_downloads_unpinned_without_a_srcmd5() {
+        // `latest` is the caller's spelling of no pin: the
+        // listing read carries it, the download reads the
+        // latest revision without a `rev`.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1&rev=latest",
+                "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec",
+                b"Name: foo\n",
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let http = cross_instance_target_missing(http);
+        let (source, target) = cross_instance_clients(&http);
+        let options = CopyOptions {
+            revision: Some("latest".to_string()),
+            ..CopyOptions::default()
+        };
+        let result = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(result.copied_files, 1);
+        assert_eq!(
+            http.get_to_file_calls(),
+            vec![(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec".to_string(),
                 true
             )]
         );

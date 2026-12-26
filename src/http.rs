@@ -1316,6 +1316,31 @@ pub trait HttpClient: Sync {
             "this HTTP client cannot upload binary bodies",
         ))
     }
+    /// PUT the file at `path` as `application/octet-stream`,
+    /// streaming it from disk: the file counterpart of
+    /// [`HttpClient::put_bytes`], without buffering the body, so
+    /// a file past the in-memory body cap uploads whole. Same
+    /// transport guard and retry policy; a retry re-opens the
+    /// file and sends it from byte zero, like the streamed
+    /// download restarts. The declared `Content-Length` is the
+    /// file's length when the attempt opens it, so the caller
+    /// must not mutate the file while the upload runs. A file
+    /// that cannot be opened, or is not a regular file, refuses
+    /// with `InvalidInput` before any request. The default
+    /// implementation refuses, like [`HttpClient::put_bytes`].
+    /// [`UreqClient`] overrides it.
+    fn put_file_path(
+        &self,
+        url: &str,
+        path: &Path,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        let _ = (url, path, credentials);
+        Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "this HTTP client cannot stream uploads from disk",
+        ))
+    }
     fn delete(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError>;
     /// DELETE with a JSON body and explicit credentials. The `delete`
     /// counterpart of `post_json_with`: the same `application/json`
@@ -3467,6 +3492,97 @@ impl UreqClient {
         })
     }
 
+    /// PUT the file at `path` with an explicit content type,
+    /// streaming it from disk: the file caller of the retry
+    /// loop, beside `put_bytes_with_content_type`. The file is
+    /// validated before the loop — a missing or non-regular
+    /// file refuses before any request — and re-opened per
+    /// attempt, so a retry sends the whole file again. The
+    /// `Content-Length` header carries the opened file's
+    /// length: ureq respects a caller-set length and writes
+    /// the reader raw instead of chunking it, which is the
+    /// framing the OBS file PUT has always carried.
+    fn put_path_with_content_type(
+        &self,
+        url: &str,
+        path: &Path,
+        content_type: &str,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        let open_upload_file = |path: &Path| -> Result<std::fs::File, GeectlError> {
+            let file = std::fs::File::open(path).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("cannot read {}: {e}", path.display()),
+                )
+            })?;
+            let metadata = file.metadata().map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("cannot read {}: {e}", path.display()),
+                )
+            })?;
+            if !metadata.is_file() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("cannot read {}: not a regular file", path.display()),
+                ));
+            }
+            Ok(file)
+        };
+        // Validate before the retry loop: an unreadable file
+        // must not cost an authenticated request, and the
+        // per-attempt re-open below then only fails if the
+        // file vanished mid-upload.
+        drop(open_upload_file(path)?);
+        self.execute_with_retries(
+            "PUT",
+            url,
+            credentials,
+            true,
+            true,
+            false,
+            ErrorKind::ServerError,
+            |_| false,
+            || {
+                let file = open_upload_file(path)?;
+                let len = file
+                    .metadata()
+                    .map(|metadata| metadata.len())
+                    .map_err(|e| {
+                        GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!("cannot read {}: {e}", path.display()),
+                        )
+                    })?;
+                let request = self
+                    .agent
+                    .put(url)
+                    .header("Content-Type", content_type)
+                    .header("Content-Length", &len.to_string())
+                    .header("Accept", "application/xml");
+                let (request, applied) = self.apply_auth(request, url, credentials)?;
+                if self.debug.bodies_enabled() {
+                    self.debug.emit(&format!(
+                        "http: PUT {} request body ({len} bytes): <binary, not shown>",
+                        url_path(url)
+                    ));
+                }
+                Ok((
+                    request.send(ureq::SendBody::from_owned_reader(file)),
+                    applied,
+                ))
+            },
+            |resp, _attempt| {
+                let body = self.read_response_body(resp.into_body().into_reader(), "PUT", url)?;
+                self.debug_body("response", "PUT", url, &body);
+                Ok(body)
+            },
+            None,
+            MAX_BODY_BYTES,
+        )
+    }
+
     fn delete_inner(
         &self,
         url: &str,
@@ -5108,6 +5224,15 @@ impl HttpClient for UreqClient {
         credentials: &Credentials,
     ) -> Result<String, GeectlError> {
         self.put_bytes_with_content_type(url, body, "application/octet-stream", credentials)
+    }
+
+    fn put_file_path(
+        &self,
+        url: &str,
+        path: &Path,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        self.put_path_with_content_type(url, path, "application/octet-stream", credentials)
     }
 
     fn delete(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError> {
@@ -12575,6 +12700,102 @@ pub(crate) mod tests {
         );
         handle.join().expect("server thread");
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn put_file_path_streams_the_file_with_its_content_length() {
+        // The file PUT streams from disk under a declared
+        // Content-Length — never chunked, never buffered — so
+        // a file past the in-memory body cap uploads whole
+        // with the framing the OBS file PUT has always carried.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foo.tar.gz");
+        let body: &[u8] = b"PK\x03\x04\x00binary\xc3\xa9";
+        std::fs::write(&path, body).unwrap();
+        let server = LoopbackServer::serve("<revision>1</revision>");
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        assert_eq!(
+            client
+                .put_file_path(&server.url(), &path, &Credentials::None)
+                .unwrap(),
+            "<revision>1</revision>"
+        );
+        let request = server.request().expect("server recorded the request");
+        assert!(
+            request.starts_with("PUT /test HTTP/1.1\r\n"),
+            "PUT method line wrong; request: {request}"
+        );
+        assert!(
+            request
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("content-type: application/octet-stream")),
+            "PUT file path must carry Content-Type: application/octet-stream; request: {request}"
+        );
+        assert!(
+            request
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case(&format!("content-length: {}", body.len()))),
+            "PUT file path must declare the file length; request: {request}"
+        );
+        assert!(
+            !request
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:")),
+            "PUT file path must not chunk; request: {request}"
+        );
+        let sent_body = request
+            .split("\r\n\r\n")
+            .nth(1)
+            .expect("request has a body");
+        assert_eq!(sent_body.as_bytes(), body);
+    }
+
+    #[test]
+    fn put_file_path_retries_after_500_reopening_the_file() {
+        // A retry re-opens the file and sends it from byte
+        // zero: the first attempt consumed its reader, so a
+        // shared reader would send an empty or truncated
+        // second body.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foo.bin");
+        std::fs::write(&path, b"PK\x03\x04").unwrap();
+        let (port, count, handle) = serve_500_then_ok();
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = format!("http://127.0.0.1:{port}/source/home:alice/foo/foo.bin");
+        assert_eq!(
+            client
+                .put_file_path(&url, &path, &Credentials::None)
+                .unwrap(),
+            "<status code=\"ok\" />"
+        );
+        handle.join().expect("server thread");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn put_file_path_refuses_a_missing_or_non_regular_file() {
+        // Validation runs before any request: a missing file
+        // and a directory are input errors naming the path,
+        // never a half-sent upload.
+        let dir = tempfile::tempdir().unwrap();
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let missing = dir.path().join("missing.tar.gz");
+        let err = client
+            .put_file_path(
+                "https://api.example.org/source/home:alice/foo/missing.tar.gz",
+                &missing,
+                &Credentials::None,
+            )
+            .expect_err("a missing file must refuse");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = client
+            .put_file_path(
+                "https://api.example.org/source/home:alice/foo/dir",
+                dir.path(),
+                &Credentials::None,
+            )
+            .expect_err("a directory must refuse");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]

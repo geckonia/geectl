@@ -241,6 +241,7 @@ pub(crate) struct FakeHttp {
     get_to_file_error_sequences: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     get_to_file_cap_errors: Mutex<HashSet<String>>,
     get_to_file_calls: Mutex<Vec<(String, bool)>>,
+    get_to_file_capped_calls: Mutex<Vec<(String, u64, bool)>>,
     mirror_files: Mutex<HashMap<String, Vec<u8>>>,
     mirror_redirects: Mutex<HashMap<String, String>>,
     mirror_errors: Mutex<HashMap<String, ErrorKind>>,
@@ -322,6 +323,7 @@ impl FakeHttp {
             get_to_file_error_sequences: Mutex::new(HashMap::new()),
             get_to_file_cap_errors: Mutex::new(HashSet::new()),
             get_to_file_calls: Mutex::new(Vec::new()),
+            get_to_file_capped_calls: Mutex::new(Vec::new()),
             mirror_files: Mutex::new(HashMap::new()),
             mirror_redirects: Mutex::new(HashMap::new()),
             mirror_errors: Mutex::new(HashMap::new()),
@@ -1058,6 +1060,11 @@ impl FakeHttp {
         self.get_to_file_calls.lock().unwrap().clone()
     }
 
+    /// The capped streamed downloads in order: URL, cap, authed.
+    pub(crate) fn get_to_file_capped_calls(&self) -> Vec<(String, u64, bool)> {
+        self.get_to_file_capped_calls.lock().unwrap().clone()
+    }
+
     /// The mirror downloads in order (url, authed): one entry per
     /// hop, so a test can assert a redirect was followed (two
     /// entries) or a dead mirror was tried once (one entry).
@@ -1282,6 +1289,13 @@ impl FakeHttp {
             .lock()
             .unwrap()
             .push((url.to_string(), authed));
+        if let Some(max_bytes) = max_bytes {
+            self.get_to_file_capped_calls.lock().unwrap().push((
+                url.to_string(),
+                max_bytes,
+                authed,
+            ));
+        }
         if let Some(kind) = self
             .get_to_file_error_sequences
             .lock()
@@ -1354,12 +1368,26 @@ impl FakeHttp {
                 ),
             ));
         }
+        // One canned body per URL whichever shape reads it,
+        // like `get_bytes_inner`: an explicit streamed can
+        // wins, then the byte can, then the text can — so a
+        // fixture canned for the buffered read keeps working
+        // when the read streams to a file instead.
         let body = self
             .get_to_file
             .lock()
             .unwrap()
             .get(url)
             .cloned()
+            .or_else(|| self.get_bytes.lock().unwrap().get(url).cloned())
+            .or_else(|| {
+                self.gets
+                    .lock()
+                    .unwrap()
+                    .get(url)
+                    .cloned()
+                    .map(String::into_bytes)
+            })
             .ok_or_else(|| {
                 GeectlError::new(
                     ErrorKind::NetworkError,
@@ -2139,6 +2167,25 @@ impl HttpClient for FakeHttp {
                     format!("no canned PUT bytes response for {url}"),
                 )
             })
+    }
+
+    fn put_file_path(
+        &self,
+        url: &str,
+        path: &std::path::Path,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        // The streamed file PUT records like the byte PUT —
+        // the file's bytes verbatim — so a test asserts what
+        // landed whichever shape uploaded it. A missing file
+        // refuses like the real client.
+        let body = std::fs::read(path).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("cannot read {}: {e}", path.display()),
+            )
+        })?;
+        self.put_bytes(url, &body, credentials)
     }
 }
 
