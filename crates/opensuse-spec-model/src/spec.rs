@@ -593,6 +593,19 @@ impl SectionKind {
             .map(|(name, _)| *name)
             .expect("every kind is in the table")
     }
+
+    /// The bare canonical name, without the `%`.
+    pub fn name(self) -> &'static str {
+        self.as_str().strip_prefix('%').expect("tokens carry the %")
+    }
+
+    /// Every section kind, in table order: the enumeration
+    /// composition matching needs, over the one table, so a
+    /// consumer never keeps its own name list beside the
+    /// classification.
+    pub fn iter() -> impl Iterator<Item = SectionKind> {
+        SectionKind::TABLE.iter().map(|(_, kind)| *kind)
+    }
 }
 
 /// Whether a directive token opens a spec section, ending any
@@ -635,7 +648,9 @@ pub enum ConditionalKind {
     IfNos,
     Elif,
     ElifArch,
+    ElifNArch,
     ElifOs,
+    ElifNos,
     Else,
     EndIf,
 }
@@ -649,7 +664,9 @@ impl ConditionalKind {
         ("%ifnos", ConditionalKind::IfNos),
         ("%elif", ConditionalKind::Elif),
         ("%elifarch", ConditionalKind::ElifArch),
+        ("%elifnarch", ConditionalKind::ElifNArch),
         ("%elifos", ConditionalKind::ElifOs),
+        ("%elifnos", ConditionalKind::ElifNos),
         ("%else", ConditionalKind::Else),
         ("%endif", ConditionalKind::EndIf),
     ];
@@ -693,7 +710,9 @@ impl ConditionalKind {
             self,
             ConditionalKind::Elif
                 | ConditionalKind::ElifArch
+                | ConditionalKind::ElifNArch
                 | ConditionalKind::ElifOs
+                | ConditionalKind::ElifNos
                 | ConditionalKind::Else
         )
     }
@@ -702,6 +721,17 @@ impl ConditionalKind {
     /// (`%endif`).
     pub fn is_closer(self) -> bool {
         self == ConditionalKind::EndIf
+    }
+
+    /// The bare canonical name, without the `%`.
+    pub fn name(self) -> &'static str {
+        self.as_str().strip_prefix('%').expect("tokens carry the %")
+    }
+
+    /// Every conditional kind, in table order, over the one
+    /// table (see [`SectionKind::iter`]).
+    pub fn iter() -> impl Iterator<Item = ConditionalKind> {
+        ConditionalKind::TABLE.iter().map(|(_, kind)| *kind)
     }
 }
 
@@ -730,6 +760,7 @@ pub enum ParserDirectiveKind {
     BcondWith,
     BcondWithout,
     Include,
+    Load,
     Dnl,
 }
 
@@ -742,6 +773,7 @@ impl ParserDirectiveKind {
         ("%bcond_with", ParserDirectiveKind::BcondWith),
         ("%bcond_without", ParserDirectiveKind::BcondWithout),
         ("%include", ParserDirectiveKind::Include),
+        ("%load", ParserDirectiveKind::Load),
         ("%dnl", ParserDirectiveKind::Dnl),
     ];
 
@@ -762,6 +794,17 @@ impl ParserDirectiveKind {
             .map(|(name, _)| *name)
             .expect("every kind is in the table")
     }
+
+    /// The bare canonical name, without the `%`.
+    pub fn name(self) -> &'static str {
+        self.as_str().strip_prefix('%').expect("tokens carry the %")
+    }
+
+    /// Every parser-directive kind, in table order, over the
+    /// one table (see [`SectionKind::iter`]).
+    pub fn iter() -> impl Iterator<Item = ParserDirectiveKind> {
+        ParserDirectiveKind::TABLE.iter().map(|(_, kind)| *kind)
+    }
 }
 
 /// Whether a directive token is a parser directive: the
@@ -774,6 +817,193 @@ impl ParserDirectiveKind {
 /// these and still counts.
 pub fn is_parser_directive(token: &str) -> bool {
     ParserDirectiveKind::classify(token).is_some()
+}
+
+/// The separator rpm accepts between a definition keyword,
+/// its options, and the defined name: space and tab only.
+/// A form feed, CR, or VT there is malformed in rpm, never
+/// a separator this model reads past.
+fn is_separator_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t')
+}
+
+fn trim_separator_start(text: &str) -> &str {
+    text.trim_start_matches(is_separator_whitespace)
+}
+
+/// What [`skip_define_options`] judged: the text after the
+/// options and whether they expand the body at definition
+/// time (`-e`) or define globally (`-g`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DefineOptions<'a> {
+    /// The text after the skipped options.
+    pub rest: &'a str,
+    /// `-e` was present: the body expands at definition.
+    pub expand: bool,
+    /// `-g` was present: the definition is global.
+    pub global: bool,
+}
+
+/// Skip `%define` option tokens (`-e`/`-g`, combined,
+/// separate, or glued to the keyword or the name) before
+/// the defined name. Only `%define` takes options in rpm;
+/// a caller counting definition constructs conservatively
+/// may skip them after `%global`/`%undefine` too, where rpm
+/// errors, so an option-bearing spelling never hides a
+/// name from the count. A dash run carrying any other
+/// letter is no option and stops the skip.
+pub fn skip_define_options(rest: &str) -> DefineOptions<'_> {
+    let mut rest = rest;
+    let mut expand = false;
+    let mut global = false;
+    loop {
+        let trimmed = trim_separator_start(rest);
+        let Some(after_dash) = trimmed.strip_prefix('-') else {
+            return DefineOptions {
+                rest: trimmed,
+                expand,
+                global,
+            };
+        };
+        let run = after_dash
+            .find(|c: char| c != 'e' && c != 'g')
+            .unwrap_or(after_dash.len());
+        if run == 0 {
+            return DefineOptions {
+                rest: trimmed,
+                expand,
+                global,
+            };
+        }
+        expand |= after_dash[..run].contains('e');
+        global |= after_dash[..run].contains('g');
+        rest = &after_dash[run..];
+        if !rest.starts_with(is_separator_whitespace) {
+            // Attached to the name: the name starts here.
+            return DefineOptions {
+                rest,
+                expand,
+                global,
+            };
+        }
+    }
+}
+
+/// One macro definition: a `%define`/`%global` line or the
+/// argument of a brace form (`%{define:name body}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MacroDefinition<'a> {
+    /// `Define` or `Global`, as written.
+    pub kind: ParserDirectiveKind,
+    /// The defined macro name.
+    pub name: &'a str,
+    /// The definition body, separator-trimmed at the start;
+    /// empty when none is written.
+    pub body: &'a str,
+    /// The definition is global: `%global`, or `%define -g`.
+    pub global: bool,
+    /// The body expands at definition time: `%global`, or
+    /// `%define` with `-e` or `-g`.
+    pub expand_at_definition: bool,
+    /// `Some(spec)` for a parametric definition, where the
+    /// spec is the getopt option string; `None` is plain.
+    pub options: Option<&'a str>,
+}
+
+fn definition_from_argument<'a>(
+    argument: &'a str,
+    global_keyword: bool,
+) -> Option<MacroDefinition<'a>> {
+    let (rest, expand, option_global) = if global_keyword {
+        (trim_separator_start(argument), false, false)
+    } else {
+        let options = skip_define_options(argument);
+        (options.rest, options.expand, options.global)
+    };
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, tail) = rest.split_at(end);
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    let (body, options) = if let Some(params) = tail.strip_prefix('(') {
+        let close = params.find(')')?;
+        (
+            trim_separator_start(&params[close + 1..]),
+            Some(&params[..close]),
+        )
+    } else {
+        (trim_separator_start(tail), None)
+    };
+    Some(MacroDefinition {
+        kind: if global_keyword {
+            ParserDirectiveKind::Global
+        } else {
+            ParserDirectiveKind::Define
+        },
+        name,
+        body,
+        global: global_keyword || option_global,
+        expand_at_definition: global_keyword || expand || option_global,
+        options,
+    })
+}
+
+/// Parse a plain `%define`/`%global` line, exact-case like
+/// rpm (`%DEFINE` defines nothing): the keyword, optional
+/// `-e`/`-g` options on `%define`, the name, an optional
+/// parametric option list, and the body. Leading whitespace
+/// indent is skipped, as the document model reads it; the
+/// separator after the keyword stays space/tab only, and
+/// any other leading text is no definition.
+pub fn parse_macro_definition(line: &str) -> Option<MacroDefinition<'_>> {
+    let trimmed = line.trim_start();
+    let (global_keyword, rest) =
+        [("%global", true), ("%define", false)]
+            .iter()
+            .find_map(|(keyword, global)| {
+                trimmed
+                    .strip_prefix(keyword)
+                    .filter(|rest| {
+                        rest.starts_with(is_separator_whitespace)
+                            || (!global && rest.starts_with('-'))
+                    })
+                    .map(|rest| (*global, rest))
+            })?;
+    definition_from_argument(rest, global_keyword)
+}
+
+/// Parse the argument of a brace definition form
+/// (`%{define:name body}` / `%{global:name body}`): the
+/// text after the keyword and its separator, judged by the
+/// same name/options/body reading as the plain line.
+pub fn parse_macro_definition_argument(
+    argument: &str,
+    global_keyword: bool,
+) -> Option<MacroDefinition<'_>> {
+    definition_from_argument(argument, global_keyword)
+}
+
+/// Parse a plain `%undefine name` line, exact-case: the
+/// undefined name, or `None`. Extra words after a space/tab
+/// separator still undefine in rpm; trailing text glued to
+/// the name with anything else does not.
+pub fn parse_macro_undefinition(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = trimmed
+        .strip_prefix("%undefine")
+        .filter(|rest| rest.starts_with(is_separator_whitespace))?;
+    let rest = trim_separator_start(rest);
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, tail) = rest.split_at(end);
+    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && (tail.is_empty() || tail.starts_with(is_separator_whitespace)))
+    .then_some(name)
 }
 
 /// The number of a numbered tag definition: absent (bare
@@ -3219,6 +3449,136 @@ mod tests {
             assert_eq!(kind.as_str(), *token);
             assert_eq!(SectionKind::classify(token), Some(*kind));
         }
+    }
+
+    #[test]
+    fn kind_enumeration_round_trips_over_the_one_table() {
+        // Enumeration is the table: every kind classifies
+        // from its token, names are bare, no duplicates.
+        let sections: Vec<_> = SectionKind::iter().collect();
+        assert_eq!(sections.len(), SectionKind::TABLE.len());
+        for kind in &sections {
+            assert_eq!(SectionKind::classify(kind.as_str()), Some(*kind));
+            assert_eq!(kind.name(), &kind.as_str()[1..]);
+        }
+        let mut names: Vec<_> = sections.iter().map(|kind| kind.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), sections.len());
+
+        let conditionals: Vec<_> = ConditionalKind::iter().collect();
+        assert_eq!(conditionals.len(), ConditionalKind::TABLE.len());
+        for kind in &conditionals {
+            assert_eq!(ConditionalKind::classify(kind.as_str()), Some(*kind));
+            assert_eq!(kind.name(), &kind.as_str()[1..]);
+            // Exactly one of opener/branch/closer.
+            let roles = [kind.is_opener(), kind.is_branch(), kind.is_closer()]
+                .iter()
+                .filter(|role| **role)
+                .count();
+            assert_eq!(roles, 1, "{kind:?}");
+        }
+        assert_eq!(
+            ConditionalKind::classify("%elifnarch"),
+            Some(ConditionalKind::ElifNArch)
+        );
+        assert_eq!(
+            ConditionalKind::classify("%elifnos"),
+            Some(ConditionalKind::ElifNos)
+        );
+        assert!(ConditionalKind::ElifNArch.is_branch());
+        assert!(ConditionalKind::ElifNos.is_branch());
+
+        let directives: Vec<_> = ParserDirectiveKind::iter().collect();
+        assert_eq!(directives.len(), ParserDirectiveKind::TABLE.len());
+        for kind in &directives {
+            assert_eq!(ParserDirectiveKind::classify(kind.as_str()), Some(*kind));
+            assert_eq!(kind.name(), &kind.as_str()[1..]);
+        }
+        assert_eq!(
+            ParserDirectiveKind::classify("%load"),
+            Some(ParserDirectiveKind::Load)
+        );
+        assert_eq!(ParserDirectiveKind::classify("%Load"), None);
+    }
+
+    #[test]
+    fn macro_definition_parsing_judges_options_and_forms() {
+        let plain = parse_macro_definition("%define flavor vanilla").expect("plain");
+        assert_eq!(plain.kind, ParserDirectiveKind::Define);
+        assert_eq!(plain.name, "flavor");
+        assert_eq!(plain.body, "vanilla");
+        assert!(!plain.global && !plain.expand_at_definition);
+        assert_eq!(plain.options, None);
+
+        let global = parse_macro_definition("%global flavor vanilla").expect("global");
+        assert_eq!(global.kind, ParserDirectiveKind::Global);
+        assert!(global.global && global.expand_at_definition);
+
+        // Options: separate, combined, glued to keyword/name.
+        for line in [
+            "%define -e -g flavor vanilla",
+            "%define -eg flavor vanilla",
+            "%define-eg flavor vanilla",
+            "%define -egflavor vanilla",
+        ] {
+            let def = parse_macro_definition(line).expect(line);
+            assert_eq!(def.name, "flavor", "{line}");
+            assert!(def.global && def.expand_at_definition, "{line}");
+        }
+        let expand_only = parse_macro_definition("%define -e flavor vanilla").expect("-e");
+        assert!(!expand_only.global && expand_only.expand_at_definition);
+
+        // Parametric: options spec, body after the list.
+        let param = parse_macro_definition("%define greet(n:) hello %{-n*}").expect("param");
+        assert_eq!(param.name, "greet");
+        assert_eq!(param.options, Some("n:"));
+        assert_eq!(param.body, "hello %{-n*}");
+        assert_eq!(parse_macro_definition("%define greet(n: hello"), None);
+
+        // Exact-case and exact keyword; malformed separator
+        // (form feed) is no definition; bad names neither.
+        assert_eq!(parse_macro_definition("%DEFINE flavor vanilla"), None);
+        assert_eq!(parse_macro_definition("%definefoo bar"), None);
+        assert_eq!(parse_macro_definition("%define\u{c}flavor vanilla"), None);
+        assert_eq!(parse_macro_definition("%define 9lives x"), None);
+        assert_eq!(parse_macro_definition("%define"), None);
+        assert_eq!(parse_macro_definition("Name: flavor"), None);
+
+        // Brace argument form judges the same reading.
+        let brace = parse_macro_definition_argument("-g flavor vanilla", false).expect("brace");
+        assert_eq!(brace.name, "flavor");
+        assert!(brace.global && brace.expand_at_definition);
+        let brace_global =
+            parse_macro_definition_argument("flavor vanilla", true).expect("brace global");
+        assert_eq!(brace_global.kind, ParserDirectiveKind::Global);
+
+        // skip_define_options stops at a non-option dash run.
+        let skipped = skip_define_options(" -e -x flavor");
+        assert_eq!(skipped.rest, "-x flavor");
+        assert!(skipped.expand && !skipped.global);
+
+        // Undefinition: extra separated words still count,
+        // glued trailing text does not.
+        assert_eq!(parse_macro_undefinition("%undefine flavor"), Some("flavor"));
+        assert_eq!(
+            parse_macro_undefinition("%undefine flavor extra"),
+            Some("flavor")
+        );
+        assert_eq!(parse_macro_undefinition("%undefine flavor!"), None);
+        assert_eq!(parse_macro_undefinition("%UNDEFINE flavor"), None);
+        assert_eq!(parse_macro_undefinition("%undefine 9lives"), None);
+
+        // Whitespace indent (form feed / VT included, as the
+        // document model reads it) still defines; the
+        // separator after the keyword stays space/tab only.
+        let indented = parse_macro_definition("\u{c}%global flavor vanilla").expect("FF indent");
+        assert_eq!(indented.name, "flavor");
+        assert!(parse_macro_definition("\u{b} %define flavor vanilla").is_some());
+        assert_eq!(
+            parse_macro_undefinition("\u{c}%undefine flavor"),
+            Some("flavor")
+        );
     }
 
     #[test]

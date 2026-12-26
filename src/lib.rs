@@ -188,12 +188,14 @@ pub(crate) mod signature_auth;
 pub mod spec {
     pub use opensuse_source_validator::document;
     pub use opensuse_source_validator::spec::{
-        ConditionalKind, DirectiveLine, NumberedTagDefinition, ParserDirectiveKind, SectionKind,
-        SpecInfo, TARBALL_SUFFIXES, TagLine, TagNumber, expand_source_value, extract_spec_version,
-        glob_match, has_unresolved_macro, is_conditional_directive, is_parser_directive,
-        is_spec_section_directive, numbered_tag_definition, parse_directive_line, parse_spec,
-        parse_tag_line, resolves_via_obscpio, source_value_matches, source_value_matches_expanded,
-        spec_section_name, spec_tag,
+        ConditionalKind, DefineOptions, DirectiveLine, MacroDefinition, NumberedTagDefinition,
+        ParserDirectiveKind, SectionKind, SpecInfo, TARBALL_SUFFIXES, TagLine, TagNumber,
+        expand_source_value, extract_spec_version, glob_match, has_unresolved_macro,
+        is_conditional_directive, is_parser_directive, is_spec_section_directive,
+        numbered_tag_definition, parse_directive_line, parse_macro_definition,
+        parse_macro_definition_argument, parse_macro_undefinition, parse_spec, parse_tag_line,
+        resolves_via_obscpio, skip_define_options, source_value_matches,
+        source_value_matches_expanded, spec_section_name, spec_tag,
     };
 }
 pub mod staging;

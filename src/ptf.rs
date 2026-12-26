@@ -509,11 +509,13 @@ impl<'a> Iterator for PreambleScanner<'a> {
                         self.inactive_depth = Some(self.conditional_depth);
                     }
                 }
-                b"%else" | b"%elif" | b"%elifarch" | b"%elifos" | b"%endif" => {
+                _ if conditional_kind(directive)
+                    .is_some_and(|kind| kind.is_branch() || kind.is_closer()) =>
+                {
                     if self.inactive_depth == Some(self.conditional_depth) {
                         self.inactive_depth = None;
                     }
-                    if directive == b"%endif" {
+                    if conditional_kind(directive).is_some_and(|kind| kind.is_closer()) {
                         self.conditional_depth = self.conditional_depth.saturating_sub(1);
                     }
                 }
@@ -615,62 +617,27 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
 }
 
 /// Whether a directive token opens a spec conditional, for
-/// the shared preamble scanner. Exact-case, like rpm and
-/// `ConditionalKind::classify` in the spec model: `%IF` and
+/// the shared preamble scanner. Exact-case, like rpm:
+/// `ConditionalKind::classify` in the spec model, `%IF` and
 /// `%IfArch` open nothing.
+fn conditional_kind(directive: &[u8]) -> Option<crate::spec::ConditionalKind> {
+    std::str::from_utf8(directive)
+        .ok()
+        .and_then(crate::spec::ConditionalKind::classify)
+}
+
 fn is_conditional_open(directive: &[u8]) -> bool {
-    matches!(
-        directive,
-        b"%if" | b"%ifarch" | b"%ifnarch" | b"%ifos" | b"%ifnos"
-    )
+    conditional_kind(directive).is_some_and(|kind| kind.is_opener())
 }
 
 /// Whether a directive token opens a spec section.
-/// Case-insensitive, like rpm and `SectionKind::classify`
-/// in the spec model: `%PREP` and `%Package` are sections.
+/// Case-insensitive, like rpm: `SectionKind::classify` in
+/// the spec model, `%PREP` and `%Package` are sections.
 fn is_spec_section(directive: &[u8]) -> bool {
-    const SECTIONS: &[&[u8]] = &[
-        b"%package",
-        b"%description",
-        b"%prep",
-        b"%generate_buildrequires",
-        b"%conf",
-        b"%build",
-        b"%install",
-        b"%check",
-        b"%clean",
-        b"%pre",
-        b"%post",
-        b"%preun",
-        b"%postun",
-        b"%pretrans",
-        b"%posttrans",
-        b"%preuntrans",
-        b"%postuntrans",
-        b"%trigger",
-        b"%triggerin",
-        b"%triggerprein",
-        b"%triggerun",
-        b"%triggerpostun",
-        b"%filetrigger",
-        b"%filetriggerin",
-        b"%filetriggerun",
-        b"%filetriggerpostun",
-        b"%transfiletrigger",
-        b"%transfiletriggerin",
-        b"%transfiletriggerun",
-        b"%transfiletriggerpostun",
-        b"%verifyscript",
-        b"%sepolicy",
-        b"%files",
-        b"%changelog",
-        b"%patchlist",
-        b"%sourcelist",
-        b"%end",
-    ];
-    SECTIONS
-        .iter()
-        .any(|section| directive.eq_ignore_ascii_case(section))
+    std::str::from_utf8(directive)
+        .ok()
+        .and_then(crate::spec::SectionKind::classify)
+        .is_some()
 }
 
 // RPM counts braces, parentheses, and brackets independently across physical lines.
@@ -859,6 +826,8 @@ mod tests {
         for spec in [
             "Name: foo\n%package sub\nRelease: 2\n",
             "%if 0\nRelease: 1\n%else\nRelease: 2\n%endif\n",
+            "%if 0\nRelease: 9\n%elifnarch x86_64\nRelease: 1\n%endif\nRelease: 3\n",
+            "%if 0\nRelease: 9\n%elifnos linux\nRelease: 1\n%endif\nRelease: 3\n",
             "Release: 1\\\n.2\n",
             "Release: %{lua:\nprint(7)\n}\n",
             "Release: %{lua: print(7) -- %( { ) }\n}\n",

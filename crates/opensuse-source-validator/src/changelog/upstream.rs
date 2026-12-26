@@ -619,18 +619,35 @@ fn collect_defs(text: &str) -> std::collections::HashMap<String, Option<String>>
         if line.macro_depth > 0 {
             continue;
         }
-        let crate::document::LineKind::ParserDirective(directive) = &line.kind else {
-            continue;
+        // ParserDirective lines, plus the glued-option
+        // spelling (`%define-eg name body`) the document
+        // classifies as a plain directive: both judge by
+        // the one typed definition reader, so options and
+        // parametric forms key the defined name, never an
+        // option token.
+        let candidate = match &line.kind {
+            crate::document::LineKind::ParserDirective(directive)
+                if matches!(
+                    directive.kind,
+                    crate::spec::ParserDirectiveKind::Define
+                        | crate::spec::ParserDirectiveKind::Global
+                ) =>
+            {
+                true
+            }
+            crate::document::LineKind::Directive(_) => true,
+            _ => false,
         };
-        if !matches!(
-            directive.kind,
-            crate::spec::ParserDirectiveKind::Define | crate::spec::ParserDirectiveKind::Global
-        ) {
+        if !candidate {
             continue;
         }
-        if let Some((key, val)) = directive.args.split_once(|c: char| c.is_whitespace()) {
-            let val = val.trim().to_string();
-            let entry = defs.entry(key.to_string()).or_insert(Some(val.clone()));
+        if let Some(definition) = crate::spec::parse_macro_definition(line.text)
+            && !definition.body.is_empty()
+        {
+            let val = definition.body.trim().to_string();
+            let entry = defs
+                .entry(definition.name.to_string())
+                .or_insert(Some(val.clone()));
             if *entry != Some(val) {
                 *entry = None;
             }
@@ -973,6 +990,21 @@ mod tests {
         assert_eq!(defs.get("scope"), Some(&Some("openai".to_string())));
         assert_eq!(defs.get("ver"), Some(&Some("1.2".to_string())));
         assert!(!defs.contains_key("foo"));
+        // Option-bearing and parametric spellings key the
+        // defined name, never an option token.
+        for line in [
+            "%define -e scope openai",
+            "%define -egscope openai",
+            "%define-eg scope openai",
+            "%define scope() openai",
+        ] {
+            let defs = collect_defs(&format!("{line}\n"));
+            assert_eq!(
+                defs.get("scope"),
+                Some(&Some("openai".to_string())),
+                "{line}"
+            );
+        }
         // The expansion consumer sees the same definitions,
         // and a %GLOBAL spelling expands nothing.
         let (_, _, _, src) = spec_facts(
