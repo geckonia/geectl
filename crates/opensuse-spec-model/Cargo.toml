@@ -10,6 +10,15 @@ documentation = "https://docs.rs/opensuse-spec-model"
 keywords = ["opensuse", "rpm", "packaging", "spec", "parser"]
 categories = ["parsing"]
 readme = "README.md"
+# The published package is an allowlist: a new entry in this
+# crate ships only when listed here.
+include = [
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/src/**/*",
+    "/tests/**/*",
+]
 
 [lib]
 name = "opensuse_spec_model"

@@ -10,6 +10,19 @@ documentation = "https://docs.rs/opensuse-source-validator"
 keywords = ["opensuse", "rpm", "packaging", "validator", "lint"]
 categories = ["parsing", "command-line-utilities"]
 readme = "README.md"
+# The published package is an allowlist: a new entry in this
+# crate ships only when listed here. obs/ ships because the
+# service definition under it is part of the installed surface
+# and the test suite embeds it.
+include = [
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/src/**/*",
+    "/tests/**/*",
+    "/man/**/*",
+    "/obs/**/*",
+]
 
 [lib]
 name = "opensuse_source_validator"
