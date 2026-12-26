@@ -6364,9 +6364,16 @@ impl<'a> SrFiling<'a> {
         match outcome {
             TargetDevelCheck::RecordedDevelMatches => Ok(TargetDevelCheck::RecordedDevelMatches),
             outcome => {
+                // No git-index union: it only adds a same-name
+                // candidate, which the by-name read above
+                // covers through its own git-index consult,
+                // and fetching it here would hard-require a
+                // Gitea token for a renamed answer it cannot
+                // change.
                 let dependents = self.obs.factory_packages_developed_in(
                     &payload.target_project,
                     &payload.target_package,
+                    false,
                 )?;
                 if dependents.is_empty() {
                     match outcome {
@@ -12670,16 +12677,14 @@ mod tests {
     }
 
     /// The reverse devel lookup for `project`/`package`
-    /// answering no Factory dependent, with the git index it
-    /// unions in mapping an unrelated package.
+    /// answering no Factory dependent. No git-index stub:
+    /// the Factory-record reverse lookup must not fetch the
+    /// index, whose union only adds a same-name candidate
+    /// the by-name read already covers.
     fn with_empty_reverse_devel_search(http: FakeHttp, project: &str, package: &str) -> FakeHttp {
         http.with_get(
             &FakeHttp::devel_package_search_url("https://api.opensuse.org", project, package),
             "<collection matches=\"0\"></collection>",
-        )
-        .with_get(
-            crate::obs::devel_packages::DEVEL_PACKAGES_URL,
-            "qux devel:tools\n",
         )
     }
 
@@ -12718,10 +12723,6 @@ mod tests {
                     "python-foo",
                 ),
                 "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
-            )
-            .with_get(
-                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
-                "bar devel:tools\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -12774,10 +12775,6 @@ mod tests {
                 "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
             )
             .with_get(
-                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
-                "bar devel:tools\n",
-            )
-            .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
             );
@@ -12808,10 +12805,6 @@ mod tests {
                     "python-foo",
                 ),
                 "<collection matches=\"0\"></collection>",
-            )
-            .with_get(
-                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
-                "bar devel:tools\n",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
@@ -22365,7 +22358,7 @@ mod tests {
                 .contains("file-change-devel"),
             "{err:?}"
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 3);
         assert!(http.post_calls().is_empty());
     }
 
@@ -22417,7 +22410,7 @@ mod tests {
                 .contains("file-change-devel"),
             "{err:?}"
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 3);
         assert!(http.post_calls().is_empty());
     }
 
@@ -22551,10 +22544,6 @@ mod tests {
             ),
             "<collection matches=\"0\"></collection>",
         )
-        .with_get(
-            crate::obs::devel_packages::DEVEL_PACKAGES_URL,
-            "qux devel:tools\n",
-        )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
@@ -22575,7 +22564,7 @@ mod tests {
         );
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 

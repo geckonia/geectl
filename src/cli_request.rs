@@ -2702,8 +2702,18 @@ fn resolve_submit_target(
     // source name: on a rename the two differ, and the change-devel
     // command must target the Factory package actually looked up.
     let factory_package = target_package.unwrap_or(source_package);
-    let Some((project, package)) =
-        client.default_submit_target(source_project, source_package, factory_package)?
+    // The explicit target package threads through as an
+    // `Option`: naming it — even equal to the source name —
+    // makes it the Factory lookup key and skips the reverse
+    // lookup, and the several-dependents refusal names the
+    // caller form's explicit target with the package
+    // required, like the no-record refusal below.
+    let Some((project, package)) = client.default_submit_target(
+        source_project,
+        source_package,
+        target_package,
+        explicit_target_hint(explicit_target_form, true),
+    )?
     else {
         // A devel source with no explicit target package: the
         // Factory package can carry another name, and no
@@ -9299,10 +9309,6 @@ mod tests {
                 "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
             )
             .with_get(
-                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
-                "bar devel:tools\n",
-            )
-            .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
             );
@@ -9341,10 +9347,6 @@ mod tests {
                     "python-foo",
                 ),
                 "<collection matches=\"0\"></collection>",
-            )
-            .with_get(
-                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
-                "bar devel:tools\n",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file = file_args_for_target("devel:languages:python", "python-foo");
@@ -9383,6 +9385,112 @@ mod tests {
             "remediation: {}",
             err.remediation()
         );
+    }
+
+    #[test]
+    fn resolve_submit_target_explicit_package_equal_to_the_source_is_not_diverted() {
+        // Explicit --target-package equal to the source name,
+        // no target project: Factory `foo` records the source
+        // as its devel and no Factory package carries the
+        // devel name. The explicit name is the lookup key, so
+        // the filing refuses for want of a record instead of
+        // resolving through the reverse lookup to a new
+        // `openSUSE:Factory/python-foo`.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"/></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let mut file = file_args_for_target("devel:languages:python", "python-foo");
+        file.target_package = Some("python-foo".to_string());
+        let err = resolve_submit_target(
+            &client,
+            &file.source_project,
+            &file.source_package,
+            file.target_project.as_deref(),
+            file.target_package.as_deref(),
+            "geectl",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("no recorded devel project for openSUSE:Factory/python-foo"),
+            "context: {}",
+            err.context
+        );
+        assert!(
+            err.context.contains("--target-project"),
+            "context: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn resolve_submit_target_several_dependents_refusal_requires_the_package_in_every_form() {
+        // Several Factory packages record the devel source:
+        // the refusal names them and requires the target
+        // package explicitly in every caller form — naming
+        // only the project would default the package to the
+        // devel name and file a new Factory package under it.
+        for form in ["geectl", "osc-sr", "also-submit"] {
+            let http = FakeHttp::new()
+                .with_get_error(
+                    "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                    ErrorKind::NotFound,
+                )
+                .with_get(
+                    &FakeHttp::devel_package_search_url(
+                        "https://api.opensuse.org",
+                        "devel:languages:python",
+                        "python-foo",
+                    ),
+                    "<collection matches=\"2\"><package name=\"foo\" project=\"openSUSE:Factory\"/><package name=\"bar\" project=\"openSUSE:Factory\"/></collection>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                    "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                    "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let file = file_args_for_target("devel:languages:python", "python-foo");
+            let err = resolve_submit_target(
+                &client,
+                &file.source_project,
+                &file.source_package,
+                file.target_project.as_deref(),
+                file.target_package.as_deref(),
+                form,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "form {form}");
+            assert!(
+                err.context.contains("bar") && err.context.contains("foo"),
+                "form {form} context: {}",
+                err.context
+            );
+            assert!(
+                err.context.contains(explicit_target_hint(form, true)),
+                "form {form} context: {}",
+                err.context
+            );
+        }
     }
 
     #[test]

@@ -268,7 +268,7 @@ pub(crate) fn refuse_devel_project_target(
     // package is recorded under its Factory name, so the
     // reverse lookup decides. Any Factory dependent refuses.
     if client
-        .factory_packages_developed_in(project, package)?
+        .factory_packages_developed_in(project, package, true)?
         .is_empty()
     {
         Ok(())
