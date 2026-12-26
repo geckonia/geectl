@@ -4513,6 +4513,29 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// Download one listed binary to `dest`, capped at its
+    /// listed size when the listing carries one: a body larger
+    /// than the listing claims fails with
+    /// [`ErrorKind::ContentTooLarge`] during the stream instead
+    /// of filling the destination volume past the size any
+    /// disk-space check budgeted for. A listing without a size
+    /// streams whole, like
+    /// [`ObsClient::download_binary_to_file`] — no trustworthy
+    /// bound exists to enforce.
+    pub(crate) fn download_listed_binary_to_file(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        file: &BinaryFile,
+        dest: &Path,
+    ) -> Result<u64, GeectlError> {
+        self.download_binary_to_file_inner(
+            project, package, repository, arch, &file.name, dest, false, file.size,
+        )
+    }
+
     /// Download one file from a published-repo mirror URL, streaming
     /// the body to `dest` instead of buffering it: the mirror
     /// download is always streamed, so a dep RPM is never held in
@@ -14375,6 +14398,58 @@ mod tests {
     }
 
     #[test]
+    fn download_listed_binary_to_file_caps_at_the_listed_size() {
+        // A listed size bounds the stream during the read: a
+        // body past it refuses with the typed kind and leaves
+        // at most the listed size on disk, a body at it
+        // downloads whole, and a listing without a size
+        // streams whole.
+        let http = FakeHttp::new().with_get_to_file(
+            "https://api.opensuse.org/build/testproject/standard/x86_64/foo/foo-1.0-1.x86_64.rpm",
+            &[7u8; 64],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let path = crate::env::temp_dir().join(format!(
+            "geectl-download-listed-binary-{}.rpm",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listed = |size| BinaryFile {
+            name: "foo-1.0-1.x86_64.rpm".to_string(),
+            size,
+            mtime: None,
+        };
+        let err = client
+            .download_listed_binary_to_file(
+                "testproject",
+                "foo",
+                "standard",
+                "x86_64",
+                &listed(Some(16)),
+                &path,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 16);
+        let _ = std::fs::remove_file(&path);
+        for size in [Some(64), None] {
+            let written = client
+                .download_listed_binary_to_file(
+                    "testproject",
+                    "foo",
+                    "standard",
+                    "x86_64",
+                    &listed(size),
+                    &path,
+                )
+                .unwrap();
+            assert_eq!(written, 64);
+            assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 64]);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
     fn download_binary_capped_refuses_over_the_cap_with_the_typed_kind() {
         // The capped in-memory binary read: at the cap it
         // reads whole, over it the verdict is the typed kind
@@ -14422,6 +14497,78 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert_eq!(http.get_bytes_capped_calls().len(), calls);
+    }
+
+    #[test]
+    fn capped_recovery_downloads_carry_the_recovery_designation() {
+        // The warmed capped download and its capped streamed
+        // completion are designated recovery requests; the
+        // plain capped forms are not. The fake records the
+        // designation, so regressing either recovery leaf to
+        // its plain twin fails here instead of at the auth
+        // breaker's bound in production.
+        let url =
+            "https://api.opensuse.org/build/testproject/standard/x86_64/foo/foo-1.0-1.x86_64.rpm";
+        let http = FakeHttp::new()
+            .with_get_bytes(url, &[7u8; 64])
+            .with_get_to_file(url, &[7u8; 64]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        client
+            .download_binary_capped(
+                "testproject",
+                "foo",
+                "standard",
+                "x86_64",
+                "foo-1.0-1.x86_64.rpm",
+                64,
+            )
+            .unwrap();
+        assert!(http.recovery_calls().is_empty());
+        client
+            .warmed_download_binary_capped(
+                "testproject",
+                "foo",
+                "standard",
+                "x86_64",
+                "foo-1.0-1.x86_64.rpm",
+                64,
+            )
+            .unwrap();
+        assert_eq!(http.recovery_calls(), vec![url.to_string()]);
+        let path = crate::env::temp_dir().join(format!(
+            "geectl-capped-recovery-designation-{}.rpm",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        client
+            .download_binary_to_file_capped(
+                "testproject",
+                "foo",
+                "standard",
+                "x86_64",
+                "foo-1.0-1.x86_64.rpm",
+                &path,
+                64,
+            )
+            .unwrap();
+        assert_eq!(http.recovery_calls(), vec![url.to_string()]);
+        let _ = std::fs::remove_file(&path);
+        client
+            .download_binary_to_file_capped_recovery(
+                "testproject",
+                "foo",
+                "standard",
+                "x86_64",
+                "foo-1.0-1.x86_64.rpm",
+                &path,
+                64,
+            )
+            .unwrap();
+        assert_eq!(
+            http.recovery_calls(),
+            vec![url.to_string(), url.to_string()]
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

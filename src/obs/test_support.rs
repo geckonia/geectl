@@ -248,6 +248,10 @@ pub(crate) struct FakeHttp {
     mirror_calls: Mutex<Vec<(String, bool)>>,
     get_bytes_calls: Mutex<Vec<(String, bool)>>,
     get_bytes_capped_calls: Mutex<Vec<(String, usize, bool)>>,
+    /// The designated recovery requests in order, by URL: a
+    /// test pinning a download's recovery designation asserts
+    /// here — the plain forms never record.
+    recovery_calls: Mutex<Vec<String>>,
     get_bytes_with_headers_calls: Mutex<Vec<CappedBytesCall>>,
     /// Hold each `get_bytes` call this long before answering, so a
     /// test can tell parallel calls apart from sequential ones.
@@ -325,6 +329,7 @@ impl FakeHttp {
             mirror_calls: Mutex::new(Vec::new()),
             get_bytes_calls: Mutex::new(Vec::new()),
             get_bytes_capped_calls: Mutex::new(Vec::new()),
+            recovery_calls: Mutex::new(Vec::new()),
             get_bytes_with_headers_calls: Mutex::new(Vec::new()),
             get_bytes_delay: std::time::Duration::ZERO,
             get_bytes_in_flight: AtomicUsize::new(0),
@@ -1035,6 +1040,11 @@ impl FakeHttp {
         self.get_bytes_capped_calls.lock().unwrap().clone()
     }
 
+    /// The designated recovery requests in order, by URL.
+    pub(crate) fn recovery_calls(&self) -> Vec<String> {
+        self.recovery_calls.lock().unwrap().clone()
+    }
+
     pub(crate) fn get_bytes_with_headers_calls(&self) -> Vec<CappedBytesCall> {
         self.get_bytes_with_headers_calls.lock().unwrap().clone()
     }
@@ -1525,6 +1535,15 @@ impl HttpClient for FakeHttp {
         })
     }
 
+    fn get_with_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        self.recovery_calls.lock().unwrap().push(url.to_string());
+        self.get_with(url, credentials)
+    }
+
     fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<String, GeectlError> {
         self.get_with_headers_calls.lock().unwrap().push((
             url.to_string(),
@@ -1582,6 +1601,25 @@ impl HttpClient for FakeHttp {
         credentials: &Credentials,
         max_bytes: usize,
     ) -> Result<Vec<u8>, GeectlError> {
+        self.get_bytes_inner(url, credentials, Some(max_bytes))
+    }
+
+    fn get_bytes_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.recovery_calls.lock().unwrap().push(url.to_string());
+        self.get_bytes_inner(url, credentials, None)
+    }
+
+    fn get_bytes_capped_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.recovery_calls.lock().unwrap().push(url.to_string());
         self.get_bytes_inner(url, credentials, Some(max_bytes))
     }
 
@@ -1656,6 +1694,27 @@ impl HttpClient for FakeHttp {
         path: &std::path::Path,
         max_bytes: u64,
     ) -> Result<u64, GeectlError> {
+        self.get_to_file_capped_inner(url, credentials, path, Some(max_bytes))
+    }
+
+    fn get_to_file_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &std::path::Path,
+    ) -> Result<u64, GeectlError> {
+        self.recovery_calls.lock().unwrap().push(url.to_string());
+        self.get_to_file_capped_inner(url, credentials, path, None)
+    }
+
+    fn get_to_file_capped_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &std::path::Path,
+        max_bytes: u64,
+    ) -> Result<u64, GeectlError> {
+        self.recovery_calls.lock().unwrap().push(url.to_string());
         self.get_to_file_capped_inner(url, credentials, path, Some(max_bytes))
     }
 

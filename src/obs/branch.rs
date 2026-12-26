@@ -1085,8 +1085,13 @@ impl<'a> ObsClient<'a> {
     ///
     /// Downloads are pinned to the listing's `srcmd5`, so a file
     /// that changes on the source between the listing and the
-    /// download cannot slip into the copy. A file over the
-    /// transport's body cap fails with the transport error.
+    /// download cannot slip into the copy, and capped at the
+    /// listing's size when it carries one: a body larger than
+    /// its listing fails with `ContentTooLarge` during the
+    /// read instead of being buffered whole. The copy buffers
+    /// each file in memory, so a file over the transport's
+    /// body cap fails the copy with the same typed kind; a
+    /// size-less listing reads whole under that cap.
     ///
     /// Returns the target revision after the copy, and how many
     /// files were copied and skipped. The revision is None when
@@ -1336,6 +1341,7 @@ impl<'a> ObsClient<'a> {
                 source_project,
                 source_package,
                 &entry.name,
+                entry.size,
                 listing.srcmd5.as_deref(),
                 &options.revision,
             )?;
@@ -1642,6 +1648,7 @@ impl<'a> ObsClient<'a> {
             source_project,
             source_package,
             &entry.name,
+            entry.size,
             srcmd5,
             &options.revision,
         )?;
@@ -1688,13 +1695,20 @@ impl<'a> ObsClient<'a> {
     /// `srcmd5` when the listing carries one: the pin reads exactly
     /// the files listed, never a newer revision that landed between
     /// the listing and the download. Without a srcmd5, the requested
-    /// revision (or the latest) is used. An authenticated read, like
-    /// the listing.
+    /// revision (or the latest) is used. The read is capped at
+    /// the listing's `size` when it carries one, so a body
+    /// larger than its listing refuses during the read; a
+    /// size-less listing reads whole. Either way the copy
+    /// buffers the file, so the transport's body cap bounds
+    /// the read and a file past it fails with
+    /// `ContentTooLarge`. An authenticated read, like the
+    /// listing.
     fn download_source_file(
         &self,
         project: &str,
         package: &str,
         file: &str,
+        size: Option<u64>,
         srcmd5: Option<&str>,
         revision: &Option<String>,
     ) -> Result<Vec<u8>, GeectlError> {
@@ -1705,7 +1719,27 @@ impl<'a> ObsClient<'a> {
             query.push(("rev", revision.as_str()));
         }
         let url = build_url(&self.base, &["source", project, package, file], &query);
-        self.http.get_bytes(&url, &self.credentials)
+        let Some(size) = size else {
+            return self.http.get_bytes(&url, &self.credentials);
+        };
+        // The capped in-memory read takes a cap between 1 and
+        // the transport limit: a listed size past the limit
+        // caps at the limit (the copy buffers the file, so
+        // past it the copy cannot proceed), and a listed
+        // empty file reads one byte so the check below — not
+        // the cap's own validation — refuses a non-empty body.
+        let cap = size.clamp(1, crate::http::MAX_BODY_BYTES as u64) as usize;
+        let bytes = self.http.get_bytes_capped(&url, &self.credentials, cap)?;
+        if bytes.len() as u64 > size {
+            return Err(GeectlError::new(
+                ErrorKind::ContentTooLarge,
+                format!(
+                    "download of {file} from {project}/{package} is {} bytes, over its listed size of {size} bytes",
+                    bytes.len()
+                ),
+            ));
+        }
+        Ok(bytes)
     }
 
     /// Copy project `source_project` to project `target_project` on OBS
@@ -5001,6 +5035,24 @@ mod tests {
                 ),
             ]
         );
+        // Each download is capped at its listed size.
+        assert_eq!(
+            http.get_bytes_capped_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef"
+                        .to_string(),
+                    1234,
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef"
+                        .to_string(),
+                    99,
+                    true
+                ),
+            ]
+        );
         // The bytes arrive verbatim, including the non-UTF-8 tarball.
         assert_eq!(
             http.put_bytes_calls(),
@@ -5092,12 +5144,60 @@ mod tests {
                 "https://api.example.org/source/test:target/test-pkgA/foo.tar.gz?rev=repository",
             ]
         );
+        // The staged downloads are capped at their listed
+        // sizes, like the uncommented copy's.
+        assert_eq!(
+            http.get_bytes_capped_calls()
+                .iter()
+                .map(|(_, cap, _)| *cap)
+                .collect::<Vec<_>>(),
+            vec![23, 7]
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(
             posts[0].1,
             "<directory><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" /><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" /></directory>"
         );
+    }
+
+    #[test]
+    fn copy_package_to_instance_refuses_a_body_over_its_listed_size() {
+        // A body larger than its listing refuses during the
+        // download with the typed kind, before anything is
+        // uploaded: the listing size is the bound the copy
+        // budgets memory by.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"2\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef",
+                b"Name: foo\nVersion: 1.0\n",
+            );
+        let http = cross_instance_target_missing(http).with_get(
+            &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let (source, target) = cross_instance_clients(&http);
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(http.put_bytes_calls().is_empty());
     }
 
     #[test]
