@@ -1689,9 +1689,9 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--comment=[The comment text. Values starting with \`-\` are taken literally\: the body may open with a \`- \` bullet]:COMMENT:_default' \
 '--parent=[The comment being replied to, when this is a reply. Refused beside the anchor flags\: a reply threads onto its parent'\''s action and anchor]:PARENT:_default' \
-'--target-project=[The target project of the request action the comment is created on. With \`--target-package\` it selects the action when the request has more than one]:TARGET_PROJECT:_default' \
+'--target-project=[The target project of the request action the comment is created on. With \`--target-package\` it selects the action when the request has more than one. Refused beside \`--action-id\`\: the action is selected by target or by id, not both. The anchor flags need a server with diff-comment create; a server without it ignores them and creates a plain request comment. A diff anchor is then caught by the verification re-read and fails; an action-only anchor (no diff position) cannot be verified and reports unverified]:TARGET_PROJECT:_default' \
 '--target-package=[The target package of the request action the comment is created on (needs its \`--target-project\`)]:TARGET_PACKAGE:_default' \
-'--action-id=[The id of the request action the comment is created on, selecting it directly]:ACTION_ID:_default' \
+'--action-id=[The id of the request action the comment is created on, selecting it directly. Refused beside \`--target-project\`]:ACTION_ID:_default' \
 '--diff-file-index=[The index of the file in the request diff the comment is on. Needs \`--diff-line-number\`; \`--filename\` names the file instead]:DIFF_FILE_INDEX:_default' \
 '--filename=[The name of the file in the request diff the comment is on, resolved to its index by the server. Needs \`--diff-line-number\`]:FILENAME:_default' \
 '--diff-line-number=[The line in the diff file the comment is on, counting from 1. Needs \`--diff-file-index\` or \`--filename\`]:DIFF_LINE_NUMBER:_default' \
@@ -4318,9 +4318,9 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--comment=[The comment text. Values starting with \`-\` are taken literally\: the body may open with a \`- \` bullet]:COMMENT:_default' \
 '--parent=[The comment being replied to, when this is a reply (OBS only; refused on a Gitea ref)]:PARENT:_default' \
-'--target-project=[The target project of the request action the comment is created on. With \`--target-package\` it selects the action when the request has more than one]:TARGET_PROJECT:_default' \
+'--target-project=[The target project of the request action the comment is created on. With \`--target-package\` it selects the action when the request has more than one. Refused beside \`--action-id\`\: the action is selected by target or by id, not both. The anchor flags need a server with diff-comment create; a server without it ignores them and creates a plain request comment. A diff anchor is then caught by the verification re-read and fails; an action-only anchor (no diff position) cannot be verified and reports unverified]:TARGET_PROJECT:_default' \
 '--target-package=[The target package of the request action the comment is created on (needs its \`--target-project\`)]:TARGET_PACKAGE:_default' \
-'--action-id=[The id of the request action the comment is created on, selecting it directly]:ACTION_ID:_default' \
+'--action-id=[The id of the request action the comment is created on, selecting it directly. Refused beside \`--target-project\`]:ACTION_ID:_default' \
 '--diff-file-index=[The index of the file in the request diff the comment is on. Needs \`--diff-line-number\`; \`--filename\` names the file instead]:DIFF_FILE_INDEX:_default' \
 '--filename=[The name of the file in the request diff the comment is on, resolved to its index by the server. Needs \`--diff-line-number\`]:FILENAME:_default' \
 '--diff-line-number=[The line in the diff file the comment is on, counting from 1. Needs \`--diff-file-index\` or \`--filename\`]:DIFF_LINE_NUMBER:_default' \

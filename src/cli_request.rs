@@ -106,13 +106,26 @@ use std::time::{Duration, Instant};
 /// The anchor flags for a new request comment, shared by
 /// `request add-comment` and `pull-request comment`: the request
 /// action the comment is created on, selected by target or by
-/// action id, and the diff position it is anchored to. Flag names
-/// mirror the server's create parameters.
+/// action id (never both), and the diff position it is anchored
+/// to. Flag names mirror the server's create parameters. A
+/// server without diff-comment create
+/// (openSUSE/open-build-service#20687, still open) ignores the
+/// anchor parameters and creates a plain request comment: a
+/// diff anchor is verified by re-read and fails then, while an
+/// action-only anchor cannot be verified from the comment list
+/// and reports unverified.
 #[derive(Debug, Clone, Default, Args)]
 pub(crate) struct CommentAnchorArgs {
     /// The target project of the request action the comment is
     /// created on. With `--target-package` it selects the action
-    /// when the request has more than one.
+    /// when the request has more than one. Refused beside
+    /// `--action-id`: the action is selected by target or by id,
+    /// not both. The anchor flags need a server with
+    /// diff-comment create; a server without it ignores them and
+    /// creates a plain request comment. A diff anchor is then
+    /// caught by the verification re-read and fails; an
+    /// action-only anchor (no diff position) cannot be verified
+    /// and reports unverified.
     #[arg(long)]
     pub(crate) target_project: Option<String>,
     /// The target package of the request action the comment is
@@ -120,7 +133,7 @@ pub(crate) struct CommentAnchorArgs {
     #[arg(long)]
     pub(crate) target_package: Option<String>,
     /// The id of the request action the comment is created on,
-    /// selecting it directly.
+    /// selecting it directly. Refused beside `--target-project`.
     #[arg(long)]
     pub(crate) action_id: Option<String>,
     /// The index of the file in the request diff the comment is
@@ -204,6 +217,38 @@ pub(crate) fn comment_anchor_json(anchor: Option<&CommentAnchor>) -> Value {
                 "target_rev": target_rev,
             })
         }
+    }
+}
+
+/// Whether the anchor's landing was verified by the re-read:
+/// `true` for a live diff anchor (the post fails when the
+/// re-read carries no such anchor), `false` for an action-only
+/// anchor and in dry-run, `null` when there is no anchor.
+pub(crate) fn comment_anchor_verified_json(
+    anchor: Option<&CommentAnchor>,
+    dry_run: &DryRun,
+) -> Value {
+    match anchor {
+        None => Value::Null,
+        Some(anchor) => json!(!dry_run.enabled() && anchor.diff.is_some()),
+    }
+}
+
+/// The unverified-landing note for a live action-only anchor:
+/// the comment list carries no action placement, and a server
+/// without diff-comment create creates a plain request comment,
+/// so the success text must not claim the anchor landed. Empty
+/// for a diff anchor (verified by re-read), no anchor, and
+/// dry-run.
+pub(crate) fn comment_anchor_unverified_note(
+    anchor: Option<&CommentAnchor>,
+    dry_run: &DryRun,
+) -> &'static str {
+    match anchor {
+        Some(anchor) if !dry_run.enabled() && anchor.diff.is_none() => {
+            " (anchor unverified: the comment list carries no action placement, and a server without diff-comment create creates a plain request comment)"
+        }
+        _ => "",
     }
 }
 
@@ -1669,6 +1714,7 @@ pub fn run_request(
                     "id": request_id_json(&id),
                     "body": body,
                     "anchor": comment_anchor_json(anchor.as_ref()),
+                    "anchor_verified": comment_anchor_verified_json(anchor.as_ref(), &dry_run),
                     "dry_run": dry_run.enabled(),
                 });
                 add_plan(&mut payload, &dry_run);
@@ -1676,10 +1722,11 @@ pub fn run_request(
                     Some(anchor) => format!(" on {}", anchor.describe()),
                     None => String::new(),
                 };
+                let unverified = comment_anchor_unverified_note(anchor.as_ref(), &dry_run);
                 let text = if dry_run.enabled() {
                     format!("dry-run: would comment on request {id}{anchored}: {body}")
                 } else {
-                    format!("commented on request {id}{anchored}: {body}")
+                    format!("commented on request {id}{anchored}{unverified}: {body}")
                 };
                 Ok(CommandOutput::new(payload, text))
             })

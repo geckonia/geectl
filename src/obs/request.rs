@@ -62,22 +62,26 @@ use std::fmt;
 /// the id is a positive number (`check_supersede_state`); the shape
 /// check here keeps a malformed id from ever reaching a URL.
 pub(crate) fn validate_request_id(id: &str) -> Result<u64, GeectlError> {
+    validate_positive_id(id, "OBS request id")
+}
+
+/// Validate a positive numeric id under its own label, so the
+/// refusal names the value that was wrong: a bad comment action
+/// id is not a bad request id.
+fn validate_positive_id(id: &str, label: &str) -> Result<u64, GeectlError> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("invalid OBS request id: {id:?}"),
+            format!("invalid {label}: {id:?}"),
         ));
     }
     let number = id.parse::<u64>().map_err(|_| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("invalid OBS request id: {id:?}"),
-        )
+        GeectlError::new(ErrorKind::InvalidInput, format!("invalid {label}: {id:?}"))
     })?;
     if number == 0 {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("invalid OBS request id: {id:?}"),
+            format!("invalid {label}: {id:?}"),
         ));
     }
     Ok(number)
@@ -2889,12 +2893,22 @@ fn validate_diff_rev(label: &str, rev: Option<&str>) -> Result<Option<String>, G
 }
 
 /// Where a new request comment lands: the request action it is
-/// created on, selected by target or by action id, and the diff
+/// created on, selected by target or by action id (never both:
+/// a contradictory pair has no defined precedence), and the diff
 /// position it is anchored to, when it is a diff comment. With no
 /// selection the comment lands on the request itself, or on its
 /// only action when a diff position is given. Built through
 /// [`CommentAnchor::new`], so an invalid selection fails before
 /// any request is sent.
+///
+/// The anchor parameters are the server's diff-comment create
+/// parameters (openSUSE/open-build-service#20687, still open): a
+/// server without them ignores the parameters and creates a
+/// plain request comment. A diff anchor is verified by re-read
+/// after the post and fails then; an action-only anchor (target
+/// or action id, no diff position) cannot be verified, because
+/// the comment list carries no action placement, so its landing
+/// is unverified and callers must report it so.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommentAnchor {
     /// The target project of the action the comment is created
@@ -2914,8 +2928,9 @@ pub struct CommentAnchor {
 impl CommentAnchor {
     /// Build an anchor from its parts. Each part is optional; a
     /// target package needs its project, since a package name
-    /// alone names nothing, and target names must be valid OBS
-    /// names.
+    /// alone names nothing, target names must be valid OBS
+    /// names, and the target and the action id are refused
+    /// together.
     pub fn new(
         target_project: Option<&str>,
         target_package: Option<&str>,
@@ -2926,7 +2941,7 @@ impl CommentAnchor {
             target_project: target_project.map(str::to_string),
             target_package: target_package.map(str::to_string),
             action_id: match action_id {
-                Some(action_id) => Some(validate_request_id(action_id)?),
+                Some(action_id) => Some(validate_positive_id(action_id, "comment action id")?),
                 None => None,
             },
             diff,
@@ -2936,11 +2951,18 @@ impl CommentAnchor {
     }
 
     /// Refuse an anchor whose parts do not form one: a package
-    /// without its project, an invalid target name, a zero
-    /// action id, or an invalid diff position.
-    /// [`CommentAnchor::new`] validates on construction; this
-    /// re-checks an anchor built field by field.
+    /// without its project, a target beside an action id, an
+    /// invalid target name, a zero action id, or an invalid diff
+    /// position. [`CommentAnchor::new`] validates on
+    /// construction; this re-checks an anchor built field by
+    /// field.
     pub fn validate(&self) -> Result<(), GeectlError> {
+        if self.target_project.is_some() && self.action_id.is_some() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a comment anchor selects its action by target or by action id, not both",
+            ));
+        }
         if self.target_package.is_some() && self.target_project.is_none() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -2982,6 +3004,38 @@ impl CommentAnchor {
             && self.target_package.is_none()
             && self.action_id.is_none()
             && self.diff.is_none()
+    }
+
+    /// Whether a re-read comment carries this anchor's diff
+    /// position: the line, the file when the anchor named it,
+    /// and the target when the anchor named both halves. False
+    /// when the anchor has no diff position or the comment is
+    /// plain — a server without diff-comment create ignores the
+    /// anchor parameters, and the plain comment it creates
+    /// matches nothing. An index-named file and revision pins
+    /// cannot be checked: the list renders the filename, target,
+    /// and line only.
+    pub(crate) fn diff_anchor_matches(&self, diff: Option<&DiffAnchor>) -> bool {
+        let Some(position) = &self.diff else {
+            return false;
+        };
+        let Some(diff) = diff else {
+            return false;
+        };
+        if diff.line != position.line {
+            return false;
+        }
+        if let DiffFile::Name(filename) = &position.file
+            && diff.file != *filename
+        {
+            return false;
+        }
+        if let (Some(project), Some(package)) = (&self.target_project, &self.target_package)
+            && diff.target != format!("{project}/{package}")
+        {
+            return false;
+        }
+        true
     }
 
     /// The anchor as a short phrase for logs and dry-run plans,
@@ -7032,10 +7086,20 @@ impl<'a> ObsClient<'a> {
     /// landings. The anchor parameters (`target_project`,
     /// `target_package`, `action_id`, `diff_file_index`,
     /// `filename`, `diff_line_number`, `source_rev`, `target_rev`)
-    /// are the server's diff-comment create parameters; a server
+    /// are the server's diff-comment create parameters
+    /// (openSUSE/open-build-service#20687, still open); a server
     /// without them ignores the parameters and creates a plain
-    /// request comment, so an anchored comment is only as anchored
-    /// as the server it posts to. An agent comments to discuss a
+    /// request comment. A diff anchor is therefore verified: the
+    /// comment list is read before the post (failing closed, so
+    /// the new comment can be told from an older duplicate) and
+    /// re-read after it, and success requires a new comment
+    /// carrying the requested diff anchor — a plain landing is a
+    /// server error naming that the comment exists, never an
+    /// anchored success. An action-only anchor (target or action
+    /// id, no diff position) cannot be verified, because the
+    /// list carries no action placement; it posts unverified and
+    /// the caller reports the landing so. An agent comments to
+    /// discuss a
     /// request — asking a question, leaving a note for the reviewer —
     /// without changing its state. The comment text travels as the
     /// request body, as plain text; an empty comment is refused, since
@@ -7074,6 +7138,30 @@ impl<'a> ObsClient<'a> {
         )) {
             return Ok(());
         }
+        // A diff anchor is verified by re-read: the baseline is
+        // read before the post and fails closed, so the re-read
+        // can tell the new comment from an older duplicate with
+        // the same text. OBS assigns comment ids in creation
+        // order, so a match above every baseline id is the
+        // comment this post created.
+        let verify_anchor = anchor.filter(|anchor| anchor.diff.is_some());
+        let baseline = match verify_anchor {
+            Some(_) => Some(
+                self.list_comments(&id.to_string())
+                    .map_err(|err| {
+                        GeectlError::new(
+                            err.kind(),
+                            format!(
+                                "read of the comments on submit request {id} before commenting failed: {err}"
+                            ),
+                        )
+                    })?
+                    .iter()
+                    .map(|comment| comment.id)
+                    .max(),
+            ),
+            None => None,
+        };
         let mut owned_query: Vec<(&str, String)> = Vec::new();
         if let Some(parent) = parent {
             owned_query.push(("parent_id", parent.to_string()));
@@ -7091,12 +7179,42 @@ impl<'a> ObsClient<'a> {
             &query,
         );
         let response = self.http.post_text(&url, body, &self.credentials)?;
-        if parse_status_ok(&response) {
+        if !parse_status_ok(&response) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS comment response for submit request {id}"),
+            ));
+        }
+        let Some(anchor) = verify_anchor else {
+            return Ok(());
+        };
+        let comments = self.list_comments(&id.to_string()).map_err(|err| {
+            GeectlError::new(
+                err.kind(),
+                format!(
+                    "the comment on submit request {id} was posted, but the re-read verifying its diff anchor failed: {err}"
+                ),
+            )
+        })?;
+        let author = self.credentials().username();
+        let verified = comments.iter().rev().any(|comment| {
+            comment.body == body
+                && author.is_none_or(|author| comment.who == author)
+                && baseline
+                    .flatten()
+                    .is_none_or(|baseline| comment.id > baseline)
+                && comment.parent_id.is_none()
+                && anchor.diff_anchor_matches(comment.diff.as_ref())
+        });
+        if verified {
             Ok(())
         } else {
             Err(GeectlError::new(
                 ErrorKind::ServerError,
-                format!("unexpected OBS comment response for submit request {id}"),
+                format!(
+                    "posted the comment on submit request {id}, but the re-read found no new comment carrying the requested diff anchor ({}): the server may have created a plain request comment, as a server without diff-comment create ignores the anchor parameters; the comment exists, so do not re-post it",
+                    anchor.describe()
+                ),
             ))
         }
     }
@@ -16734,10 +16852,18 @@ description</description>
 
     #[test]
     fn add_comment_diff_anchor_posts_the_diff_params() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/comments/request/42?target_project=openSUSE%3AFactory&target_package=vim&filename=vim.spec&diff_line_number=42&source_rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&target_rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "<status code=\"ok\" />",
-        );
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/42?target_project=openSUSE%3AFactory&target_package=vim&filename=vim.spec&diff_line_number=42&source_rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&target_rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "<status code=\"ok\" />",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/comments/request/42",
+                &[
+                    "<comments></comments>",
+                    "<comments><comment id=\"9\" who=\"scarabeus_iv\" when=\"2026-11-22T19:53:58Z\">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 42:\n\nplease fix</comment></comments>",
+                ],
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let diff = DiffPosition::new(
             None,
@@ -16759,10 +16885,18 @@ description</description>
 
     #[test]
     fn add_comment_action_id_and_file_index_post_the_params() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/comments/request/42?action_id=7&diff_file_index=0&diff_line_number=1",
-            "<status code=\"ok\" />",
-        );
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/42?action_id=7&diff_file_index=0&diff_line_number=1",
+                "<status code=\"ok\" />",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/comments/request/42",
+                &[
+                    "<comments></comments>",
+                    "<comments><comment id=\"9\" who=\"scarabeus_iv\" when=\"2026-11-22T19:53:58Z\">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 1:\n\nnit</comment></comments>",
+                ],
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let diff = DiffPosition::new(Some(0), None, Some(1), None, None)
             .expect("diff position validates")
@@ -16786,6 +16920,64 @@ description</description>
         obs.add_comment("42", "note", None, Some(&anchor), &DryRun::new(false))
             .expect("action comment posts");
         assert_eq!(http.post_calls().len(), 1);
+        // No diff position: the comment list carries no action
+        // placement to verify against, so no re-read runs and
+        // the landing is unverified (the CLI reports it so).
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn add_comment_diff_anchor_fails_when_the_server_creates_a_plain_comment() {
+        // A server without diff-comment create ignores the
+        // anchor parameters and creates a plain comment: the
+        // re-read carries no diff anchor, so the post fails
+        // instead of reporting an anchored comment.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/42?target_project=openSUSE%3AFactory&target_package=vim&filename=vim.spec&diff_line_number=42",
+                "<status code=\"ok\" />",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/comments/request/42",
+                &[
+                    "<comments></comments>",
+                    "<comments><comment id=\"9\" who=\"scarabeus_iv\" when=\"2026-11-22T19:53:58Z\">please fix</comment></comments>",
+                ],
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let diff = DiffPosition::new(None, Some("vim.spec"), Some(42), None, None)
+            .expect("diff position validates")
+            .expect("diff position present");
+        let anchor = CommentAnchor::new(Some("openSUSE:Factory"), Some("vim"), None, Some(diff))
+            .expect("anchor validates");
+        let err = obs
+            .add_comment("42", "please fix", None, Some(&anchor), &DryRun::new(false))
+            .expect_err("a plain re-read must not pass as a diff comment");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("plain request comment"),
+            "the error names the plain landing: {err}"
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn add_comment_diff_anchor_baseline_read_failure_fails_before_posting() {
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/comments/request/42",
+            ErrorKind::NetworkError,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let diff = DiffPosition::new(None, Some("vim.spec"), Some(42), None, None)
+            .expect("diff position validates")
+            .expect("diff position present");
+        let anchor = CommentAnchor::new(Some("openSUSE:Factory"), Some("vim"), None, Some(diff))
+            .expect("anchor validates");
+        let err = obs
+            .add_comment("42", "please fix", None, Some(&anchor), &DryRun::new(false))
+            .expect_err("no baseline, no post");
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -16862,6 +17054,45 @@ description</description>
                 .expect_err("bad anchor refuses");
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn comment_anchor_refuses_target_and_action_id_together() {
+        // The action is selected by target or by action id, not
+        // both: a contradictory pair has no defined precedence.
+        for (project, package) in [
+            (Some("openSUSE:Factory"), None),
+            (Some("openSUSE:Factory"), Some("vim")),
+        ] {
+            let err = CommentAnchor::new(project, package, Some("7"), None)
+                .expect_err("target beside action id refuses");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+        let field_built = CommentAnchor {
+            target_project: Some("openSUSE:Factory".to_string()),
+            target_package: None,
+            action_id: Some(7),
+            diff: None,
+        };
+        assert_eq!(
+            field_built.validate().unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn comment_anchor_bad_action_id_error_names_the_action_id() {
+        let err =
+            CommentAnchor::new(None, None, Some("x"), None).expect_err("bad action id refuses");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("action id"),
+            "the error labels the action id: {err}"
+        );
+        assert!(
+            !err.to_string().contains("request id"),
+            "the error does not blame the request id: {err}"
+        );
     }
 
     #[test]
