@@ -9982,8 +9982,8 @@ mod tests {
     use crate::error::ErrorKind;
     use crate::obs::TokenOperation;
     use crate::obs::test_support::{
-        ControllableRetryClock, FakeHttp, basic_credentials, run_test_in_subprocess,
-        search_without_states,
+        ControllableRetryClock, FakeHttp, basic_credentials, history_search_url,
+        run_test_in_subprocess, search_without_states,
     };
     const FOO_SPEC_PUT_URL: &str =
         "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository";
@@ -10472,6 +10472,132 @@ mod tests {
                 .unwrap(),
             Some(("openSUSE:Factory".to_string(), "foo".to_string()))
         );
+    }
+
+    /// One accepted recorded hop from the renamed devel
+    /// pair to Factory `foo`, as the history search answers.
+    const RECORDED_HOP_TO_FOO: &str = "<collection matches=\"1\"><request id=\"900\" creator=\"bob\"><action type=\"submit\"><source project=\"devel:languages:python\" package=\"python-foo\"/><target project=\"openSUSE:Factory\" package=\"foo\"/></action><state name=\"accepted\" who=\"bob\" when=\"2026-11-20T10:00:00\"/></request></collection>";
+
+    #[test]
+    fn default_submit_target_resolves_a_git_backed_renamed_devel() {
+        // Factory `foo` is git-backed: no meta devel, an
+        // index line naming the devel project only, and no
+        // Factory package under the devel name. The
+        // recorded hop plus the index line prove the pair,
+        // so the default target is Factory `foo`.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                RECORDED_HOP_TO_FOO,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .default_submit_target(
+                    "devel:languages:python",
+                    "python-foo",
+                    None,
+                    "pass --target-project and --target-package explicitly"
+                )
+                .unwrap(),
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+    }
+
+    #[test]
+    fn default_submit_target_refuses_an_unverified_recorded_hop_candidate() {
+        // The recorded hop names Factory `foo`, but no
+        // current record verifies the pair: the lookup
+        // refuses naming the candidate and requiring the
+        // explicit target, never defaulting past a plausible
+        // renamed Factory package.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                RECORDED_HOP_TO_FOO,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .default_submit_target(
+                "devel:languages:python",
+                "python-foo",
+                None,
+                "pass --target-project and --target-package explicitly",
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("foo")
+                && err.context.contains("no current Factory record verifies")
+                && err
+                    .context
+                    .contains("pass --target-project and --target-package explicitly"),
+            "context: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn recorded_hop_candidates_ignore_declined_same_name_and_foreign_hops() {
+        // Only an accepted or open submit from the exact
+        // devel pair to a differently named Factory package
+        // is a candidate: a declined hop, a same-name hop
+        // (the by-name reads cover it), and a hop from
+        // another source package name nothing.
+        let history = "<collection matches=\"3\">\
+            <request id=\"900\" creator=\"bob\"><action type=\"submit\"><source project=\"devel:languages:python\" package=\"python-foo\"/><target project=\"openSUSE:Factory\" package=\"foo\"/></action><state name=\"declined\" who=\"bob\" when=\"2026-11-20T10:00:00\"/></request>\
+            <request id=\"901\" creator=\"bob\"><action type=\"submit\"><source project=\"devel:languages:python\" package=\"python-foo\"/><target project=\"openSUSE:Factory\" package=\"python-foo\"/></action><state name=\"accepted\" who=\"bob\" when=\"2026-11-20T10:00:00\"/></request>\
+            <request id=\"902\" creator=\"bob\"><action type=\"submit\"><source project=\"devel:languages:python\" package=\"python-bar\"/><target project=\"openSUSE:Factory\" package=\"bar\"/></action><state name=\"accepted\" who=\"bob\" when=\"2026-11-20T10:00:00\"/></request>\
+            </collection>";
+        let http = FakeHttp::new().with_get(
+            &history_search_url("devel:languages:python", "python-foo"),
+            history,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let candidates = client
+            .factory_candidates_from_request_history("devel:languages:python", "python-foo")
+            .unwrap();
+        assert!(candidates.is_empty(), "candidates: {candidates:?}");
     }
 
     #[test]

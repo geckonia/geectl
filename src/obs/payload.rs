@@ -4226,6 +4226,12 @@ enum TargetDevelCheck {
     /// through the reverse lookup before refusing. The
     /// target check refuses it at once.
     RecordedDevelMismatch(GeectlError),
+    /// The git index maps the read package to the expected
+    /// devel project only: the index carries no devel
+    /// package name, so a renamed pair is unproven until
+    /// a recorded submit hop verifies it. The error is
+    /// the refusal when no hop verifies the pair.
+    RecordedDevelProjectOnly(GeectlError),
     /// The target package does not exist yet.
     NoTargetPackage,
     /// The target package exists but records no devel project: the
@@ -5570,7 +5576,8 @@ impl<'a> SrFiling<'a> {
                 TargetDevelCheck::SkippedNonDevelTarget
                 | TargetDevelCheck::FactoryRecordMatches(_)
                 | TargetDevelCheck::FactoryRecordUnresolved(_)
-                | TargetDevelCheck::RecordedDevelMismatch(_) => {}
+                | TargetDevelCheck::RecordedDevelMismatch(_)
+                | TargetDevelCheck::RecordedDevelProjectOnly(_) => {}
             }
             match factory_record_check {
                 Some(TargetDevelCheck::RecordedDevelMatches) => {
@@ -5635,7 +5642,8 @@ impl<'a> SrFiling<'a> {
                 }
                 // Unreachable: a mismatch refused before the
                 // dry-run branch.
-                Some(TargetDevelCheck::RecordedDevelMismatch(_)) => {}
+                Some(TargetDevelCheck::RecordedDevelMismatch(_))
+                | Some(TargetDevelCheck::RecordedDevelProjectOnly(_)) => {}
                 Some(TargetDevelCheck::SkippedNonDevelSource) | None => {}
             }
             for note in dry_run_supersede {
@@ -6028,6 +6036,38 @@ impl<'a> SrFiling<'a> {
                         {
                             Ok(TargetDevelCheck::RecordedDevelMatches)
                         }
+                        Some((recorded_project, _))
+                            if recorded_project == check.expected_project =>
+                        {
+                            // The index proves the devel
+                            // project only; its package half
+                            // is the read package by
+                            // construction, so a renamed
+                            // devel package is unproven
+                            // until a recorded hop verifies
+                            // the pair. The caller decides.
+                            Ok(TargetDevelCheck::RecordedDevelProjectOnly(
+                                GeectlError::new(
+                                    ErrorKind::InvalidInput,
+                                    format!(
+                                        "refusing to submit {} to {}: {record_owner} records devel project {recorded_project} in pkgs/_meta/devel_packages, not {}",
+                                        check.source, check.target, check.expected_desc
+                                    ),
+                                )
+                                .with_remediation(
+                                    check.git_index_mismatch_remediation.clone().unwrap_or_else(
+                                        || {
+                                            git_devel_remediation(&NoRecordedDevel::new(
+                                                check.expected_project,
+                                                check.expected_package,
+                                                check.meta_project,
+                                                check.meta_package,
+                                            ))
+                                        },
+                                    ),
+                                ),
+                            ))
+                        }
                         Some((recorded_project, recorded_package)) => Ok(
                             TargetDevelCheck::RecordedDevelMismatch(
                                 GeectlError::new(
@@ -6123,8 +6163,27 @@ impl<'a> SrFiling<'a> {
         // A recorded devel naming another pair refuses the
         // filing: the target record is the record that
         // authorizes it, and no reverse lookup renames it.
+        // A project-only index record for a Factory target
+        // is the git-backed renamed shape: the recorded
+        // hop verifies the pair when it names this target
+        // package, and the refusal stands otherwise.
         let outcome = match outcome {
             TargetDevelCheck::RecordedDevelMismatch(err) => return Err(err),
+            TargetDevelCheck::RecordedDevelProjectOnly(err) => {
+                let candidates = self.obs.factory_candidates_from_request_history(
+                    &payload.source_project,
+                    &payload.source_package,
+                )?;
+                if candidates
+                    .verified
+                    .iter()
+                    .any(|name| name == &payload.target_package)
+                {
+                    TargetDevelCheck::RecordedDevelMatches
+                } else {
+                    return Err(err);
+                }
+            }
             outcome => outcome,
         };
         // No recorded devel (or no target package yet) authorizes
@@ -6616,7 +6675,8 @@ impl<'a> SrFiling<'a> {
                     ));
                 }
                 match outcome {
-                    TargetDevelCheck::RecordedDevelMismatch(err) => Err(err),
+                    TargetDevelCheck::RecordedDevelMismatch(err)
+                    | TargetDevelCheck::RecordedDevelProjectOnly(err) => Err(err),
                     outcome => Ok(outcome),
                 }
             }
@@ -12651,6 +12711,62 @@ mod tests {
     }
 
     #[test]
+    fn change_devel_remediation_unknown_factory_package_names_the_intended_package() {
+        // Unknown Factory coordinates: no command is
+        // rendered and no guessed
+        // `openSUSE:Factory/<devel-name>` is named, in any
+        // git-backed state. Unresolved candidates ride the
+        // wording as plausible, never proven.
+        let data = NoRecordedDevel::unknown_factory_package(
+            "devel:languages:python",
+            "python-foo",
+            vec!["foo".to_string()],
+        );
+        let plain = change_devel_remediation(
+            &data.clone().with_source_git_backed(Some(false)),
+            "record the devel project first:",
+        );
+        assert_eq!(
+            plain,
+            "name the intended openSUSE:Factory package explicitly, or record devel:languages:python/python-foo as its devel project first; request history names openSUSE:Factory/foo for devel:languages:python/python-foo, but no current Factory record verifies the pair"
+        );
+        let git = change_devel_remediation(
+            &data.clone().with_source_git_backed(Some(true)),
+            "record the devel project first:",
+        );
+        assert!(
+            git.contains("intended openSUSE:Factory package")
+                && git.contains("pkgs/_meta/devel_packages")
+                && git.contains("openSUSE:Factory/foo"),
+            "{git}"
+        );
+        let unknown = change_devel_remediation(&data, "record the devel project first:");
+        assert!(
+            unknown.contains("could not be determined") && unknown.contains("openSUSE:Factory/foo"),
+            "{unknown}"
+        );
+        for remediation in [&plain, &git, &unknown] {
+            assert!(!remediation.contains("file-change-devel"), "{remediation}");
+            assert!(
+                !remediation.contains("openSUSE:Factory/python-foo"),
+                "{remediation}"
+            );
+        }
+        // A home/branch source proposes no devel: the
+        // wording never records the home project as one.
+        let home = NoRecordedDevel::unknown_factory_package(
+            "home:alice:branches:openSUSE:Factory",
+            "foo",
+            Vec::new(),
+        )
+        .with_source_git_backed(Some(false));
+        assert_eq!(
+            change_devel_remediation(&home, "record the devel project first:"),
+            "name the intended openSUSE:Factory package explicitly, or record its devel project first"
+        );
+    }
+
+    #[test]
     fn shell_quote_escapes_a_single_quote() {
         assert_eq!(shell_quote("plain"), "'plain'");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
@@ -13041,6 +13157,237 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context.contains("devel:other/python-foo"),
+            "context: {}",
+            err.context
+        );
+    }
+
+    /// The recorded hop from the renamed devel target to
+    /// Factory `foo`, as the history search answers.
+    const RECORDED_HOP_TO_FOO: &str = "<collection matches=\"1\"><request id=\"900\" creator=\"bob\"><action type=\"submit\"><source project=\"devel:languages:python\" package=\"python-foo\"/><target project=\"openSUSE:Factory\" package=\"foo\"/></action><state name=\"accepted\" who=\"bob\" when=\"2026-11-20T10:00:00\"/></request></collection>";
+
+    /// The git-backed renamed target scenario: no Factory
+    /// package under the devel name, no reverse dependent,
+    /// a recorded hop to Factory `foo` whose meta records
+    /// no devel, and the index line `index_line` for it.
+    fn git_backed_renamed_http(index_line: &str) -> FakeHttp {
+        FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                RECORDED_HOP_TO_FOO,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, index_line)
+    }
+
+    #[test]
+    fn check_factory_record_matches_a_git_backed_renamed_target() {
+        // The index maps Factory `foo` to the devel project
+        // and the recorded hop keys it to the devel
+        // package: together they verify the target, never
+        // a false first submission to a missing
+        // `openSUSE:Factory/python-foo`.
+        let http = git_backed_renamed_http("foo devel:languages:python\n");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let outcome = filing
+            .check_factory_record(&renamed_devel_payload())
+            .unwrap();
+        assert!(
+            matches!(outcome, TargetDevelCheck::FactoryRecordMatches(ref names) if names == &vec!["foo".to_string()]),
+            "outcome: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn check_factory_record_unresolved_candidate_proceeds_without_a_guessed_package() {
+        // The recorded hop names Factory `foo` but no
+        // current record verifies the pair: the filing
+        // proceeds without Factory-record verification,
+        // the dry-run plan names the candidate, and the
+        // recorded coordinates name no guessed Factory
+        // package.
+        let http = git_backed_renamed_http("bar devel:tools\n")
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/python-foo/_meta",
+                "<package name=\"python-foo\" project=\"devel:languages:python\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/python-foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &warnings_search_url("devel:languages:python", "python-foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        assert_eq!(filing.file(&renamed_devel_payload()).unwrap(), None);
+        assert!(
+            dry.plan().iter().any(|line| line.contains(
+                "request history names openSUSE:Factory/foo for devel:languages:python/python-foo, but no current Factory record verifies the pair"
+            )),
+            "plan: {:?}",
+            dry.plan()
+        );
+        assert!(
+            !dry.plan()
+                .iter()
+                .any(|line| line.contains("openSUSE:Factory/python-foo has no package yet")),
+            "plan: {:?}",
+            dry.plan()
+        );
+        assert_eq!(
+            filing.no_recorded_devel(),
+            Some(
+                NoRecordedDevel::unknown_factory_package(
+                    "devel:languages:python",
+                    "python-foo",
+                    vec!["foo".to_string()],
+                )
+                .with_source_git_backed(Some(false))
+            )
+        );
+    }
+
+    #[test]
+    fn check_factory_record_mismatched_candidate_refuses_naming_the_proven_package() {
+        // The recorded hop names Factory `foo`, whose index
+        // line records another devel project: the refusal
+        // names that proven package and the project-only
+        // index record, and the remediation records the
+        // target devel on it.
+        let http = git_backed_renamed_http("foo devel:other\n")
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/python-foo/_meta",
+                "<package name=\"python-foo\" project=\"devel:languages:python\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/python-foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_factory_record(&renamed_devel_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "openSUSE:Factory/foo records devel project devel:other in pkgs/_meta/devel_packages, not devel:languages:python/python-foo"
+            ),
+            "context: {}",
+            err.context
+        );
+        assert!(
+            err.remediation().contains("--target-package 'foo'"),
+            "remediation: {}",
+            err.remediation()
+        );
+    }
+
+    #[test]
+    fn check_target_matches_a_git_backed_renamed_factory_target() {
+        // Filing the renamed devel package to its
+        // git-backed Factory package: the index proves the
+        // devel project only, and the recorded hop proves
+        // the devel package, so the target check matches
+        // instead of refusing on the name difference.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                RECORDED_HOP_TO_FOO,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = SrPayload::new(
+            "devel:languages:python",
+            "python-foo",
+            "openSUSE:Factory",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup();
+        assert!(matches!(
+            filing.check_target(&payload).unwrap(),
+            TargetDevelCheck::RecordedDevelMatches
+        ));
+    }
+
+    #[test]
+    fn check_target_refuses_a_project_only_record_without_a_recorded_hop() {
+        // The index maps Factory `foo` to the source
+        // project, but no recorded hop keys it to this
+        // source package: another package in the project
+        // does not inherit the record, and the refusal
+        // stands naming the project-only record.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = SrPayload::new(
+            "devel:languages:python",
+            "python-foo",
+            "openSUSE:Factory",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup();
+        let err = filing.check_target(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "openSUSE:Factory/foo records devel project devel:languages:python in pkgs/_meta/devel_packages, not devel:languages:python/python-foo"
+            ),
             "context: {}",
             err.context
         );

@@ -5821,6 +5821,40 @@ impl<'a> ObsClient<'a> {
                             {
                                 true
                             }
+                            Some((recorded_project, _)) if recorded_project == target_project => {
+                                // The index proves the devel
+                                // project only: a renamed
+                                // devel package verifies
+                                // through the recorded hop
+                                // naming this parent package,
+                                // and refuses otherwise.
+                                let candidates = self.factory_candidates_from_request_history(
+                                    target_project,
+                                    target_package,
+                                )?;
+                                if candidates
+                                    .verified
+                                    .iter()
+                                    .any(|name| name == &parent_package)
+                                {
+                                    true
+                                } else {
+                                    return Err(GeectlError::new(
+                                        ErrorKind::InvalidInput,
+                                        format!(
+                                            "refusing to forward {target_project}/{target_package}: {parent_project}/{parent_package} records devel project {recorded_project} in pkgs/_meta/devel_packages, not {target_project}/{target_package}"
+                                        ),
+                                    )
+                                    .with_remediation(git_devel_remediation(
+                                        &NoRecordedDevel::new(
+                                            target_project,
+                                            target_package,
+                                            &parent_project,
+                                            &parent_package,
+                                        ),
+                                    )));
+                                }
+                            }
                             Some((recorded_project, recorded_package)) => {
                                 return Err(GeectlError::new(
                                     ErrorKind::InvalidInput,
@@ -10183,6 +10217,193 @@ mod tests {
                 reason: "several openSUSE:Factory packages record devel devel:languages:python/python-foo: bar, foo"
                     .to_string(),
                 no_recorded_devel: None,
+            }
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    /// The recorded hop from the renamed devel package to
+    /// Factory `foo`, as the history search answers.
+    const RECORDED_HOP_TO_FOO: &str = "<collection matches=\"1\"><request id=\"900\" creator=\"bob\"><action type=\"submit\"><source project=\"devel:languages:python\" package=\"python-foo\"/><target project=\"openSUSE:Factory\" package=\"foo\"/></action><state name=\"accepted\" who=\"bob\" when=\"2026-11-20T10:00:00\"/></request></collection>";
+
+    #[test]
+    fn forward_package_forwards_a_git_backed_renamed_devel_package_without_a_link() {
+        // Factory `foo` is git-backed: its meta records no
+        // devel, the index line names the devel project
+        // only, and no Factory package carries the devel
+        // name. The recorded hop plus the index line prove
+        // the pair, so the hop files to
+        // `openSUSE:Factory/foo`, not a false Skipped.
+        let search_url = own_search_url_for_target(
+            "devel:languages:python",
+            "python-foo",
+            "openSUSE:Factory",
+            "foo",
+        );
+        let guard_url = guard_search_url_for_target(
+            "devel:languages:python",
+            "python-foo",
+            "openSUSE:Factory",
+            "foo",
+        );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "python-foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/python-foo?rev=latest",
+            "<directory><entry name=\"python-foo.spec\" /></directory>",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            &FakeHttp::devel_package_search_url(
+                "https://api.opensuse.org",
+                "devel:languages:python",
+                "python-foo",
+            ),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(
+            &history_search_url("devel:languages:python", "python-foo"),
+            RECORDED_HOP_TO_FOO,
+        )
+        .with_get(
+            crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+            "foo devel:languages:python\n",
+        )
+        .with_get(
+            FORWARD_FACTORY_META_URL,
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+        )
+        .with_get(
+            FORWARD_FACTORY_SEARCH_URL,
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            FORWARD_CREATE_URL,
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let http = with_allowing_osrt_config(http, "openSUSE:Factory");
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(false);
+        let action = client
+            .forward_package(
+                "devel:languages:python",
+                "python-foo",
+                FORWARD_PACKAGE_BODY,
+                Some(&forward_package_line()),
+                FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
+                &ValidatorRegistry::new(),
+                &dry_run,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                action,
+                ForwardActionResult::Forwarded {
+                    ref source,
+                    ref target,
+                    new_id: Some(ref id),
+                    ..
+                } if source == "devel:languages:python/python-foo"
+                    && target == "openSUSE:Factory/foo"
+                    && id == "1400001"
+            ),
+            "action: {action:?}"
+        );
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 1);
+        assert!(
+            posted[0]
+                .1
+                .contains("<target project=\"openSUSE:Factory\" package=\"foo\" />"),
+            "posted: {}",
+            posted[0].1
+        );
+    }
+
+    #[test]
+    fn forward_package_skips_an_unverified_recorded_hop_candidate() {
+        // The recorded hop names Factory `foo`, but no
+        // current record verifies the pair: the hop skips
+        // naming the candidate, with unknown coordinates —
+        // never a guessed `openSUSE:Factory/python-foo`.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/python-foo?rev=latest",
+                "<directory><entry name=\"python-foo.spec\" /></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/python-foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &FakeHttp::devel_package_search_url(
+                    "https://api.opensuse.org",
+                    "devel:languages:python",
+                    "python-foo",
+                ),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &history_search_url("devel:languages:python", "python-foo"),
+                RECORDED_HOP_TO_FOO,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                FORWARD_FACTORY_META_URL,
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/python-foo/_meta",
+                "<package name=\"python-foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/python-foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(true);
+        let action = client
+            .forward_package(
+                "devel:languages:python",
+                "python-foo",
+                FORWARD_PACKAGE_BODY,
+                Some(&forward_package_line()),
+                FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
+                &ValidatorRegistry::new(),
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(
+            action,
+            ForwardActionResult::Skipped {
+                source: "devel:languages:python/python-foo".to_string(),
+                reason: "request history names openSUSE:Factory package(s) foo for devel devel:languages:python/python-foo, but no current Factory record verifies the pair"
+                    .to_string(),
+                no_recorded_devel: Some(
+                    NoRecordedDevel::unknown_factory_package(
+                        "devel:languages:python",
+                        "python-foo",
+                        vec!["foo".to_string()],
+                    )
+                    .with_source_git_backed(Some(false))
+                ),
             }
         );
         assert!(http.post_calls().is_empty());
