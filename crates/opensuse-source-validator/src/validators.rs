@@ -57,6 +57,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 /// One URL source download.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,11 +473,36 @@ pub fn partition_findings(findings: Vec<Finding>) -> (Vec<Finding>, Vec<Finding>
 /// only with empty content. Raw bytes for the byte-judged
 /// files ride beside the pairs when the caller supplies them
 /// ([`EffectivePackage::with_file_bytes`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct EffectivePackage {
     files: Vec<(String, String)>,
     bytes: Vec<(String, Vec<u8>)>,
+    /// The byte-content outcomes judged over this view,
+    /// computed once and shared by `validate` and `skipped`:
+    /// signature verification is the expensive part of a
+    /// registry run and must not run twice for one view. The
+    /// cache is not part of the view's identity — equality and
+    /// debug read the files and bytes only — and
+    /// [`EffectivePackage::with_file_bytes`] resets it.
+    byte_outcomes: OnceLock<Arc<Vec<(String, ByteOutcome)>>>,
 }
+
+impl fmt::Debug for EffectivePackage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EffectivePackage")
+            .field("files", &self.files)
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for EffectivePackage {
+    fn eq(&self, other: &Self) -> bool {
+        self.files == other.files && self.bytes == other.bytes
+    }
+}
+
+impl Eq for EffectivePackage {}
 
 impl EffectivePackage {
     /// The view over the given files, sorted by name so a run is
@@ -486,6 +512,7 @@ impl EffectivePackage {
         EffectivePackage {
             files,
             bytes: Vec::new(),
+            byte_outcomes: OnceLock::new(),
         }
     }
 
@@ -499,6 +526,9 @@ impl EffectivePackage {
     /// bytes. Additive: a view built without bytes judges
     /// exactly as before, with the byte rules reported skipped.
     pub fn with_file_bytes(mut self, bytes: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
+        // New bytes are a new view: outcomes judged over the
+        // old bytes must not survive into it.
+        self.byte_outcomes = OnceLock::new();
         self.bytes = bytes.into_iter().collect();
         self.bytes.sort_by(|a, b| a.0.cmp(&b.0));
         self.bytes.dedup_by(|later, earlier| {
@@ -1159,15 +1189,26 @@ pub struct ByteContentValidator;
 
 /// One byte-judged file's outcome: findings, or the reason the
 /// file could not be judged.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ByteOutcome {
     Findings(Vec<Finding>),
     Unjudged(String),
 }
 
-/// Judge every byte-judged file of the view once, in file order:
-/// the shared walk behind `validate` and `skipped`, so a file
-/// cannot be both judged and reported unjudged.
-fn byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutcome)> {
+/// The byte-judged outcomes of the view, computed once per
+/// view and shared by `validate` and `skipped`, so a registry
+/// run asking for both verifies every signature once, and a
+/// file cannot be both judged and reported unjudged.
+fn byte_outcomes(new_files: &EffectivePackage) -> Arc<Vec<(String, ByteOutcome)>> {
+    Arc::clone(
+        new_files
+            .byte_outcomes
+            .get_or_init(|| Arc::new(compute_byte_outcomes(new_files))),
+    )
+}
+
+/// Judge every byte-judged file of the view, in file order.
+fn compute_byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutcome)> {
     let signatures = SignatureContext::new(new_files);
     let mut outcomes = Vec::new();
     for name in new_files.names() {
@@ -2409,9 +2450,9 @@ impl SourceValidator for ByteContentValidator {
     ) -> Vec<Finding> {
         dedupe_findings(
             byte_outcomes(new_files)
-                .into_iter()
+                .iter()
                 .flat_map(|(_, outcome)| match outcome {
-                    ByteOutcome::Findings(findings) => findings,
+                    ByteOutcome::Findings(findings) => findings.clone(),
                     ByteOutcome::Unjudged(_) => Vec::new(),
                 })
                 .collect(),
@@ -2425,7 +2466,7 @@ impl SourceValidator for ByteContentValidator {
         _ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
         byte_outcomes(new_files)
-            .into_iter()
+            .iter()
             .filter_map(|(name, outcome)| match outcome {
                 ByteOutcome::Unjudged(reason) => {
                     Some(format!("skipped: byte-content: {name}: {reason}"))
@@ -16074,6 +16115,29 @@ mod byte_content_tests {
     }
 
     const UNIFIED: &[u8] = b"--- a/foo.c\n+++ b/foo.c\n@@ -1,3 +1,3 @@\n-old\n+new\n";
+
+    #[test]
+    fn byte_outcomes_compute_once_per_view() {
+        // One computation shared by validate and skipped: the
+        // same allocation serves both, so signatures verify
+        // once per registry run.
+        let package = view(&[("fix.patch", b"".as_slice())]);
+        let first = byte_outcomes(&package);
+        let findings = ByteContentValidator.validate(&package, None, ValidationCtx::default());
+        let skipped = ByteContentValidator.skipped(&package, None, ValidationCtx::default());
+        assert!(Arc::ptr_eq(&first, &byte_outcomes(&package)));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        // The cache is not view identity, and new bytes reset
+        // it: outcomes judged over old bytes never survive.
+        assert_eq!(package, view(&[("fix.patch", b"".as_slice())]));
+        let replaced = package.with_file_bytes([("fix.patch".to_string(), UNIFIED.to_vec())]);
+        assert!(
+            ByteContentValidator
+                .validate(&replaced, None, ValidationCtx::default())
+                .is_empty()
+        );
+    }
 
     #[test]
     fn empty_and_whitespace_patches_refuse() {
