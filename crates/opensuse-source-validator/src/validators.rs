@@ -38,7 +38,7 @@ use crate::error::{Error, ErrorKind};
 use crate::spec::{
     MacroClosers, ParserDirectiveKind, ScanStep, ScannerState, SectionKind, ShellKind, TagNumber,
     colon_value, extract_spec_version, is_conditional_directive, is_parser_directive,
-    numbered_tag_definition,
+    numbered_tag_definition, parse_macro_definition,
 };
 use crate::support::md5_of_file;
 use crate::text::has_suffix_ci;
@@ -1776,6 +1776,15 @@ fn is_define_token(token: &str) -> bool {
     )
 }
 
+/// Whether a line is a macro definition, judged by the
+/// typed reader so option-bearing and glued spellings
+/// (`%define -e name body`, `%define-eg name body`) count
+/// like the plain form; a malformed define token still
+/// counts, its body is no plain command text either.
+fn is_define_line(trimmed: &str) -> bool {
+    parse_macro_definition(trimmed).is_some() || is_define_token(first_token(trimmed))
+}
+
 /// Whether a token is the `%changelog` section directive,
 /// exact and case-insensitive.
 fn is_changelog_token(token: &str) -> bool {
@@ -2704,16 +2713,29 @@ fn line_applications(line: &str) -> LineApplications {
         applications.unjudgeable("a patch application inside arithmetic");
         return applications;
     }
-    if let Some(first) = commands.first_mut()
+    if let Some(definition) = parse_macro_definition(line) {
+        // The keyword, options, and macro name are the
+        // definition prefix; the body after them is the
+        // command text, judged by the typed reader so
+        // option-bearing spellings drain the same prefix.
+        // An assignment spelling (`%define apply=%autopatch`)
+        // carries the body as the assignment's value.
+        let body = definition.body.strip_prefix('=').unwrap_or(definition.body);
+        let (body_commands, exotic) = shell_commands(body);
+        if exotic {
+            applications.unjudgeable("a shell construct inside a macro nested in a quoted segment");
+            return applications;
+        }
+        commands = body_commands;
+    } else if let Some(first) = commands.first_mut()
         && first
             .tokens
             .first()
             .is_some_and(|token| is_define_token(token))
     {
-        // The directive and the macro name are the definition
-        // prefix; the body after them is the command text. An
-        // assignment spelling (`%define apply=%autopatch`)
-        // carries the body as the assignment's value.
+        // A malformed definition the typed reader refuses:
+        // the directive and the next token are still the
+        // prefix, never command text.
         if let Some(name) = first.tokens.get(1)
             && let Some((_, body)) = name.split_once('=')
         {
@@ -3864,7 +3886,7 @@ fn logical_lines(content: &str) -> Vec<String> {
         let trimmed = joined.trim_start();
         let token = first_token(trimmed);
         let in_macro_body = !macro_stack.is_empty();
-        let is_define = is_define_token(token);
+        let is_define = is_define_line(trimmed);
         let joinable = patch_section(token).is_none()
             && !is_changelog_token(token)
             && (in_macro_body || section == PatchSection::Script || is_define);
@@ -3973,12 +3995,17 @@ fn scan_patches(content: &str) -> PatchScan {
             pending_function = false;
             continue;
         }
-        if ParserDirectiveKind::classify(token) == Some(ParserDirectiveKind::Include) {
+        if matches!(
+            ParserDirectiveKind::classify(token),
+            Some(ParserDirectiveKind::Include | ParserDirectiveKind::Load)
+        ) {
+            // %include and %load both pull definitions from
+            // outside the view.
             scan.hidden_defs = true;
-            scan.add_unjudgeable("an %include outside the view");
+            scan.add_unjudgeable("an %include/%load outside the view");
             continue;
         }
-        if is_define_token(token) {
+        if is_define_line(trimmed) {
             // The definition line itself names the macro; an
             // application in its body may or may not expand
             // where it is invoked.
@@ -8776,6 +8803,33 @@ mod tests {
     }
 
     const PATCH_SPEC_HEAD: &str = "Name: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n";
+
+    #[test]
+    fn patches_mentioned_in_option_define_and_load_hidden_defs() {
+        // An application in an option-bearing definition
+        // body is macro-mentioned, like the plain form.
+        for define in [
+            "%define apply_fix %patch0 -p1",
+            "%define -e apply_fix %patch0 -p1",
+            "%define-eg apply_fix %patch0 -p1",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n{define}\n%prep\n%setup -q\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{define}: {rules:?}"
+            );
+        }
+        // %load pulls definitions from outside the view,
+        // like %include.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%load macros.inc\n%prep\n%setup -q\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%load hidden defs: {rules:?}"
+        );
+    }
 
     #[test]
     fn patches_defined_but_not_applied_error() {

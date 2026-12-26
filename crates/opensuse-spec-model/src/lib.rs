@@ -11,7 +11,8 @@
 //! - [`spec`]: the spec text model (`parse_spec` / `SpecInfo`),
 //!   the exact classification — sections case-insensitive,
 //!   conditional and parser directives exact-case, like rpm —
-//!   the canonical section name, numbered-tag definitions, the
+//!   the canonical section name, kind enumeration, macro-definition
+//!   parsing, numbered-tag definitions, the
 //!   single-line tag/directive readers (re-exported from
 //!   [`document`], one type each), and the `Source:`/`Patch:`
 //!   value helpers.
