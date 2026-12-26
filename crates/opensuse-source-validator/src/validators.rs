@@ -15893,27 +15893,13 @@ mod byte_content_tests {
             );
         }
 
-        // Complete blocks of unclassified types report unjudged:
-        // the shape closes, but a message is not a signature and
-        // a private key block is not a public keyring shape.
-        let unjudged: Vec<(&str, Vec<u8>)> = vec![
-            (
-                "src.tar.gz.asc",
-                b"-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----\n".to_vec(),
-            ),
-            (
-                "foo.keyring",
-                b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----\n"
-                    .to_vec(),
-            ),
-            (
-                "foo.keyring",
-                append(
-                    b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----\n",
-                    b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----\n",
-                ),
-            ),
-        ];
+        // A complete block of an unclassified type reports
+        // unjudged: the shape closes, but a message is not a
+        // signature shape this check classifies.
+        let unjudged: Vec<(&str, Vec<u8>)> = vec![(
+            "src.tar.gz.asc",
+            b"-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----\n".to_vec(),
+        )];
         for (name, bytes) in &unjudged {
             assert!(
                 rules(&[(name, bytes)]).is_empty(),
@@ -15967,6 +15953,32 @@ mod byte_content_tests {
     const RSA_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQENBGsvlAEBCAC1tAOa6TYAFlxmpHK53VP5wlRp4AVwitKlT8AcFeY9nBWicJGz\nnO2PUuVR5cewICtp6gPxiLjhgLFPWP3uFpGBkk+MHzyz/VydF95WFZ/3xmh5gz6r\nT8LfgFzsKdYJl/vXFOoR8UZ883VxycVnDhGrqYtCBeYdk0V99wOtNGTQGEvIee7e\nf3yng6/hpqfSOoLYU2I0oivABT2IN1W45SsxlrxiJ0br7p82mWvFwMgBj9qR8R9y\ni4E6aIohpoluF/+PKoJcqjn2E1BtbS3XrRLQAOUqmKTc666ZLN/7c1c+KoCVcYHX\nUN80MYYM4vz68JxD+dqzHiFcYDeloOxbuQMRABEBAAG0IFJTQSBTaWduZXIgPHJz\nYUBleGFtcGxlLmludmFsaWQ+iQFuBBMBCABYFiEEjgG0lvwZWvIeoY8Nqwm4jrz3\nm7sFAmsvlAEbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMCwzAxsvBAULCQgHAgIi\nAgYVCgkICwIEFgIDAQIeBwIXgAAKCRCrCbiOvPebu/UaB/45YMvTBcK9ko4llCij\nfW/ACQ9IQyszzaFqsfXQ114UuIf8k38Vv1IgmxL6BhvhkoZv6BYOlCw+4glP5XcN\nwp2Cwwafyezrzp7Pf76IEbPBdQ+ZHdYLWenV/m+ZBG8LngaZzlxO7tKZSD3nYhWB\nosQOOni+62bnvkeVQ261HsB0pyN2mRuDYYjCBUPJoolU75yl/GrDMFCXUMeEw/1v\n8gSBAlzHC++PtvJSDUASIXjDnogOxUKqZ/pcZ0pln220DjEepLZoxHKkH3pBJuJP\nlitpuvKggBGSyqqjYotVl44T7z8mogmpTBau92bFYhhUzXuteSjsQYKBKBaaFB7f\nXQxl\n=6GFQ\n-----END PGP PUBLIC KEY BLOCK-----\n";
     const RSA_SIG_ASC: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niQFkBAABCABOFiEEjgG0lvwZWvIeoY8Nqwm4jrz3m7sFAmsvlAEbFIAAAAAABAAO\nbWFudTIsMi41KzEuMTIsMCwzFBxyc2FAZXhhbXBsZS5pbnZhbGlkAAoJEKsJuI68\n95u7i5gH/iBrWACDrU2xwzqzYnvgcGiW/af6z0zktbPbYz7A6z3nl+CXgQBe021O\nEnn6LIKY9exdkSjg/6VU8JzN1pEyVOR8VSuYDGA3YVkVwT+a6V+Mctu2lZ+bOSI0\nTI9CjdYdOioFCylP95WM5L4ecgw7OjcKqY4J85B1KgmoVBLpjR16bSzLp2iBb6OU\nbjemIFPuo8pTCcSFvercF6zV8wEWuecsHE6A//jOaNb1acnG3m2h0RLSQmhPl/tA\nCubT6WV/t6LYMQWj+MA99qf772GOORaMCdlDtJb3HQ5KflJkBQNUmi6zcQGYQc8Q\npXjWTwr96ye1kB/UPMijyZsN3fWPfp0=\n=yQIB\n-----END PGP SIGNATURE-----\n";
     const CLEARSIGNED: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\npayload bytes for signature tests\n-----BEGIN PGP SIGNATURE-----\n\niJEEARYKADkWIQQDMPF7SaJc4MqskOUFfw/biQoUIwUCay+UARsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQBX8P24kKFCPG7gD8Cj8dhrQBqTZ0i9ysg9Im\nr8QNP1hRjgPg0p6IGzUWFC4BAMXNsaicKvVXIxtXNRrPtXNC3ml9QgS+cVODMDIW\nVSIL\n=gtfs\n-----END PGP SIGNATURE-----\n";
+
+    const VALID_SUB_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAXSH6j/L6N/cqUeLr0UCMvu5HH+4d6Hm25QaI\n8iWEo+S0JFZhbGlkIFNpZ25lciA8dmFsaWRAZXhhbXBsZS5pbnZhbGlkPoivBBMW\nCgBXFiEEF9xrKShEVaQ/QrOeMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIs\nMi41KzEuMTIsMiwyAhsBBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4HAheAAAoJEDB9\n1cBUKiEuVOcA+gMQc7XFg03u5LkOYqM+VQblKABpL73jnxG3xXPkcViUAQD8HWgX\nmDnY1AbOSw9U3RT0PNkjHS/RD3PkYiKRSQpLD7gzBF4L4QAWCSsGAQQB2kcPAQEH\nQHISXcp6SB/cz0p062JClGTFAgW+iESNghQ2ma0I6IPViQELBBgWCgA8FiEEF9xr\nKShEVaQ/QrOeMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIs\nMiwyAhsCAIEJEDB91cBUKiEudiAEGRYKAB0WIQQGJxLpoDp8m+mCCpPT0se3LJCZ\n1AUCXgvhAAAKCRDT0se3LJCZ1KWLAP9uze3C/O0hLwruKTVv8oSK2Eopp8S7Fp2u\nBR+ZsU7o7AD+I8eaPdhc5FrBd0eXa4s4M0kSuMfkGYrFCwjsoOewCg/V7QD/dRxu\nqs9pAIRa/XiWLcxzjXzyOHmSk1+Wl9SXJhifW9EBAJr0VffTnmbUaU110I7ry/HD\neAvIgKAl9pnvKb2SZIADuDgEXgvhABIKKwYBBAGXVQEFAQEHQJdlwZ/U+hO2Eatl\n7b67mw8JwxAbEo/ZKuZlkp2ljJBgAwEIB4iUBBgWCgA8FiEEF9xrKShEVaQ/QrOe\nMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAoJ\nEDB91cBUKiEuG4wBAKQaflZ2O4tiJJYmbfCvy9p/u7z/UYPc30i6cakqCdjqAP9y\nULIdjlnu49Dp2d1B7IBTIjk5k6WSoZmOZpFfVHguDA==\n=pUql\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const VALID_SUB_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQGJxLpoDp8m+mCCpPT0se3LJCZ1AUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ09LHtyyQmdTHOQD/auFcSpgO0/t2JhP9CT0F\nfu0Nv0IuhCQb5JpZu6g5yMwA/Rxb4MAdCXaRqn+GPWIT8cn6RWX+h1mmU413s9gR\nKxgE\n=prIp\n-----END PGP SIGNATURE-----\n";
+    const THIRDPARTY_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAXSH6j/L6N/cqUeLr0UCMvu5HH+4d6Hm25QaI\n8iWEo+S0JFZhbGlkIFNpZ25lciA8dmFsaWRAZXhhbXBsZS5pbnZhbGlkPoivBBMW\nCgBXFiEEF9xrKShEVaQ/QrOeMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIs\nMi41KzEuMTIsMiwyAhsBBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4HAheAAAoJEDB9\n1cBUKiEuVOcA+gMQc7XFg03u5LkOYqM+VQblKABpL73jnxG3xXPkcViUAQD8HWgX\nmDnY1AbOSw9U3RT0PNkjHS/RD3PkYiKRSQpLD4h1BBAWCgAdFiEEqA0AUuPgCwb8\nD/F00cI6sldC+qwFAl7URQAACgkQ0cI6sldC+qydvgEAkWYWbt+RjLTDoMOPTGV0\nqJVfADCtqRNjZEBsq1jBYv4BAMnozF5JrjZQTOOoqVR3+i8EoqrjrEtz/JKgRV3T\nR7ANuDMEXgvhABYJKwYBBAHaRw8BAQdAchJdynpIH9zPSnTrYkKUZMUCBb6IRI2C\nFDaZrQjog9WJAQsEGBYKADwWIQQX3GspKERVpD9Cs54wfdXAVCohLgUCXgvhABsU\ngAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwIAgQkQMH3VwFQqIS52IAQZFgoA\nHRYhBAYnEumgOnyb6YIKk9PSx7cskJnUBQJeC+EAAAoJENPSx7cskJnUpYsA/27N\n7cL87SEvCu4pNW/yhIrYSimnxLsWna4FH5mxTujsAP4jx5o92FzkWsF3R5drizgz\nSRK4x+QZisULCOyg57AKD9XtAP91HG6qz2kAhFr9eJYtzHONfPI4eZKTX5aX1Jcm\nGJ9b0QEAmvRV99OeZtRpTXXQjuvL8cN4C8iAoCX2me8pvZJkgAO4OAReC+EAEgor\nBgEEAZdVAQUBAQdAl2XBn9T6E7YRq2XtvrubDwnDEBsSj9kq5mWSnaWMkGADAQgH\niJQEGBYKADwWIQQX3GspKERVpD9Cs54wfdXAVCohLgUCXgvhABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDICGwwACgkQMH3VwFQqIS4bjAEApBp+VnY7i2IkliZt\n8K/L2n+7vP9Rg9zfSLpxqSoJ2OoA/3JQsh2OWe7j0OnZ3UHsgFMiOTmTpZKhmY5m\nkV9UeC4M\n=VITU\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const UNBOUND_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAXSH6j/L6N/cqUeLr0UCMvu5HH+4d6Hm25QaI8iWEo+S0JFZh\nbGlkIFNpZ25lciA8dmFsaWRAZXhhbXBsZS5pbnZhbGlkPoivBBMWCgBXFiEEF9xrKShEVaQ/QrOe\nMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsBBQsJCAcCAiICBhUK\nCQgLAgQWAgMBAh4HAheAAAoJEDB91cBUKiEuVOcA+gMQc7XFg03u5LkOYqM+VQblKABpL73jnxG3\nxXPkcViUAQD8HWgXmDnY1AbOSw9U3RT0PNkjHS/RD3PkYiKRSQpLD7gzBF4L4QAWCSsGAQQB2kcP\nAQEHQHISXcp6SB/cz0p062JClGTFAgW+iESNghQ2ma0I6IPViQELBBgWCgA8FiEEF9xrKShEVaQ/\nQrOeMH3VwFQqIS4FAl4L4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsCAIEJEDB91cBU\nKiEudiAEGRYKAB0WIQQGJxLpoDp8m+mCCpPT0se3LJCZ1AUCXgvhAAAKCRDT0se3LJCZ1KWLAP9u\nze3C/O0hLwruKTVv8oSK2Eopp8S7Fp2uBR+ZsU7o7AD+I8eaPdhc5FrBd0eXa4s4M0kSuMfkGYrF\nCwjsoOewCg/V7QD/dRxuqs9pAIRa/XiWLcxzjXzyOHmSk1+Wl9SXJhifW9EBAJr0VffTnmbUaU11\n0I7ry/HDeAvIgKAl9pnvKb2SZIACuDgEXgvhABIKKwYBBAGXVQEFAQEHQJdlwZ/U+hO2Eatl7b67\nmw8JwxAbEo/ZKuZlkp2ljJBgAwEIB4iUBBgWCgA8FiEEF9xrKShEVaQ/QrOeMH3VwFQqIS4FAl4L\n4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAoJEDB91cBUKiEuG4wBAKQaflZ2O4ti\nJJYmbfCvy9p/u7z/UYPc30i6cakqCdjqAP9yULIdjlnu49Dp2d1B7IBTIjk5k6WSoZmOZpFfVHgu\nDA==\n=5HUl\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const EXP_BEFORE_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAt68id8jDD2eM59ohx0XUvueTvQCeVy9iy+SJ\nwjX/0+y0IEV4cCBTaWduZXIgPGV4cEBleGFtcGxlLmludmFsaWQ+iK8EExYKAFcW\nIQRZ5NBSn9Az7PQq2l6z85EGjP+BhwUCXgvhABsUgAAAAAAEAA5tYW51MiwyLjUr\nMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQs/ORBoz/\ngYdJDAD/U/1VvR3G2qGIgu22YVE/V7/Pa9kKF7XHsTRnLn0/fGEA/1EawoSVFCyN\n001B/d4amXrEhNiha0Z1KWA7Qo433kEOuDMEXgvhABYJKwYBBAHaRw8BAQdAVS76\nY8brzas4CPME6+7jNbLPloLLi+pDZy3norztX6SJAREEGBYKAEIWIQRZ5NBSn9Az\n7PQq2l6z85EGjP+BhwUCXgvhABsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIC\nGwIFCQHhM4AAgQkQs/ORBoz/gYd2IAQZFgoAHRYhBEoJtwAIq2S+UGImo946Y4PF\nGu8OBQJeC+EAAAoJEN46Y4PFGu8OYVsBAN0ghHWhN/AFgnae1bmOf1/SQtaZmU3T\n/sBRg4Irnn0FAQDxyMnQekiL51wBibZH59LL1Ehl/J1uBzfKBgGoEWARBhqwAPoC\nkUPfxs70V6QtlvWDOMRk8fcRqxUPX7HFS+vezuVK6AD/TT7S3SH03l/8qA7kEEf/\ndPoOuRvRmUXgZf9AQjwCSw4=\n=Shyp\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const EXP_BEFORE_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQRKCbcACKtkvlBiJqPeOmODxRrvDgUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ3jpjg8Ua7w7NkAEAo5PXD+6I7pOg/d4lj2t+\nTvDX+M6PiOxna/SVSu1udf8A/RK38fRM0PSFtxnsxPhdah/ZDktotXg8kV4yKpar\n6VcA\n=wZJ4\n-----END PGP SIGNATURE-----\n";
+    const EXP_AFTER_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAjjhOY7fDCK+Pkjw+FRORzUvu9Vb4Si8ixkdA\ndagLt360IkV4cEEgU2lnbmVyIDxleHBhQGV4YW1wbGUuaW52YWxpZD6IrwQTFgoA\nVxYhBI/RvYxrplaEEZz1BxZp/tWIaxe7BQJeC+EAGxSAAAAAAAQADm1hbnUyLDIu\nNSsxLjEyLDIsMgIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRAWaf7V\niGsXuxmYAP48fgNYclagyiVwC6xGQd+WcNqigQilVlppboYbUSPKNAEAl8qCkcvU\nu1Bev+6tIjuWMo9xSS9idZLBr7Wp1KFH6g+4MwReC+EAFgkrBgEEAdpHDwEBB0Cj\nasxWlXvBiGxz9N9ovoYAwSt42uwlB729Kj6pN0ZCGYkBEQQYFgoAQhsUgAAAAAAE\nAA5tYW51MiwyLjUrMS4xMiwyLDICGwIWIQSP0b2Ma6ZWhBGc9QcWaf7ViGsXuwUC\nXgvhAQUJAeKFAACBdiAEGRYKAB0WIQRvlvD5pSTzuM7THaqNEvCClZf6aAUCXgvh\nAAAKCRCNEvCClZf6aKujAQC/rTCAgC5K58YFkB0eCgUSN1akdCq8Q9KTcLdASEes\n6AD/U5WfFfuENcbzJZV73Nij0BRgeuiUycERrhZYhBh0BQwJEBZp/tWIaxe7HCkB\nAJI5RDBcSYTXoAo5ZG1R/cDRpGDJ/S0keWIZCy/JQRxxAQCkSgnMIb5WnkCdTJvW\nz/1wFumx9ckDh8psdrrVxTvLDQ==\n=FQvN\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const EXP_AFTER_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQRvlvD5pSTzuM7THaqNEvCClZf6aAUCZ3SFgBsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQjRLwgpWX+mh8swEA22smBRtiyzjkn73RfVo/\nPjZoDhQ2MNZtiB6nQKtIj2sBAJPM/Nn+gdZYxubIVmUermToTP56t/Fr93ldPwPn\ncz8I\n=aQLp\n-----END PGP SIGNATURE-----\n";
+    const REVSUB_AFTER_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdA42ZoRmnWUqVcAIvck8kEsoNU93y4exNyzgsA\nrdQ7x3O0K1JldlN1YiBhZnRlciA8cmV2c3ViLWFmdGVyQGV4YW1wbGUuaW52YWxp\nZD6IrwQTFgoAVxYhBBoYNk3G81p8eWLuOnB9seZMBSydBQJeC+EAGxSAAAAAAAQA\nDm1hbnUyLDIuNSsxLjEyLDIsMgIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIX\ngAAKCRBwfbHmTAUsndZSAP9/CPw+1tupSKBVKBQnbG/TPD9HpEIEXanWj7hyYxas\nFgD/fC2mWxwJ8wxkNcfyAB04dLYgvtuwUV7DHyjv4fRVaQi4MwReC+EAFgkrBgEE\nAdpHDwEBB0A+0f3LKA9MTTJ+aolgxnifLg4dDsADVAxyUT1Ij6xT54h4BCgWCgAg\nFiEEGhg2TcbzWnx5Yu46cH2x5kwFLJ0FAl/uZgACHQAACgkQcH2x5kwFLJ25XAD/\neezh2a+CCS1TwykEO/LsVS7KQMSYYESXvV0fhk6wiaAA/1dKXP6Y9K2YkHnaneNK\n/0A5epRyqb0685l10nZwcSUPiQELBBgWCgA8FiEEGhg2TcbzWnx5Yu46cH2x5kwF\nLJ0FAl4L4QAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsCAIEJEHB9seZM\nBSyddiAEGRYKAB0WIQRa/KYLDMRfM2QmvB/+9RTecQHB0AUCXgvhAAAKCRD+9RTe\ncQHB0A81AQCo7c9X/dQ5XIbldvqQpPWpxnf35Z7khkcds3Crdvr1LwEA7WN8iV3x\n+ndWUph5IHjQMFACnQ4X5Li7UBbfDNCdAgadFwD/YvpFMd6DDK8sH6cXej8DoDlj\nM7f7fAu56U41XqQ0oZ4A/RtxChvPkewPCvupARinY7vl2zdrTjgus9WUJpXicJEE\n=u7ez\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const REVSUB_AFTER_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQRa/KYLDMRfM2QmvB/+9RTecQHB0AUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ/vUU3nEBwdAblQEA3TqDVYUvZ86jrLCFu/Pe\nmS5N/WxggsWJXNDIT2jlfREA/2NqmqIvsBiOERH40foAU9+EDhXaObDdMe68RnFL\nAh4I\n=Q+/3\n-----END PGP SIGNATURE-----\n";
+    const REVSUB_BEFORE_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAUlD3SsTn0XCc888/Ggo9/SPxjlpQyKp8NXec\nhUj1WVK0LVJldlN1YiBiZWZvcmUgPHJldnN1Yi1iZWZvcmVAZXhhbXBsZS5pbnZh\nbGlkPoivBBMWCgBXFiEEyypeJvoyIH0ZT1IewpINVibL9KkFAl4L4QAbFIAAAAAA\nBAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4H\nAheAAAoJEMKSDVYmy/Sp/9EBAMcxMOa++1Ybt5K7rOVS3MzR4PlDQaxlMX4Hf+MQ\ngqCEAQCg/i0xjb6tDh56JrGj70PFkNqAuWtewjqs5527S7uCCbgzBF4L4QAWCSsG\nAQQB2kcPAQEHQLbbr4N3W0j+7N5Wzez5UF8wmtNiQN7Y6eQUPFjCu1uiiHgEKBYK\nACAWIQTLKl4m+jIgfRlPUh7Ckg1WJsv0qQUCX+5mAAIdAAAKCRDCkg1WJsv0qZ3b\nAQC6u8SMAu118evYXFHaEqgEYN2V7hOjX73Uplky9XXRVQD7BWEplS5Pwf++iCVr\n7oo6F4TichVgrrk5u781KWDGOQGJAQsEGBYKADwWIQTLKl4m+jIgfRlPUh7Ckg1W\nJsv0qQUCXgvhABsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwIAgQkQwpIN\nVibL9Kl2IAQZFgoAHRYhBGXB3XkJeKEIDKGSNY3yUWcGkAs6BQJeC+EAAAoJEI3y\nUWcGkAs6liYBAKMl9tQZYDXlT5fktRy9Domx5c2Lv1vDIe2/Nt1dYU18AP4zK+6B\nC1oBpFaUCLoEEkQDEGt98JBHaPlPvq/8JsPqC+F6AP9gs3sUmWKuBuG9gkI2czGZ\niY0yhKScr8BKLkHWyNY+PwD9HMbz1lMylJg6A9F+ruMAUzwvc7hUDrTa+jl9+zp3\ngAg=\n=t/my\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const REVSUB_BEFORE_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQRlwd15CXihCAyhkjWN8lFnBpALOgUCZ3SFgBsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQjfJRZwaQCzrgSwEA7SHi1CzyXZu9P0qDtyap\nUp0gpCkyT+GHaIgvkmkVkvYBAOzeto8PNA0zCKZX7jIuUTslWXNrWpFn13U4qGPx\nGEIF\n=D1DJ\n-----END PGP SIGNATURE-----\n";
+    const REVPRI_AFTER_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdASeEYQbP+6BsBN9oDl3qLKFUhDL0HjKEjvEVMVGKQh4eIjwQg\nFgoANxYhBBa3YDY8IGQuKusnWmYTKPP9hxppBQJf7mYAFiMEFrdgNjwgZC4q6ydaZhMo8/2HGmkC\nHQAACgkQZhMo8/2HGmkIAwD+O+k8T7gv3K4PKLWKNGSF6YunOXD0DYYQMirQKufCpjgA/AxTj5YL\nH0JneAgu0ulHgaVYFZa+hRujle9syEcU8icHtCtSZXZQcmkgYWZ0ZXIgPHJldnByaS1hZnRlckBl\neGFtcGxlLmludmFsaWQ+iK8EExYKAFcWIQQWt2A2PCBkLirrJ1pmEyjz/YcaaQUCXgvhABsUgAAA\nAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQ\nZhMo8/2HGmmHjwEApe2L4gP14TsvF8wAsz6bVwU9ZXMrN5sbvl4bsYO2uNMBAKAkb9rlfw40Wj+D\nHcyt4l2t+3vnR1mfFwfJQ1qfu1EKuDMEXgvhABYJKwYBBAHaRw8BAQdAC91WlWaOM/EtIxObAqoA\nOoNF8IKHR2abOjv6xcFrD8iJAQsEGBYKADwWIQQWt2A2PCBkLirrJ1pmEyjz/YcaaQUCXgvhABsU\ngAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwIAgQkQZhMo8/2HGml2IAQZFgoAHRYhBBfKEiLu\nI0IPL3qzyvudv7e0DNSJBQJeC+EAAAoJEPudv7e0DNSJrtAA/0pfga6yV9io+zeAHLbet8v50pYi\npc79rBi/mQg/xEmjAQDN4NH5exx9Tutzz7bWjamYZK2DQJgltyLc6iLQHKWACD5lAP93wevWT15+\nrLAe0dJG0wDls/Loo8hn39icnq1txGHIkAD9Grhm33Wpfgr+rJfk044oi0g7TYHphOXFdZkJtsuN\nTgI=\n=Jw4W\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const REVPRI_AFTER_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQXyhIi7iNCDy96s8r7nb+3tAzUiQUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ+52/t7QM1InqFgD7BLnV63tOoH5ShuXYBbnr\n5Svr2rOJCmi9HIWBCLpJ4TcBAPQlwuNbwiUx38JcZgGlJVhuMvgKyLVllPfIMjXg\n4a8B\n=IbVK\n-----END PGP SIGNATURE-----\n";
+    const REVPRI_BEFORE_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAtxehfHrxc8FUo7KFdO4WOy06MItwmONlhcxmHwbYdrKIjwQg\nFgoANxYhBAf3lKSha7bGQKLyIEqhynaxk98aBQJf7mYAFiMEB/eUpKFrtsZAovIgSqHKdrGT3xoC\nHQAACgkQSqHKdrGT3xqOhAEAkXMSWOmcjDowM9uy9Y8gJlfOSEc3zqkdVl0wufdhtAsBAIqe0X+T\nTh1rjy/u6JQa1dzAG4QQMEg4T7EMFzzYs10LtC1SZXZQcmkgYmVmb3JlIDxyZXZwcmktYmVmb3Jl\nQGV4YW1wbGUuaW52YWxpZD6IrwQTFgoAVxYhBAf3lKSha7bGQKLyIEqhynaxk98aBQJeC+EAGxSA\nAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAK\nCRBKocp2sZPfGpT/AQC7VucBQhIvM7pNT5eqpnQ30vZiDO4t6agQNbeDbRsWkgEA8h+SU+AysoWS\nyyVJhIG9/f9vrBaQrWhduwnkDMAEAQO4MwReC+EAFgkrBgEEAdpHDwEBB0DjDQ1LDIoNWNB3PZuM\nJ4bInnju8STqVI37z3xzqysmq4kBCwQYFgoAPBYhBAf3lKSha7bGQKLyIEqhynaxk98aBQJeC+EA\nGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbAgCBCRBKocp2sZPfGnYgBBkWCgAdFiEEplm6\nfxTjxzuNcTtmcflU60q6eL8FAl4L4QAACgkQcflU60q6eL+0ewD9HCjLqUIqgWae5pbqAp+mhv0c\n7S16DNtGkACfiKA4lNgA/1dLN9qZ3vHh3ksbPqu8+SESawYf35oNvTz1ZTK9+j4IkH4BANnQPq6K\n26EOo1f/JPK2RgE9599Sso8XZzjuh+Tpf74JAQDUWAzCQz22GFZubxSRoISkz/Wn12pjMPitF2p8\n/sQTCQ==\n=Uxey\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const REVPRI_BEFORE_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQSmWbp/FOPHO41xO2Zx+VTrSrp4vwUCZ3SFgBsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQcflU60q6eL9LsQEAtjP0/i5re/WnBp6WgdTJ\ndDsPJsKjczm2fJRkCnAtT7kA/RmeAFU9B93HPCbc95+FT/EjZ5fCMlD0GKS3rDy8\n5FgE\n=o9Ws\n-----END PGP SIGNATURE-----\n";
+    const EXPPRI_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdArokS31L4dVfMbU4TxAo7kn0Xib7R9EQ5KDaW\nG0NznlC0JkV4cFByaSBTaWduZXIgPGV4cHByaUBleGFtcGxlLmludmFsaWQ+iLUE\nExYKAF0bFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcCAiICBhUK\nCQgLAgQWAgMBAh4HAheAFiEExqqeTyCeoUEczuo67yHZPDsxX9MFAl4L4QEFCQHi\nhQAACgkQ7yHZPDsxX9NCBQEA4Ucmx0R8b6weZTJXImYBt2GjzpBgRudDBjgUCUMi\nSA8BANDuokxc3xmR5z/7MhVqVsiJrENrhVHLjoSM3XezzKAIuDMEXgvhABYJKwYB\nBAHaRw8BAQdA+GtrqKAX3C22HfnLKCSP0kWLBOa5FNpQT0qrUIuYq32JAQsEGBYK\nADwWIQTGqp5PIJ6hQRzO6jrvIdk8OzFf0wUCXgvhABsUgAAAAAAEAA5tYW51Miwy\nLjUrMS4xMiwyLDICGwIAgQkQ7yHZPDsxX9N2IAQZFgoAHRYhBBvws//uavoRJtkb\nK+iOocI1E26zBQJeC+EAAAoJEOiOocI1E26zGp8A/2ENh0o84qw+6qIynAC1eO8D\nZIJaxNpohKz0sT9sqsEZAP99q/4H72IFGemI/GcanioyUREzS9AWSB1CShiPGljo\nDETRAQCUPYIz1aMr4wz/yA5d3Z59zIGe3YITfUvMMOKGN12N8wEAmbuix3b0loQX\npNW5x35WMo5jfDEJOTOOPJb2DVd8UQc=\n=ucG7\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const EXPPRI_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQb8LP/7mr6ESbZGyvojqHCNRNuswUCZ3SFgBsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ6I6hwjUTbrOCcQEAyYdsUaYwPuzYsuwNsD4d\n3iNpnQEX6A2Q1g+cqdEtQF8BANtlwYDzWpI1t67j9MSLNKwSo8/UoVLz+pIS9guU\nA4sH\n=m6oY\n-----END PGP SIGNATURE-----\n";
+    const ENCONLY_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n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\nbvqeQQec3VfBzq0x6IvJvH6IANVO\n=5UbE\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const ENCONLY_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niQFPBAABCAA5FiEEdpy2p6Qu3oeh/mEkbrcXTllheW0FAl7URQAbFIAAAAAABAAO\nbWFudTIsMi41KzEuMTIsMiwyAAoJEG63F05ZYXltG8QH/j2pcoIFnJcAxb/s+6K+\nMCj3aY8zwBJfl1dD+6U23mesoRV6TLnnjDupzyHPQ/5yG16wXYEpMMsEMytHKQqH\nk/7oh8dOaxb22GBzXw8AxG8yMdpn3mN67M7PqRnvxUG9l/giAqkbpoMM8837M7E9\n8Q1r8MaJlQH2ogYWUdH0do8+LK4mHQPNxxgNAEwAbUEl9Wdy4aeaCYISUVMkGcHY\nLY2iXo6Up3yxsE75r4mmZIIyYN2Gsrf7WIIpcMNP/tgG7mrwDriBetN45LFtLnT9\nWchZRkBX1qENoP9s34Qu4ep0CNCUjM911wT6MGUtvi5JtPYmiCrpj4jGE5+9S+VW\noyo=\n=+wJ9\n-----END PGP SIGNATURE-----\n";
+    const CERTONLY_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAoiuem/xfWElLdS5eYN2GMyvNmOxBnYDiFT3n\niVpHAqi0KkNlcnRPbmx5IFNpZ25lciA8Y2VydG9ubHlAZXhhbXBsZS5pbnZhbGlk\nPoivBBMWCgBXGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgULCQgHAgIiAgYV\nCgkICwIEFgIDAQIeBwIXgBYhBBbo/xKuXsveVNLrTY6n28aaGAfYBQJrMBntAhsB\nAAoJEI6n28aaGAfYEy0BAKfQ7Kc5WxysyXef5fppHDFpe2jvEM/ylJuRj5EFtyDc\nAP0dM+8oWIVy5TOf4PglxvlYdWOLPY0ouRWX2dPmGOXwBg==\n=sdaZ\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const CERTONLY_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQW6P8Srl7L3lTS602Op9vGmhgH2AUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQjqfbxpoYB9gVrQD/dGX5l0WobovXwnK9aBD6\nSeDK47HoOQDm6V83tBn7240BAKWI2p52lP0j+vueZDs0SyldzxJzoCDUtAOL8WO0\n8lcK\n=L8rr\n-----END PGP SIGNATURE-----\n";
+    const SIGEXP_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAeErEYRNfCh+3ug5EMms7JetPsb3Ig4kY7dgf\nDCaoMoG0JlNpZ0V4cCBTaWduZXIgPHNpZ2V4cEBleGFtcGxlLmludmFsaWQ+iK8E\nExYKAFcWIQSR/mfRSRCbJ1FfA257z1sSqeqDUAUCXgvhABsUgAAAAAAEAA5tYW51\nMiwyLjUrMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQ\ne89bEqnqg1AazAD/U7Iye+OGl+D/U8fUY7B8JvhIVTmB4EqYoM6sKVmiy2AA/0eb\nKtvLfObe79zDdgi42H9p0KTxdrbOn+PN7vN/Dm0F\n=XJk3\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const SIGEXP_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJcEABYKAD8WIQSR/mfRSRCbJ1FfA257z1sSqeqDUAUCXtRFAAWDAAFRgBsUgAAA\nAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIACgkQe89bEqnqg1CFFAD+O1ypkVEPA95i\nRdY+FugYu8T4xnK/wlkCbim1txAFoiMBAK1+54fjdOW7vjeBLJDiamiXtTAo9qw4\nHR6F+Do9FSwK\n=zKt1\n-----END PGP SIGNATURE-----\n";
+    const SECRET_PRIMARY_PACKET: &[u8] = b"\x94\x58\x04\x5e\x0b\xe1\x00\x16\x09\x2b\x06\x01\x04\x01\xda\x47\x0f\x01\x01\x07\x40\x5d\x21\xfa\x8f\xf2\xfa\x37\xf7\x2a\x51\xe2\xeb\xd1\x40\x8c\xbe\xee\x47\x1f\xee\x1d\xe8\x79\xb6\xe5\x06\x88\xf2\x25\x84\xa3\xe4\x00\x01\x00\x83\x57\x86\x99\x5e\x8f\x77\xd1\xc3\x79\x5c\x6e\xe6\x40\x65\x0e\x0a\x02\x1c\x06\xdd\x98\x7d\x67\xaf\xb7\x97\xda\x88\x26\x41\x08\x0e\x23";
 
     #[test]
     fn detached_signatures_verify_against_the_keyring() {
@@ -16293,6 +16305,155 @@ mod byte_content_tests {
             ("foo.keyring", &key),
         ];
         assert_eq!(rules(&files), ["keyring-unparsable"]);
+    }
+
+
+    #[test]
+    fn private_key_material_refuses() {
+        // A private key block is never a keyring or signature
+        // shape: alone, behind a public key, or in a signature
+        // file, it refuses instead of reporting skipped.
+        let private: &[u8] =
+            b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----\n";
+        assert_eq!(rules(&[("foo.keyring", private)]), ["private-key-material"]);
+        assert!(skipped(&[("foo.keyring", private)]).is_empty());
+        let mut keyring = ED_KEYRING.to_vec();
+        keyring.extend_from_slice(private);
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", &keyring),
+        ];
+        assert_eq!(rules(&files), ["private-key-material"]);
+        assert!(skipped(&files).is_empty());
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", private),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["private-key-material"]);
+        // A minisign secret key in the keyring refuses the same.
+        let minisign_secret: &[u8] = b"untrusted comment: minisign encrypted secret key\nRWRTY0x5K0d6a0V4aW5nU2VjcmV0S2V5Qnl0ZXNGb3JUaGVUZXN0VmVjdG9y\n";
+        assert_eq!(
+            rules(&[("foo.keyring", minisign_secret)]),
+            ["private-key-material"]
+        );
+        // Binary secret-key packets refuse in both shapes: the
+        // packet parses as a secret key, not as public material.
+        assert_eq!(
+            rules(&[("foo.keyring", SECRET_PRIMARY_PACKET)]),
+            ["private-key-material"]
+        );
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.sig", SECRET_PRIMARY_PACKET),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["private-key-material"]);
+    }
+
+    #[test]
+    fn clearsigned_without_signatures_or_with_trailing_material_refuses() {
+        // A clearsigned message whose signature block carries no
+        // signature packet verifies nothing: it refuses like a
+        // detached signature with no packet, never passes clean.
+        let zero: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\npayload bytes for signature tests\n-----BEGIN PGP SIGNATURE-----\n\n-----END PGP SIGNATURE-----\n";
+        let files = [("notes.asc", zero), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        assert!(skipped(&files).is_empty());
+        // Material behind the signature block, and a second
+        // clearsigned message behind the first, refuse instead
+        // of riding behind a verified first message.
+        let mut trailing = CLEARSIGNED.to_vec();
+        trailing.extend_from_slice(b"trailing junk\n");
+        let files: [(&str, &[u8]); 2] = [("notes.asc", &trailing), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+        let mut twice = CLEARSIGNED.to_vec();
+        twice.extend_from_slice(CLEARSIGNED);
+        let files: [(&str, &[u8]); 2] = [("notes.asc", &twice), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+    }
+
+    #[test]
+    fn key_validity_is_evaluated_at_signature_time() {
+        // A signing subkey under a certify-only primary verifies,
+        // with an encryption subkey beside it; a third-party
+        // certification on the user id does not break the
+        // self-bindings. A signature made before the signing
+        // subkey or the primary expired or was revoked still
+        // verifies: validity is judged when the signature was
+        // made, not when the check runs.
+        for (keyring, sig) in [
+            (VALID_SUB_KEYRING, VALID_SUB_SIG),
+            (THIRDPARTY_KEYRING, VALID_SUB_SIG),
+            (EXP_BEFORE_KEYRING, EXP_BEFORE_SIG),
+            (REVSUB_AFTER_KEYRING, REVSUB_AFTER_SIG),
+            (REVPRI_AFTER_KEYRING, REVPRI_AFTER_SIG),
+        ] {
+            let files = [
+                ("src.tar.gz", PAYLOAD),
+                ("src.tar.gz.asc", sig),
+                ("foo.keyring", keyring),
+            ];
+            assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+            assert!(skipped(&files).is_empty());
+        }
+        // A subkey whose binding signature does not verify is
+        // unbound: the keyring refuses, even though the data
+        // signature verifies against the subkey alone.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", VALID_SUB_SIG),
+            ("foo.keyring", UNBOUND_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["keyring-invalid"]);
+        // A signature made after the signing subkey or the
+        // primary expired or was revoked, by an
+        // encryption-only subkey, by a certify-only primary, or
+        // past its own signature expiration does not verify.
+        for (keyring, sig) in [
+            (EXP_AFTER_KEYRING, EXP_AFTER_SIG),
+            (REVSUB_BEFORE_KEYRING, REVSUB_BEFORE_SIG),
+            (REVPRI_BEFORE_KEYRING, REVPRI_BEFORE_SIG),
+            (EXPPRI_KEYRING, EXPPRI_SIG),
+            (ENCONLY_KEYRING, ENCONLY_SIG),
+            (CERTONLY_KEYRING, CERTONLY_SIG),
+            (SIGEXP_KEYRING, SIGEXP_SIG),
+        ] {
+            let files = [
+                ("src.tar.gz", PAYLOAD),
+                ("src.tar.gz.asc", sig),
+                ("foo.keyring", keyring),
+            ];
+            assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
+        }
+    }
+
+    #[test]
+    fn key_and_signature_counts_are_bounded() {
+        // A keyring carrying hundreds of copies of one key and a
+        // signature file carrying dozens of packets refuse
+        // instead of multiplying the verification work.
+        let mut keyring = Vec::new();
+        for _ in 0..513 {
+            keyring.extend_from_slice(ED_KEYRING);
+        }
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", &keyring),
+        ];
+        assert_eq!(rules(&files), ["keyring-invalid"]);
+        let mut sig = Vec::new();
+        for _ in 0..17 {
+            sig.extend_from_slice(ED_SIG_ASC);
+        }
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", &sig),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
     }
 
     #[test]
