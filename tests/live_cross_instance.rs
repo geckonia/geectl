@@ -575,6 +575,58 @@ fn live_cross_instance_copy() {
             "the expanded link file {name} must read back byte-identical"
         );
     }
+    // A commented copy commits ONE revision carrying the comment:
+    // the two files land together, so the fresh target is at
+    // revision 1 (per-file uploads would leave it at 2), and its
+    // history records the comment.
+    let commented_options = CopyOptions {
+        comment: Some("copied across instances".to_string()),
+        ..options.clone()
+    };
+    let commented = source
+        .copy_package_to_instance(
+            &target,
+            &src_project,
+            "foo",
+            &tgt_project,
+            "commentcopy",
+            &commented_options,
+            &live,
+        )
+        .expect("copy the package with a comment from instance A to instance B");
+    assert_eq!(commented.copied_files, 2, "both files must be copied");
+    assert_eq!(commented.skipped_files, 0);
+    assert_eq!(
+        commented.revision,
+        Some(1),
+        "the commented copy must land as a single revision"
+    );
+    let log = target
+        .package_log(&tgt_project, "commentcopy", None, Some(1))
+        .expect("read the commented copy history on instance B");
+    assert_eq!(log.len(), 1, "one revision in the history");
+    assert_eq!(log[0].rev, 1);
+    assert_eq!(
+        log[0].comment.as_deref(),
+        Some("copied across instances"),
+        "the history must record the copy comment"
+    );
+    // A commented copy with nothing to copy creates no revision:
+    // the comment rides the copy's revision, and there is none.
+    let commented_again = source
+        .copy_package_to_instance(
+            &target,
+            &src_project,
+            "foo",
+            &tgt_project,
+            "commentcopy",
+            &commented_options,
+            &live,
+        )
+        .expect("copy the package with a comment a second time");
+    assert_eq!(commented_again.copied_files, 0);
+    assert_eq!(commented_again.skipped_files, 2);
+    assert_eq!(commented_again.revision, None);
     // A missing target package maps to geectl's NotFound, not to a
     // generic failure: the error mapping is exercised against a real
     // server, not a fixture.

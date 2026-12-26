@@ -254,7 +254,9 @@ pub struct CopyPackageArgs {
     /// clearly when none are configured — the source instance's
     /// credentials are never forwarded to the target. The copy is
     /// client-side and always expanded; `--keep-link` and the
-    /// server-side copy options are refused with it.
+    /// server-side copy options are refused with it, and
+    /// `--comment` is recorded in a single commit revision on
+    /// the target.
     #[arg(long = "to-api-url", alias = "to-apiurl")]
     to_apiurl: Option<String>,
 }
@@ -503,8 +505,8 @@ fn target_client<'a>(
     let default_url = config::obs_base_url(None, &file_config)?;
     // `--to-api-url` means another instance: pointing it at the
     // configured instance would silently take the degraded
-    // client-side copy (no server copy, `--keep-link`/`--comment`
-    // refused) instead of the same-instance server copy. Refuse it
+    // client-side copy (no server copy, `--keep-link` refused)
+    // instead of the same-instance server copy. Refuse it
     // with the fix — in dry-run too, before any read.
     if same_api_url(api_url, &source_url)? {
         return Err(GeectlError::new(

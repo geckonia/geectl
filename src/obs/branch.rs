@@ -1,5 +1,7 @@
 use super::BranchOptions;
 use super::BranchResult;
+use super::CommitFileEntry;
+use super::CommitFilelistOptions;
 use super::CopyOptions;
 use super::CopyProjectOptions;
 use super::CrossInstanceCopyResult;
@@ -11,6 +13,7 @@ use super::LinkOptions;
 use super::LinkRevision;
 use super::MaintenanceBranchOptions;
 use super::ObsClient;
+use super::SourceFile;
 use super::common::map_maintenance_permission_denied;
 use super::is_md5;
 use super::maintenance::{
@@ -26,6 +29,8 @@ use super::parse_status_ok;
 use super::prjconf::rpmcrab_stanza_present;
 use super::single_element_text;
 use super::status_data;
+use super::valid_obs_filename;
+use crate::auth::OBS_BEARER_USERNAME_GUIDANCE;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{is_plausible_devel_target, valid_obs_name};
@@ -34,6 +39,8 @@ use crate::url::build_url;
 use crate::xml::XmlDoc;
 use crate::xml::find_attr;
 use crate::xml::xml_escape;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Parse the revision number out of a backend `<revision>` document
 /// (the response to a file upload). Returns the revision number, or
@@ -311,6 +318,134 @@ fn repair_link_doc(doc: &mut XmlDoc, new_baserev: Option<&str>) -> Result<bool, 
         doc.set_root_attr("baserev", baserev);
     }
     Ok(true)
+}
+
+/// The identity of a target listing a commented cross-instance
+/// copy built its commit list from: the listing's `rev` and
+/// `srcmd5`, each absent when the listing carries none (a package
+/// with no revision yet). Compared after staging, before the
+/// commit: a moved target refuses instead of being overwritten
+/// by the stale list, mirroring the working-copy commit's
+/// outdated-base refusal.
+type TargetListingIdentity = (Option<String>, Option<String>);
+
+/// Classify the source files of a commented cross-instance copy:
+/// identical files are skipped without a download, the rest are
+/// copied. A duplicate name or a malformed listing md5 is
+/// malformed server data, refused before the target package is
+/// created — the commit list is keyed by name and carries the
+/// md5, so neither can be carried into it, and both are knowable
+/// from the listing before any write.
+fn classify_commented_copy_source<'a>(
+    listing: &'a DirectoryListing,
+    target_files: &[SourceFile],
+    source_project: &str,
+    source_package: &str,
+) -> Result<(Vec<&'a SourceFile>, usize), GeectlError> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut to_copy: Vec<&SourceFile> = Vec::new();
+    let mut skipped = 0usize;
+    for entry in &listing.entries {
+        if entry.name.starts_with("_service:") {
+            continue;
+        }
+        if !seen.insert(entry.name.as_str()) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the source listing of {source_project}/{source_package} names {} twice; refusing to copy it with a comment",
+                    entry.name
+                ),
+            ));
+        }
+        if let Some(md5) = &entry.md5
+            && !is_md5(md5)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the source listing of {source_project}/{source_package} carries a malformed md5 for {}: {md5:?}",
+                    entry.name
+                ),
+            ));
+        }
+        let identical = entry.md5.as_ref().is_some_and(|md5| {
+            target_files
+                .iter()
+                .any(|file| file.name == entry.name && file.md5.as_ref() == Some(md5))
+        });
+        if identical {
+            skipped += 1;
+        } else {
+            to_copy.push(entry);
+        }
+    }
+    Ok((to_copy, skipped))
+}
+
+/// The refusal for a commented-copy target that moved after its
+/// listing was read: committing the list built from that listing
+/// would delete, revert, or resurrect the concurrent change.
+fn commented_copy_target_moved_error(target_project: &str, target_package: &str) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::ServerError,
+        format!(
+            "the target {target_project}/{target_package} changed while the commented copy was staging its files; refusing to commit over the change — re-run the copy"
+        ),
+    )
+}
+
+/// Read the commented-copy target's listing and its identity, on
+/// the authenticated route like the first target read.
+fn read_commented_copy_target(
+    target: &ObsClient,
+    target_project: &str,
+    target_package: &str,
+) -> Result<(Vec<SourceFile>, TargetListingIdentity), GeectlError> {
+    let url = build_url(
+        &target.base,
+        &["source", target_project, target_package],
+        &[],
+    );
+    let body = target.http.get_with(&url, &target.credentials)?;
+    let (rev, _vrev, srcmd5) = parse_directory_rev(&body)?;
+    Ok((parse_directory(&body)?.entries, (rev, srcmd5)))
+}
+
+/// Refuse when the commented-copy target's listing identity moved
+/// since the commit list was built from it. A target deleted in
+/// the meantime moved too. Run after staging, before every
+/// commit pass: the validate pass can commit, and the final
+/// passes follow a restage.
+fn refuse_if_commented_copy_target_moved(
+    target: &ObsClient,
+    target_project: &str,
+    target_package: &str,
+    identity: &TargetListingIdentity,
+) -> Result<(), GeectlError> {
+    let url = build_url(
+        &target.base,
+        &["source", target_project, target_package],
+        &[],
+    );
+    let body = match target.http.get_with(&url, &target.credentials) {
+        Ok(body) => body,
+        Err(err) if err.status() == Some(404) => {
+            return Err(commented_copy_target_moved_error(
+                target_project,
+                target_package,
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    let (rev, _vrev, srcmd5) = parse_directory_rev(&body)?;
+    if (rev, srcmd5) != *identity {
+        return Err(commented_copy_target_moved_error(
+            target_project,
+            target_package,
+        ));
+    }
+    Ok(())
 }
 
 impl<'a> ObsClient<'a> {
@@ -905,18 +1040,38 @@ impl<'a> ObsClient<'a> {
     /// here.
     ///
     /// The target client is built by the caller with the target
-    /// instance's base URL and credentials: in v1 the CLI builds it
-    /// with the SAME credentials as the source client, which works
-    /// when the same account exists on both instances; a failure on
-    /// the target names the target instance. Per-instance target
-    /// credentials are a config-model change, not part of this
-    /// operation.
+    /// instance's base URL and its own credentials: the CLI
+    /// resolves the matching instance alias's credentials and
+    /// never forwards the source instance's to the target; a
+    /// failure on the target names the target instance.
     ///
     /// Server-side copy options have no meaning here and are refused
     /// with the reason instead of silently dropped: `keep_link`,
-    /// `comment`, `noservice`, `dont_update_source`, and `with_vrev`.
+    /// `noservice`, `dont_update_source`, and `with_vrev`.
     /// `expand` is accepted and ignored: the copy is always
     /// expanded. `revision` pins the source revision copied.
+    ///
+    /// A `comment` is recorded on the target instance: the copied
+    /// files are staged without a revision (`rev=repository`) and
+    /// committed as ONE revision carrying the comment
+    /// (`commitfilelist`), instead of one revision per uploaded
+    /// file. The commit's file list is the target's existing files
+    /// overridden by the copied ones, so a target-only file is
+    /// preserved, never dropped by the commit; a target `_link` is
+    /// kept (`keeplink`), and `_service:` files are omitted from
+    /// the list, as in every commit. The target listing's identity
+    /// (`rev`/`srcmd5`) is re-read after staging, before the
+    /// commit: a target that changed while the files staged
+    /// refuses the copy instead of being overwritten by the stale
+    /// list, and the caller re-runs it. The commit records a
+    /// username, so target credentials carrying none (a Bearer
+    /// token) refuse a commented copy before any read. When
+    /// nothing is copied — every file already identical, or an
+    /// empty source — no revision is created and the comment
+    /// is not recorded, exactly as an uncommented copy creates no
+    /// revision then. A failure before the commit lands leaves no
+    /// partial revision behind (the created package and the staged
+    /// files may remain); the caller re-runs the copy to finish it.
     ///
     /// Files already identical on the target (same name and md5)
     /// are skipped without a download, so a retry after a partial
@@ -936,7 +1091,8 @@ impl<'a> ObsClient<'a> {
     /// Returns the target revision after the copy, and how many
     /// files were copied and skipped. The revision is None when
     /// nothing was uploaded: in dry-run, or when every file was
-    /// already identical on the target. The target package is
+    /// already identical on the target. With a comment it is the
+    /// single commit's revision. The target package is
     /// created (with the source's title and description) only when
     /// it does not exist yet; an existing target's meta is never
     /// overwritten. The target project must already exist.
@@ -980,10 +1136,17 @@ impl<'a> ObsClient<'a> {
                 "keeping the link across instances would point the target's link at the source instance; copy without --keep-link to copy the expanded files",
             ));
         }
-        if options.comment.is_some() {
+        if options.comment.is_some() && target.credentials.username().is_none() {
+            // The comment is recorded by a commit on the target,
+            // and the commit records a username: credentials
+            // carrying none cannot record it. Refuse here, before
+            // the guards and any write, instead of staging the
+            // files and failing at the commit.
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "a comment cannot be recorded on a cross-instance copy: there is no commit operation to carry it (a single-revision commit is a follow-up)",
+                ErrorKind::ConfigError,
+                format!(
+                    "a comment on a cross-instance copy is recorded by a commit on the target instance, and the commit records a username the target credentials do not carry — {OBS_BEARER_USERNAME_GUIDANCE}"
+                ),
             ));
         }
         if options.noservice {
@@ -1038,6 +1201,9 @@ impl<'a> ObsClient<'a> {
         if let Some(revision) = &options.revision {
             suffix_parts.push(format!("revision {revision}"));
         }
+        if let Some(comment) = &options.comment {
+            suffix_parts.push(format!("comment {}", truncate_plan_text(comment)));
+        }
         if options.force.bypasses() {
             suffix_parts.push("bypass-devel-guard".to_string());
         }
@@ -1072,12 +1238,55 @@ impl<'a> ObsClient<'a> {
             &["source", target_project, target_package],
             &[],
         );
-        let (target_files, target_exists) =
+        // A commented copy also captures the target listing's
+        // identity (rev/srcmd5): the commit list is built from
+        // this listing, so the identity is re-read after staging
+        // and a target that moved refuses the commit instead of
+        // being overwritten by the stale list. None when the
+        // target does not exist yet: the identity is captured
+        // from the created package before staging.
+        let (target_files, target_identity, target_exists) =
             match target.http.get_with(&target_url, &target.credentials) {
-                Ok(body) => (parse_directory(&body)?.entries, true),
-                Err(err) if err.status() == Some(404) => (Vec::new(), false),
+                Ok(body) => {
+                    let identity = if options.comment.is_some() {
+                        let (rev, _vrev, srcmd5) = parse_directory_rev(&body)?;
+                        Some((rev, srcmd5))
+                    } else {
+                        None
+                    };
+                    (parse_directory(&body)?.entries, identity, true)
+                }
+                Err(err) if err.status() == Some(404) => (Vec::new(), None, false),
                 Err(err) => return Err(err),
             };
+        // Every copied name is validated before the target package
+        // is created or a file is transferred: an invalid name
+        // mid-copy would leave a partial target (and, uncommented,
+        // partial revisions) behind a failure the listing already
+        // showed.
+        for entry in &listing.entries {
+            if !entry.name.starts_with("_service:") && !valid_obs_filename(&entry.name) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS filename: {:?}", entry.name),
+                ));
+            }
+        }
+        // A commented copy classifies the source listing before
+        // the target package is created, like the name validation
+        // above: a duplicate name or a malformed md5 is knowable
+        // from the listing, and refusing after creation would
+        // leave a partial target behind.
+        let commented = if options.comment.is_some() {
+            Some(classify_commented_copy_source(
+                &listing,
+                &target_files,
+                source_project,
+                source_package,
+            )?)
+        } else {
+            None
+        };
         if !target_exists {
             target.create_package(
                 target_project,
@@ -1086,6 +1295,23 @@ impl<'a> ObsClient<'a> {
                 source_meta.description.as_deref().unwrap_or(""),
                 dry_run,
             )?;
+        }
+        if let (Some(comment), Some((to_copy, skipped))) = (&options.comment, commented) {
+            return self.copy_package_to_instance_with_comment(
+                target,
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+                options,
+                &listing,
+                &target_files,
+                target_identity,
+                &to_copy,
+                skipped,
+                comment,
+                dry_run,
+            );
         }
         let mut copied = 0usize;
         let mut skipped = 0usize;
@@ -1131,6 +1357,318 @@ impl<'a> ObsClient<'a> {
             copied_files: copied,
             skipped_files: skipped,
         })
+    }
+
+    /// The commented cross-instance copy: stage the copied files
+    /// on the target and commit them as one revision carrying
+    /// `comment`. The caller has run the guards, the dry-run plan,
+    /// the source-name validation, the source classification, and
+    /// the target package creation. `target_identity` is the
+    /// identity of the listing `target_files` came from, or None
+    /// when this copy created the target package.
+    /// See [`ObsClient::copy_package_to_instance`] for the contract.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_package_to_instance_with_comment(
+        &self,
+        target: &ObsClient,
+        source_project: &str,
+        source_package: &str,
+        target_project: &str,
+        target_package: &str,
+        options: &CopyOptions,
+        listing: &DirectoryListing,
+        target_files: &[SourceFile],
+        target_identity: Option<TargetListingIdentity>,
+        to_copy: &[&SourceFile],
+        skipped: usize,
+        comment: &str,
+        dry_run: &DryRun,
+    ) -> Result<CrossInstanceCopyResult, GeectlError> {
+        if to_copy.is_empty() {
+            // Nothing to commit: no revision, and the comment is
+            // not recorded — the uncommented copy's no-op, kept.
+            return Ok(CrossInstanceCopyResult {
+                revision: None,
+                copied_files: 0,
+                skipped_files: skipped,
+            });
+        }
+        // The commit's file list: the target's existing files, so
+        // the commit preserves them instead of dropping every file
+        // the source does not name. A target file the list cannot
+        // carry — an invalid name, a missing or malformed md5 —
+        // refuses the copy before staging: omitting it would
+        // delete it in the committed revision. Service-generated
+        // files are omitted, as in every commit: the target's
+        // services regenerate them.
+        let mut entries: BTreeMap<String, CommitFileEntry> = BTreeMap::new();
+        for file in target_files {
+            if file.name.starts_with("_service:") {
+                continue;
+            }
+            if !valid_obs_filename(&file.name) {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the target file {:?} cannot be recorded in a commit file list, so a commented copy would drop it; refusing",
+                        file.name
+                    ),
+                ));
+            }
+            let Some(md5) = file.md5.as_ref().filter(|md5| is_md5(md5)) else {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the target listing of {target_project}/{target_package} carries no usable md5 for {}, so a commented copy cannot preserve it in the commit file list; refusing",
+                        file.name
+                    ),
+                ));
+            };
+            if let Some(existing) =
+                entries.insert(file.name.clone(), CommitFileEntry::new(&file.name, md5))
+                && existing.md5 != *md5
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the target listing of {target_project}/{target_package} names {} twice with different md5s; refusing to copy it with a comment",
+                        file.name
+                    ),
+                ));
+            }
+        }
+        // The identity the commit list was built from: captured
+        // with the target listing, or — a target this copy just
+        // created — read now, before staging. A created package
+        // that already carries files was written by another
+        // writer after the missing read; its files are not in
+        // the commit list, so refuse instead of dropping them.
+        let target_identity = match target_identity {
+            Some(identity) => identity,
+            None => {
+                let (files, identity) =
+                    read_commented_copy_target(target, target_project, target_package)?;
+                if files.iter().any(|file| !file.name.starts_with("_service:")) {
+                    return Err(commented_copy_target_moved_error(
+                        target_project,
+                        target_package,
+                    ));
+                }
+                identity
+            }
+        };
+        // Stage every copied file: no revision is created until
+        // the commit below. The sha256 of each is kept for the
+        // server's hash challenge; the bytes are dropped.
+        let mut sha256s: HashMap<String, String> = HashMap::new();
+        for entry in to_copy {
+            let (md5, sha256) = self.stage_copied_file(
+                target,
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+                entry,
+                listing.srcmd5.as_deref(),
+                options,
+                dry_run,
+            )?;
+            sha256s.insert(entry.name.clone(), sha256);
+            entries.insert(entry.name.clone(), CommitFileEntry::new(&entry.name, &md5));
+        }
+        let copied = to_copy.len();
+        // A target link stays a link: the copied files land as its
+        // local files, like the per-file uploads of an uncommented
+        // copy. The source never contributes a `_link` — the
+        // expanded listing refuses one — so a listed `_link` is
+        // the target's own.
+        let keeplink = entries.contains_key("_link");
+        let mut entries: Vec<CommitFileEntry> = entries.into_values().collect();
+        // One validate pass: a complete file list commits there,
+        // carrying the comment. Otherwise the answer names the
+        // files still missing (a stage that raced, a hash
+        // challenge): answer the challenge from the kept sha256s,
+        // restage the missing, and run the final pass, bounded
+        // like the working-copy commit.
+        // The commit list was built from the target listing read
+        // before staging: refuse if the target moved since, so a
+        // concurrent target-only change is not deleted, reverted,
+        // or resurrected by the stale list.
+        refuse_if_commented_copy_target_moved(
+            target,
+            target_project,
+            target_package,
+            &target_identity,
+        )?;
+        let mut commit_options = CommitFilelistOptions::new(comment);
+        commit_options.validate = true;
+        commit_options.keeplink = keeplink;
+        let answer = target
+            .commit_filelist(
+                target_project,
+                target_package,
+                &entries,
+                &commit_options,
+                dry_run,
+            )?
+            .ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    "the commit file list returned no answer in live mode",
+                )
+            })?;
+        if let Some(rev) = answer.rev {
+            return Ok(CrossInstanceCopyResult {
+                revision: Some(rev),
+                copied_files: copied,
+                skipped_files: skipped,
+            });
+        }
+        let mut missing = answer.missing;
+        let mut challenged = answer.hash_challenge;
+        let mut attempts = 0;
+        loop {
+            for name in &challenged {
+                let Some(sha256) = sha256s.get(name) else {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "the target challenged {name} for a sha256 the copy does not hold; refusing to commit the commented copy"
+                        ),
+                    ));
+                };
+                if let Some(entry) = entries.iter_mut().find(|entry| &entry.name == name) {
+                    entry.sha256 = Some(sha256.clone());
+                }
+            }
+            for name in &missing {
+                // Only a copied file can be restaged: it is the
+                // one whose bytes the source holds. A target-only
+                // or identical file the server reports missing is
+                // in the target's current revision, so the report
+                // is malformed server data, not a stage to redo.
+                let Some(entry) = to_copy.iter().find(|entry| &entry.name == name) else {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "the target reports {name} missing from the commented copy, but it was not a copied file; refusing to commit"
+                        ),
+                    ));
+                };
+                let (_, sha256) = self.stage_copied_file(
+                    target,
+                    source_project,
+                    source_package,
+                    target_project,
+                    target_package,
+                    entry,
+                    listing.srcmd5.as_deref(),
+                    options,
+                    dry_run,
+                )?;
+                sha256s.insert(name.clone(), sha256);
+            }
+            attempts += 1;
+            refuse_if_commented_copy_target_moved(
+                target,
+                target_project,
+                target_package,
+                &target_identity,
+            )?;
+            let mut commit_options = CommitFilelistOptions::new(comment);
+            commit_options.keeplink = keeplink;
+            let answer = target
+                .commit_filelist(
+                    target_project,
+                    target_package,
+                    &entries,
+                    &commit_options,
+                    dry_run,
+                )?
+                .ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        "the commit file list returned no answer in live mode",
+                    )
+                })?;
+            if answer.missing.is_empty() {
+                let rev = answer.rev.ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::ServerError,
+                        "the commented copy commit did not return a new revision",
+                    )
+                })?;
+                return Ok(CrossInstanceCopyResult {
+                    revision: Some(rev),
+                    copied_files: copied,
+                    skipped_files: skipped,
+                });
+            }
+            if attempts >= 3 {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the target still reports files missing after staging them: {}",
+                        answer.missing.join(", ")
+                    ),
+                ));
+            }
+            missing = answer.missing;
+            challenged = answer.hash_challenge;
+        }
+    }
+
+    /// Download one copied file from the source, verify it against
+    /// the listing's md5, and stage it on the target without a
+    /// revision. Returns the file's md5 and sha256: the md5 goes
+    /// into the commit file list, the sha256 answers a hash
+    /// challenge. A download whose md5 is not the listing's is
+    /// refused before staging: the commit list would otherwise
+    /// describe bytes the listing never named.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_copied_file(
+        &self,
+        target: &ObsClient,
+        source_project: &str,
+        source_package: &str,
+        target_project: &str,
+        target_package: &str,
+        entry: &SourceFile,
+        srcmd5: Option<&str>,
+        options: &CopyOptions,
+        dry_run: &DryRun,
+    ) -> Result<(String, String), GeectlError> {
+        let bytes = self.download_source_file(
+            source_project,
+            source_package,
+            &entry.name,
+            srcmd5,
+            &options.revision,
+        )?;
+        let md5 = format!("{:x}", md5::compute(&bytes));
+        if let Some(listed) = &entry.md5
+            && *listed != md5
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the downloaded {} from {source_project}/{source_package} has md5 {md5}, not the listing's {listed}; refusing to stage it",
+                    entry.name
+                ),
+            ));
+        }
+        let mut sha256 = String::with_capacity(64);
+        for byte in Sha256::digest(&bytes) {
+            sha256.push_str(&format!("{byte:02x}"));
+        }
+        target.put_file_staged_bytes(
+            target_project,
+            target_package,
+            &entry.name,
+            &bytes,
+            dry_run,
+        )?;
+        Ok((md5, sha256))
     }
 
     /// Read the source package's EXPANDED file listing (`?expand=1`):
@@ -4358,6 +4896,29 @@ mod tests {
         )
     }
 
+    /// Source listing whose entry md5s are the real md5s of the
+    /// downloaded bytes: the commented copy verifies them before
+    /// staging, unlike the per-file upload path.
+    fn cross_instance_comment_source_http() -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"23\" mtime=\"1700000000\"/><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" size=\"7\" mtime=\"1700000001\"/><entry name=\"_service:foo.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"99\" mtime=\"1700000002\"/></directory>",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef",
+                b"Name: foo\nVersion: 1.0\n",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef",
+                &[0xED, 0xAB, 0xEE, 0xDB, 0x00, 0x50, 0x4B],
+            )
+    }
+
     fn cross_instance_clients(http: &FakeHttp) -> (ObsClient<'_>, ObsClient<'_>) {
         let source = ObsClient::with_credentials(http, basic_credentials()).unwrap();
         let target = ObsClient::with_base_and_credentials(
@@ -4455,6 +5016,87 @@ mod tests {
                     true
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn copy_package_to_instance_with_comment_commits_one_revision() {
+        // The comment rides a single commitfilelist revision: the
+        // copied files are staged (rev=repository, no revision per
+        // file) and one validate pass commits the file list with
+        // the comment. The service-generated file is never staged
+        // or listed.
+        let http = cross_instance_comment_source_http()
+            // Missing at the first read, then the created empty
+            // package: its identity is captured before staging
+            // and re-read before the commit.
+            .with_get_result_sequence(
+                "https://api.example.org/source/test:target/test-pkgA",
+                &[
+                    Err(ErrorKind::NotFound),
+                    Ok("<directory name=\"test-pkgA\" />"),
+                    Ok("<directory name=\"test-pkgA\" />"),
+                ],
+            )
+            .with_put(
+                "https://api.example.org/source/test:target/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            )
+            .with_put_bytes(
+                "https://api.example.org/source/test:target/test-pkgA/foo.spec?rev=repository",
+                "<revision rev=\"repository\" />",
+            )
+            .with_put_bytes(
+                "https://api.example.org/source/test:target/test-pkgA/foo.tar.gz?rev=repository",
+                "<revision rev=\"repository\" />",
+            )
+            .with_post(
+                "https://api.example.org/source/test:target/test-pkgA?cmd=commitfilelist&comment=copy-for-test&user=scarabeus_iv&withvalidate=1",
+                "<directory name=\"test-pkgA\" rev=\"1\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\" />",
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let options = CopyOptions {
+            comment: Some("copy-for-test".to_string()),
+            ..CopyOptions::default()
+        };
+        let result = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            CrossInstanceCopyResult {
+                revision: Some(1),
+                copied_files: 2,
+                skipped_files: 0,
+            }
+        );
+        assert_eq!(
+            http.put_bytes_calls()
+                .iter()
+                .map(|(url, _, _)| url.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "https://api.example.org/source/test:target/test-pkgA/foo.spec?rev=repository",
+                "https://api.example.org/source/test:target/test-pkgA/foo.tar.gz?rev=repository",
+            ]
+        );
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            posts[0].1,
+            "<directory><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" /><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" /></directory>"
         );
     }
 
@@ -4650,6 +5292,498 @@ mod tests {
     }
 
     #[test]
+    fn copy_package_to_instance_with_comment_preserves_target_only_files() {
+        // The commit list is the union: the identical spec is
+        // skipped, the target-only file is carried into the list
+        // (omitting it would delete it), and the differing tarball
+        // is staged. The validate pass challenges the tarball for
+        // its sha256 and reports it missing; the final pass
+        // answers the challenge and commits.
+        let http = cross_instance_comment_source_http()
+            .with_get(
+                "https://api.example.org/source/test:target/test-pkgA",
+                "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"extra.txt\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" size=\"4\" mtime=\"1700000000\"/><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"23\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_put_bytes(
+                "https://api.example.org/source/test:target/test-pkgA/foo.tar.gz?rev=repository",
+                "<revision rev=\"repository\" />",
+            )
+            .with_post(
+                "https://api.example.org/source/test:target/test-pkgA?cmd=commitfilelist&comment=copy-for-test&user=scarabeus_iv&withvalidate=1",
+                "<directory error=\"missing\" name=\"test-pkgA\"><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" hash=\"new\" /></directory>",
+            )
+            .with_post(
+                "https://api.example.org/source/test:target/test-pkgA?cmd=commitfilelist&comment=copy-for-test&user=scarabeus_iv",
+                "<directory name=\"test-pkgA\" rev=\"7\" vrev=\"2\" srcmd5=\"ffffffffffffffffffffffffffffffff\" />",
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let options = CopyOptions {
+            comment: Some("copy-for-test".to_string()),
+            ..CopyOptions::default()
+        };
+        let result = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            CrossInstanceCopyResult {
+                revision: Some(7),
+                copied_files: 1,
+                skipped_files: 1,
+            }
+        );
+        // Only the tarball is downloaded and staged; the identical
+        // spec is neither.
+        assert_eq!(http.get_bytes_calls().len(), 2);
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(
+            posts[0].1,
+            "<directory><entry name=\"extra.txt\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" /><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" /><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" /></directory>"
+        );
+        // The final pass carries the challenged sha256.
+        assert_eq!(
+            posts[1].1,
+            "<directory><entry name=\"extra.txt\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" /><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" /><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" hash=\"sha256:88c8a27a1bb955249a88138e8562b276a121494c99a8b40ed7a0bcb686dac874\" /></directory>"
+        );
+    }
+
+    #[test]
+    fn copy_package_to_instance_with_comment_refuses_a_target_that_moved_while_staging() {
+        // The commit list is built from the target listing read
+        // before staging: a target-only file another writer adds
+        // or changes while the copied files download and stage
+        // would be deleted or reverted by that stale list. The
+        // target identity is re-read after staging and the copy
+        // refuses instead of committing over the move.
+        let http = cross_instance_comment_source_http()
+            .with_get_sequence(
+                "https://api.example.org/source/test:target/test-pkgA",
+                &[
+                    "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"extra.txt\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" size=\"4\" mtime=\"1700000000\"/><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"23\" mtime=\"1700000000\"/></directory>",
+                    "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"99999999999999999999999999999999\"><entry name=\"extra.txt\" md5=\"11111111111111111111111111111111\" size=\"5\" mtime=\"1700000001\"/><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"23\" mtime=\"1700000000\"/><entry name=\"new.txt\" md5=\"22222222222222222222222222222222\" size=\"3\" mtime=\"1700000001\"/></directory>",
+                ],
+            )
+            .with_put_bytes(
+                "https://api.example.org/source/test:target/test-pkgA/foo.tar.gz?rev=repository",
+                "<revision rev=\"repository\" />",
+            )
+            .with_post(
+                "https://api.example.org/source/test:target/test-pkgA?cmd=commitfilelist&comment=copy-for-test&user=scarabeus_iv&withvalidate=1",
+                "<directory name=\"test-pkgA\" rev=\"7\" vrev=\"2\" srcmd5=\"ffffffffffffffffffffffffffffffff\" />",
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let options = CopyOptions {
+            comment: Some("copy-for-test".to_string()),
+            ..CopyOptions::default()
+        };
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("changed"), "{err}");
+        // Staged, but never committed over the concurrent change.
+        assert_eq!(http.put_bytes_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_with_comment_refuses_a_malformed_source_before_creating_the_target()
+    {
+        // A duplicate name or a malformed md5 in the source
+        // listing is knowable from the listing: the commented
+        // copy refuses before the missing target package is
+        // created, leaving no partial target behind.
+        for (label, listing) in [
+            (
+                "duplicate",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"23\" mtime=\"1700000000\"/><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"24\" mtime=\"1700000001\"/></directory>",
+            ),
+            (
+                "malformed md5",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"not-an-md5\" size=\"23\" mtime=\"1700000000\"/></directory>",
+            ),
+        ] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                    "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
+                    listing,
+                )
+                .with_get_error_status(
+                    "https://api.example.org/source/test:target/test-pkgA",
+                    ErrorKind::NotFound,
+                    404,
+                )
+                .with_put(
+                    "https://api.example.org/source/test:target/test-pkgA/_meta",
+                    "<status code=\"ok\" />",
+                )
+                .with_get(
+                    &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                    "<collection matches=\"0\"></collection>",
+                );
+            let (source, target) = cross_instance_clients(&http);
+            let options = CopyOptions {
+                comment: Some("copy-for-test".to_string()),
+                ..CopyOptions::default()
+            };
+            let err = source
+                .copy_package_to_instance(
+                    &target,
+                    "test:factory",
+                    "test-pkgA",
+                    "test:target",
+                    "test-pkgA",
+                    &options,
+                    &DryRun::new(false),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "case {label}");
+            assert!(http.put_calls().is_empty(), "case {label}");
+            assert!(http.put_bytes_calls().is_empty(), "case {label}");
+            assert!(http.post_calls().is_empty(), "case {label}");
+        }
+    }
+
+    #[test]
+    fn copy_package_to_instance_with_comment_keeps_a_target_link_and_omits_service_output() {
+        // A target `_link` rides the commit list with keeplink on
+        // both passes, the target `_service` definition is
+        // preserved, and the service-generated `_service:` file
+        // is omitted, as in every commit.
+        let http = cross_instance_comment_source_http()
+            .with_get(
+                "https://api.example.org/source/test:target/test-pkgA",
+                "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"_link\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" size=\"40\" mtime=\"1700000000\"/><entry name=\"_service\" md5=\"ffffffffffffffffffffffffffffffff\" size=\"60\" mtime=\"1700000000\"/><entry name=\"_service:generated\" md5=\"11111111111111111111111111111111\" size=\"9\" mtime=\"1700000000\"/><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"23\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_put_bytes(
+                "https://api.example.org/source/test:target/test-pkgA/foo.tar.gz?rev=repository",
+                "<revision rev=\"repository\" />",
+            )
+            .with_post(
+                "https://api.example.org/source/test:target/test-pkgA?cmd=commitfilelist&comment=copy-for-test&user=scarabeus_iv&withvalidate=1&keeplink=1",
+                "<directory error=\"missing\" name=\"test-pkgA\"><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" hash=\"new\" /></directory>",
+            )
+            .with_post(
+                "https://api.example.org/source/test:target/test-pkgA?cmd=commitfilelist&comment=copy-for-test&user=scarabeus_iv&keeplink=1",
+                "<directory name=\"test-pkgA\" rev=\"7\" vrev=\"2\" srcmd5=\"ffffffffffffffffffffffffffffffff\" />",
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let options = CopyOptions {
+            comment: Some("copy-for-test".to_string()),
+            ..CopyOptions::default()
+        };
+        let result = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            CrossInstanceCopyResult {
+                revision: Some(7),
+                copied_files: 1,
+                skipped_files: 1,
+            }
+        );
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 2);
+        assert!(posts[0].0.contains("keeplink=1"), "{}", posts[0].0);
+        assert!(posts[1].0.contains("keeplink=1"), "{}", posts[1].0);
+        assert_eq!(
+            posts[0].1,
+            "<directory><entry name=\"_link\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" /><entry name=\"_service\" md5=\"ffffffffffffffffffffffffffffffff\" /><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" /><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" /></directory>"
+        );
+        assert_eq!(
+            posts[1].1,
+            "<directory><entry name=\"_link\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" /><entry name=\"_service\" md5=\"ffffffffffffffffffffffffffffffff\" /><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" /><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" hash=\"sha256:88c8a27a1bb955249a88138e8562b276a121494c99a8b40ed7a0bcb686dac874\" /></directory>"
+        );
+        assert!(!posts[0].1.contains("_service:"));
+        assert!(!posts[1].1.contains("_service:"));
+    }
+
+    #[test]
+    fn copy_package_to_instance_with_comment_and_nothing_to_copy_creates_no_revision() {
+        // Every file already identical: no commit, no revision,
+        // the comment is not recorded — the uncommented copy's
+        // no-op.
+        let http = cross_instance_comment_source_http()
+            .with_get(
+                "https://api.example.org/source/test:target/test-pkgA",
+                "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"23\" mtime=\"1700000000\"/><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" size=\"7\" mtime=\"1700000001\"/></directory>",
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let options = CopyOptions {
+            comment: Some("copy-for-test".to_string()),
+            ..CopyOptions::default()
+        };
+        let result = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            CrossInstanceCopyResult {
+                revision: None,
+                copied_files: 0,
+                skipped_files: 2,
+            }
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_bytes_calls().is_empty());
+        assert!(http.get_bytes_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_with_comment_refuses_a_username_less_target() {
+        // The commit records a username; a Bearer target carries
+        // none. The refusal runs before any read or write.
+        let http = FakeHttp::new();
+        let source = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let target = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.org",
+            Credentials::Bearer {
+                token: "api-key".into(),
+            },
+        )
+        .unwrap();
+        let options = CopyOptions {
+            comment: Some("copy-for-test".to_string()),
+            ..CopyOptions::default()
+        };
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.to_string().contains("username"), "{err}");
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.put_bytes_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_dry_run_names_the_comment() {
+        let http = FakeHttp::new().with_get(
+            &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let (source, target) = cross_instance_clients(&http);
+        let dry_run = DryRun::new(true);
+        let options = CopyOptions {
+            comment: Some("copy for test".to_string()),
+            ..CopyOptions::default()
+        };
+        let result = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(result.revision, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: copy package test:factory/test-pkgA to test:target/test-pkgA on https://api.example.org (comment copy for test)".to_string()]
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_bytes_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_with_comment_refuses_a_download_off_the_listing_md5() {
+        // The downloaded bytes are not the listing's file: staging
+        // them would commit content the listing never named.
+        let http = cross_instance_source_http()
+            // Missing at the first read, then the created empty
+            // package: its identity is captured before staging
+            // and re-read before the commit.
+            .with_get_result_sequence(
+                "https://api.example.org/source/test:target/test-pkgA",
+                &[
+                    Err(ErrorKind::NotFound),
+                    Ok("<directory name=\"test-pkgA\" />"),
+                    Ok("<directory name=\"test-pkgA\" />"),
+                ],
+            )
+            .with_put(
+                "https://api.example.org/source/test:target/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let options = CopyOptions {
+            comment: Some("copy-for-test".to_string()),
+            ..CopyOptions::default()
+        };
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("foo.spec"), "{err}");
+        assert!(http.put_bytes_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_with_comment_refuses_an_unpreservable_target_file() {
+        // A target-only file without a usable md5 cannot ride the
+        // commit list; omitting it would delete it, so the copy
+        // refuses before staging anything.
+        let http = cross_instance_comment_source_http()
+            .with_get(
+                "https://api.example.org/source/test:target/test-pkgA",
+                "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"extra.txt\" size=\"4\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let options = CopyOptions {
+            comment: Some("copy-for-test".to_string()),
+            ..CopyOptions::default()
+        };
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("extra.txt"), "{err}");
+        assert!(http.put_bytes_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_bytes_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_with_comment_bounds_the_missing_retries() {
+        // The target keeps reporting a staged file missing: three
+        // final passes, then the copy fails instead of looping.
+        let missing = "<directory error=\"missing\" name=\"test-pkgA\"><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" /></directory>";
+        let http = cross_instance_comment_source_http()
+            .with_get(
+                "https://api.example.org/source/test:target/test-pkgA",
+                "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"23\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_put_bytes(
+                "https://api.example.org/source/test:target/test-pkgA/foo.tar.gz?rev=repository",
+                "<revision rev=\"repository\" />",
+            )
+            .with_post(
+                "https://api.example.org/source/test:target/test-pkgA?cmd=commitfilelist&comment=copy-for-test&user=scarabeus_iv&withvalidate=1",
+                missing,
+            )
+            .with_post(
+                "https://api.example.org/source/test:target/test-pkgA?cmd=commitfilelist&comment=copy-for-test&user=scarabeus_iv",
+                missing,
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let options = CopyOptions {
+            comment: Some("copy-for-test".to_string()),
+            ..CopyOptions::default()
+        };
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("foo.tar.gz"), "{err}");
+        // One validate pass plus three final passes.
+        assert_eq!(http.post_calls().len(), 4);
+    }
+
+    #[test]
     fn copy_package_to_instance_refuses_server_side_only_options() {
         // Each flag is a server-side copy parameter with no meaning
         // for a client-side copy: refused with the reason, never
@@ -4660,13 +5794,6 @@ mod tests {
                 "keep_link",
                 CopyOptions {
                     keep_link: true,
-                    ..CopyOptions::default()
-                },
-            ),
-            (
-                "comment",
-                CopyOptions {
-                    comment: Some("move".to_string()),
                     ..CopyOptions::default()
                 },
             ),
