@@ -566,6 +566,61 @@ fn unique_repo_name() -> String {
     format!("geectl-live-{}", unique_suffix())
 }
 
+/// Ensure the `factory-maintainers` group exists on the live
+/// instance and carries an explicit maintainer role on `project`:
+/// a Factory filing refuses a source project without it, and the
+/// development instance seeds no such group. The group write is
+/// idempotent; the project meta is read back and the group element
+/// inserted, preserving the rest of the document.
+fn ensure_factory_maintainers_maintainer(base: &str, project: &str) {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    let group = format!(
+        "<group><title>factory-maintainers</title><person userid=\"{}\"/></group>",
+        live_username()
+    );
+    let body = http
+        .put(
+            &format!("{base}/group/factory-maintainers"),
+            &group,
+            &live_credentials(),
+        )
+        .map_err(|err| redact_live_username(&format!("{err}")))
+        .expect("PUT factory-maintainers group on the live instance");
+    assert!(
+        response_is_status_ok(&body),
+        "creating the factory-maintainers group did not return <status code=\"ok\"/>; body: {body}"
+    );
+    let meta = http
+        .get_with(
+            &format!("{base}/source/{project}/_meta"),
+            &live_credentials(),
+        )
+        .map_err(|err| redact_live_username(&format!("{err}")))
+        .expect("GET project _meta from the live instance");
+    if meta.contains("factory-maintainers") {
+        return;
+    }
+    let updated = meta.replace(
+        "</project>",
+        "<group groupid=\"factory-maintainers\" role=\"maintainer\"/></project>",
+    );
+    assert_ne!(updated, meta, "project _meta has no closing tag: {meta}");
+    let body = http
+        .put(
+            &format!("{base}/source/{project}/_meta"),
+            &updated,
+            &live_credentials(),
+        )
+        .map_err(|err| redact_live_username(&format!("{err}")))
+        .expect("PUT project _meta with factory-maintainers on the live instance");
+    assert!(
+        response_is_status_ok(&body),
+        "adding factory-maintainers to {project} did not return <status code=\"ok\"/>; body: {body}"
+    );
+}
+
 /// Create a uniquely-named source project plus the package in it.
 /// Returns the source project name. The project is deliberately NOT
 /// a `home:<user>` project: the live tests exercise the non-home
@@ -590,6 +645,8 @@ fn create_source_branch(client: &ObsClient<'_>, package: &str) -> String {
             &DryRun::new(false),
         )
         .expect("create source project on the live instance");
+    let base = live_url().expect("create_source_branch runs on the live instance");
+    ensure_factory_maintainers_maintainer(&base, &source_project);
     client
         .create_package(
             &source_project,

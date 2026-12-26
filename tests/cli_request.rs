@@ -1245,7 +1245,9 @@ fn request_file_also_submit_dry_run_files_one_multi_action_request() {
 /// of the first route whose needle the request target contains,
 /// recording every request target. Unmatched requests get a 404, so
 /// an unexpected request fails the test loudly instead of passing
-/// silently. The thread is not joined: if the binary never connects,
+/// silently — except project-meta reads, which answer a plain
+/// project with the factory-maintainers group as maintainer unless
+/// a route names the read explicitly. The thread is not joined: if the binary never connects,
 /// the test fails on its own assertion and the thread dies with the
 /// test process.
 fn serve_routes(
