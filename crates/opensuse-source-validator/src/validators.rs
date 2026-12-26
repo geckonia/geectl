@@ -915,8 +915,12 @@ fn first_token(line: &str) -> &str {
 /// (including glob, brace, escape, comment, and history forms),
 /// control characters, whitespace, a path separator, or a
 /// leading `-` an argument parser would read as a flag. The
-/// server source validator refuses the same set.
-fn invalid_filename(name: &str) -> bool {
+/// server source validator refuses the same set. One judgement
+/// for the registry and the `check source-files` leaf, so the
+/// leaf cannot pass a name the registry refuses. Doc-hidden
+/// seam, not stable API.
+#[doc(hidden)]
+pub fn invalid_filename(name: &str) -> bool {
     name.is_empty()
         || name == "."
         || name == ".."
