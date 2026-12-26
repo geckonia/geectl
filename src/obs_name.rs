@@ -69,7 +69,13 @@ pub fn is_patchinfo_project(project: &str) -> bool {
 /// True when `project` could be the devel project of a Factory
 /// package: any project except the ones that can never be a devel
 /// — a home project, a branch project, a staging project, or a
-/// release or maintenance project. The Factory-record check only
+/// release or maintenance project (`openSUSE:Leap:*`,
+/// `openSUSE:Backports:*`, `openSUSE:Tumbleweed` and its
+/// subprojects, `SUSE:SLE-*` product projects with or without
+/// `:Update`, `PTF:*`, `OBS_Maintained:*`, and the maintained
+/// shapes [`is_maintained_product`] names). Strict membership in
+/// the set of real devel projects is a server fact this shape
+/// does not claim (#1438). The Factory-record check only
 /// runs for plausible devel targets: for any other target the
 /// Factory record cannot name it, so refusing on the record
 /// would name a change-devel command that records a non-devel
@@ -81,6 +87,11 @@ pub fn is_plausible_devel_target(project: &str) -> bool {
         && project != "openSUSE:Factory:Staging"
         && !project.starts_with("openSUSE:Leap:")
         && !project.starts_with("openSUSE:Backports:")
+        && project != "openSUSE:Tumbleweed"
+        && !project.starts_with("openSUSE:Tumbleweed:")
+        && !project.starts_with("SUSE:SLE-")
+        && !project.starts_with("PTF:")
+        && !project.starts_with("OBS_Maintained:")
         && !is_maintained_product(project)
 }
 
@@ -301,6 +312,13 @@ mod tests {
             "openSUSE:Maintenance",
             "openSUSE:Maintenance:1234",
             "SUSE:SLE-15-SP6:Update",
+            "openSUSE:Tumbleweed",
+            "openSUSE:Tumbleweed:Staging:A",
+            "PTF:12345",
+            "PTF:foo",
+            "OBS_Maintained:foo",
+            "SUSE:SLE-15-SP6",
+            "SUSE:SLE-15-SP6:GA",
         ] {
             assert!(
                 !is_plausible_devel_target(project),

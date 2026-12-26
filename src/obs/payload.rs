@@ -4524,6 +4524,17 @@ struct SweepReport<'a> {
     action_type: &'a str,
 }
 
+/// A live Factory filing whose source project lacks the
+/// required maintainer group, held until every other filing
+/// guard has passed: only then is the add_role remediation
+/// filed and the submit refused, so a filing another guard
+/// refuses files nothing at all.
+struct RequiredMaintainerRemediation {
+    source_project: String,
+    source_package: String,
+    target_project: String,
+}
+
 impl<'a> SrFiling<'a> {
     /// Build a filing: the validator registry is a constructor
     /// argument, not an optional wiring — a filing without one
@@ -5265,10 +5276,13 @@ impl<'a> SrFiling<'a> {
         // recorded in the plan.
         let target_check = self.check_target(payload)?;
         // A Factory filing's source project must carry the
-        // required maintainer group; the check refuses (and, live,
-        // files the add_role remediation) before the dry-run
-        // branch, like the target check above.
-        self.check_required_source_maintainer(payload)?;
+        // required maintainer group. The check reads the source
+        // meta here, before the dry-run branch, like the target
+        // check above; a live filing that lacks the group holds
+        // the remediation pending until every remaining guard
+        // has passed, just before the create below, so a filing
+        // another guard refuses files no remediation either.
+        let required_maintainer_remediation = self.check_required_source_maintainer(payload)?;
         // A non-Factory target that could be a devel project is
         // also verified against the Factory package meta, which
         // must record the target as the package's devel when it
@@ -5552,6 +5566,14 @@ impl<'a> SrFiling<'a> {
                 source_rev,
                 "submit",
             )?;
+        }
+        // Every other guard has passed: now file the held
+        // required-maintainer remediation and refuse the submit
+        // instead of creating it.
+        if let Some(remediation) = &required_maintainer_remediation {
+            return Err(
+                self.refuse_with_required_maintainer_remediation(std::slice::from_ref(remediation))
+            );
         }
         let (id, filer) = self.obs.create_request(payload)?;
         // The post-create sweep, the Submit/Forward row of the dedup
@@ -5933,11 +5955,24 @@ impl<'a> SrFiling<'a> {
             )
             && !is_plausible_devel_target(&payload.source_project)
         {
+            // The two outcomes name different facts: an existing
+            // target package recording no devel, or no target
+            // package yet at all.
+            let fact = match outcome {
+                TargetDevelCheck::NoTargetPackage => format!(
+                    "{} has no package {} yet",
+                    payload.target_project, payload.target_package
+                ),
+                _ => format!(
+                    "{} records no devel project for {}",
+                    payload.target_project, payload.target_package
+                ),
+            };
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "refusing to submit {source} to {target}: {} records no devel project for {}, and {} is not a devel project",
-                    payload.target_project, payload.target_package, payload.source_project
+                    "refusing to submit {source} to {target}: {fact}, and {} is not a devel project",
+                    payload.source_project
                 ),
             )
             .with_remediation(format!(
@@ -5953,27 +5988,32 @@ impl<'a> SrFiling<'a> {
     /// `required-source-maintainer` for openSUSE:Factory).
     const FACTORY_REQUIRED_MAINTAINER_GROUP: &'static str = "factory-maintainers";
 
-    /// Refuse a Factory filing whose source project does not
-    /// carry the required maintainer group explicitly on its
-    /// project meta, filing the add_role remediation request
-    /// first on the live path — upstream check_source declines
-    /// the submission and auto-creates that add_role request, so
-    /// the refusal here carries the same correction instead of
-    /// a wasted review cycle. Inherited maintainership does not
-    /// count, matching upstream: only the source project's own
-    /// meta is read. A non-Factory target carries no configured
-    /// requirement this check knows, so it is not checked. The
-    /// check runs before the dry-run branch, like the target
-    /// check: a dry-run plan refuses a filing the live check
-    /// would refuse, but files no add_role request — its
-    /// remediation names the command instead. On the live path
-    /// an already-open add_role request for the source project
-    /// is named rather than duplicated. A source meta that
-    /// cannot be read refuses fail-closed: the requirement
+    /// Check a Factory filing's source project carries the
+    /// required maintainer group explicitly on its project
+    /// meta — upstream check_source declines the submission and
+    /// auto-creates an add_role request, so the refusal here
+    /// carries the same correction instead of a wasted review
+    /// cycle. Inherited maintainership does not count, matching
+    /// upstream: only the source project's own meta is read. A
+    /// non-Factory target carries no configured requirement
+    /// this check knows, so it is not checked. A source meta
+    /// that cannot be read refuses fail-closed: the requirement
     /// cannot be proven met.
-    fn check_required_source_maintainer(&self, payload: &SrPayload) -> Result<(), GeectlError> {
+    ///
+    /// Missing group, dry-run: refuse now, naming the
+    /// file-add-role command; nothing is filed. Missing group,
+    /// live: return the remediation pending — the caller files
+    /// it via
+    /// [`SrFiling::refuse_with_required_maintainer_remediation`]
+    /// only after every other filing guard has passed, so a
+    /// filing another guard refuses files no remediation
+    /// either and no partial request is created.
+    fn check_required_source_maintainer(
+        &self,
+        payload: &SrPayload,
+    ) -> Result<Option<RequiredMaintainerRemediation>, GeectlError> {
         if payload.target_project != FACTORY_PROJECT {
-            return Ok(());
+            return Ok(None);
         }
         let meta = self.obs.project_meta(&payload.source_project).map_err(|err| {
             GeectlError::new(
@@ -5993,59 +6033,137 @@ impl<'a> SrFiling<'a> {
             .iter()
             .any(|role| role.name == group && role.role == "maintainer")
         {
-            return Ok(());
+            return Ok(None);
         }
-        let refusal = format!(
-            "refusing to submit {}/{} to {}: group {group} is not a maintainer of source project {}",
-            payload.source_project,
-            payload.source_package,
-            payload.target_project,
-            payload.source_project
-        );
         if self.dry_run.enabled() {
-            return Err(GeectlError::new(ErrorKind::InvalidInput, refusal)
-                .with_remediation(format!(
-                    "file the add-role request first: geectl request file-add-role --target-project {} --group {} --group-role maintainer --description {} --live",
-                    shell_quote(&payload.source_project),
-                    shell_quote(group),
-                    shell_quote(&format!(
-                        "Add group {group} as maintainer of {}",
-                        payload.source_project
-                    )),
-                )));
-        }
-        let add_role = AddRolePayload::new(
-            &payload.source_project,
-            None,
-            None,
-            Some((group, "maintainer")),
-            &format!(
-                "Add group {group} as maintainer of {} (required for submissions to {})",
-                payload.source_project, payload.target_project
-            ),
-        )?;
-        match self.file_add_role(&add_role) {
-            Ok(Some(id)) => Err(GeectlError::new(ErrorKind::InvalidInput, refusal)
-                .with_remediation(format!(
-                    "created add_role request {id} for {}; file the submit request again once it is accepted",
-                    payload.source_project
-                ))),
-            Ok(None) => Err(GeectlError::new(ErrorKind::InvalidInput, refusal)),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                Err(GeectlError::new(ErrorKind::InvalidInput, refusal)
-                    .with_remediation(format!(
-                        "an open add_role request already targets {}; file the submit request again once it is accepted",
-                        payload.source_project
-                    )))
-            }
-            Err(err) => Err(GeectlError::new(
-                err.kind(),
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
                 format!(
-                    "{refusal}; filing the add_role remediation request also failed: {}",
-                    err.context
+                    "refusing to submit {}/{} to {}: group {group} is not a maintainer of source project {}",
+                    payload.source_project,
+                    payload.source_package,
+                    payload.target_project,
+                    payload.source_project
                 ),
-            )),
+            )
+            .with_remediation(format!(
+                "file the add-role request first: geectl request file-add-role --target-project {} --group {} --group-role maintainer --description {} --live",
+                shell_quote(&payload.source_project),
+                shell_quote(group),
+                shell_quote(&format!(
+                    "Add group {group} as maintainer of {}",
+                    payload.source_project
+                )),
+            )));
         }
+        Ok(Some(RequiredMaintainerRemediation {
+            source_project: payload.source_project.clone(),
+            source_package: payload.source_package.clone(),
+            target_project: payload.target_project.clone(),
+        }))
+    }
+
+    /// File the held add_role remediation for each pending
+    /// required-maintainer refusal and return the refusal:
+    /// every other filing guard has passed, so the remediation
+    /// is the one request this filing creates, and the submit
+    /// itself is refused until the group is a maintainer. An
+    /// already-open add_role request dedupes only on the exact
+    /// grant — group `factory-maintainers` as maintainer of
+    /// the source project itself
+    /// ([`ActionShape::AddRoleGrantee`]): an unrelated open
+    /// add-role (another grantee, another role, or the grant
+    /// scoped to one package) neither satisfies the requirement
+    /// nor blocks filing the remediation, unlike the stricter
+    /// target-only dedup a direct add-role filing keeps. The
+    /// exact open request is named by id.
+    fn refuse_with_required_maintainer_remediation(
+        &self,
+        pending: &[RequiredMaintainerRemediation],
+    ) -> GeectlError {
+        let group = Self::FACTORY_REQUIRED_MAINTAINER_GROUP;
+        let mut contexts: Vec<String> = Vec::new();
+        let mut remediations: Vec<String> = Vec::new();
+        let mut failure_kind: Option<ErrorKind> = None;
+        for item in pending {
+            let refusal = format!(
+                "refusing to submit {}/{} to {}: group {group} is not a maintainer of source project {}",
+                item.source_project, item.source_package, item.target_project, item.source_project
+            );
+            let exact_open = self.obs.open_action_request_ids(&ActionTarget {
+                action_type: "add_role",
+                source_project: None,
+                source_package: None,
+                target_project: &item.source_project,
+                target_package: None,
+                target_repository: None,
+                shape: ActionShape::AddRoleGrantee {
+                    target_project: &item.source_project,
+                    group,
+                    role: "maintainer",
+                },
+            });
+            match exact_open {
+                Err(err) => {
+                    failure_kind = Some(err.kind());
+                    contexts.push(format!(
+                        "{refusal}; checking for an open add_role remediation request also failed: {}",
+                        err.context
+                    ));
+                }
+                Ok(open) if !open.is_empty() => {
+                    contexts.push(refusal);
+                    remediations.push(format!(
+                        "an open add_role request {} already grants group {group} maintainer on {}; file the submit request again once it is accepted",
+                        open.join(", "),
+                        item.source_project
+                    ));
+                }
+                Ok(_) => {
+                    let add_role = AddRolePayload::new(
+                        &item.source_project,
+                        None,
+                        None,
+                        Some((group, "maintainer")),
+                        &format!(
+                            "Add group {group} as maintainer of {} (required for submissions to {})",
+                            item.source_project, item.target_project
+                        ),
+                    );
+                    match add_role.and_then(|payload| {
+                        payload.validate_semantics()?;
+                        payload.validate_xml()?;
+                        self.obs
+                            .create_request_with_query(&payload.to_xml(), &[("cmd", "create")])
+                    }) {
+                        Ok((id, _)) => {
+                            contexts.push(refusal);
+                            remediations.push(format!(
+                                "created add_role request {id} for {}; file the submit request again once it is accepted",
+                                item.source_project
+                            ));
+                        }
+                        Err(err) => {
+                            failure_kind = Some(err.kind());
+                            contexts.push(format!(
+                                "{refusal}; filing the add_role remediation request also failed: {}",
+                                err.context
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let kind = if pending.len() == 1 {
+            failure_kind.unwrap_or(ErrorKind::InvalidInput)
+        } else {
+            ErrorKind::InvalidInput
+        };
+        let mut err = GeectlError::new(kind, contexts.join("; "));
+        if !remediations.is_empty() {
+            err = err.with_remediation(remediations.join("; "));
+        }
+        err
     }
 
     /// Verify a non-Factory target against the Factory record: the
@@ -6114,15 +6232,28 @@ impl<'a> SrFiling<'a> {
     /// dry-run plan labels the scmsync target unverified. A meta
     /// read that fails refuses fail-closed: an unreadable target
     /// cannot be proven not scmsync-fed, so the filing does not
-    /// proceed on an unchecked guard. A 404 — a missing target, a
-    /// hidden project — is the one proven-absent shape and
-    /// proceeds: the target check already probed the project,
-    /// and the filing POST produces the authoritative error for
-    /// a target that is not there.
+    /// proceed on an unchecked guard. A 404 refuses too: on the
+    /// authenticated read it means the project is missing or
+    /// hidden from this caller, and a hidden project could be
+    /// scmsync-fed — the target check does not prove otherwise,
+    /// since its skipped paths (home/branch source to a
+    /// non-Factory target, a target that can never be a devel)
+    /// never probe the project, and a recorded-devel match
+    /// probes only the package. A passing guard records its
+    /// decision on the debug channel, like the other filing
+    /// decisions.
     fn check_scmsync_target(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         let scmsync = match self.obs.project_meta(&payload.target_project) {
             Ok(meta) => meta.scmsync,
-            Err(err) if err.status() == Some(404) => return Ok(()),
+            Err(err) if err.status() == Some(404) => {
+                return Err(GeectlError::new(
+                    err.kind(),
+                    format!(
+                        "refusing to file a submit request to {}: the scmsync guard could not read the target project meta (404: the project is missing or hidden), so the target cannot be proven not scmsync-fed: {}",
+                        payload.target_project, err.context
+                    ),
+                ));
+            }
             Err(err) => {
                 return Err(GeectlError::new(
                     err.kind(),
@@ -6142,7 +6273,13 @@ impl<'a> SrFiling<'a> {
                     crate::url::sanitize_url_for_error(url)
                 ),
             )),
-            _ => Ok(()),
+            _ => {
+                self.debug.emit(&format!(
+                    "decision: scmsync guard: target {} carries no scmsync; filing",
+                    payload.target_project
+                ));
+                Ok(())
+            }
         }
     }
 
@@ -8008,8 +8145,12 @@ impl<'a> SrFiling<'a> {
     /// set-bugowner, or change-devel action runs its open-request
     /// dedup (and, for a delete, the devel-package guard; for a
     /// change-devel to Factory, the git-backed guard). A refusal
-    /// on any action refuses the whole filing: no partial request
-    /// is ever created.
+    /// on any action refuses the whole filing: no partial
+    /// multi-action request is ever created. A submit action
+    /// whose source lacks the required maintainer group holds
+    /// its add_role remediation until every other guard on
+    /// every action has passed; only then is the remediation
+    /// filed and the whole filing refused.
     ///
     /// In live mode the filing supersedes the filer's own open
     /// submit requests for each submit action's hop, file-first
@@ -8029,6 +8170,7 @@ impl<'a> SrFiling<'a> {
         let mut skipped: Vec<String> = Vec::new();
         let mut link_statuses: Vec<Option<SourceLinkStatus>> = Vec::new();
         let mut no_recorded_devel: Vec<NoRecordedDevel> = Vec::new();
+        let mut required_maintainer_remediations: Vec<RequiredMaintainerRemediation> = Vec::new();
         for action in payload.actions() {
             match action {
                 CreateRequestAction::Submit { payload: sr } => {
@@ -8044,7 +8186,13 @@ impl<'a> SrFiling<'a> {
                         )?;
                     }
                     let target_check = self.check_target(sr)?;
-                    self.check_required_source_maintainer(sr)?;
+                    if let Some(remediation) = self.check_required_source_maintainer(sr)?
+                        && !required_maintainer_remediations
+                            .iter()
+                            .any(|held| held.source_project == remediation.source_project)
+                    {
+                        required_maintainer_remediations.push(remediation);
+                    }
                     let factory_record_check = if sr.target_project != FACTORY_PROJECT {
                         Some(self.check_factory_record(sr)?)
                     } else {
@@ -8257,6 +8405,14 @@ impl<'a> SrFiling<'a> {
                     "submit",
                 )?;
             }
+        }
+        // Every other guard has passed: now file the held
+        // required-maintainer remediations and refuse the whole
+        // filing instead of creating it.
+        if !required_maintainer_remediations.is_empty() {
+            return Err(
+                self.refuse_with_required_maintainer_remediation(&required_maintainer_remediations)
+            );
         }
         let any_pinned = payload.actions().iter().any(|action| {
             matches!(
@@ -9304,10 +9460,13 @@ mod tests {
     }
 
     #[test]
-    fn scmsync_target_missing_meta_read_proceeds_silently() {
+    fn scmsync_target_missing_meta_read_refuses() {
         // A 404 on the target meta — a missing target, a hidden
-        // project — is the expected no-scmsync case: the filing
-        // proceeds with no debug line for the guard.
+        // project — cannot prove the target is not scmsync-fed
+        // (a hidden project could be), and this filing's
+        // check_target path is the skipped home-source one, so
+        // nothing probed the project either: the guard refuses
+        // fail-closed and files nothing.
         let payload = SrPayload::new(
             "home:alice:branches:devel:tools",
             "foo",
@@ -9351,29 +9510,57 @@ mod tests {
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry).with_debug(debug);
-        assert!(filing.file(&payload).unwrap().is_some());
-        assert_eq!(http.post_calls().len(), 1);
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.context.contains("missing or hidden"), "{}", err.context);
+        assert!(
+            err.context.contains("cannot be proven not scmsync-fed"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
         let got: Vec<String> = lines.lock().unwrap().clone();
         assert!(
-            !got.iter().any(|line| line.contains("scmsync guard")),
-            "a 404 logs nothing for the guard: {got:?}"
+            !got.iter().any(|line| line.contains("carries no scmsync")),
+            "a refused guard logs no pass decision: {got:?}"
         );
     }
 
     /// The http for a Factory filing whose source project meta
     /// carries no factory-maintainers maintainer: the Factory
     /// package records the devel, so the filing reaches the
-    /// required-maintainer check.
+    /// required-maintainer check. The full filing fixture
+    /// underneath, because the live remediation files only
+    /// after every other guard (scmsync target, open-request
+    /// search, new-dependency and validator checks) has
+    /// passed; the two meta overrides below are the point of
+    /// the fixture.
     fn factory_filing_without_required_maintainer_http() -> FakeHttp {
-        FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
-                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
-            )
-            .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/_meta",
-                "<project name=\"devel:languages:python\"><title>Python</title><person userid=\"alice\" role=\"maintainer\"/></project>",
-            )
+        let search_url = {
+            let probe = FakeHttp::new();
+            let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+            probe_obs
+                .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
+                .unwrap()
+        };
+        with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/_meta",
+            "<project name=\"devel:languages:python\"><title>Python</title><person userid=\"alice\" role=\"maintainer\"/></project>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
     }
 
     #[test]
@@ -9443,11 +9630,98 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file(&factory_payload()).unwrap_err();
         assert!(
-            err.remediation()
-                .contains("an open add_role request already targets"),
+            err.remediation().contains(
+                "an open add_role request 1399002 already grants group factory-maintainers maintainer on devel:languages:python"
+            ),
             "{}",
             err.remediation()
         );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn factory_filing_without_required_maintainer_ignores_unrelated_open_add_role() {
+        // An unrelated open add_role on the source project —
+        // another grantee, the required group in another role,
+        // or the exact grant scoped to one package — neither
+        // satisfies the project-level requirement nor blocks
+        // filing the remediation: the dedupe keys on the exact
+        // grant, not the target project alone.
+        let search_url =
+            action_match_url("add_role", &["target/@project='devel:languages:python'"]);
+        let http = factory_filing_without_required_maintainer_http()
+            .with_get(
+                &search_url,
+                "<collection matches=\"3\"><request id=\"1399001\" creator=\"alice\"><action type=\"add_role\"><target project=\"devel:languages:python\" /><person name=\"bob\" role=\"reviewer\" /></action><state name=\"review\" /></request><request id=\"1399002\" creator=\"alice\"><action type=\"add_role\"><target project=\"devel:languages:python\" /><group name=\"factory-maintainers\" role=\"reviewer\" /></action><state name=\"review\" /></request><request id=\"1399003\" creator=\"alice\"><action type=\"add_role\"><target project=\"devel:languages:python\" package=\"foo\" /><group name=\"factory-maintainers\" role=\"maintainer\" /></action><state name=\"review\" /></request></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert!(
+            err.remediation()
+                .contains("created add_role request 1400002"),
+            "{}",
+            err.remediation()
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        assert!(http.post_calls()[0].1.contains("factory-maintainers"));
+    }
+
+    #[test]
+    fn factory_filing_without_required_maintainer_files_nothing_when_another_guard_refuses() {
+        // The remediation is held until every other guard has
+        // passed: a scmsync-fed Factory target refuses first
+        // and no add_role request is filed either.
+        let http = factory_filing_without_required_maintainer_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+            "<project name=\"openSUSE:Factory\"><title>Factory</title><scmsync>https://src.opensuse.org/pool/factory</scmsync></project>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ScmsyncFedTarget);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn multi_action_without_required_maintainer_files_nothing_when_another_action_refuses() {
+        // The held remediation does not break the multi-action
+        // contract: a later action's dedup refusal refuses the
+        // whole filing and no partial request — remediation
+        // included — is created.
+        let description = "Update foo to 2.0";
+        let payload = CreateRequestPayload::new(
+            description,
+            vec![
+                CreateRequestAction::submit(factory_payload()),
+                CreateRequestAction::AddRole(
+                    AddRolePayload::new(
+                        "openSUSE:Factory",
+                        Some("foo"),
+                        Some(("alice", "maintainer")),
+                        None,
+                        description,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let http = factory_filing_without_required_maintainer_http().with_get(
+            ADD_ROLE_SEARCH_URL,
+            "<collection matches=\"1\"><request id=\"1399002\" creator=\"alice\"><action type=\"add_role\"><target project=\"openSUSE:Factory\" package=\"foo\" /><person name=\"bob\" role=\"reviewer\" /></action><state name=\"review\" /></request></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file_create_request(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(http.post_calls().is_empty());
     }
 
@@ -13201,6 +13475,8 @@ mod tests {
             ],
         );
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
@@ -13286,6 +13562,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
@@ -13368,6 +13646,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get_error(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 ErrorKind::NotFound,
@@ -14522,6 +14802,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
@@ -14628,6 +14910,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
@@ -14706,6 +14990,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\n",
@@ -14775,6 +15061,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\n",
@@ -14854,6 +15142,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: foo-doc\n%changelog\n",
@@ -15985,6 +16275,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
@@ -16072,6 +16364,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
@@ -16153,6 +16447,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
@@ -16233,6 +16529,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
@@ -16313,6 +16611,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
@@ -16394,6 +16694,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
@@ -16492,6 +16794,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
@@ -16587,6 +16891,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
@@ -16683,6 +16989,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get_error("https://api.opensuse.org/source/devel:languages:python/foo/foo.spec", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
@@ -16744,6 +17052,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
@@ -16888,6 +17198,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
@@ -16974,6 +17286,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
@@ -17043,6 +17357,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
@@ -17120,6 +17436,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get_error(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 ErrorKind::NotFound,
@@ -17185,6 +17503,8 @@ mod tests {
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get_error(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 ErrorKind::NotFound,
@@ -17839,6 +18159,8 @@ mod tests {
         // dry-run also runs the new-dependency check before the
         // plan prints, and both specs read clean.
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
@@ -18097,12 +18419,100 @@ mod tests {
     }
 
     #[test]
+    fn file_factory_target_without_target_package_from_home_refuses() {
+        // No target package yet is its own fact: the refusal
+        // names the missing package, not a missing devel
+        // record, and a home source still refuses.
+        let payload = SrPayload::new(
+            "home:scarabeus_iv:branches:openSUSE:Factory",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_project_meta("openSUSE:Factory");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("openSUSE:Factory has no package foo yet"),
+            "{}",
+            err.context
+        );
+        assert!(!err.context.contains("records no devel"), "{}", err.context);
+        assert!(
+            err.context.contains("is not a devel project"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_factory_target_without_recorded_devel_from_staging_refuses() {
+        // A non-home non-devel source (staging) refuses the
+        // same way, with the recorded-devel wording for an
+        // existing target package that records none.
+        let payload = SrPayload::new(
+            "openSUSE:Factory:Staging:A",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("openSUSE:Factory records no devel project for foo"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.context
+                .contains("openSUSE:Factory:Staging:A is not a devel project"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn file_dry_run_factory_target_verifies_recorded_devel() {
         // The dry-run verifies the Factory devel record before
         // printing the plan: the authenticated meta read runs, the
         // new-dependency check reads both specs, and the plan
         // records the verification.
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -18213,6 +18623,8 @@ mod tests {
             ""
         };
         FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -18442,6 +18854,8 @@ mod tests {
         // forward in dry-run, catches the refusal before the
         // irreversible merge. The plan stays empty.
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -18527,6 +18941,8 @@ mod tests {
         // A new dep that Factory already holds passes the dry-run
         // check: the plan prints "would file".
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -18602,6 +19018,8 @@ mod tests {
             )
         };
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(&guard_search, "<collection matches=\"0\"></collection>")
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -18662,6 +19080,8 @@ mod tests {
         // The allow-list covers the dry-run check too: a named dep
         // costs no Factory read and the plan prints.
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -18718,6 +19138,8 @@ mod tests {
         // A bare soname names no package: the dry-run check exempts
         // it like any other capability, so the plan prints.
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -18807,6 +19229,8 @@ mod tests {
         // recording that the first submission has no recorded devel
         // to check against.
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
@@ -19056,6 +19480,8 @@ mod tests {
         // before printing the plan, like the file dry-run, and the
         // new-dependency check reads both specs first.
         let http = FakeHttp::new()
+            .with_project_meta("devel:languages:python")
+            .with_project_meta("openSUSE:Factory")
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -25797,6 +26223,8 @@ mod tests {
             got,
             [
                 "decision: skipping the open-pull-request warnings for devel:languages:python/foo: no Gitea client wired in".to_string(),
+                "decision: scmsync guard: target devel:languages:python carries no scmsync; filing"
+                    .to_string(),
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
                 "decision: no open submit request targets foo; filing".to_string(),
@@ -25853,6 +26281,8 @@ mod tests {
             got,
             [
                 "decision: skipping the open-pull-request warnings for devel:languages:python/foo: no Gitea client wired in".to_string(),
+                "decision: scmsync guard: target devel:languages:python carries no scmsync; filing"
+                    .to_string(),
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
                 "decision: filing for foo; superseding open submit request(s) 1398492 with the new request"

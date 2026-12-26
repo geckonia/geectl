@@ -339,6 +339,23 @@ impl FakeHttp {
         }
     }
 
+    /// Register the ordinary project-meta read for `project`:
+    /// the project exists, carries no `<scmsync>`, and carries
+    /// group `factory-maintainers` as explicit maintainer.
+    /// Opt-in per fixture: an unregistered project-meta read is
+    /// an error like any other unregistered GET, so a guard
+    /// fixture that expects a missing, hidden, scmsync-fed, or
+    /// maintainer-less project registers that body or error
+    /// itself instead of being masked by an invented default.
+    pub(crate) fn with_project_meta(self, project: &str) -> Self {
+        self.with_get(
+            &format!("https://api.opensuse.org/source/{project}/_meta"),
+            &format!(
+                "<project name=\"{project}\"><title>{project}</title><group groupid=\"factory-maintainers\" role=\"maintainer\"/></project>"
+            ),
+        )
+    }
+
     pub(crate) fn with_get(self, url: &str, body: &str) -> Self {
         self.gets
             .lock()
@@ -1371,17 +1388,6 @@ impl FakeHttp {
     }
 }
 
-/// The project of a project-meta URL (`/source/<project>/_meta`,
-/// no query), or None for any other URL shape.
-fn project_meta_url_project(url: &str) -> Option<&str> {
-    let (_, path) = url.split_once("/source/")?;
-    let project = path.strip_suffix("/_meta")?;
-    if project.is_empty() || project.contains('/') || project.contains('?') {
-        return None;
-    }
-    Some(project)
-}
-
 impl HttpClient for FakeHttp {
     fn get(&self, url: &str) -> Result<String, GeectlError> {
         self.get_with(url, &Credentials::None)
@@ -1408,27 +1414,12 @@ impl HttpClient for FakeHttp {
         if let Some(result) = self.canned_get_sequence_or_error(url) {
             return result;
         }
-        if let Some(body) = self.gets.lock().unwrap().get(url).cloned() {
-            return Ok(body);
-        }
-        // An unregistered project-meta read answers as an
-        // ordinary existing project: no scmsync, and the
-        // factory-maintainers group as maintainer. The filing
-        // guards read the source and target project metas on
-        // every submit, and a fixture about something else
-        // should not have to spell both metas out; a test about
-        // a missing, hidden, scmsync-fed, or maintainer-less
-        // project registers its own canned body or error, which
-        // wins over this default.
-        if let Some(project) = project_meta_url_project(url) {
-            return Ok(format!(
-                "<project name=\"{project}\"><title>{project}</title><group groupid=\"factory-maintainers\" role=\"maintainer\"/></project>"
-            ));
-        }
-        Err(GeectlError::new(
-            ErrorKind::NetworkError,
-            format!("no canned GET response for {url}"),
-        ))
+        self.gets.lock().unwrap().get(url).cloned().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::NetworkError,
+                format!("no canned GET response for {url}"),
+            )
+        })
     }
 
     fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<String, GeectlError> {
@@ -2084,7 +2075,12 @@ pub(crate) fn with_factory_meta_recording_target(
     // so the canned filing answers it with an empty collection
     // too — see `with_filing_spec_versions`.
     let warnings_url = warnings_search_url(target_project, target_package);
-    http.with_get(&warnings_url, "<collection matches=\"0\"></collection>")
+    // The live scmsync guard reads the target project meta on
+    // every filing, so the canned filing answers it as an
+    // ordinary project too. A test about a scmsync-fed or
+    // missing target registers its own read instead.
+    http.with_project_meta(target_project)
+        .with_get(&warnings_url, "<collection matches=\"0\"></collection>")
         .with_get(
             &format!(
                 "https://api.opensuse.org/source/openSUSE:Factory/{target_package}/_meta"
@@ -2171,12 +2167,7 @@ pub(crate) fn with_filing_spec_versions(
     // answers the source project meta read with it present. A
     // test that needs it absent registers its own read instead.
     let http = if target_project == "openSUSE:Factory" {
-        http.with_get(
-            &format!("https://api.opensuse.org/source/{source_project}/_meta"),
-            &format!(
-                "<project name=\"{source_project}\"><title>{source_project}</title><group groupid=\"factory-maintainers\" role=\"maintainer\"/></project>"
-            ),
-        )
+        http.with_project_meta(source_project)
     } else {
         http
     };
