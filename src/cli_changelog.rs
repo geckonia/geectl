@@ -3,7 +3,7 @@
 //! Pre-file validation/generation for `.changes` entries. The
 //! commands work on a package directory on disk, optionally compared
 //! against a target project/package on the instance (authenticated
-//! reads). `validate` runs the sixteen rules; `--submission`
+//! reads). `validate` runs the seventeen rules; `--submission`
 //! scopes the report to the entries the submission adds over the
 //! target, so frozen history never refuses. `generate`
 //! emits the diff-derived skeleton entry as a draft for a human to
@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Subcommand)]
 pub enum ChangelogCommand {
     /// Validate the `.changes` entries in a package directory
-    /// against the sixteen rules. Local-only by default; with
+    /// against the seventeen rules. Local-only by default; with
     /// `--target-project`/`--target-package` the target-relative
     /// rules (submission-carries-entry, patches-mentioned-in-changelog, entry-sequence newest-vs-target, changes-file-format older entries, upstream-releases
     /// release coverage) run against the target's current files.
@@ -68,7 +68,8 @@ pub enum ChangelogCommand {
     /// entries. spec-change-coverage checks spec-only
     /// changes are covered by the new entries (target only); entry-claims-match-diff
     /// checks the new entries' claims against the diff (target
-    /// only). Exits non-zero naming the failing rule.
+    /// only). future-entry-date refuses an entry dated after the
+    /// current time. Exits non-zero naming the failing rule.
     Validate {
         /// The package directory (default: the current directory).
         #[arg(default_value = ".")]
@@ -1081,6 +1082,7 @@ fn run_validate(
         news_section: news.as_ref().map(|section| section.text.as_str()),
         releases,
         expected_author: expected_author.as_deref(),
+        now: Some(crate::changelog::validate::system_now()),
         ..Default::default()
     };
     let expected = ExpectedRefs {

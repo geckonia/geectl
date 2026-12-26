@@ -32,7 +32,7 @@ use crate::changelog::spec::{
 };
 use crate::changelog::validate::{
     ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, ValidateOptions, ValidationReport,
-    validate_prepared,
+    system_now, validate_prepared,
 };
 use crate::error::{Error, ErrorKind};
 use crate::spec::{
@@ -221,6 +221,7 @@ impl fmt::Debug for ChangelogInputs<'_> {
             .field("entries", &self.options.entries)
             .field("releases", &self.options.releases.is_some())
             .field("expected_author", &self.options.expected_author.is_some())
+            .field("now", &self.options.now)
             .field("news_section", &self.options.news_section.is_some())
             .field("downgrade_allowed", &self.options.downgrade_allowed)
             .field("downgrade_deferred", &self.options.downgrade_deferred)
@@ -795,6 +796,12 @@ impl ChangelogValidator {
                     news_section: inputs.options.news_section,
                     releases: inputs.options.releases.clone(),
                     expected_author: inputs.options.expected_author,
+                    // A caller-supplied clock stands (deterministic
+                    // runs); without one the registry is production
+                    // wiring and passes the system time, so the
+                    // future-date rule never skips in the gate or
+                    // at filing.
+                    now: inputs.options.now.or_else(|| Some(system_now())),
                     downgrade_allowed: inputs.options.downgrade_allowed || downgrade_allowed,
                     downgrade_deferred: inputs.options.downgrade_deferred || downgrade_deferred,
                     tarball_present: inputs.options.tarball_present,
@@ -805,6 +812,7 @@ impl ChangelogValidator {
             None => (
                 ValidateOptions {
                     entries: ctx.changelog_entries.unwrap_or(1),
+                    now: Some(system_now()),
                     downgrade_allowed,
                     downgrade_deferred,
                     ..ValidateOptions::default()
@@ -7312,6 +7320,36 @@ mod tests {
         let (new, base) = changelog_pair();
         let findings = ChangelogValidator.validate(&new, Some(&base), ValidationCtx::default());
         assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn changelog_validator_refuses_a_future_dated_entry() {
+        // The newest entry is Tue Jun  2 16:31:48 UTC 2026
+        // (timestamp 1780417908); a supplied clock one second
+        // before it refuses that entry as future-dated, and the
+        // older entries stay past. Without supplied inputs the
+        // registry wiring passes the system time, so the rule
+        // runs there and never reports skipped.
+        let (new, base) = changelog_pair();
+        let options = ValidateOptions {
+            now: Some(1_780_417_907),
+            ..ValidateOptions::default()
+        };
+        let findings = ChangelogValidator.validate(
+            &new,
+            Some(&base),
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].rule, "future-entry-date");
+        assert_eq!(findings[0].severity, Severity::Error);
+        let skipped = ChangelogValidator.skipped(&new, Some(&base), ValidationCtx::default());
+        assert!(
+            skipped
+                .iter()
+                .all(|line| !line.starts_with("skipped: future-entry-date:")),
+            "system-time wiring runs the rule: {skipped:?}"
+        );
     }
 
     #[test]
