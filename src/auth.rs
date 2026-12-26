@@ -1243,7 +1243,7 @@ pub fn validate_bearer_token(token: &str) -> Result<SecretValue, GeectlError> {
 /// Validate an SCM personal access token: surrounding whitespace is
 /// trimmed (a paste artifact, not part of the token); what remains
 /// must be non-empty and free of control characters.
-fn validate_scm_token(token: &str) -> Result<SecretValue, GeectlError> {
+pub fn validate_scm_token(token: &str) -> Result<SecretValue, GeectlError> {
     let token = token.trim();
     if token.is_empty() {
         return Err(GeectlError::new(
@@ -1451,8 +1451,11 @@ pub const GITEA_SSH_KEY_VAR: &str = "GEECTL_GITEA_SSH_KEY";
 /// parallel-test interference.
 pub type VarLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-/// Reader for one secret file. Production passes
-/// `std::fs::read_to_string`; tests pass a closure over a fixed map.
+/// Reader for one secret file. Production passes the
+/// crate-internal production reader, which refuses a file
+/// readable by group or other; tests pass a closure over a
+/// fixed map. A consumer supplying its own reader owns that
+/// permission guard.
 pub type FileReader<'a> = &'a dyn Fn(&Path) -> std::io::Result<String>;
 
 /// Open a secret file once and return its unix mode (or `None`
@@ -1486,7 +1489,8 @@ pub(crate) use opensuse_source_validator::support::open_dir_nonblocking;
 /// The bounded, symlink-safe file reads live in the validator
 /// crate (its snapshot reader shares them); re-exported here so
 /// the credential paths are unchanged.
-pub use opensuse_source_validator::support::read_bounded_file_production;
+#[doc(hidden)]
+pub(crate) use opensuse_source_validator::support::read_bounded_file_production;
 #[doc(hidden)]
 pub(crate) use opensuse_source_validator::support::{
     open_file_nofollow_nonblocking, open_file_nonblocking,
@@ -1517,7 +1521,7 @@ fn open_secret_file_production(path: &Path) -> std::io::Result<(Option<u32>, Str
 /// path, the mode, and the fix, never the content. On non-Unix
 /// there is no mode to check (`None`). See
 /// the production opener for the other guards.
-pub fn read_secret_file_production(path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_secret_file_production(path: &Path) -> std::io::Result<String> {
     let (mode, content) = open_secret_file_production(path)?;
     if let Some(mode) = mode
         && mode & 0o077 != 0
