@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-remote-maintainer-add 1  "geectl-remote-maintainer-add 0.5.2" 
+.TH geectl-remote-maintainer-add 1  "geectl-remote-maintainer-add 0.5.3" 
 .SH NAME
 geectl\-remote\-maintainer\-add \- Grant a role directly on a project, or on a package when one is named: the direct counterpart of `request file\-add\-role`, which asks for the grant instead. A mutation: dry\-run is the default (only the plan is printed, from the live meta); `\-\-live` performs the grant. Granting a role already held writes nothing. Roles: maintainer (the default), bugowner, reviewer, reader, downloader
 .SH SYNOPSIS
@@ -30,4 +30,4 @@ The project the role is granted on
 [\fIPACKAGE\fR]
 The package the role is granted on; omit for a project\-level grant
 .SH VERSION
-v0.5.2
+v0.5.3
