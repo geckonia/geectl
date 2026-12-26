@@ -771,9 +771,13 @@ impl<'a> Checker<'a> {
         if let Some(result) = self.cut_off_if_interrupted() {
             return Ok(result);
         }
-        let dependents = self
-            .obs
-            .factory_packages_developed_in(self.project, self.package)?;
+        // No git-index union: it only adds a same-name
+        // candidate, which the Factory devel read below
+        // covers by name, and fetching it would hard-require
+        // a Gitea token for every package in the batch.
+        let dependents =
+            self.obs
+                .factory_packages_developed_in(self.project, self.package, false)?;
         match dependents.as_slice() {
             [] => {}
             [factory_package] => self.factory_package = factory_package.clone(),
@@ -2197,8 +2201,9 @@ mod tests {
     fn base_http() -> FakeHttp {
         // The reverse devel lookup resolves no Factory
         // dependent by default: the Factory name is the devel
-        // name, and the git index it unions in maps an
-        // unrelated package.
+        // name. The git index stub serves the Factory devel
+        // read's by-name fallback, never the reverse lookup,
+        // which must not fetch it.
         devel_search(FakeHttp::new(), "<collection matches=\"0\"></collection>")
             .with_get(&one_search_url(), &collection(&[]))
             .with_get(
@@ -2823,6 +2828,17 @@ mod tests {
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::InFactory);
         assert_eq!(result.detail, "");
+        // The renamed resolution never fetched the git
+        // index: the union only adds a same-name candidate,
+        // so requiring its Gitea token here would hard-error
+        // a batch the meta record already decides.
+        assert!(
+            http.get_calls()
+                .iter()
+                .all(|(url, _)| url != crate::obs::devel_packages::DEVEL_PACKAGES_URL),
+            "calls: {:?}",
+            http.get_calls()
+        );
     }
 
     #[test]

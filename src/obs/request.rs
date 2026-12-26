@@ -5917,7 +5917,8 @@ impl<'a> ObsClient<'a> {
                 maintenance: None,
             });
         }
-        let dependents = self.factory_packages_developed_in(target_project, target_package)?;
+        let dependents =
+            self.factory_packages_developed_in(target_project, target_package, true)?;
         match dependents.as_slice() {
             [factory_package] => Ok(ForwardHop::Forward {
                 source_project: target_project.to_string(),
