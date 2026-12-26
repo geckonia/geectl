@@ -1467,9 +1467,8 @@ pub type FileReader<'a> = &'a dyn Fn(&Path) -> std::io::Result<String>;
 /// One opener, not a separate mode lookup plus a reader: the mode
 /// and the content come from the same open file, so the type and
 /// permission checks and the read cannot be separated by a path
-/// swap in between. The production opener is
-/// crate-internal; a
-/// consumer supplying its own opener owns that same-open mode
+/// swap in between. The production opener is crate-internal;
+/// a consumer supplying its own opener owns that same-open mode
 /// read and the bounded, symlink-safe read behind it.
 pub type SecretFileOpener<'a> = &'a dyn Fn(&Path) -> std::io::Result<(Option<u32>, String)>;
 
