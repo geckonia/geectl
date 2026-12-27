@@ -221,8 +221,10 @@ fn child_elements(xml: &str) -> Option<Vec<Element<'_>>> {
 /// shared attribute scan. The value is returned raw: the attribute
 /// values this parser reads (ids, logins, project and package names,
 /// timestamps, state and role names) cannot carry XML entities, so
-/// there is nothing to unescape in them. None when the attribute is
-/// absent or unterminated.
+/// there is nothing to unescape in them. The sourcediff attributes
+/// are the exception — a tracker url or label can carry an entity
+/// reference — and read through `sourcediff_attr`, which unescapes
+/// once. None when the attribute is absent or unterminated.
 fn attr_value<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
     find_attr_raw(attrs, name)
 }
@@ -1146,7 +1148,10 @@ pub struct RequestActionDiffFile {
     /// How many of `diff_lines` the server actually rendered,
     /// when it renders a `shown` count on a truncated diff.
     /// Absent reads as fully shown: the rendered text is the
-    /// whole diff.
+    /// whole diff. The counts are the server's own and are
+    /// not cross-checked against `diff_text` (only
+    /// `shown <= lines` is enforced): a count understating
+    /// the text reads as truncated, never as complete.
     pub diff_shown: Option<u64>,
     /// The unified diff text for this file, unescaped.
     pub diff_text: String,
@@ -1831,6 +1836,24 @@ fn non_blank(value: &str) -> bool {
     !value.trim().is_empty()
 }
 
+/// Whether an identifier value is spelled as the server renders
+/// it: non-blank and unpadded. A padded key, project, package,
+/// state, tracker, or issue name fails every downstream exact
+/// compare, so it refuses here rather than reading as a judged
+/// diff. Free-text values (file name, issue label) are only
+/// `non_blank`: internal spaces are part of the name.
+fn unpadded(value: &str) -> bool {
+    non_blank(value) && value.trim() == value
+}
+
+/// One sourcediff attribute, unescaped once: a tracker url with
+/// a query string renders `&amp;` in the XML and must carry the
+/// real `&`, or the stored value double-escapes on render and
+/// the round-trip breaks.
+fn sourcediff_attr(element: &Element<'_>, name: &str) -> Option<String> {
+    attr_value(element.attrs, name).map(xml_unescape)
+}
+
 /// A count as the server renders it: canonical decimal digits,
 /// no sign, no padding, no leading zero. A `+1` or `01` spelling
 /// is not a server rendering of a size or a line count.
@@ -1845,12 +1868,15 @@ fn canonical_count(value: &str) -> Option<u64> {
 }
 
 /// Whether a revision the server rendered in a diff endpoint
-/// is a shape it renders: a canonical positive
-/// revision number, or the lowercase srcmd5 of the revision.
-/// The signed, leading-zero, and uppercase spellings a user pin
-/// normalizes are not server renderings.
-fn canonical_rev(value: &str) -> bool {
-    is_lowercase_md5(value) || canonical_count(value).is_some_and(|rev| rev > 0)
+/// is a shape it renders: a canonical positive revision
+/// number, or the endpoint's own srcmd5 spelled as the rev
+/// (the live server renders rev equal to srcmd5 in that form).
+/// An md5-form rev naming a different hash than the srcmd5
+/// beside it, and the signed, leading-zero, and uppercase
+/// spellings a user pin normalizes, are not server renderings.
+fn canonical_rev(value: &str, srcmd5: &str) -> bool {
+    (is_lowercase_md5(value) && value == srcmd5)
+        || canonical_count(value).is_some_and(|rev| rev > 0)
 }
 
 /// Parse one `<sourcediff>` element: the `key` attribute, the
@@ -1868,8 +1894,8 @@ fn parse_sourcediff(element: &Element<'_>) -> Option<RequestActionDiff> {
     if !attrs_within(element, &["key"]) {
         return None;
     }
-    let key = attr_value(element.attrs, "key")?;
-    if !non_blank(key) {
+    let key = sourcediff_attr(element, "key")?;
+    if !unpadded(&key) {
         return None;
     }
     let mut old: Option<RequestActionDiffEndpoint> = None;
@@ -1923,7 +1949,7 @@ fn parse_sourcediff(element: &Element<'_>) -> Option<RequestActionDiff> {
         return None;
     }
     Some(RequestActionDiff {
-        key: key.to_string(),
+        key,
         old,
         new,
         files,
@@ -1932,73 +1958,120 @@ fn parse_sourcediff(element: &Element<'_>) -> Option<RequestActionDiff> {
 }
 
 /// Parse one `<issue>` entry of a sourcediff: state, tracker,
-/// name, label, and url are required and non-blank, the url is
-/// an http(s) URL, and the element carries no inner content —
-/// an issue naming nothing, or carrying junk the model drops,
-/// is not a judged issue reference.
+/// name, label, and url are required, the identifier values
+/// unpadded and the label non-blank, the url is an http(s)
+/// URL, and the element carries no inner content — an issue
+/// naming nothing, or carrying junk the model drops, is not a
+/// judged issue reference.
 fn parse_sourcediff_issue(element: &Element<'_>) -> Option<RequestActionDiffIssue> {
     if !attrs_within(element, &["state", "tracker", "name", "label", "url"])
         || !element.inner.trim().is_empty()
     {
         return None;
     }
-    let state = attr_value(element.attrs, "state")?;
-    let tracker = attr_value(element.attrs, "tracker")?;
-    let name = attr_value(element.attrs, "name")?;
-    let label = attr_value(element.attrs, "label")?;
-    let url = attr_value(element.attrs, "url")?;
-    if ![state, tracker, name, label, url]
+    let state = sourcediff_attr(element, "state")?;
+    let tracker = sourcediff_attr(element, "tracker")?;
+    let name = sourcediff_attr(element, "name")?;
+    let label = sourcediff_attr(element, "label")?;
+    let url = sourcediff_attr(element, "url")?;
+    if ![&state, &tracker, &name]
         .iter()
-        .all(|value| non_blank(value))
-        || !is_http_url(url)
+        .all(|value| unpadded(value))
+        || !non_blank(&label)
+        || !is_http_url(&url)
     {
         return None;
     }
     Some(RequestActionDiffIssue {
-        state: state.to_string(),
-        tracker: tracker.to_string(),
-        name: name.to_string(),
-        label: label.to_string(),
-        url: url.to_string(),
+        state,
+        tracker,
+        name,
+        label,
+        url,
     })
 }
 
 /// Whether `url` is an http(s) URL with a host: the shape a
-/// tracker renders for an issue. Anything else names no issue
-/// page a consumer could follow.
+/// tracker renders for an issue. The scheme is
+/// case-insensitive, as URL schemes are; whitespace and
+/// control characters anywhere, userinfo in place of a host,
+/// and a non-numeric port name no issue page a consumer could
+/// follow. The url is follow/display only, never judged.
 fn is_http_url(url: &str) -> bool {
-    if url.chars().any(char::is_whitespace) {
+    if url
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
         return false;
     }
-    let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    else {
+    let rest = if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &url[8..]
+    } else if url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &url[7..]
+    } else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    // Split host and port, bracketed IPv6 included.
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, after)) = bracketed.split_once(']') else {
+            return false;
+        };
+        match after.strip_prefix(':') {
+            Some(port) => (host, Some(port)),
+            None if after.is_empty() => (host, None),
+            None => return false,
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if port.is_some_and(|port| port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit())) {
+        return false;
+    }
     !host.is_empty()
+        && host
+            .chars()
+            .any(|character| character.is_ascii_alphanumeric())
+        && host.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '.' | '_' | ':')
+        })
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
 }
 
 /// Parse one `<old>`/`<new>` endpoint of a sourcediff: project
-/// and package are required and non-blank, the rev is a
+/// and package are required and unpadded, the rev is a
 /// revision shape the server renders, and the srcmd5 is a
-/// lowercase md5 like the acceptinfo hashes — an endpoint
-/// missing its srcmd5, or carrying a garbage one, cannot bind
-/// a consumer to the exact revision diffed, so it fails rather
-/// than reading as an unpinned side.
+/// lowercase md5 — unlike the acceptinfo hashes, which keep
+/// their either-case carried-verbatim tolerance, because the
+/// endpoint srcmd5 is compared exactly as the pinned target
+/// revision. An endpoint missing its srcmd5, or carrying a
+/// garbage one, cannot bind a consumer to the exact revision
+/// diffed, so it fails rather than reading as an unpinned side.
 fn parse_sourcediff_endpoint(element: &Element<'_>) -> Option<RequestActionDiffEndpoint> {
     if !attrs_within(element, &["project", "package", "rev", "srcmd5"]) {
         return None;
     }
-    let project = attr_value(element.attrs, "project")?;
-    let package = attr_value(element.attrs, "package")?;
-    let rev = attr_value(element.attrs, "rev")?;
-    let srcmd5 = attr_value(element.attrs, "srcmd5")?;
-    if !non_blank(project)
-        || !non_blank(package)
-        || !canonical_rev(rev)
-        || !is_lowercase_md5(srcmd5)
+    let project = sourcediff_attr(element, "project")?;
+    let package = sourcediff_attr(element, "package")?;
+    let rev = sourcediff_attr(element, "rev")?;
+    let srcmd5 = sourcediff_attr(element, "srcmd5")?;
+    if !unpadded(&project)
+        || !unpadded(&package)
+        || !is_lowercase_md5(&srcmd5)
+        || !canonical_rev(&rev, &srcmd5)
     {
         return None;
     }
@@ -2006,10 +2079,10 @@ fn parse_sourcediff_endpoint(element: &Element<'_>) -> Option<RequestActionDiffE
         return None;
     }
     Some(RequestActionDiffEndpoint {
-        project: project.to_string(),
-        package: package.to_string(),
-        rev: rev.to_string(),
-        srcmd5: srcmd5.to_string(),
+        project,
+        package,
+        rev,
+        srcmd5,
     })
 }
 
@@ -2023,8 +2096,8 @@ fn parse_sourcediff_file(element: &Element<'_>) -> Option<RequestActionDiffFile>
     if !attrs_within(element, &["state"]) {
         return None;
     }
-    let state = attr_value(element.attrs, "state")?;
-    if !non_blank(state) {
+    let state = sourcediff_attr(element, "state")?;
+    if !unpadded(&state) {
         return None;
     }
     let mut old: Option<RequestActionDiffFileSide> = None;
@@ -2051,15 +2124,15 @@ fn parse_sourcediff_file(element: &Element<'_>) -> Option<RequestActionDiffFile>
                 if !attrs_within(&child, &["lines", "shown"]) {
                     return None;
                 }
-                let lines = canonical_count(attr_value(child.attrs, "lines")?)?;
+                let lines = canonical_count(&sourcediff_attr(&child, "lines")?)?;
                 // The server renders `shown` on a truncated diff:
                 // how many of the `lines` it actually rendered.
                 // It is a canonical count no larger than `lines`,
                 // carried typed so a consumer judges completeness
                 // from the server count, not by inference.
-                let shown = match attr_value(child.attrs, "shown") {
+                let shown = match sourcediff_attr(&child, "shown") {
                     Some(shown) => {
-                        let shown = canonical_count(shown)?;
+                        let shown = canonical_count(&shown)?;
                         if shown > lines {
                             return None;
                         }
@@ -2077,7 +2150,7 @@ fn parse_sourcediff_file(element: &Element<'_>) -> Option<RequestActionDiffFile>
         return None;
     }
     Some(RequestActionDiffFile {
-        state: state.to_string(),
+        state,
         old,
         new,
         diff_lines,
@@ -2094,20 +2167,16 @@ fn parse_sourcediff_file_side(element: &Element<'_>) -> Option<RequestActionDiff
     if !attrs_within(element, &["name", "md5", "size"]) {
         return None;
     }
-    let name = attr_value(element.attrs, "name")?;
-    let md5 = attr_value(element.attrs, "md5")?;
-    let size = canonical_count(attr_value(element.attrs, "size")?)?;
-    if !non_blank(name) || !is_lowercase_md5(md5) {
+    let name = sourcediff_attr(element, "name")?;
+    let md5 = sourcediff_attr(element, "md5")?;
+    let size = canonical_count(&sourcediff_attr(element, "size")?)?;
+    if !non_blank(&name) || !is_lowercase_md5(&md5) {
         return None;
     }
     if !child_elements(element.inner)?.is_empty() {
         return None;
     }
-    Some(RequestActionDiffFileSide {
-        name: name.to_string(),
-        md5: md5.to_string(),
-        size,
-    })
+    Some(RequestActionDiffFileSide { name, md5, size })
 }
 
 /// Parse the `<source>` child of an action element: the project and
@@ -18661,9 +18730,10 @@ description</description>
             r#"<sourcediff key="k"><files/></sourcediff>"#,
             r#"<sourcediff key="k"><issues/></sourcediff>"#,
             r#"<sourcediff key="k"><old project="devel:example" package="foo" rev="7" srcmd5="11111111111111111111111111111111"/></sourcediff>"#,
-            // Endpoint and file-side hashes are md5s, like the
-            // acceptinfo hashes: a garbage srcmd5 must not be
-            // carried as the pinned target revision.
+            // Endpoint and file-side hashes are lowercase md5s
+            // (acceptinfo hashes keep their either-case
+            // tolerance): a garbage srcmd5 must not be carried
+            // as the pinned target revision.
             r#"<sourcediff key="k"><old project="devel:example" package="foo" rev="7" srcmd5="garbage"/><files/></sourcediff>"#,
             r#"<sourcediff key="k"><new project="home:alice" package="foo" rev="3" srcmd5="2222"/><files/></sourcediff>"#,
             r#"<sourcediff key="k"><new project="home:alice" package="foo" rev="3" srcmd5="22222222222222222222222222222222"/><files><file state="changed"><old name="foo.spec" md5="garbage" size="1"/><diff lines="1">+x</diff></file></files></sourcediff>"#,
@@ -18810,6 +18880,68 @@ description</description>
             );
             assert!(parse_request(&xml).is_none(), "shown={shown}: {xml}");
         }
+        // Padded identifier values are not server renderings: a
+        // padded key/project/package/state/tracker/name would
+        // fail every downstream exact compare, so it refuses
+        // here instead of reading as a judged diff. Free-text
+        // values (file name, issue label) keep internal spaces.
+        for (from, to) in [
+            (r#"key="aaa""#, r#"key=" aaa ""#),
+            (
+                r#"<old project="devel:example""#,
+                r#"<old project=" devel:example ""#,
+            ),
+            (r#"package="foo" rev="7""#, r#"package=" foo " rev="7""#),
+            (r#"<file state="changed">"#, r#"<file state=" changed ">"#),
+            (r#"state="open""#, r#"state=" open ""#),
+            (r#"tracker="bnc""#, r#"tracker=" bnc ""#),
+            (r#"name="123""#, r#"name=" 123 ""#),
+            // An md5-form rev that is not the endpoint srcmd5
+            // names a different revision than the one diffed.
+            (r#"rev="7""#, r#"rev="99999999999999999999999999999999""#),
+            // Tracker urls with no host, userinfo instead of a
+            // host, or control characters name no issue page.
+            (
+                r#"url="https://bugzilla.example/123""#,
+                r#"url="https://@/123""#,
+            ),
+            (
+                r#"url="https://bugzilla.example/123""#,
+                r#"url="https:///123""#,
+            ),
+            (
+                r#"url="https://bugzilla.example/123""#,
+                "url=\"https://bugzilla.example/\u{1}123\"",
+            ),
+        ] {
+            let xml = MULTI_ACTION_DIFF_XML.replace(from, to);
+            assert!(parse_request(&xml).is_none(), "padded/url {to}: {xml}");
+        }
+        // Entity references in issue attributes read unescaped
+        // once, as XML renders them: a tracker url with a query
+        // string and a label with an ampersand carry their real
+        // values and round-trip structurally.
+        let xml = MULTI_ACTION_DIFF_XML
+            .replace(r#"label="bnc#123""#, r#"label="a &amp; b""#)
+            .replace(
+                r#"url="https://bugzilla.example/123""#,
+                r#"url="https://bugzilla.example/show?id=1&amp;v=2""#,
+            );
+        let request = parse_request(&xml).expect("entity issue parses");
+        let issue = &request.action_diffs[0].as_ref().expect("diff").issues[0];
+        assert_eq!(issue.label, "a & b");
+        assert_eq!(issue.url, "https://bugzilla.example/show?id=1&v=2");
+        assert_eq!(parse_request(&request.to_xml()), Some(request));
+        // URL schemes are case-insensitive: an uppercase scheme
+        // is the same tracker page, carried verbatim.
+        let xml = MULTI_ACTION_DIFF_XML.replace(
+            r#"url="https://bugzilla.example/123""#,
+            r#"url="HTTPS://bugzilla.example/123""#,
+        );
+        assert!(parse_request(&xml).is_some(), "uppercase scheme: {xml}");
+        // A file name with an internal space is a real name.
+        let xml = MULTI_ACTION_DIFF_XML.replace("foo.spec", "foo bar.spec");
+        assert!(parse_request(&xml).is_some(), "spaced file name: {xml}");
     }
 
     #[test]
