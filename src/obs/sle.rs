@@ -32,13 +32,13 @@
 use std::collections::BTreeMap;
 
 use super::ObsClient;
-use super::common::{elements, open_xml_document, single_element_text, tag_attr};
+use super::common::{open_xml_document, tag_attr, tag_has_duplicate_attr};
 use super::common::{validate_obs_names, validate_project_package};
 use super::valid_obs_filename;
 use crate::error::{ErrorKind, GeectlError};
 use crate::obs_name::valid_obs_name;
 use crate::url::build_url;
-use crate::xml::xml_unescape;
+use crate::xml::{XmlChild, XmlChildren, xml_content_blank, xml_unescape};
 
 /// The SLE routing config of one target project: the
 /// `OSRT:Config` keys the membership decision reads, with the
@@ -434,7 +434,12 @@ pub(crate) fn routing_config(
 /// `<attributes/>` document, and only that answer is `None`:
 /// an attribute element naming anything else, a duplicate, or
 /// a missing or blank value is malformed, never an absent
-/// attribute. Shared by the `OSRT:Config` routing read and the
+/// attribute. The root inner carries whitespace, comments,
+/// and direct `<attribute>` children only — junk text, a
+/// foreign element, or an attribute nested in a wrapper is
+/// malformed, never an absent attribute either, and the
+/// attribute element likewise carries only its `<value>`.
+/// Shared by the `OSRT:Config` routing read and the
 /// `OBS:UpdateProject` proof leaf, so the empty-attribute
 /// shape is judged once.
 pub(crate) fn parse_project_attribute(
@@ -450,16 +455,56 @@ pub(crate) fn parse_project_attribute(
         ))
     })?;
     let inner = doc.inner.unwrap_or("");
-    let attributes = elements(inner, "attribute")?;
+    // Direct children only, judged strictly: a descendant
+    // search would read junk or a foreign wrapper as an
+    // absent attribute (or a nested attribute as a present
+    // one), and an absent `OSRT:Config` leaves the allowing
+    // routing defaults standing.
+    let mut attributes: Vec<(&str, &str)> = Vec::new();
+    for child in XmlChildren::new(inner) {
+        match child {
+            Ok(XmlChild::Text { text, .. }) if xml_content_blank(&xml_unescape(text)) => {}
+            Ok(XmlChild::Comment { .. }) => {}
+            Ok(XmlChild::Element {
+                start,
+                name: "attribute",
+                tag_end,
+                close_start,
+                self_closing,
+                ..
+            }) => {
+                let open = &inner[start + 1 + "attribute".len()..tag_end - 1];
+                // A duplicate or malformed attribute refuses:
+                // the values are read from the open tag, never
+                // first-wins.
+                if tag_has_duplicate_attr(open) {
+                    return Err(malformed(format!(
+                        "unexpected {subject} response for {target_project}: malformed <attribute> element"
+                    )));
+                }
+                let attr_inner = if self_closing {
+                    ""
+                } else {
+                    &inner[tag_end..close_start]
+                };
+                attributes.push((open, attr_inner));
+            }
+            _ => {
+                return Err(malformed(format!(
+                    "unexpected {subject} response for {target_project}: <attributes> carries content besides the attribute"
+                )));
+            }
+        }
+    }
     if attributes.is_empty() {
         return Ok(None);
     }
-    let mut found: Vec<String> = Vec::new();
+    let mut found: Vec<&str> = Vec::new();
     for (open, attr_inner) in &attributes {
         let attr_namespace = tag_attr(open, "namespace").map(|v| xml_unescape(&v));
         let attr_name = tag_attr(open, "name").map(|v| xml_unescape(&v));
         if attr_namespace.as_deref() == Some(namespace) && attr_name.as_deref() == Some(name) {
-            found.push(attr_inner.clone());
+            found.push(attr_inner);
         }
     }
     let [attr_inner] = found.as_slice() else {
@@ -468,17 +513,59 @@ pub(crate) fn parse_project_attribute(
             found.len()
         )));
     };
-    match single_element_text(
-        attr_inner,
-        "value",
-        "attribute",
-        &format!("{subject} response"),
-    )? {
-        Some(value) => Ok(Some(value)),
-        None => Err(malformed(format!(
-            "unexpected {subject} response for {target_project}: attribute carries no value"
-        ))),
+    // The attribute element carries only its single
+    // `<value>`, under the same strictness as the root.
+    let mut values: Vec<&str> = Vec::new();
+    for child in XmlChildren::new(attr_inner) {
+        match child {
+            Ok(XmlChild::Text { text, .. }) if xml_content_blank(&xml_unescape(text)) => {}
+            Ok(XmlChild::Comment { .. }) => {}
+            Ok(XmlChild::Element {
+                start,
+                name: "value",
+                tag_end,
+                close_start,
+                self_closing,
+                ..
+            }) => {
+                let open = &attr_inner[start + 1 + "value".len()..tag_end - 1];
+                if tag_has_duplicate_attr(open) {
+                    return Err(malformed(format!(
+                        "unexpected {subject} response for {target_project}: malformed <value> element"
+                    )));
+                }
+                values.push(if self_closing {
+                    ""
+                } else {
+                    &attr_inner[tag_end..close_start]
+                });
+            }
+            _ => {
+                return Err(malformed(format!(
+                    "unexpected {subject} response for {target_project}: <attribute> carries content besides its <value>"
+                )));
+            }
+        }
     }
+    let value = match values.as_slice() {
+        [value] => xml_unescape(value),
+        [] => {
+            return Err(malformed(format!(
+                "unexpected {subject} response for {target_project}: attribute carries no value"
+            )));
+        }
+        _ => {
+            return Err(malformed(format!(
+                "unexpected {subject} response for {target_project}: duplicate <value> in <attribute>"
+            )));
+        }
+    };
+    if xml_content_blank(&value) {
+        return Err(malformed(format!(
+            "unexpected {subject} response for {target_project}: attribute carries no value"
+        )));
+    }
+    Ok(Some(value))
 }
 
 /// True when `err` is the attribute read's missing-type 404:
@@ -903,6 +990,22 @@ mod tests {
             "<attributes><attribute namespace=\"OSRT\" name=\"Other\"><value>x</value></attribute></attributes>",
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\"/></attributes>",
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>a</value><value>b</value></attribute></attributes>",
+            // Junk text, a foreign element, or a nested
+            // attribute in the root inner is not the empty
+            // no-config answer: reading it as absent would
+            // leave the allowing defaults standing.
+            "<attributes>junk</attributes>",
+            "<attributes><foo/></attributes>",
+            "<attributes><wrap><attribute namespace=\"OSRT\" name=\"Config\"><value>check-source-allow-source-in-sle = False</value></attribute></wrap></attributes>",
+            // The same beside a well-formed attribute, and
+            // inside the attribute element itself.
+            "<attributes>junk<attribute namespace=\"OSRT\" name=\"Config\"><value>x = y</value></attribute></attributes>",
+            "<attributes><foo/><attribute namespace=\"OSRT\" name=\"Config\"><value>x = y</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>x = y</value>junk</attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>x = y</value><foo/></attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><attribute namespace=\"OSRT\" name=\"Config\"><value>x = y</value></attribute></attribute></attributes>",
+            "<attributes><![CDATA[junk]]></attributes>",
+            "<attributes><?pi junk?></attributes>",
             "not xml",
         ] {
             let http = FakeHttp::new().with_get(CONFIG_URL, body);
@@ -911,6 +1014,23 @@ mod tests {
                 .sle_membership("openSUSE:Leap:16.0", "foo")
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServerError, "body: {body:?}");
+        }
+    }
+
+    #[test]
+    fn comment_only_attribute_document_reads_as_no_config() {
+        // Whitespace and comments around nothing are still
+        // the empty no-config answer; only real content
+        // beside (or instead of) the attribute refuses.
+        for body in [
+            "<attributes>\n  <!-- no config -->\n</attributes>",
+            "<attributes>  \n</attributes>",
+        ] {
+            let http = FakeHttp::new().with_get(CONFIG_URL, body);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let membership = client.sle_membership("openSUSE:Leap:16.0", "foo").unwrap();
+            assert_eq!(membership.kind, SleMembershipKind::NotSle, "body: {body:?}");
+            assert!(membership.config.allow_source_in_sle, "body: {body:?}");
         }
     }
 

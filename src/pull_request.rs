@@ -729,51 +729,101 @@ fn endpoints_for_action(action: &RequestAction) -> (PullRequestEndpoint, PullReq
 /// would read the revision of package `bar` in project `foo` for a
 /// target that names no package at all.
 fn target_coordinates(action: &RequestAction) -> Option<(String, String)> {
-    let (project, package): (Option<&str>, Option<&str>) = match action {
+    action_coordinates(action).1
+}
+
+/// One action's source and target coordinates, each present
+/// only when that side names a package.
+type ActionCoordinates = (Option<(String, String)>, Option<(String, String)>);
+
+/// The source and target coordinates of a parsed OBS action:
+/// the project and package as parsed, under the same
+/// never-reconstructed rule as [`target_coordinates`]. A side
+/// naming no package (a submit with no target, a delete's
+/// empty source, a project-only maintenance side) has no
+/// coordinates a diff endpoint could match.
+fn action_coordinates(action: &RequestAction) -> ActionCoordinates {
+    let coordinates = |(project, package): (Option<&str>, Option<&str>)| {
+        let project = project.filter(|project| !project.is_empty())?;
+        let package = package.filter(|package| !package.is_empty())?;
+        Some((project.to_string(), package.to_string()))
+    };
+    let source = match action {
         RequestAction::Submit {
-            target_project,
-            target_package,
-            ..
-        } => (target_project.as_deref(), target_package.as_deref()),
-        RequestAction::Delete {
-            target_project,
-            target_package,
+            source_project,
+            source_package,
             ..
         }
-        | RequestAction::AddRole {
-            target_project,
-            target_package,
+        | RequestAction::ChangeDevel {
+            source_project,
+            source_package,
             ..
-        }
-        | RequestAction::SetBugowner {
-            target_project,
-            target_package,
-            ..
-        } => (Some(target_project.as_str()), target_package.as_deref()),
-        RequestAction::ChangeDevel {
-            target_project,
-            target_package,
-            ..
-        } => (Some(target_project.as_str()), Some(target_package.as_str())),
+        } => coordinates((Some(source_project), Some(source_package))),
         RequestAction::MaintenanceIncident {
-            target_project,
-            target_package,
+            source_project,
+            source_package,
             ..
         }
         | RequestAction::MaintenanceRelease {
-            target_project,
-            target_package,
+            source_project,
+            source_package,
             ..
         }
         | RequestAction::Release {
-            target_project,
-            target_package,
+            source_project,
+            source_package,
             ..
-        } => (Some(target_project.as_str()), target_package.as_deref()),
+        } => coordinates((Some(source_project), source_package.as_deref())),
+        RequestAction::Delete { .. }
+        | RequestAction::AddRole { .. }
+        | RequestAction::SetBugowner { .. } => None,
     };
-    let project = project.filter(|project| !project.is_empty())?;
-    let package = package.filter(|package| !package.is_empty())?;
-    Some((project.to_string(), package.to_string()))
+    let target = {
+        let (project, package): (Option<&str>, Option<&str>) = match action {
+            RequestAction::Submit {
+                target_project,
+                target_package,
+                ..
+            } => (target_project.as_deref(), target_package.as_deref()),
+            RequestAction::Delete {
+                target_project,
+                target_package,
+                ..
+            }
+            | RequestAction::AddRole {
+                target_project,
+                target_package,
+                ..
+            }
+            | RequestAction::SetBugowner {
+                target_project,
+                target_package,
+                ..
+            } => (Some(target_project.as_str()), target_package.as_deref()),
+            RequestAction::ChangeDevel {
+                target_project,
+                target_package,
+                ..
+            } => (Some(target_project.as_str()), Some(target_package.as_str())),
+            RequestAction::MaintenanceIncident {
+                target_project,
+                target_package,
+                ..
+            }
+            | RequestAction::MaintenanceRelease {
+                target_project,
+                target_package,
+                ..
+            }
+            | RequestAction::Release {
+                target_project,
+                target_package,
+                ..
+            } => (Some(target_project.as_str()), target_package.as_deref()),
+        };
+        coordinates((project, package))
+    };
+    (source, target)
 }
 
 /// Fill the target revision of every OBS action whose target names
@@ -2063,22 +2113,30 @@ impl<'a> PullRequestClient<'a> {
                 // its action is a document that does not describe
                 // this request's change: refuse whole instead of
                 // pinning a target revision from another package.
-                for (action, diff) in pull_request.actions.iter().zip(&request.action_diffs) {
+                // The check reads the action's parsed coordinates,
+                // never the formatted repository string (a
+                // slash-bearing name aliases across the split),
+                // and an endpoint beside a side naming no package
+                // matches nothing, so it refuses too instead of
+                // pinning a commit from an unchecked endpoint.
+                for (action, diff) in request.actions.iter().zip(&request.action_diffs) {
                     let Some(diff) = diff else { continue };
-                    for (endpoint, side) in [
-                        (diff.old.as_ref(), &action.target),
-                        (diff.new.as_ref(), &action.source),
+                    let (source, target) = action_coordinates(action);
+                    for (endpoint, coordinates, side) in [
+                        (diff.old.as_ref(), &target, "target"),
+                        (diff.new.as_ref(), &source, "source"),
                     ] {
                         if let Some(endpoint) = endpoint
-                            && !side.repository.is_empty()
-                            && format!("{}/{}", endpoint.project, endpoint.package)
-                                != side.repository
+                            && coordinates
+                                .as_ref()
+                                .map(|(project, package)| (project.as_str(), package.as_str()))
+                                != Some((endpoint.project.as_str(), endpoint.package.as_str()))
                         {
                             return Err(GeectlError::new(
                                 ErrorKind::ServerError,
                                 format!(
-                                    "OBS diff document for request {id} diffs {}/{} beside an action on {}",
-                                    endpoint.project, endpoint.package, side.repository
+                                    "OBS diff document for request {id} diffs {}/{} beside an action whose {side} side does not name that package",
+                                    endpoint.project, endpoint.package
                                 ),
                             ));
                         }
@@ -9004,6 +9062,40 @@ mod tests {
             diffs[1].diff.is_none(),
             "a non-differ action carries no diff"
         );
+    }
+
+    #[test]
+    fn action_diffs_refuses_an_endpoint_beside_a_packageless_side() {
+        // The diff endpoint is cross-checked against the
+        // action side's parsed coordinates, never skipped
+        // because the side names no package and never compared
+        // as a formatted string a slash-bearing name can alias:
+        // pinning a commit from an unchecked endpoint would
+        // bind the consumer to another package's revision.
+        let url = "https://api.opensuse.org/request/1398977?cmd=diff&view=xml";
+        for action in [
+            // Submit with no target, diffing an old endpoint.
+            r#"<action type="submit"><source project="home:alice" package="foo" rev="3"/><sourcediff key="k"><old project="devel:example" package="foo" rev="7" srcmd5="11111111111111111111111111111111"/><new project="home:alice" package="foo" rev="3" srcmd5="22222222222222222222222222222222"/><files/></sourcediff></action>"#,
+            // Delete of a project-only target whose name
+            // aliases the diff endpoint's project/package.
+            r#"<action type="delete"><target project="foo/bar"/><sourcediff key="k"><old project="foo" package="bar" rev="7" srcmd5="11111111111111111111111111111111"/><files/></sourcediff></action>"#,
+            // Delete carrying a new endpoint beside its empty
+            // source side.
+            r#"<action type="delete"><target project="devel:example" package="foo"/><sourcediff key="k"><old project="devel:example" package="foo" rev="7" srcmd5="11111111111111111111111111111111"/><new project="home:alice" package="foo" rev="3" srcmd5="22222222222222222222222222222222"/><files/></sourcediff></action>"#,
+            // Slash aliasing on the source side: the formatted
+            // repositories match, the coordinates do not.
+            r#"<action type="submit"><source project="foo/bar" package="baz" rev="3"/><target project="devel:example" package="foo"/><sourcediff key="k"><old project="devel:example" package="foo" rev="7" srcmd5="11111111111111111111111111111111"/><new project="foo" package="bar/baz" rev="3" srcmd5="22222222222222222222222222222222"/><files/></sourcediff></action>"#,
+        ] {
+            let xml = format!(
+                "<request creator=\"alice\" id=\"1398977\">\n  {action}\n  <state name=\"new\" when=\"2026-12-27T00:00:00\" who=\"alice\"/>\n</request>"
+            );
+            let http = FakeHttp::new().with_post(url, &xml);
+            let obs = obs_client(&http);
+            let err = PullRequestClient::new(Some(&obs), None)
+                .action_diffs(&obs_ref())
+                .expect_err("an unchecked diff endpoint must refuse");
+            assert_eq!(err.kind(), ErrorKind::ServerError, "action: {action}");
+        }
     }
 
     #[test]

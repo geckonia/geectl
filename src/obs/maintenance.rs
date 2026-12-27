@@ -1165,6 +1165,12 @@ mod tests {
             "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"/></attributes>",
             "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>not a project</value></attribute></attributes>",
             "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>a</value></attribute><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>b</value></attribute></attributes>",
+            // Junk text, a foreign element, or a nested
+            // attribute is not the empty no-update-project
+            // answer.
+            "<attributes>junk</attributes>",
+            "<attributes><foo/></attributes>",
+            "<attributes><wrap><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>openSUSE:Leap:15.6:Update</value></attribute></wrap></attributes>",
         ] {
             let http = FakeHttp::new().with_get(url, body);
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();

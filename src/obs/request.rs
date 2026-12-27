@@ -1809,8 +1809,11 @@ fn action_sourcediff(element: &Element<'_>) -> Option<Option<RequestActionDiff>>
 }
 
 /// Parse one `<sourcediff>` element: the `key` attribute, the
-/// `old`/`new` endpoint children (each at most once), the
-/// `<files>` wrapper of `<file>` entries, and the `<issues>`
+/// `old`/`new` endpoint children (each at most once, at least
+/// one present: old absent is a brand-new package and new
+/// absent a deletion, but both absent diffs nothing), the
+/// `<files>` wrapper of `<file>` entries (always present,
+/// empty when nothing changed), and the `<issues>`
 /// wrapper of `<issue>` entries. Any other child, a duplicated
 /// singleton, or a missing required attribute fails — the same
 /// strict shape every other element of the request document
@@ -1874,6 +1877,9 @@ fn parse_sourcediff(element: &Element<'_>) -> Option<RequestActionDiff> {
             _ => return None,
         }
     }
+    if (old.is_none() && new.is_none()) || !seen_files {
+        return None;
+    }
     Some(RequestActionDiff {
         key: key.to_string(),
         old,
@@ -1884,16 +1890,17 @@ fn parse_sourcediff(element: &Element<'_>) -> Option<RequestActionDiff> {
 }
 
 /// Parse one `<old>`/`<new>` endpoint of a sourcediff: project,
-/// package, rev, and srcmd5 are all required and non-empty — an
-/// endpoint missing its srcmd5 cannot bind a consumer to the
-/// exact revision diffed, so it fails rather than reading as an
-/// unpinned side.
+/// package, and rev are required and non-empty, and the srcmd5
+/// is an md5 like the acceptinfo hashes — an endpoint missing
+/// its srcmd5, or carrying a garbage one, cannot bind a
+/// consumer to the exact revision diffed, so it fails rather
+/// than reading as an unpinned side.
 fn parse_sourcediff_endpoint(element: &Element<'_>) -> Option<RequestActionDiffEndpoint> {
     let project = attr_value(element.attrs, "project")?;
     let package = attr_value(element.attrs, "package")?;
     let rev = attr_value(element.attrs, "rev")?;
     let srcmd5 = attr_value(element.attrs, "srcmd5")?;
-    if project.is_empty() || package.is_empty() || rev.is_empty() || srcmd5.is_empty() {
+    if project.is_empty() || package.is_empty() || rev.is_empty() || !is_md5(srcmd5) {
         return None;
     }
     if !child_elements(element.inner)?.is_empty() {
@@ -1908,8 +1915,10 @@ fn parse_sourcediff_endpoint(element: &Element<'_>) -> Option<RequestActionDiffE
 }
 
 /// Parse one `<file>` entry of a sourcediff: the `state`
-/// attribute, the `old`/`new` file sides (each at most once),
-/// and the `<diff lines="…">` text (exactly one; a file entry
+/// attribute, the `old`/`new` file sides (each at most once,
+/// at least one present: old absent is an added file and new
+/// absent a deleted one, but both absent names no file), and
+/// the `<diff lines="…">` text (exactly one; a file entry
 /// without its diff element is a partial read and fails).
 fn parse_sourcediff_file(element: &Element<'_>) -> Option<RequestActionDiffFile> {
     let state = attr_value(element.attrs, "state")?;
@@ -1944,6 +1953,9 @@ fn parse_sourcediff_file(element: &Element<'_>) -> Option<RequestActionDiffFile>
         }
     }
     let (diff_lines, diff_text) = diff?;
+    if old.is_none() && new.is_none() {
+        return None;
+    }
     Some(RequestActionDiffFile {
         state: state.to_string(),
         old,
@@ -1954,13 +1966,14 @@ fn parse_sourcediff_file(element: &Element<'_>) -> Option<RequestActionDiffFile>
 }
 
 /// Parse one `<old>`/`<new>` file side of a sourcediff file
-/// entry: name, md5, and size are required; the size must read
-/// as a number.
+/// entry: name, md5, and size are required; the md5 is an md5
+/// like the endpoint srcmd5, and the size must read as a
+/// number.
 fn parse_sourcediff_file_side(element: &Element<'_>) -> Option<RequestActionDiffFileSide> {
     let name = attr_value(element.attrs, "name")?;
     let md5 = attr_value(element.attrs, "md5")?;
     let size = attr_value(element.attrs, "size")?.parse::<u64>().ok()?;
-    if name.is_empty() || md5.is_empty() {
+    if name.is_empty() || !is_md5(md5) {
         return None;
     }
     if !child_elements(element.inner)?.is_empty() {
@@ -18511,6 +18524,30 @@ description</description>
         // An unknown child inside the sourcediff fails closed.
         let xml = MULTI_ACTION_DIFF_XML.replace("<files/>", "<bogus/>");
         assert!(parse_request(&xml).is_none());
+        // An empty sourcediff, one with no endpoint, and one
+        // with endpoints but no <files> wrapper are no server
+        // shape: a present diff with nothing in it must not
+        // read as a judged no-change.
+        for diff in [
+            r#"<sourcediff key="k"></sourcediff>"#,
+            r#"<sourcediff key="k"><files/></sourcediff>"#,
+            r#"<sourcediff key="k"><issues/></sourcediff>"#,
+            r#"<sourcediff key="k"><old project="devel:example" package="foo" rev="7" srcmd5="11111111111111111111111111111111"/></sourcediff>"#,
+            // Endpoint and file-side hashes are md5s, like the
+            // acceptinfo hashes: a garbage srcmd5 must not be
+            // carried as the pinned target revision.
+            r#"<sourcediff key="k"><old project="devel:example" package="foo" rev="7" srcmd5="garbage"/><files/></sourcediff>"#,
+            r#"<sourcediff key="k"><new project="home:alice" package="foo" rev="3" srcmd5="2222"/><files/></sourcediff>"#,
+            r#"<sourcediff key="k"><new project="home:alice" package="foo" rev="3" srcmd5="22222222222222222222222222222222"/><files><file state="changed"><old name="foo.spec" md5="garbage" size="1"/><diff lines="1">+x</diff></file></files></sourcediff>"#,
+            // A file entry naming neither side is the same
+            // empty shape one level down.
+            r#"<sourcediff key="k"><new project="home:alice" package="foo" rev="3" srcmd5="22222222222222222222222222222222"/><files><file state="changed"><diff lines="1">+x</diff></file></files></sourcediff>"#,
+        ] {
+            let xml = request_document_with_action(&format!(
+                r#"<action type="submit"><source project="home:alice" package="foo" rev="3"/><target project="devel:example" package="foo"/>{diff}</action>"#
+            ));
+            assert!(parse_request(&xml).is_none(), "diff: {diff}");
+        }
     }
 
     #[test]
