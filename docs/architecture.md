@@ -631,17 +631,27 @@ Three layers:
    against it with geectl's own `EnvGiteaAuth` and does real API calls
    (read the user, create a repository, read it back, list it),
    asserting on server state. They gate because they are fast (a single prebuilt image).
-3. **Live tests against a live OBS instance (separate CI job).**
-   A temporary OBS instance is spun up and the CLI's changes are
-   asserted on **server state**. This runs on every pull request, on every push to main, and on
-   a schedule. It is a required status check. It exists to catch drift
-   as the server changes underneath us. The OBS
-   instance is slow (source checkout + frontend build, minutes); the
-   frontend build reuses a BuildKit cache in CI.
+3. **Live tests against live OBS instances (separate CI job).**
+   Two temporary OBS instances and a disposable Gitea instance are
+   spun up; the `live`, `live_obs`, `live_cross_instance` and
+   `e2e_flow` targets and the live-gated `cli_gitea` library tests
+   assert the CLI's changes on **server state**. This runs on every
+   pull request, on every push to main, weekly and on demand. It is
+   a required status check. It exists to catch drift as the servers
+   change underneath us. The OBS instances are slow (source checkout
+   + frontend build, minutes); the frontend build reuses a BuildKit
+   cache in CI.
+
+Beside the layers, two live jobs do not gate pull requests:
+`scmsync-live` (the Gitea↔OBS scmsync bridge harness, weekly and on
+demand) and `local-build-live` (preserved-root chroot tests against
+the real Leap projects, on pushes to main, weekly and on demand —
+never on pull requests, because the credentialed tests must not run
+PR-controlled code with repository secrets in env).
 
 ### The live layer in detail
 
-**Provisioning (`tests/live/`).** The instance is the OBS project's
+**Provisioning (`tests/live/`).** Each instance is the OBS project's
 own development container setup, trimmed to what the live tests need:
 MariaDB, memcached, the backend, and the frontend (the API). The build
 worker is omitted from the container set. The images are the published OBS master images at
@@ -672,11 +682,20 @@ BuildKit's GitHub Actions cache (`tests/live/docker-compose.cache.yml`,
 loaded only when `LIVE_CACHE` is set), so repeat runs skip the gem
 install for an unchanged OBS source; the cache is
 content-addressed, so a changed OBS master still rebuilds the
-affected layers.
+affected layers. CI provisions two OBS instances (the second,
+on port 3001, for the cross-instance tests) plus a disposable Gitea
+instance joined to the first stack's network, so the OBS backend
+reaches it by container name for the e2e-flow bridge legs.
 
-**Harness (`tests/live.rs`, `tests/live_obs.rs`).** The tests are env-gated on
-`GEECTL_LIVE_URL`: the gate skips the tests when it is unset, so
-`cargo test` stays green with no instance. With it, they assert on live server state
+**Harness (`tests/live.rs`, `tests/live_obs.rs`,
+`tests/live_cross_instance.rs`, `tests/e2e_flow.rs`, and the
+live-gated `cli_gitea` library tests).** The tests are env-gated per
+arm (`GEECTL_LIVE_URL`, `GEECTL_LIVE_URL_2`, `GEECTL_GITEA_URL`,
+`SCMSYNC_GITEA_URL`): the gate skips a leg when its URL is unset, so
+`cargo test` stays green with no instance; the workflow's
+`*_REQUIRED` / `*_EXPECTED` markers turn a missing URL into a panic
+there, so broken wiring cannot silently skip coverage. With the
+URLs set, they assert on live server state
 through geectl's own HTTP client: `GET /about` returns a real OBS
 (title + non-empty revision), a missing project maps to geectl's
 `NotFound`, and the project list at `GET /source` returns a `<directory>` of
@@ -723,7 +742,9 @@ run unauthenticated; every ObsClient read and mutation test
 authenticates with the bootstrap admin credentials, sent to the same
 loopback-only ephemeral instance. The harness talks to the instance
 through `UreqClient` directly, bypassing `UrlBuilder` (which rejects
-`http://` bases) — the exception is confined to those two files.
+`http://` bases) — the exception is confined to the live test
+targets and the live-gated `cli_gitea` tests, against loopback-only
+ephemeral instances.
 
 ## Distribution
 

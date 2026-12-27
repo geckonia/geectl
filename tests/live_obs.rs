@@ -1,7 +1,7 @@
 //! Live tests for the OBS operations against a live OBS instance.
 //!
-//! These are layer 2 of the testing design (see `docs/architecture.md`):
-//! scheduled live tests against a real (temporary) OBS instance, asserting
+//! These are layer 3 of the testing design (see `docs/architecture.md`):
+//! live tests against a real (temporary) OBS instance, asserting
 //! on **server state** — whatever geectl reads must reflect what the
 //! server actually holds. That is what catches drift as the server changes
 //! underneath us, which the per-PR fixture tests cannot do.

@@ -1,9 +1,15 @@
 # Live OBS instance — live tests
 
-The live tests (layer 2 of the testing design) run against a
-real, temporary OBS instance — on every pull request, weekly, and on
-demand. This directory holds the provisioning for it: the container
-setup, the bootstrap, and the teardown.
+The live tests (layer 3 of the testing design) run against real,
+temporary OBS instances — on every pull request, on every push to
+`main`, weekly, and on demand. In CI the `live` workflow provisions
+two OBS instances from this directory (the second for the
+cross-instance tests) plus a disposable Gitea instance from
+`tests/gitea/` (for the e2e-flow Gitea and bridge legs), runs the
+`live`, `live_obs`, `live_cross_instance` and `e2e_flow` test
+targets and the live-gated `cli_gitea` library tests, and tears
+everything down. This directory holds the OBS provisioning: the
+container setup, the bootstrap, and the teardown.
 
 ## What it is
 
@@ -52,6 +58,13 @@ GEECTL_LIVE_URL=http://127.0.0.1:3000 cargo test --locked --test live
 bash tests/live/teardown.sh    # removes containers and volumes
 ```
 
+The same single instance also serves `--test live_obs` and the
+live-gated library tests (`cargo test --locked --lib cli_gitea`).
+The cross-instance target needs the second stack below, and the
+e2e-flow Gitea and bridge legs need a Gitea instance (see
+`tests/gitea/README.md`); each e2e-flow leg skips independently
+when its arm's URL is unset.
+
 `provision.sh` clones the OBS source to `tests/live/obs` by
 default (override with `OBS_SOURCE_DIR`). The first run is slow: the
 OBS checkout plus the frontend image build take several minutes. Later
@@ -74,8 +87,9 @@ Docker-provisioned stack.
 
 ## Two instances (cross-instance copy)
 
-The cross-instance test (`tests/live_cross_instance.rs`, the proof
-for `branch copy-package --to-apiurl`) needs a second OBS instance.
+The cross-instance tests (`tests/live_cross_instance.rs` — the proof
+for `branch copy-package --to-apiurl` and for the merged
+`build results --all-instances` view) need a second OBS instance.
 Provision it as a second stack — its own compose project, frontend
 port, and OBS checkout — alongside the first:
 
@@ -101,21 +115,40 @@ or leaves the machine.
 
 ## The harness
 
-`tests/live.rs` is env-gated on `GEECTL_LIVE_URL`: without it,
-the tests skip and `cargo test` stays green. With it, they assert on
-live server state through geectl's own HTTP client:
+The targets are env-gated: without the arm's URL the tests skip
+and `cargo test` stays green. In the `live` workflow the
+`GEECTL_LIVE_REQUIRED` / `GEECTL_GITEA_EXPECTED` /
+`GEECTL_SCMSYNC_EXPECTED` markers turn a missing URL into a panic
+instead (and `GEECTL_FACTORY_EXPECTED` does the same for a skipped
+Factory leg), so broken wiring cannot silently skip the coverage. With the URLs set, the tests assert on live
+server state through geectl's own clients:
 
-- `GET /about` returns a real OBS (title + non-empty revision)
-- a missing project maps to geectl's `NotFound`
-- the project list at `GET /source` returns a `<directory>` of `<entry>` elements
+- `tests/live.rs` — the raw probes and the project-create mutation:
+  - `GET /about` returns a real OBS (title + non-empty revision)
+  - a missing project maps to geectl's `NotFound`
+  - the project list at `GET /source` returns a `<directory>` of
+    `<entry>` elements
 
-The instance serves plain HTTP on localhost. That is the
+The instances serve plain HTTP on localhost. That is the
 exception to geectl's https-only rule (see `tests/live.rs`):
-loopback-only, ephemeral instance, ephemeral credentials, and the
-bootstrap admin credentials only for the mutation tests. The mutation
-assertion (create a project through geectl, read it back) runs live
-(`live_create_project_shows_up_on_server`); the submit-request
-tests live in `tests/live_obs.rs`.
+loopback-only, ephemeral instances, ephemeral credentials, and the
+bootstrap admin credentials only for the authenticated tests. The
+mutation assertion (create a project through geectl, read it back)
+runs live (`live_create_project_shows_up_on_server`).
+- `tests/live_obs.rs` — the OBS operations against the first
+  instance: upload and read-back, the remote reads (cat, download,
+  listings, log, revision patch, meta, search, owners, whois, link
+  target, diffs), branch/copy/link/release, submit-request filing
+  and request read/act, maintenance filing, and working-copy
+  checkout/commit/update — each creating server state through
+  geectl and asserting on what the server then holds.
+- `tests/e2e_flow.rs` — whole flows on both forges: a submit
+  request travelling home → devel → Factory and a maintenance
+  update, on OBS and on Gitea, each Gitea merge leg with a scmsync
+  bridge companion asserting the OBS side follows the merge.
+- the live-gated `cli_gitea` library tests (`src/cli_gitea.rs`) —
+  the pool-delete and scmsync-source guards against the live OBS
+  instance.
 
 `tests/live_cross_instance.rs` is env-gated on both `GEECTL_LIVE_URL`
 and `GEECTL_LIVE_URL_2`: without both, it skips. With both, it copies
@@ -124,7 +157,9 @@ through geectl's own `copy_package_to_instance` and asserts on the
 second instance's server state — same files, same md5s, byte-identical
 reads, carried-over title and description — then copies again (nothing
 to copy: the md5 skip) and copies a link package (expanded, no `_link`
-file on the target).
+file on the target). It also proves the merged results view: a
+project that exists on one instance only reads there, and the other
+instance's failure is recorded, not dropped.
 
 ## The scmsync harness
 
@@ -133,7 +168,8 @@ file on the target).
 scmsync home test project/package, pushes git changes, and asserts
 the OBS side follows (or, for the `_link` case, refuses to). It runs
 weekly (`.github/workflows/scmsync-live.yml`, Mondays 06:00 UTC) and
-on demand, as its own job with its own context.
+on demand, as its own job with its own context — never on a pull
+request, and not a required status check.
 
 Local instances only: the loopback OBS instance from this directory
 plus the disposable Gitea container from `tests/gitea/`. The OBS

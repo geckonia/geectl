@@ -1,7 +1,7 @@
 //! Live tests against a live OBS instance.
 //!
-//! These are layer 2 of the testing design (see `docs/architecture.md`):
-//! scheduled live tests against a real (temporary) OBS instance, asserting
+//! These are layer 3 of the testing design (see `docs/architecture.md`):
+//! live tests against a real (temporary) OBS instance, asserting
 //! on **server state** — whatever geectl reads must reflect what the
 //! server actually holds. That is what catches drift as the server changes
 //! underneath us, which the per-PR fixture tests cannot do.
@@ -29,7 +29,9 @@
 //!
 //! The harness talks to the instance through geectl's own `UreqClient`
 //! (not `UrlBuilder`, which rightly rejects `http://` bases) — the HTTP
-//! exception is confined to this file and `tests/live_obs.rs`.
+//! exception is confined to the live test targets (this file,
+//! `tests/live_obs.rs`, `tests/live_cross_instance.rs`,
+//! `tests/e2e_flow.rs`) and the live-gated `cli_gitea` tests.
 //!
 //! The mutation assertion is `live_create_project_shows_up_on_server`:
 //! it creates a project through geectl's own `ObsClient::create_project`
