@@ -787,18 +787,29 @@ impl ResolvedCredential {
     /// the resolution did not read from. Every variable the
     /// descriptor names was read from that snapshot, so its
     /// origin is present by construction; a missing name is
-    /// a wiring bug and fails closed instead of silently
-    /// leaving [`CredentialVarOrigin::CallerSupplied`] on an
-    /// `Env*` descriptor.
-    fn stamp_origins(&mut self, origins: &HashMap<String, CredentialVarOrigin>) {
-        self.source_var.origin = *origins
-            .get(&self.source_var.name)
-            .expect("descriptor source variable was read from the stamped snapshot");
+    /// a wiring bug and fails closed with `InternalError`
+    /// instead of silently leaving
+    /// [`CredentialVarOrigin::CallerSupplied`] on an `Env*`
+    /// descriptor.
+    fn stamp_origins(
+        &mut self,
+        origins: &HashMap<String, CredentialVarOrigin>,
+    ) -> Result<(), GeectlError> {
+        self.source_var.origin = *origins.get(&self.source_var.name).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                "descriptor source variable was not read from the stamped snapshot",
+            )
+        })?;
         if let Some(username_var) = &mut self.username_var {
-            username_var.origin = *origins
-                .get(&username_var.name)
-                .expect("descriptor username variable was read from the stamped snapshot");
+            username_var.origin = *origins.get(&username_var.name).ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    "descriptor username variable was not read from the stamped snapshot",
+                )
+            })?;
         }
+        Ok(())
     }
 
     /// The descriptor format version.
@@ -1169,6 +1180,20 @@ fn no_credential() -> ResolvedPair {
     (Credentials::None, None)
 }
 
+/// The internal-invariant refusal for a paired resolution
+/// whose halves disagree: a credential without its
+/// descriptor, or a descriptor beside no credential. The
+/// descriptor is built in the same pass that resolves the
+/// credential, so a mismatched pair is a wiring bug, never
+/// caller input — `InternalError`, never a panic and never
+/// a silently unpaired credential.
+fn unpaired_resolved() -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InternalError,
+        "a resolved credential always carries its descriptor",
+    )
+}
+
 /// Judge a paired resolution strictly: the credential and
 /// its descriptor, or the caller's `MissingCredentials`
 /// refusal when nothing is configured.
@@ -1178,18 +1203,21 @@ fn strict_resolved(
 ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
     match pair {
         (Credentials::None, None) => Err(missing),
+        (Credentials::None, Some(_)) | (_, None) => Err(unpaired_resolved()),
         (credentials, Some(descriptor)) => Ok((credentials, descriptor)),
-        _ => unreachable!("a resolved credential always carries its descriptor"),
     }
 }
 
-/// Judge a paired resolution optionally: the descriptor, or
-/// `None` when nothing is configured at all.
-fn optional_resolved(pair: ResolvedPair) -> Option<(Credentials, ResolvedCredential)> {
+/// Judge a paired resolution optionally: the credential and
+/// its descriptor, or `None` when nothing is configured at
+/// all.
+fn optional_resolved(
+    pair: ResolvedPair,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
     match pair {
-        (Credentials::None, None) => None,
-        (credentials, Some(descriptor)) => Some((credentials, descriptor)),
-        _ => unreachable!("a resolved credential always carries its descriptor"),
+        (Credentials::None, None) => Ok(None),
+        (Credentials::None, Some(_)) | (_, None) => Err(unpaired_resolved()),
+        (credentials, Some(descriptor)) => Ok(Some((credentials, descriptor))),
     }
 }
 
@@ -2899,14 +2927,14 @@ pub fn resolve_obs_for_instance_optional_with_descriptor(
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
-    Ok(optional_resolved(resolve_obs_for_instance_inner(
+    optional_resolved(resolve_obs_for_instance_inner(
         alias,
         default_url,
         instances,
         vars,
         read_file,
         open_file,
-    )?))
+    )?)
 }
 
 /// Whether any credential variable is set for one named instance —
@@ -3000,14 +3028,14 @@ pub fn resolve_obs_for_url_optional_with_descriptor(
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
-    Ok(optional_resolved(resolve_obs_for_url_inner(
+    optional_resolved(resolve_obs_for_url_inner(
         url,
         default_url,
         instances,
         vars,
         read_file,
         open_file,
-    )?))
+    )?)
 }
 
 /// The plain-variable scope. Test-facing
@@ -3152,13 +3180,13 @@ pub fn resolve_gitea_bearer_with_descriptor(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
-    Ok(optional_resolved(resolve_gitea_bearer_with(
+    optional_resolved(resolve_gitea_bearer_with(
         &CredentialScope::Plain,
         GITEA_TOKEN_VAR,
         GITEA_TOKEN_FILE_VAR,
         vars,
         read_file,
-    )?))
+    )?)
 }
 
 /// The same resolution as [`resolve_gitea_bearer`], but from the named
@@ -3344,9 +3372,9 @@ pub fn resolve_gitea_for_instance_optional_with_descriptor(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
-    Ok(optional_resolved(resolve_gitea_for_instance_inner(
+    optional_resolved(resolve_gitea_for_instance_inner(
         alias, instances, vars, read_file,
-    )?))
+    )?)
 }
 
 /// Resolve the Gitea API token for one Gitea URL, strictly:
@@ -3416,13 +3444,13 @@ pub fn resolve_gitea_bearer_for_url_optional_with_descriptor(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
-    Ok(optional_resolved(resolve_gitea_bearer_for_url_inner(
+    optional_resolved(resolve_gitea_bearer_for_url_inner(
         url,
         default_url,
         instances,
         vars,
         read_file,
-    )?))
+    )?)
 }
 
 /// Resolve the Gitea API token for one Gitea URL.
@@ -4047,10 +4075,10 @@ impl EnvSnapshot {
     fn stamped(
         &self,
         pair: (Credentials, ResolvedCredential),
-    ) -> (Credentials, ResolvedCredential) {
+    ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
         let (credentials, mut descriptor) = pair;
-        descriptor.stamp_origins(&self.origins);
-        (credentials, descriptor)
+        descriptor.stamp_origins(&self.origins)?;
+        Ok((credentials, descriptor))
     }
 
     /// Stamp this snapshot's origins into an optional paired
@@ -4058,8 +4086,11 @@ impl EnvSnapshot {
     fn stamped_optional(
         &self,
         pair: Option<(Credentials, ResolvedCredential)>,
-    ) -> Option<(Credentials, ResolvedCredential)> {
-        pair.map(|pair| self.stamped(pair))
+    ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+        match pair {
+            Some(pair) => Ok(Some(self.stamped(pair)?)),
+            None => Ok(None),
+        }
     }
 }
 
@@ -4417,14 +4448,14 @@ impl EnvObsAuth {
         instances: &[(String, String)],
     ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
         let env = Self::snapshot_for_url(url, instances)?;
-        Ok(env.stamped(resolve_obs_for_url_with_descriptor(
+        env.stamped(resolve_obs_for_url_with_descriptor(
             url,
             default_url,
             instances,
             &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
             &open_secret_file_production,
-        )?))
+        )?)
     }
 
     /// The descriptor of the OBS credential for one typed
@@ -4488,14 +4519,14 @@ impl EnvObsAuth {
         instances: &[(String, String)],
     ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
         let env = Self::snapshot_for_instance(alias, default_url, instances)?;
-        Ok(env.stamped(resolve_obs_for_instance_with_descriptor(
+        env.stamped(resolve_obs_for_instance_with_descriptor(
             alias,
             default_url,
             instances,
             &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
             &open_secret_file_production,
-        )?))
+        )?)
     }
 
     /// The optional descriptor form of
@@ -4521,16 +4552,14 @@ impl EnvObsAuth {
         instances: &[(String, String)],
     ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
         let env = Self::snapshot_for_url(url, instances)?;
-        Ok(
-            env.stamped_optional(resolve_obs_for_url_optional_with_descriptor(
-                url,
-                default_url,
-                instances,
-                &|name| env.values.get(name).cloned(),
-                &read_secret_file_production,
-                &open_secret_file_production,
-            )?),
-        )
+        env.stamped_optional(resolve_obs_for_url_optional_with_descriptor(
+            url,
+            default_url,
+            instances,
+            &|name| env.values.get(name).cloned(),
+            &read_secret_file_production,
+            &open_secret_file_production,
+        )?)
     }
 
     /// The optional paired form of
@@ -4542,16 +4571,14 @@ impl EnvObsAuth {
         instances: &[(String, String)],
     ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
         let env = Self::snapshot_for_instance(alias, default_url, instances)?;
-        Ok(
-            env.stamped_optional(resolve_obs_for_instance_optional_with_descriptor(
-                alias,
-                default_url,
-                instances,
-                &|name| env.values.get(name).cloned(),
-                &read_secret_file_production,
-                &open_secret_file_production,
-            )?),
-        )
+        env.stamped_optional(resolve_obs_for_instance_optional_with_descriptor(
+            alias,
+            default_url,
+            instances,
+            &|name| env.values.get(name).cloned(),
+            &read_secret_file_production,
+            &open_secret_file_production,
+        )?)
     }
 
     /// The descriptor of the OBS credential for one call
@@ -4616,10 +4643,10 @@ impl EnvGiteaAuth {
         &self,
     ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
         let env = snapshot_env_with_origins(&[GITEA_TOKEN_VAR, GITEA_TOKEN_FILE_VAR])?;
-        Ok(env.stamped_optional(resolve_gitea_bearer_with_descriptor(
+        env.stamped_optional(resolve_gitea_bearer_with_descriptor(
             &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
-        )?))
+        )?)
     }
 
     /// The environment variable names a Gitea URL resolution reads:
@@ -4781,13 +4808,13 @@ impl EnvGiteaAuth {
         let names = Self::snapshot_names_for_url(url, instances)?;
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let env = snapshot_env_with_origins(&refs)?;
-        Ok(env.stamped(resolve_gitea_bearer_for_url_with_descriptor(
+        env.stamped(resolve_gitea_bearer_for_url_with_descriptor(
             url,
             default_url,
             instances,
             &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
-        )?))
+        )?)
     }
 
     /// The optional paired form of
@@ -4801,15 +4828,13 @@ impl EnvGiteaAuth {
         let names = Self::snapshot_names_for_url(url, instances)?;
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let env = snapshot_env_with_origins(&refs)?;
-        Ok(
-            env.stamped_optional(resolve_gitea_bearer_for_url_optional_with_descriptor(
-                url,
-                default_url,
-                instances,
-                &|name| env.values.get(name).cloned(),
-                &read_secret_file_production,
-            )?),
-        )
+        env.stamped_optional(resolve_gitea_bearer_for_url_optional_with_descriptor(
+            url,
+            default_url,
+            instances,
+            &|name| env.values.get(name).cloned(),
+            &read_secret_file_production,
+        )?)
     }
 
     /// The optional descriptor form of
@@ -4874,12 +4899,12 @@ impl EnvGiteaAuth {
         let names = [token_var, token_file_var];
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let env = snapshot_env_with_origins(&refs)?;
-        Ok(env.stamped(resolve_gitea_for_instance_with_descriptor(
+        env.stamped(resolve_gitea_for_instance_with_descriptor(
             alias,
             instances,
             &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
-        )?))
+        )?)
     }
 
     /// The optional paired form of
@@ -4893,14 +4918,12 @@ impl EnvGiteaAuth {
         let names = [token_var, token_file_var];
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let env = snapshot_env_with_origins(&refs)?;
-        Ok(
-            env.stamped_optional(resolve_gitea_for_instance_optional_with_descriptor(
-                alias,
-                instances,
-                &|name| env.values.get(name).cloned(),
-                &read_secret_file_production,
-            )?),
-        )
+        env.stamped_optional(resolve_gitea_for_instance_optional_with_descriptor(
+            alias,
+            instances,
+            &|name| env.values.get(name).cloned(),
+            &read_secret_file_production,
+        )?)
     }
 
     /// The optional descriptor form of
@@ -4991,10 +5014,10 @@ impl GiteaSshKey {
         &self,
     ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
         let env = snapshot_env_with_origins(&[GITEA_SSH_KEY_VAR])?;
-        Ok(env.stamped_optional(resolve_gitea_ssh_key_with_descriptor(
+        env.stamped_optional(resolve_gitea_ssh_key_with_descriptor(
             &|name| env.values.get(name).cloned(),
             &open_secret_file_production,
-        )?))
+        )?)
     }
 
     /// The descriptor of the Gitea SSH key for one named
@@ -5023,14 +5046,12 @@ impl GiteaSshKey {
         let alias_var = gitea_ssh_key_alias_vars(alias);
         let names = [alias_var.as_str(), GITEA_SSH_KEY_VAR];
         let env = snapshot_env_with_origins(&names)?;
-        Ok(
-            env.stamped_optional(resolve_gitea_ssh_key_for_instance_with_descriptor(
-                alias,
-                instances,
-                &|name| env.values.get(name).cloned(),
-                &open_secret_file_production,
-            )?),
-        )
+        env.stamped_optional(resolve_gitea_ssh_key_for_instance_with_descriptor(
+            alias,
+            instances,
+            &|name| env.values.get(name).cloned(),
+            &open_secret_file_production,
+        )?)
     }
 }
 
@@ -5043,6 +5064,130 @@ mod tests {
     fn no_auth_supplies_no_credentials() {
         let auth = NoAuth;
         assert!(matches!(auth.credentials().unwrap(), Credentials::None));
+    }
+
+    fn invariant_descriptor() -> ResolvedCredential {
+        ResolvedCredential::new(
+            CredentialScope::Plain,
+            CredentialForm::ObsBearer,
+            OBS_APIKEY_VAR.to_string(),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn invariant_missing() -> GeectlError {
+        GeectlError::new(ErrorKind::MissingCredentials, "missing")
+    }
+
+    #[test]
+    fn strict_resolved_invariant_violation_is_internal_error_not_panic() {
+        // A credential without its descriptor is a wiring bug:
+        // an InternalError, never a panic.
+        let err = strict_resolved(
+            (
+                Credentials::Bearer {
+                    token: SecretValue::from("tok"),
+                },
+                None,
+            ),
+            invariant_missing(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InternalError);
+        // A descriptor beside no credential is the same bug,
+        // not a resolved pair.
+        let err = strict_resolved(
+            (Credentials::None, Some(invariant_descriptor())),
+            invariant_missing(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InternalError);
+        // The nothing-configured sentinel keeps the caller's
+        // MissingCredentials refusal, and a paired resolution
+        // still passes through.
+        let err = strict_resolved(no_credential(), invariant_missing()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            strict_resolved(
+                (
+                    Credentials::Bearer {
+                        token: SecretValue::from("tok"),
+                    },
+                    Some(invariant_descriptor()),
+                ),
+                invariant_missing(),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn optional_resolved_invariant_violation_is_internal_error_not_panic() {
+        let err = optional_resolved((
+            Credentials::Bearer {
+                token: SecretValue::from("tok"),
+            },
+            None,
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InternalError);
+        let err = optional_resolved((Credentials::None, Some(invariant_descriptor()))).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InternalError);
+        assert!(optional_resolved(no_credential()).unwrap().is_none());
+        assert!(
+            optional_resolved((
+                Credentials::Bearer {
+                    token: SecretValue::from("tok"),
+                },
+                Some(invariant_descriptor()),
+            ))
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn stamp_origins_missing_variable_is_internal_error_not_panic() {
+        // A descriptor naming a variable the stamped snapshot
+        // never read is a wiring bug: InternalError, and the
+        // caller-supplied origin is never left standing on an
+        // Env descriptor by silently skipping the stamp.
+        let mut descriptor = invariant_descriptor();
+        let err = descriptor.stamp_origins(&HashMap::new()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InternalError);
+
+        let mut descriptor = ResolvedCredential::new(
+            CredentialScope::Plain,
+            CredentialForm::ObsBasic,
+            OBS_PASSWORD_VAR.to_string(),
+            Some(OBS_USERNAME_VAR.to_string()),
+            None,
+            None,
+            None,
+        );
+        let origins = HashMap::from([(
+            OBS_PASSWORD_VAR.to_string(),
+            CredentialVarOrigin::ProcessEnv,
+        )]);
+        let err = descriptor.stamp_origins(&origins).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InternalError);
+
+        let origins = HashMap::from([
+            (OBS_PASSWORD_VAR.to_string(), CredentialVarOrigin::Dotenv),
+            (
+                OBS_USERNAME_VAR.to_string(),
+                CredentialVarOrigin::ProcessEnv,
+            ),
+        ]);
+        descriptor.stamp_origins(&origins).unwrap();
+        assert_eq!(descriptor.source_var_origin(), CredentialVarOrigin::Dotenv);
+        assert_eq!(
+            descriptor.username_var_origin(),
+            Some(CredentialVarOrigin::ProcessEnv)
+        );
     }
 
     #[test]
@@ -10002,20 +10147,22 @@ mod tests {
             CredentialVarOrigin::Dotenv
         );
 
-        let (credentials, descriptor) = snapshot.stamped(
-            resolve_obs_basic_with(
-                &CredentialScope::Plain,
-                OBS_USERNAME_VAR,
-                OBS_PASSWORD_VAR,
-                OBS_PASSWORD_FILE_VAR,
-                OBS_SSH_KEY_VAR,
-                &lookup(&snapshot.values),
-                &reader(&empty_files()),
+        let (credentials, descriptor) = snapshot
+            .stamped(
+                resolve_obs_basic_with(
+                    &CredentialScope::Plain,
+                    OBS_USERNAME_VAR,
+                    OBS_PASSWORD_VAR,
+                    OBS_PASSWORD_FILE_VAR,
+                    OBS_SSH_KEY_VAR,
+                    &lookup(&snapshot.values),
+                    &reader(&empty_files()),
+                )
+                .and_then(optional_resolved)
+                .unwrap()
+                .unwrap(),
             )
-            .map(optional_resolved)
-            .unwrap()
-            .unwrap(),
-        );
+            .unwrap();
         assert!(matches!(credentials, Credentials::Basic { .. }));
         assert_eq!(
             descriptor.username_var_origin(),
@@ -10037,20 +10184,22 @@ mod tests {
             &vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")]),
             &vars(&[]),
         );
-        let (_, env_descriptor) = env_only.stamped(
-            resolve_obs_basic_with(
-                &CredentialScope::Plain,
-                OBS_USERNAME_VAR,
-                OBS_PASSWORD_VAR,
-                OBS_PASSWORD_FILE_VAR,
-                OBS_SSH_KEY_VAR,
-                &lookup(&env_only.values),
-                &reader(&empty_files()),
+        let (_, env_descriptor) = env_only
+            .stamped(
+                resolve_obs_basic_with(
+                    &CredentialScope::Plain,
+                    OBS_USERNAME_VAR,
+                    OBS_PASSWORD_VAR,
+                    OBS_PASSWORD_FILE_VAR,
+                    OBS_SSH_KEY_VAR,
+                    &lookup(&env_only.values),
+                    &reader(&empty_files()),
+                )
+                .and_then(optional_resolved)
+                .unwrap()
+                .unwrap(),
             )
-            .map(optional_resolved)
-            .unwrap()
-            .unwrap(),
-        );
+            .unwrap();
         assert_ne!(descriptor, env_descriptor);
         assert_ne!(
             serde_json::to_string(&descriptor).unwrap(),
@@ -10225,7 +10374,7 @@ mod tests {
                 &lookup(&empty),
                 &reader(&empty_files())
             )
-            .map(optional_resolved)
+            .and_then(optional_resolved)
             .unwrap()
             .map(|(_, d)| d),
             None
@@ -10238,7 +10387,7 @@ mod tests {
                 &lookup(&empty),
                 &reader(&empty_files())
             )
-            .map(optional_resolved)
+            .and_then(optional_resolved)
             .unwrap()
             .map(|(_, d)| d),
             None
@@ -10273,7 +10422,7 @@ mod tests {
             &lookup(&map),
             &reader(&empty_files()),
         )
-        .map(optional_resolved)
+        .and_then(optional_resolved)
         .unwrap()
         .unwrap();
         assert!(matches!(credentials, Credentials::Basic { .. }));
@@ -10287,7 +10436,7 @@ mod tests {
             &lookup(&map),
             &reader(&empty_files()),
         )
-        .map(optional_resolved)
+        .and_then(optional_resolved)
         .unwrap()
         .unwrap();
         assert!(matches!(credentials, Credentials::Bearer { .. }));
