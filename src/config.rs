@@ -3261,16 +3261,22 @@ mod tests {
 
     #[test]
     fn config_template_refuses_when_the_path_cannot_be_stated() {
-        // A regular file where the config directory belongs: stat
-        // fails ENOTDIR, not NotFound, so the refusal names the
-        // stat error instead of reading the path as absent (or as
-        // already existing).
+        // A regular file where the config directory belongs: on
+        // unix stat fails ENOTDIR, not NotFound, so the refusal
+        // names the stat error; on Windows stat reads NotFound
+        // and the parent probe refuses the non-directory
+        // ancestor instead. Either way the path is never read
+        // as absent (or as already existing).
         let dir = TempDir::new();
         fs::write(dir.0.join("geectl"), "not a directory").unwrap();
         let path = dir.0.join("geectl").join("config.toml");
         let err = write_config_template(&path).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(err.context.contains("cannot check"), "{}", err.context);
+        assert!(
+            err.context.contains("cannot check") || err.context.contains("is not a directory"),
+            "{}",
+            err.context
+        );
         assert!(
             err.context.contains(&path.display().to_string()),
             "{}",
