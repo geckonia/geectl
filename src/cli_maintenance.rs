@@ -35,7 +35,7 @@ use crate::gitea::{
     GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PrCreateOptions, parse_gitea_repo,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
-use crate::leap_maintenance::{LeapMaintenanceClient, MaintainedLeapSet};
+use crate::leap_maintenance::{LeapMaintenanceClient, MaintainedLeapSet, validate_leap_release};
 use crate::obs::{
     DryRun, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult,
     MaintenanceIncidentPayload, MaintenanceIncidentResult,
@@ -372,6 +372,9 @@ fn maintained_leap_packages(
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<CommandOutput, GeectlError> {
+    // The release validates before credential resolution: a
+    // bad release is InvalidInput with or without credentials.
+    validate_leap_release(&args.release)?;
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let obs = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     let gitea = crate::cli_gitea::gitea_client(&http, debug, instance)?;
@@ -2339,6 +2342,22 @@ mod tests {
             }
             _ => panic!("wrong subcommand"),
         }
+    }
+
+    #[test]
+    fn maintained_leap_packages_validates_the_release_before_credentials() {
+        // A bad release is InvalidInput even with no
+        // credentials configured: validation precedes client
+        // construction.
+        let err = maintained_leap_packages(
+            LeapPackagesArgs {
+                release: "bogus".to_string(),
+            },
+            &Debug::disabled(),
+            None,
+        )
+        .expect_err("a bad release must fail validation");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
     }
 
     #[test]
