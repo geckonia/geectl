@@ -30,8 +30,8 @@ Fail-closed bounds:
 Usage:
   seed.py --obs-url http://127.0.0.1:3120 --geectl target/debug/geectl \
       --gitea-url http://127.0.0.1:3121 \
-      --gitea-token-file tests/gitea/.gitea-token \
-      --scmsync-base http://geectl-gitea-live:3000
+      --gitea-token-file tests/consumer-harness/.gitea-token.geectl-consumer \
+      --scmsync-base http://geectl-consumer-gitea:3000
 Prints one JSON object: the seeded names and the request id.
 """
 
@@ -97,7 +97,9 @@ def validate_loopback_base(raw, name="OBS"):
     return url
 
 
-CONTAINER_LABEL = re.compile(r"^[a-z]([a-z0-9_-]*[a-z0-9])?$")
+# At least one letter/hyphen: a pure-numeric label is an
+# integer-IP spelling, never a container name.
+CONTAINER_LABEL = re.compile(r"^(?=.*[a-z-])[a-z0-9]([a-z0-9_-]*[a-z0-9])?$")
 
 
 def validate_scmsync_base(raw):
@@ -116,7 +118,7 @@ def validate_scmsync_base(raw):
         return url
     if port is None:
         raise SeedError("scmsync base must carry an explicit port")
-    if not CONTAINER_LABEL.match(host):
+    if not CONTAINER_LABEL.match(host) or re.fullmatch(r"0x[0-9a-f]+", host):
         raise SeedError(
             f"scmsync base host {parts.hostname!r} is neither loopback nor a "
             "single-label container name; refusing a base that could leave "

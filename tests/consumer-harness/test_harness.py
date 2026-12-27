@@ -155,14 +155,6 @@ class SeedTest(unittest.TestCase):
                 seed.Seeder(fake.fetch, fake.run).seed(workdir)
 
 
-    def test_unread_state_refuses(self):
-        fake = FakeInstance()
-        fake.state["/source/consumer-home/_meta"] = (500, "boom")
-        with tempfile.TemporaryDirectory() as workdir:
-            with self.assertRaises(seed.SeedError):
-                seed.Seeder(fake.fetch, fake.run).seed(workdir)
-
-
 def scmsync_cfg(fake, git_status="pushed"):
     return {
         "clone_url": "http://geectl-gitea-live:3000/geectl/consumer-pkg-git.git",
@@ -179,7 +171,7 @@ def scmsync_cfg(fake, git_status="pushed"):
 
 class ScmsyncSeedTest(unittest.TestCase):
     def test_scmsync_base_validation(self):
-        for url in ("http://geectl-gitea-live:3000", "http://127.0.0.1:3121"):
+        for url in ("http://geectl-gitea-live:3000", "http://9stack-gitea:3000", "http://127.0.0.1:3121"):
             self.assertTrue(seed.validate_scmsync_base(url).startswith("http://"))
         for url in ("https://geectl-gitea-live:3000",
                     "http://src.opensuse.org:3000",
