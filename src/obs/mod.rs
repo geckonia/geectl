@@ -241,6 +241,7 @@ pub use self::constraints::HardwareConstraints;
 pub use self::constraints::LinuxConstraints;
 pub use self::forward_check::ForwardCheckResult;
 pub use self::forward_check::ForwardCheckVerdict;
+pub use self::merged_repo::CandidateRepoCell;
 pub use self::merged_repo::MergedRepoCell;
 pub use self::merged_repo::RepoBinary;
 pub use self::merged_repo::RepoFile;
