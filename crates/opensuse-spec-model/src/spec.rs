@@ -579,9 +579,18 @@ impl SectionKind {
     /// case-insensitively, or `None` when it opens no
     /// section.
     pub fn classify(token: &str) -> Option<SectionKind> {
+        token.strip_prefix('%').and_then(SectionKind::classify_name)
+    }
+
+    /// Classify a bare section name (no `%`) exactly and
+    /// case-insensitively, or `None` when it opens no
+    /// section: [`SectionKind::classify`] for a consumer
+    /// that already split the directive word from its `%`,
+    /// so it never rebuilds the token to ask.
+    pub fn classify_name(name: &str) -> Option<SectionKind> {
         SectionKind::TABLE
             .iter()
-            .find(|(name, _)| token.eq_ignore_ascii_case(name))
+            .find(|(token, _)| name.eq_ignore_ascii_case(&token[1..]))
             .map(|(_, kind)| *kind)
     }
 
@@ -674,9 +683,22 @@ impl ConditionalKind {
     /// Classify a directive token exactly and exact-case,
     /// or `None` when it is no conditional directive.
     pub fn classify(token: &str) -> Option<ConditionalKind> {
+        token
+            .strip_prefix('%')
+            .and_then(ConditionalKind::classify_name)
+    }
+
+    /// Classify a bare conditional name (no `%`) exactly
+    /// and exact-case, or `None` when it is no conditional
+    /// directive: [`ConditionalKind::classify`] for a
+    /// consumer that already split the directive word from
+    /// its `%`. A case-insensitive refusal reading is the
+    /// consumer's own lowercasing before this call, never
+    /// a second classification here.
+    pub fn classify_name(name: &str) -> Option<ConditionalKind> {
         ConditionalKind::TABLE
             .iter()
-            .find(|(name, _)| token == *name)
+            .find(|(token, _)| name == &token[1..])
             .map(|(_, kind)| *kind)
     }
 
@@ -780,9 +802,20 @@ impl ParserDirectiveKind {
     /// Classify a directive token exactly and exact-case,
     /// or `None` when it is no parser directive.
     pub fn classify(token: &str) -> Option<ParserDirectiveKind> {
+        token
+            .strip_prefix('%')
+            .and_then(ParserDirectiveKind::classify_name)
+    }
+
+    /// Classify a bare parser-directive name (no `%`)
+    /// exactly and exact-case, or `None` when it is no
+    /// parser directive: [`ParserDirectiveKind::classify`]
+    /// for a consumer that already split the directive
+    /// word from its `%`.
+    pub fn classify_name(name: &str) -> Option<ParserDirectiveKind> {
         ParserDirectiveKind::TABLE
             .iter()
-            .find(|(name, _)| token == *name)
+            .find(|(token, _)| name == &token[1..])
             .map(|(_, kind)| *kind)
     }
 
@@ -819,12 +852,64 @@ pub fn is_parser_directive(token: &str) -> bool {
     ParserDirectiveKind::classify(token).is_some()
 }
 
+/// rpm whitespace: ASCII whitespace plus vertical tab. A
+/// non-ASCII space neither indents a section nor separates
+/// a directive from its argument, while VT and FF indent
+/// directives and glue empty expansions like a space.
+pub fn is_rpm_whitespace(c: char) -> bool {
+    c.is_ascii_whitespace() || c == '\u{b}'
+}
+
 /// The separator rpm accepts between a definition keyword,
 /// its options, and the defined name: space and tab only.
 /// A form feed, CR, or VT there is malformed in rpm, never
-/// a separator this model reads past.
-fn is_separator_whitespace(c: char) -> bool {
+/// a separator this model reads past. Narrower than
+/// [`is_rpm_whitespace`] on purpose: the two judgements
+/// differ, and a consumer must pick the one its position
+/// needs rather than re-deriving either.
+pub fn is_separator_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t')
+}
+
+/// A plain macro name: an ASCII letter or `_` followed by
+/// ASCII alphanumerics and `_`. The only argument form
+/// whose `defined`/`with` return is certainly `0` or `1`,
+/// and the name grammar a definition registers.
+pub fn is_plain_macro_name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The macro a `Source<n>`/`Patch<n>` tag registers
+/// (`Source2:` registers `SOURCE2`), or `None` when `tag`
+/// is no such tag. The tag name is case-insensitive like
+/// every tag read here; unnumbered is 0 and leading zeros
+/// normalise away. A number at or past 2^31 registers
+/// nothing this model names and reads as `None`, never a
+/// truncated or wrapped macro name.
+pub fn source_patch_macro_name(tag: &str) -> Option<String> {
+    for prefix in ["source", "patch"] {
+        let Some(rest) = tag
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &tag[prefix.len()..])
+        else {
+            continue;
+        };
+        if !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let number: u64 = if rest.is_empty() {
+            0
+        } else {
+            rest.parse().ok()?
+        };
+        if number >= 2_147_483_648 {
+            return None;
+        }
+        return Some(format!("{}{number}", prefix.to_ascii_uppercase()));
+    }
+    None
 }
 
 fn trim_separator_start(text: &str) -> &str {
@@ -4504,5 +4589,108 @@ mod tests {
             Some("foo"),
             Some("2.0"),
         ));
+    }
+
+    #[test]
+    fn classify_name_agrees_with_classify_over_every_table() {
+        for kind in SectionKind::iter() {
+            assert_eq!(SectionKind::classify_name(kind.name()), Some(kind));
+            assert_eq!(SectionKind::classify(kind.as_str()), Some(kind));
+            // Section names are case-insensitive in both forms.
+            assert_eq!(
+                SectionKind::classify_name(&kind.name().to_ascii_uppercase()),
+                Some(kind)
+            );
+        }
+        for kind in ConditionalKind::iter() {
+            assert_eq!(ConditionalKind::classify_name(kind.name()), Some(kind));
+            assert_eq!(ConditionalKind::classify(kind.as_str()), Some(kind));
+            // Exact-case in both forms: a case variant is none.
+            assert_eq!(
+                ConditionalKind::classify_name(&kind.name().to_ascii_uppercase()),
+                None
+            );
+        }
+        for kind in ParserDirectiveKind::iter() {
+            assert_eq!(ParserDirectiveKind::classify_name(kind.name()), Some(kind));
+            assert_eq!(ParserDirectiveKind::classify(kind.as_str()), Some(kind));
+            assert_eq!(
+                ParserDirectiveKind::classify_name(&kind.name().to_ascii_uppercase()),
+                None
+            );
+        }
+        // The forms never accept each other's spelling, and a
+        // name that merely starts with a known one is none.
+        assert_eq!(SectionKind::classify_name("%package"), None);
+        assert_eq!(SectionKind::classify("package"), None);
+        assert_eq!(SectionKind::classify_name("preparation"), None);
+        assert_eq!(ConditionalKind::classify_name("%if"), None);
+        assert_eq!(ConditionalKind::classify("if"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("%define"), None);
+        assert_eq!(ParserDirectiveKind::classify("define"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("definex"), None);
+        assert_eq!(SectionKind::classify_name(""), None);
+    }
+
+    #[test]
+    fn whitespace_predicates_keep_their_distinct_judgements() {
+        for c in [' ', '\t', '\n', '\r', '\u{c}', '\u{b}'] {
+            assert!(is_rpm_whitespace(c), "{c:?}");
+        }
+        assert!(!is_rpm_whitespace('\u{a0}'));
+        assert!(!is_rpm_whitespace('x'));
+        assert!(is_separator_whitespace(' '));
+        assert!(is_separator_whitespace('\t'));
+        for c in ['\n', '\r', '\u{c}', '\u{b}'] {
+            assert!(!is_separator_whitespace(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn plain_macro_name_grammar_is_exact() {
+        for name in ["foo", "_foo", "foo1", "F_2", "_"] {
+            assert!(is_plain_macro_name(name), "{name}");
+        }
+        for name in ["", "1foo", "foo-bar", "foo.bar", "foo ", "%foo", "f\u{f6}o"] {
+            assert!(!is_plain_macro_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn source_patch_macro_name_registers_the_numbered_macro() {
+        assert_eq!(
+            source_patch_macro_name("Source").as_deref(),
+            Some("SOURCE0")
+        );
+        assert_eq!(
+            source_patch_macro_name("Source0").as_deref(),
+            Some("SOURCE0")
+        );
+        assert_eq!(
+            source_patch_macro_name("sOurCe01").as_deref(),
+            Some("SOURCE1")
+        );
+        assert_eq!(
+            source_patch_macro_name("Patch12").as_deref(),
+            Some("PATCH12")
+        );
+        assert_eq!(
+            source_patch_macro_name("Patch2147483647").as_deref(),
+            Some("PATCH2147483647")
+        );
+        for tag in [
+            "Patch2147483648",
+            "Source99999999999999999999999",
+            "Sourcex",
+            "Source1x",
+            "Sources",
+            "Patchwork",
+            "NoSource0",
+            "Source-1",
+            "",
+            "Sou",
+        ] {
+            assert_eq!(source_patch_macro_name(tag), None, "{tag}");
+        }
     }
 }
