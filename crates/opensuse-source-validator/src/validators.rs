@@ -1755,17 +1755,25 @@ impl SignatureContext {
 }
 
 /// Whether a data signature verifies against a keyring key
-/// whose signing component is valid at the signature's
-/// creation time. The validity surface is deliberately
-/// shallow: the primary key carries no revocation signature
-/// and is not expired at signature time, its self-signatures
-/// verify, and the component that verifies the data — the
-/// primary key or a subkey, upstream signers commonly sign
-/// with a subkey — carries the sign key flag and is not
-/// expired or revoked at signature time. Anything outside
-/// that surface does not verify: no further evaluation of
-/// exotic key shapes is attempted. A signature with no
-/// creation time does not verify.
+/// whose signing component was valid at the signature's
+/// creation time. Validity is judged at signing time, not
+/// at validation time: a key that expires, is revoked, or
+/// loses its sign flag only after signing still verifies a
+/// signature made while it was valid — a package signed
+/// before a key rotation stays valid for the life of the
+/// product, and keyrings cannot be chased to undo a later
+/// rotation or expiry. The validity surface is deliberately
+/// shallow: the primary key carries no revocation created
+/// at or before signing and is not expired at signature
+/// time, its self-signatures verify, and the component
+/// that verifies the data — the primary key or a subkey,
+/// upstream signers commonly sign with a subkey — carries
+/// the sign key flag at signature time and is not expired
+/// then or revoked at or before signing. A revocation with
+/// no creation time refuses: when it took effect cannot be
+/// judged. Anything outside that surface does not verify:
+/// no further evaluation of exotic key shapes is attempted.
+/// A signature with no creation time does not verify.
 fn signature_verifies(
     keys: &[pgp::composed::SignedPublicKey],
     signature: &pgp::packet::Signature,
@@ -1789,19 +1797,23 @@ fn signature_verifies(
 }
 
 /// The primary key's state at `at` (Unix seconds): `None`
-/// when the key is revoked, expired at `at`, created after
-/// `at`, or carries no verifiable self-signature; otherwise
-/// whether the chosen self-signature grants the sign flag.
-/// Direct key self-signatures are the flags/expiry source
-/// when present (the v6 shape), else the newest user-id
-/// self-certification (the v4 shape). Third-party
-/// certifications are neither verified nor consulted: a
-/// keyring exported with them stays usable. Every
-/// self-signature present must verify; a corrupt one refuses
-/// the key instead of being skipped.
+/// when the key is revoked at or before `at`, expired at
+/// `at`, created after `at`, or carries no verifiable
+/// self-signature; otherwise whether the self-signature
+/// governing at `at` grants the sign flag. A revocation
+/// created after `at` does not refuse a signature made
+/// before it. Direct key self-signatures are the
+/// flags/expiry source when present (the v6 shape), else
+/// the user-id self-certifications (the v4 shape); either
+/// way the governing signature is chosen at `at` (see
+/// [`latest_signature_at`]). Third-party certifications are
+/// neither verified nor consulted: a keyring exported with
+/// them stays usable. Every self-signature present must
+/// verify; a corrupt one refuses the key instead of being
+/// skipped.
 fn primary_state_at(key: &pgp::composed::SignedPublicKey, at: u64) -> Option<bool> {
     use pgp::types::KeyDetails as _;
-    if !key.details.revocation_signatures.is_empty() {
+    if revoked_at_or_before(&key.details.revocation_signatures, at) {
         return None;
     }
     let created = u64::from(key.primary_key.created_at().as_secs());
@@ -1828,7 +1840,8 @@ fn primary_state_at(key: &pgp::composed::SignedPublicKey, at: u64) -> Option<boo
             certifications.push(signature);
         }
     }
-    let chosen = latest_signature(&direct).or_else(|| latest_signature(&certifications))?;
+    let chosen =
+        latest_signature_at(&direct, at).or_else(|| latest_signature_at(&certifications, at))?;
     if expired_at(chosen, created, at) {
         return None;
     }
@@ -1841,23 +1854,26 @@ fn primary_state_at(key: &pgp::composed::SignedPublicKey, at: u64) -> Option<boo
 }
 
 /// Whether a subkey may sign at `at`: no subkey revocation
-/// signature, the subkey bindings verify against the primary
-/// key (one library call, including the embedded primary-key
-/// binding signature a signing subkey carries), and the
-/// newest subkey binding signature grants the sign flag and
-/// is not expired at `at`. An encryption-only subkey — key
-/// flags present without the sign flag — never signs.
+/// created at or before `at` (a later revocation does not
+/// refuse a signature made before it), the subkey bindings
+/// verify against the primary key (one library call,
+/// including the embedded primary-key binding signature a
+/// signing subkey carries), and the binding signature
+/// governing at `at` grants the sign flag and is not
+/// expired at `at`. An encryption-only subkey — key flags
+/// present without the sign flag — never signs.
 fn subkey_signing_valid_at(
     key: &pgp::composed::SignedPublicKey,
     subkey: &pgp::composed::SignedPublicSubKey,
     at: u64,
 ) -> bool {
     use pgp::types::KeyDetails as _;
-    if subkey
-        .signatures
-        .iter()
-        .any(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyRevocation))
-    {
+    if revoked_at_or_before(
+        subkey.signatures.iter().filter(|signature| {
+            signature.typ() == Some(pgp::packet::SignatureType::SubkeyRevocation)
+        }),
+        at,
+    ) {
         return false;
     }
     if subkey.verify_bindings(&key.primary_key).is_err() {
@@ -1872,7 +1888,7 @@ fn subkey_signing_valid_at(
         .iter()
         .filter(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyBinding))
         .collect();
-    let Some(binding) = latest_signature(&bindings) else {
+    let Some(binding) = latest_signature_at(&bindings, at) else {
         return false;
     };
     has_sign_flag(binding) && !expired_at(binding, created, at)
@@ -1898,15 +1914,47 @@ fn issued_by_primary(
             .any(|key_id| *key_id == &key.primary_key.legacy_key_id())
 }
 
-/// The newest signature of a set by creation time; a
-/// signature with no creation time sorts oldest.
-fn latest_signature<'a>(
+/// Whether any revocation signature was created at or
+/// before `at`. A revocation with no creation time counts:
+/// when it took effect cannot be judged, so it refuses
+/// rather than passing a possibly revoked component.
+fn revoked_at_or_before<'a>(
+    revocations: impl IntoIterator<Item = &'a pgp::packet::Signature>,
+    at: u64,
+) -> bool {
+    revocations.into_iter().any(|signature| {
+        signature
+            .created()
+            .is_none_or(|created| u64::from(created.as_secs()) <= at)
+    })
+}
+
+/// The signature governing at `at`: the newest created at
+/// or before `at`, so a later self-signature or binding —
+/// usage or expiry changed after signing — does not
+/// retroactively judge an earlier signature when the older
+/// signature is retained in the keyring. When none is at or
+/// before `at` (an export commonly strips superseded
+/// signatures, leaving only a newer one), the newest
+/// overall governs. A signature with no creation time
+/// sorts oldest.
+fn latest_signature_at<'a>(
     signatures: &[&'a pgp::packet::Signature],
+    at: u64,
 ) -> Option<&'a pgp::packet::Signature> {
+    let created =
+        |signature: &pgp::packet::Signature| signature.created().map_or(0, |time| time.as_secs());
     signatures
         .iter()
         .copied()
-        .max_by_key(|signature| signature.created().map_or(0, |created| created.as_secs()))
+        .filter(|signature| u64::from(created(signature)) <= at)
+        .max_by_key(|signature| created(signature))
+        .or_else(|| {
+            signatures
+                .iter()
+                .copied()
+                .max_by_key(|signature| created(signature))
+        })
 }
 
 /// Whether a binding or self-signature carries a key-flags
@@ -16566,9 +16614,14 @@ mod byte_content_tests {
 
     // Validity vectors, generated with gpg 2.5.25 for
     // throwaway keys created 2020-01-01 signing PAYLOAD at
-    // 2020-06-01, then expired, revoked, or usage-changed as
-    // each name states. No private key material is checked
-    // in.
+    // 2020-06-01. Expiry, revocation, and usage changes are
+    // dated as each name states: REVPRIM revoked
+    // 2020-01-01, REVSUBBEFORE's subkey revoked 2020-02-01,
+    // REVPRIMAFTER revoked and USAGEAFTER's sign flag
+    // removed 2021-01-01 (its 2020-01-01 self-signature
+    // retained beside the newer one), and REVSUB's subkey
+    // revoked 2026-12-26. No private key material is
+    // checked in.
     const EXPPRIM_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAen2uGiGsBIIO/AaFQGZnAXS9TE5122J5TVqh\nTfPRZ3e0GUV4cCA8ZXhwQGV4YW1wbGUuaW52YWxpZD6ItQQTFgoAXRsUgAAAAAAE\nAA5tYW51MiwyLjUrMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcC\nF4AWIQShQPI1CuiHHFJ1YWLp6BodtlQCZwUCXg0ygAUJAANLwAAKCRDp6BodtlQC\nZ/6+AP9TV4WIJKqsvg9fIa9v6HGZ+VwYgugucNAABNPcEAGbdwEA5mPDm/FQbjEN\nGJ2FhaiG1mcTwsJfUwS+9K+jk2i6xQM=\n=baDb\n-----END PGP PUBLIC KEY BLOCK-----\n";
     const EXPPRIM_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQShQPI1CuiHHFJ1YWLp6BodtlQCZwUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ6egaHbZUAmfTEAD9EODIhuViKl7BtgRTB3JK\nDCvV0+PT6aKJwCcI79cKw44BAKbddYks/1SrWNxd+iwRbJJFxwOjqjLEUHDJUFRo\nNmoB\n=HtcD\n-----END PGP SIGNATURE-----\n";
     const VALIDATSIG_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAfFDwWXr4to0Rcm1C2mMwNVw8KYz+X4m/Ed85\nPzQFUrO0GVZhbCA8dmFsQGV4YW1wbGUuaW52YWxpZD6ItQQTFgoAXRsUgAAAAAAE\nAA5tYW51MiwyLjUrMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcC\nF4AWIQRQ/aO5wIijI1G1E7O3wdsex/KyqgUCXg0ygAUJAMuhsAAKCRC3wdsex/Ky\nqqkGAQD7sH2cJdLiojE/FKAU3qNqe5suXhfuagckPof27iUD9QEAp3yA4vS890oK\nfMtc61UiS+aczQ4lcEthdK+RFbGr7A4=\n=vAyB\n-----END PGP PUBLIC KEY BLOCK-----\n";
@@ -16581,6 +16634,12 @@ mod byte_content_tests {
     const REVPRIM_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQTh4zN7azjohfECEsh13tg3ZeDfVAUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQdd7YN2Xg31TtRwEAod0vb0WFNLxKOdQw9ays\ngHdzp+MLhYYH8qaGoHLbl/kA/1Y/+ASgAPv8wv0eFytHCC/FGqMhjliapqlP6H0o\n2rQJ\n=MR5j\n-----END PGP SIGNATURE-----\n";
     const REVSUB_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdA0MEY5WxPGQ+nao4oU11hpoUvgDYybLP5TqwQ\nLxqi1Im0H1JldlN1YiA8cmV2c3ViQGV4YW1wbGUuaW52YWxpZD6IrwQTFgoAVxYh\nBGeXfrdNPqxY/TiMiHz1ISjspMAABQJeC+EAGxSAAAAAAAQADm1hbnUyLDIuNSsx\nLjEyLDIsMgIbAQULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRB89SEo7KTA\nAIxCAP9vQvgiEIkHts5opUm7NKkj5rb8UjaSpUO9YUTQqGy9CQEAgGWB87CAQ15H\nf1aNYIzW1mtuJeofsoMDEEP8fy5iXgy4MwReC+EAFgkrBgEEAdpHDwEBB0B4gCp1\nDl+C2/CgPQd20jhlmfMmND56C99ibB4VkM/5noh4BCgWCgAgFiEEZ5d+t00+rFj9\nOIyIfPUhKOykwAAFAmswLrkCHQAACgkQfPUhKOykwABZ0AD5AV06bPrH9dukff9C\nT3+xHWK3mHS5+UV/77kORlaCQk0A/1pBqAjguG3wlzx3P3ElhUV3QanTXtnkfgOR\nl2nUWUcCiQELBBgWCgA8FiEEZ5d+t00+rFj9OIyIfPUhKOykwAAFAl4L4QAbFIAA\nAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsCAIEJEHz1ISjspMAAdiAEGRYKAB0W\nIQSscMwnfB1AJsftENX/SPntsVwEZgUCXgvhAAAKCRD/SPntsVwEZm93AQCzn/p6\nx7M/Q1Re6TgzPpdjBBaBMZ968Q0uBbXy1pkE8wD/Q31uwI1KtWLXKLiwtl9mIoIT\nVKxqCvQuUPbHzp4PVQ68xgD/YqDzYVMXcqrtAp45Q6Kt5yVfCBbHH/T6VL8j2q/k\nTvEBAKLoxgllorOq1ueq4qfgFQmN/L5tL5GgR0VMHO2ZyusF\n=1U+j\n-----END PGP PUBLIC KEY BLOCK-----\n";
     const REVSUB_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQSscMwnfB1AJsftENX/SPntsVwEZgUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ/0j57bFcBGaCNQD+JD8Od/Wv9nDRDq8g4vXh\nCkbVhF/5vAkZToxfxExUC8cA/Ahj3/LV197NUXuRSZwwGlQf+Ygqz8gBZgQ6F6CJ\nrJ8L\n=fOgh\n-----END PGP SIGNATURE-----\n";
+    const REVPRIMAFTER_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAxmXEHoyjBRbvvMovsor5L0zaPd0hlPpxMtgr\nMOVlopyIjwQgFgoANxYhBCnb/UQpUtLnWTJpBygqLyMJb2t0BQJf7mYAFiMEKdv9\nRClS0udZMmkHKCovIwlva3QCHQAACgkQKCovIwlva3RJWwD/UAzLPqShT+YEP9LK\nFverEc0i5tFmDwxCy63g8pM6bw8BALoo+6utuleoNpmBd/OaRVSIEB0AdDrL/JKs\nNQS4vxcGtC1SZXYgUHJpbSBBZnRlciA8cmV2cHJpbWFmdGVyQGV4YW1wbGUuaW52\nYWxpZD6IrwQTFgoAVxYhBCnb/UQpUtLnWTJpBygqLyMJb2t0BQJeC+EAGxSAAAAA\nAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIe\nBwIXgAAKCRAoKi8jCW9rdIr7AP9IZqRws017TqlFwl3RPJkjnGPtpelctD+BSXcM\nUSySEAD+N8wJqy3xwVIU6nTgem/Ggz56/I6tsM+3AoEXGF8JSQg=\n=bYJ9\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const REVPRIMAFTER_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQp2/1EKVLS51kyaQcoKi8jCW9rdAUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQKCovIwlva3SSJwEArcF4ypBNFuV9d5z9A2Dp\n8qi0gM0bhKtzvIA9AGpFQn0A/0BSy79WN3B5XU/oOYqWT+yJL8wdMvxmLIdAdM/O\nLEIK\n=6O/u\n-----END PGP SIGNATURE-----\n";
+    const REVSUBBEFORE_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAdP/uCyVMJU1ScB7kbepO2wkLvmHN9xsjy8AG\nBi8RqIC0LVJldiBTdWIgQmVmb3JlIDxyZXZzdWJiZWZvcmVAZXhhbXBsZS5pbnZh\nbGlkPoivBBMWCgBXFiEETrRTzl2cB0/mb0QUzKixq9rOxpsFAl4L4QAbFIAAAAAA\nBAAObWFudTIsMi41KzEuMTIsMiwyAhsBBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4H\nAheAAAoJEMyosavazsabjVoA/iyCIqrTmIC7Z6LlB3gm2dGNiyP9ZYA/p2r1EuXg\nbfseAQChHzkEsAESrdUcXDJo8ZCJBX08g1ixzr76vpxvif8eDbgzBF4L4QAWCSsG\nAQQB2kcPAQEHQAVz92npo1nE5o4Gnacmj3kMXg67YGigJzKVL7JqtkifiHgEKBYK\nACAWIQROtFPOXZwHT+ZvRBTMqLGr2s7GmwUCXjS/gAIdAAAKCRDMqLGr2s7Gm9/+\nAQDl3w7W9KtPh4fujsaWfsHfQSghjpX4ecO0H12MseSjWQEA2jU2A3KtOXXcUG+t\nRa8DbCqoSZUDPbsAPQjii56P0AiJAQsEGBYKADwWIQROtFPOXZwHT+ZvRBTMqLGr\n2s7GmwUCXgvhABsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwIAgQkQzKix\nq9rOxpt2IAQZFgoAHRYhBMyZTU7NBdvTDag6VjaR0Y77TSXDBQJeC+EAAAoJEDaR\n0Y77TSXDAbsA/07BtLOmaty4tN6siLaikDrvIdhS+T7WAfF2EzWl3wIuAQCWgCFJ\nva1iijR+suS4siQL7zfwLLBnZGG1HymIaeoNB5tSAQCie4iA8M9jZAlIxY8F9mmE\ndEGJkpaCinQ4Q744zTJKMgD9HDxZ2bp9ZcvKEszs/h+AVx0qx/GiufFDPwUUJp16\nQQo=\n=zmA/\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const REVSUBBEFORE_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQTMmU1OzQXb0w2oOlY2kdGO+00lwwUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQNpHRjvtNJcM3iAD/a1LEHJC/MlrZkyE69L9H\nLNVrsxf5+7QyHF2l5CNv/QsA/3Wz6geEtJ35uMRnP6WEpFRWhbWBUCoszw70IEqw\nxFoJ\n=ikdG\n-----END PGP SIGNATURE-----\n";
+    const USAGEAFTER_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdADDtHg3HWVhGr2cpdsIg1yZxh4j5Qt1yok8BT\nrctCIr60KFVzYWdlIEFmdGVyIDx1c2FnZWFmdGVyQGV4YW1wbGUuaW52YWxpZD6I\nrwQTFgoAVxsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIFCwkIBwICIgIGFQoJ\nCAsCBBYCAwECHgcCF4AWIQQrYW7TCn2lR5lkLvi4wBl3sAorDgUCX+5mAAIbAQAK\nCRC4wBl3sAorDmyPAP0T43IxFRcjQ8+sd++g2t+ctLVHIoz2UuU/QzFFsLnEXAEA\nnLfssjjhWS0BCgqeZf/GiNxgjCn/vPXVNj9BdCy1OQ+IrwQTFgoAVxYhBCthbtMK\nfaVHmWQu+LjAGXewCisOBQJeC+EAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIs\nMgIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRC4wBl3sAorDlQlAQCT\ngN5N+sIJcOCgJA8sylN1IRP4TEtG9zoFous1L0HLKQD/ZnMuIE2GON40YQA2joXr\nYXiwpxFGmpm2yZ7I4Imklwk=\n=qjee\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const USAGEAFTER_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQrYW7TCn2lR5lkLvi4wBl3sAorDgUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQuMAZd7AKKw40mAD/VifK3jezLQjVt+ypj4fS\nk3OGSH3CmbtFO/aLgnwVJqgA+wQ+Pqteu8Pk3S5eRUVqAsy/xj+yZ9PhAHe3Asmi\n2hMA\n=oB/b\n-----END PGP SIGNATURE-----\n";
     const ENCSUB_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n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\nAPj8oMohUGBju6a2\n=BVTC\n-----END PGP PUBLIC KEY BLOCK-----\n";
     const ENCSUB_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niQFPBAABCAA5FiEE5qp12LRZI9gwB3B76QYrZvAvCfEFAl7URQAbFIAAAAAABAAO\nbWFudTIsMi41KzEuMTIsMiwyAAoJEOkGK2bwLwnx1QcIAKtatRLElVmRLYEo/KC2\nK9k4AWJ8RBMRN+q3YGkPFNntqHYO88l6yDvfgZvyiSx8VNBaePgcd/MaXKIkUya5\n+DYNLQT3RXMZOGxfhrmn/Nd743yDtWkc8W3GTAuJpH1gr9JY9+N8B1EU6vHCkMxv\nyDqVfWyppAzHk7PixB3FqdRscRdCy8Vmw5Lp9vZZb8nw++bTE2lurpVnXAOA9Tu4\nBiZkz0gPMW+Q0yAnvngxUVTZ2cRUv4DGT5oVRz37vqBzxxSEd3gHVzN+7Bxc7g8t\nVovxb+E9g+Zha6VWApUWDELC7W71E+iKj4b5WkTPjKzvLX8/DGnth3e2WasKvfF0\nqvA=\n=3YPw\n-----END PGP SIGNATURE-----\n";
     const ENCPRIM_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQENBF4L4QABCACzPhJ5I1GRPl6NhB3A3EToZlxjO5/wUfEefdGwiNPWDYEFtzfF\nI7sn/IUftYVmk+JIT1cZoosn/1AslaOqBsbjYhEgBhA5eThzukOtCXJBkWUElDuS\nchnKPRdsx6oJ4COTJAdF5/Q9DN6y9a9RPSKSrJZlDbr1w5moO5yyb213MvTi55Tq\n1AxgOYQ9iZZ3G2bE99iQb116FEqQiQVjjVmLS8RFXy5RB+RZeg4jyrw4bjE553kK\nuWL8hWVPeIeG39he0L5BuOjCvlavNycEl9VIyAiDw7gqPrc/IW5aQ62Q6TLnIRvj\nUQ/KC/Ohxf/Of8XLcxi9Ml7dHi9Oe1/IP/o1ABEBAAG0GUVuYyA8ZW5jQGV4YW1w\nbGUuaW52YWxpZD6JAW0EEwEIAFcbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwy\nBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4HAheAFiEEbLt9BMVGTj8BHYMYP4l71Tv5\nzZMFAmswLsICGw0ACgkQP4l71Tv5zZPhugf+M5xxOqkNls547lygr+NjhMXfGmyb\nR6Pp1QhCeFELUdi7ZbfTT44vJ1puMuAcNISUMck+CjSUqyf6+FlVm2pVJdZJ0/rz\nXx7ry0OaeTTlTZu3f97KFkuk/zfT92Kdy2YV6QtU6KTiIahlcB1/ZAQEpAmOszvU\nHU6c7nSfSxFGavX06UenhY6HE4KOVxnlswdLCmEg6KtseGs4X9kJtbVXTvFKC6Nz\nfRybrv2kStgL8TkI+6I2dhAtFQxOPsjMAaZOiM1mjh0iqR0TRhxLDYRnwKaJ7HrH\nLeBaw3sI96tGXeSPVHS2UI5wAZfNyrz8Gq/gtZKNTMaPmaOcP9AoVSGkFg==\n=3jCO\n-----END PGP PUBLIC KEY BLOCK-----\n";
@@ -16590,15 +16649,15 @@ mod byte_content_tests {
 
     #[test]
     fn signing_component_validity_at_signature_time() {
-        // Expired, revoked, and encryption-only signing
-        // components refuse, primary and subkey alike, even
-        // though the signature itself verifies
-        // cryptographically.
+        // Expired, revoked at or before signing, and
+        // encryption-only signing components refuse, primary
+        // and subkey alike, even though the signature itself
+        // verifies cryptographically.
         for (sig, keyring) in [
             (EXPPRIM_SIG, EXPPRIM_KEYRING),
             (EXPSUB_SIG, EXPSUB_KEYRING),
             (REVPRIM_SIG, REVPRIM_KEYRING),
-            (REVSUB_SIG, REVSUB_KEYRING),
+            (REVSUBBEFORE_SIG, REVSUBBEFORE_KEYRING),
             (ENCPRIM_SIG, ENCPRIM_KEYRING),
             (ENCSUB_SIG, ENCSUB_KEYRING),
         ] {
@@ -16611,11 +16670,19 @@ mod byte_content_tests {
         }
         // Valid at signature time passes: a signing subkey
         // under a certify-only primary, a primary expired
-        // only after signing, and a keyring carrying a
-        // third-party certification beside the self-signature.
+        // only after signing, a primary or subkey revoked
+        // only after signing, a sign flag removed only after
+        // signing with the older self-signature retained,
+        // and a keyring carrying a third-party certification
+        // beside the self-signature. Later expiry, revocation,
+        // or usage change does not retroactively invalidate
+        // a signature made while the component was valid.
         for (sig, keyring) in [
             (VALIDSUB_SIG, VALIDSUB_KEYRING),
             (VALIDATSIG_SIG, VALIDATSIG_KEYRING),
+            (REVPRIMAFTER_SIG, REVPRIMAFTER_KEYRING),
+            (REVSUB_SIG, REVSUB_KEYRING),
+            (USAGEAFTER_SIG, USAGEAFTER_KEYRING),
             (THIRDPARTY_SIG, THIRDPARTY_KEYRING),
         ] {
             let files = [
