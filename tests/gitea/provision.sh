@@ -42,6 +42,11 @@
 #   bash tests/gitea/provision.sh
 #   (defaults: port 3001, user `geectl`, container `docker`)
 #   GITEA_PORT=3002 CONTAINER=podman bash tests/gitea/provision.sh
+#   GITEA_CONTAINER_NAME=my-gitea GITEA_VOLUME_NAME=my-gitea-data \
+#     GITEA_TOKEN_FILE=/path/token bash tests/gitea/provision.sh
+#   (parallel stacks: distinct container/volume/token per stack;
+#   the container name is the scmsync bridge hostname on the OBS
+#   network, http://<name>:3000)
 #   GITEA_NETWORK=geectl-scmsync_default bash tests/gitea/provision.sh
 #   (attaches the container to an existing container network as well
 #   as publishing its port on loopback, so another stack on that
@@ -74,8 +79,8 @@ if [ -z "${CONTAINER:-}" ] && [ -n "${GITEA_NETWORK:-}" ]; then
     fi
 fi
 CONTAINER="${CONTAINER:-docker}"
-CONTAINER_NAME="geectl-gitea-live"
-VOLUME_NAME="geectl-gitea-data"
+CONTAINER_NAME="${GITEA_CONTAINER_NAME:-geectl-gitea-live}"
+VOLUME_NAME="${GITEA_VOLUME_NAME:-geectl-gitea-data}"
 IMAGE="gitea/gitea:1.24.7"
 GITEA_PORT="${GITEA_PORT:-3001}"
 # A port is 1-65535: anything else (a hostname, a path, an empty
@@ -101,7 +106,29 @@ if [ -z "${GITEA_PASSWORD:-}" ]; then
     GITEA_PASSWORD="$(head -c 48 /dev/urandom | base64 | tr -d '=+/\n' | head -c 32)"
 fi
 GITEA_EMAIL="${GITEA_EMAIL:-geectl@test.invalid}"
-TOKEN_FILE="$SCRIPT_DIR/.gitea-token"
+TOKEN_FILE="${GITEA_TOKEN_FILE:-$SCRIPT_DIR/.gitea-token}"
+# Container/volume names are parameterised so parallel stacks on one
+# host do not delete each other's Gitea (defaults unchanged). Names
+# are validated fail-closed before any runtime side effect: a name is
+# one token matching the container-runtime name grammar, so it can
+# never split an argument or name another stack's resources by
+# accident. The container name is also the scmsync bridge hostname
+# on the OBS network (http://<GITEA_CONTAINER_NAME>:3000), so a
+# parallel stack documents/uses its own bridge name.
+validate_gitea_name() {
+    case "$2" in
+        ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*)
+            echo "$1 must match ^[A-Za-z0-9][A-Za-z0-9_.-]*\$; got '$2'" >&2
+            exit 1
+            ;;
+    esac
+}
+validate_gitea_name GITEA_CONTAINER_NAME "$CONTAINER_NAME"
+validate_gitea_name GITEA_VOLUME_NAME "$VOLUME_NAME"
+if [ -z "$TOKEN_FILE" ] || [ -d "$TOKEN_FILE" ]; then
+    echo "GITEA_TOKEN_FILE must name a file path; got '$TOKEN_FILE'" >&2
+    exit 1
+fi
 # A stale token from a previous instance must not survive a failed
 # provision (which never reaches the fresh-token write below).
 rm -f "$TOKEN_FILE"

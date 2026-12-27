@@ -40,6 +40,15 @@ on that network reaches Gitea by container name — the scmsync harness
 (`tests/live/scmsync-harness.py`) uses this so the OBS backend can
 fetch the repo. Unset by default.
 
+`GITEA_CONTAINER_NAME` / `GITEA_VOLUME_NAME` / `GITEA_TOKEN_FILE`
+parameterise the container, volume, and token file (defaults
+`geectl-gitea-live` / `geectl-gitea-data` / `.gitea-token`, names
+validated fail-closed before any runtime side effect) so parallel
+stacks on one host never delete each other's Gitea; pass the same
+values to `teardown.sh`. The container name is the scmsync bridge
+hostname on the OBS network (`http://<name>:3000`), so a parallel
+stack's bridge base uses its own name.
+
 `provision.sh` creates the test user (`geectl`, admin) and an API token
 with the minimal scopes the tests need
 (`read:user,read:repository,write:repository,write:user,write:organization` — repo creation
