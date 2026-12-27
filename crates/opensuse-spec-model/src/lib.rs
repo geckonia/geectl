@@ -12,7 +12,10 @@
 //!   the exact classification — sections case-insensitive,
 //!   conditional and parser directives exact-case, like rpm —
 //!   the canonical section name, kind enumeration, macro-definition
-//!   parsing, numbered-tag definitions, the
+//!   parsing, the rpm-provided macro classification
+//!   (builtin and macro-file kinds with their literal
+//!   expansion properties; refusal policy stays in the
+//!   consumer), numbered-tag definitions, the
 //!   single-line tag/directive readers (re-exported from
 //!   [`document`], one type each), the `Source:`/`Patch:`
 //!   value helpers and registered-macro name, bare-name

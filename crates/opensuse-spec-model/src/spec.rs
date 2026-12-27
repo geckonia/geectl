@@ -860,6 +860,468 @@ pub fn is_rpm_whitespace(c: char) -> bool {
     c.is_ascii_whitespace() || c == '\u{b}'
 }
 
+/// Where rpm provides a [`ProvidedMacroKind`] from: a
+/// built-in macro function rpm itself implements, which a
+/// spec cannot redefine (`%define lua ...` errors), or a
+/// macro rpm's own macro file defines, which a spec can
+/// shadow like any other macro. The distinction is an rpm
+/// fact a consumer judging a possibly-shadowed name needs;
+/// whether a shadowed form passes or refuses is the
+/// consumer's policy, not this model's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProvidedMacroOrigin {
+    /// Implemented by rpm as a built-in macro function;
+    /// not redefinable.
+    Builtin,
+    /// Defined by rpm's macro file; redefinable, so a
+    /// tracked definition shadows it.
+    MacroFile,
+}
+
+/// What a [`ProvidedMacroKind`] invocation expands to, as
+/// an rpm fact: no text at all (the invocation acts, or
+/// discards, and leaves nothing in the expansion), text
+/// the surrounding expansion carries, or no expansion at
+/// all because the invocation aborts it. The judgement
+/// describes a form rpm accepts; a malformed form (a
+/// missing argument, say) errors in rpm whatever this
+/// says, and the consumer refuses it. Whether a form may
+/// pass in a given position is consumer refusal policy
+/// and stays consumer-local: `Empty` is not a pass set —
+/// it includes side-effecting kinds (`%define`, `%load`,
+/// `%undefine`) beside inert ones (`%dnl`, `%nil`), so
+/// adoption selects by kind, never by expansion alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProvidedMacroExpansion {
+    /// Expands to no text.
+    Empty,
+    /// Expands to text.
+    Text,
+    /// Aborts the expansion (`%error`): no output at all,
+    /// which is not the same fact as expanding to empty.
+    Aborts,
+}
+
+/// A macro rpm itself provides, classified exactly and
+/// exact-case, like rpm: the built-in macro functions
+/// (`%lua`, `%expand`, `%getenv`, ...) and the five
+/// definedness macros rpm's macro file defines (`%nil`,
+/// `%defined`, `%undefined`, `%with`, `%without`). `%LUA`
+/// is an unknown macro there, not a builtin, unlike the
+/// case-insensitive section names. The macro-file five
+/// assume rpm's standard macro file is loaded and
+/// unshadowed before the spec; with custom macro files
+/// they may be absent or different, so definedness of a
+/// name is still the consumer's to judge.
+///
+/// This is the literal rpm-fact layer only: which names rpm
+/// provides, where from ([`ProvidedMacroKind::origin`]),
+/// whether the invocation expands to text, whether rpm
+/// macro-expands its argument, and whether its output can
+/// carry a newline its expanded argument does not. What a
+/// consumer does with those facts — which forms may pass
+/// midline, which refuse in header position, how a
+/// conditional on a provided name reads — is refusal/taint
+/// policy and stays in the consumer; publishing that policy
+/// as the shared model would freeze one consumer's
+/// judgement as rpm fact, and a wrong shared list there is
+/// fail-open. A name this classification does not know is
+/// `None`, never a guess, and `None` is not a definedness
+/// judgement: the name may be a distro, config, or
+/// tag-registered macro, or another macro rpm's macro
+/// file defines (`%autopatch`, `%make_build`, ...) — none
+/// of which this model claims, because config, tag, and
+/// macro-file definedness are the consumer's to judge —
+/// and the consumer refuses it fail-closed where the value
+/// is a hazard. `%discard` is such an unknown: rpm provides
+/// no such macro. The `%bcond` family is likewise absent:
+/// it is modelled as [`ParserDirectiveKind`], the judgement
+/// its line form needs, and is not classified twice.
+/// `%define`/`%global`/`%undefine`/`%load`/`%dnl` appear in
+/// both models because both judgements are real: the
+/// directive line, and the macro invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProvidedMacroKind {
+    Patch,
+    Source,
+    Basename,
+    Define,
+    Dirname,
+    Dnl,
+    Dump,
+    Echo,
+    Error,
+    Exists,
+    Expand,
+    Expr,
+    GetConfDir,
+    GetEnv,
+    GetNCpus,
+    Global,
+    Gsub,
+    Len,
+    Load,
+    Lower,
+    Lua,
+    MacroBody,
+    Quote,
+    Rep,
+    Reverse,
+    RpmVersion,
+    ShEscape,
+    Shrink,
+    Sub,
+    Suffix,
+    Trace,
+    U2p,
+    Uncompress,
+    Undefine,
+    Upper,
+    Url2Path,
+    Verbose,
+    Warn,
+    Nil,
+    Defined,
+    Undefined,
+    With,
+    Without,
+}
+
+impl ProvidedMacroKind {
+    // Row notes: a plain `%define` body is not expanded
+    // at definition time (the `-e` form expands it, which
+    // the caller judging options already reads), while a
+    // `%global` body is; `%dump`/`%trace` output goes to
+    // stderr and their expansion is empty, as is
+    // `%warn`'s; `%error` aborts instead; `%verbose`
+    // with no argument expands to the verbosity level;
+    // `%lua`'s
+    // argument is code, not macro-expanded before it runs;
+    // a `%macrobody` body can carry a newline its argument
+    // does not contain; an `%expr` string literal's `\n`
+    // stays literal in the result, so a consumer refusing
+    // `%expr` as newline-capable anyway is conservative
+    // beyond this fact, which is its policy to keep.
+    /// The builtin macro functions in name order, then
+    /// the macro-file definedness five, over the one
+    /// table.
+    const TABLE: &[(&str, ProvidedMacroKind)] = &[
+        ("%P", Self::Patch),
+        ("%S", Self::Source),
+        ("%basename", Self::Basename),
+        ("%define", Self::Define),
+        ("%dirname", Self::Dirname),
+        ("%dnl", Self::Dnl),
+        ("%dump", Self::Dump),
+        ("%echo", Self::Echo),
+        ("%error", Self::Error),
+        ("%exists", Self::Exists),
+        ("%expand", Self::Expand),
+        ("%expr", Self::Expr),
+        ("%getconfdir", Self::GetConfDir),
+        ("%getenv", Self::GetEnv),
+        ("%getncpus", Self::GetNCpus),
+        ("%global", Self::Global),
+        ("%gsub", Self::Gsub),
+        ("%len", Self::Len),
+        ("%load", Self::Load),
+        ("%lower", Self::Lower),
+        ("%lua", Self::Lua),
+        ("%macrobody", Self::MacroBody),
+        ("%quote", Self::Quote),
+        ("%rep", Self::Rep),
+        ("%reverse", Self::Reverse),
+        ("%rpmversion", Self::RpmVersion),
+        ("%shescape", Self::ShEscape),
+        ("%shrink", Self::Shrink),
+        ("%sub", Self::Sub),
+        ("%suffix", Self::Suffix),
+        ("%trace", Self::Trace),
+        ("%u2p", Self::U2p),
+        ("%uncompress", Self::Uncompress),
+        ("%undefine", Self::Undefine),
+        ("%upper", Self::Upper),
+        ("%url2path", Self::Url2Path),
+        ("%verbose", Self::Verbose),
+        ("%warn", Self::Warn),
+        ("%defined", Self::Defined),
+        ("%nil", Self::Nil),
+        ("%undefined", Self::Undefined),
+        ("%with", Self::With),
+        ("%without", Self::Without),
+    ];
+
+    /// Classify a macro token exactly and exact-case, or
+    /// `None` when rpm provides no such macro.
+    pub fn classify(token: &str) -> Option<ProvidedMacroKind> {
+        ProvidedMacroKind::TABLE
+            .iter()
+            .find(|(row_token, _)| *row_token == token)
+            .map(|(_, kind)| *kind)
+    }
+
+    /// Classify a bare macro name exactly and exact-case,
+    /// or `None` when rpm provides no such macro. A
+    /// `%`-prefixed token is no name.
+    pub fn classify_name(name: &str) -> Option<ProvidedMacroKind> {
+        ProvidedMacroKind::TABLE
+            .iter()
+            .find(|(row_token, _)| row_token.strip_prefix('%') == Some(name))
+            .map(|(_, kind)| *kind)
+    }
+
+    /// The canonical macro token, with the `%`.
+    pub fn as_str(self) -> &'static str {
+        ProvidedMacroKind::TABLE
+            .iter()
+            .find(|(_, kind)| *kind == self)
+            .map(|(token, _)| *token)
+            .expect("every kind is in the table")
+    }
+
+    /// The bare canonical name, without the `%`.
+    pub fn name(self) -> &'static str {
+        self.as_str().strip_prefix('%').expect("tokens carry the %")
+    }
+
+    /// Where rpm provides this macro from, and so whether
+    /// a spec definition can shadow it.
+    pub fn origin(self) -> ProvidedMacroOrigin {
+        // Exhaustive on purpose: a kind added without
+        // judging its origin must not compile into a
+        // trusting default.
+        match self {
+            ProvidedMacroKind::Defined
+            | ProvidedMacroKind::Nil
+            | ProvidedMacroKind::Undefined
+            | ProvidedMacroKind::With
+            | ProvidedMacroKind::Without => ProvidedMacroOrigin::MacroFile,
+            ProvidedMacroKind::Patch
+            | ProvidedMacroKind::Source
+            | ProvidedMacroKind::Basename
+            | ProvidedMacroKind::Define
+            | ProvidedMacroKind::Dirname
+            | ProvidedMacroKind::Dnl
+            | ProvidedMacroKind::Dump
+            | ProvidedMacroKind::Echo
+            | ProvidedMacroKind::Error
+            | ProvidedMacroKind::Exists
+            | ProvidedMacroKind::Expand
+            | ProvidedMacroKind::Expr
+            | ProvidedMacroKind::GetConfDir
+            | ProvidedMacroKind::GetEnv
+            | ProvidedMacroKind::GetNCpus
+            | ProvidedMacroKind::Global
+            | ProvidedMacroKind::Gsub
+            | ProvidedMacroKind::Len
+            | ProvidedMacroKind::Load
+            | ProvidedMacroKind::Lower
+            | ProvidedMacroKind::Lua
+            | ProvidedMacroKind::MacroBody
+            | ProvidedMacroKind::Quote
+            | ProvidedMacroKind::Rep
+            | ProvidedMacroKind::Reverse
+            | ProvidedMacroKind::RpmVersion
+            | ProvidedMacroKind::ShEscape
+            | ProvidedMacroKind::Shrink
+            | ProvidedMacroKind::Sub
+            | ProvidedMacroKind::Suffix
+            | ProvidedMacroKind::Trace
+            | ProvidedMacroKind::U2p
+            | ProvidedMacroKind::Uncompress
+            | ProvidedMacroKind::Undefine
+            | ProvidedMacroKind::Upper
+            | ProvidedMacroKind::Url2Path
+            | ProvidedMacroKind::Verbose
+            | ProvidedMacroKind::Warn => ProvidedMacroOrigin::Builtin,
+        }
+    }
+
+    /// Whether an invocation expands to no text, to
+    /// text, or aborts the expansion.
+    pub fn expansion(self) -> ProvidedMacroExpansion {
+        // Exhaustive on purpose (see `origin`). `%verbose`
+        // is `Text`: with no argument it expands to the
+        // verbosity level (`0`), and only the argument
+        // form expands to nothing, so the unconditional
+        // judgement must not claim no text.
+        match self {
+            ProvidedMacroKind::Define
+            | ProvidedMacroKind::Dnl
+            | ProvidedMacroKind::Dump
+            | ProvidedMacroKind::Echo
+            | ProvidedMacroKind::Global
+            | ProvidedMacroKind::Load
+            | ProvidedMacroKind::Trace
+            | ProvidedMacroKind::Undefine
+            | ProvidedMacroKind::Warn
+            | ProvidedMacroKind::Nil => ProvidedMacroExpansion::Empty,
+            ProvidedMacroKind::Error => ProvidedMacroExpansion::Aborts,
+            ProvidedMacroKind::Patch
+            | ProvidedMacroKind::Source
+            | ProvidedMacroKind::Basename
+            | ProvidedMacroKind::Dirname
+            | ProvidedMacroKind::Exists
+            | ProvidedMacroKind::Expand
+            | ProvidedMacroKind::Expr
+            | ProvidedMacroKind::GetConfDir
+            | ProvidedMacroKind::GetEnv
+            | ProvidedMacroKind::GetNCpus
+            | ProvidedMacroKind::Gsub
+            | ProvidedMacroKind::Len
+            | ProvidedMacroKind::Lower
+            | ProvidedMacroKind::Lua
+            | ProvidedMacroKind::MacroBody
+            | ProvidedMacroKind::Quote
+            | ProvidedMacroKind::Rep
+            | ProvidedMacroKind::Reverse
+            | ProvidedMacroKind::RpmVersion
+            | ProvidedMacroKind::ShEscape
+            | ProvidedMacroKind::Shrink
+            | ProvidedMacroKind::Sub
+            | ProvidedMacroKind::Suffix
+            | ProvidedMacroKind::U2p
+            | ProvidedMacroKind::Uncompress
+            | ProvidedMacroKind::Upper
+            | ProvidedMacroKind::Url2Path
+            | ProvidedMacroKind::Verbose
+            | ProvidedMacroKind::Defined
+            | ProvidedMacroKind::Undefined
+            | ProvidedMacroKind::With
+            | ProvidedMacroKind::Without => ProvidedMacroExpansion::Text,
+        }
+    }
+
+    /// Whether rpm macro-expands the invocation's argument
+    /// before the macro acts on it. The argument of the
+    /// kinds that answer `false` — `%dnl`, `%verbose`,
+    /// `%nil`, `%lua` code, and a plain `%define` body —
+    /// is not expanded as macro text, so a form inside it
+    /// does not expand there. The `%define` answer is the
+    /// plain form only: a `-e` definition expands its
+    /// body, so a consumer that has not read the options
+    /// must not treat a form in a definition body as
+    /// inert on this bool alone. Kinds taking no argument
+    /// still expand one written anyway before refusing it.
+    pub fn expands_argument(self) -> bool {
+        // Exhaustive on purpose (see `origin`): a new
+        // kind must be judged, not defaulted.
+        match self {
+            ProvidedMacroKind::Define
+            | ProvidedMacroKind::Dnl
+            | ProvidedMacroKind::Lua
+            | ProvidedMacroKind::Verbose
+            | ProvidedMacroKind::Nil => false,
+            ProvidedMacroKind::Patch
+            | ProvidedMacroKind::Source
+            | ProvidedMacroKind::Basename
+            | ProvidedMacroKind::Dirname
+            | ProvidedMacroKind::Dump
+            | ProvidedMacroKind::Echo
+            | ProvidedMacroKind::Error
+            | ProvidedMacroKind::Exists
+            | ProvidedMacroKind::Expand
+            | ProvidedMacroKind::Expr
+            | ProvidedMacroKind::GetConfDir
+            | ProvidedMacroKind::GetEnv
+            | ProvidedMacroKind::GetNCpus
+            | ProvidedMacroKind::Global
+            | ProvidedMacroKind::Gsub
+            | ProvidedMacroKind::Len
+            | ProvidedMacroKind::Load
+            | ProvidedMacroKind::Lower
+            | ProvidedMacroKind::MacroBody
+            | ProvidedMacroKind::Quote
+            | ProvidedMacroKind::Rep
+            | ProvidedMacroKind::Reverse
+            | ProvidedMacroKind::RpmVersion
+            | ProvidedMacroKind::ShEscape
+            | ProvidedMacroKind::Shrink
+            | ProvidedMacroKind::Sub
+            | ProvidedMacroKind::Suffix
+            | ProvidedMacroKind::Trace
+            | ProvidedMacroKind::U2p
+            | ProvidedMacroKind::Uncompress
+            | ProvidedMacroKind::Undefine
+            | ProvidedMacroKind::Upper
+            | ProvidedMacroKind::Url2Path
+            | ProvidedMacroKind::Warn
+            | ProvidedMacroKind::Defined
+            | ProvidedMacroKind::Undefined
+            | ProvidedMacroKind::With
+            | ProvidedMacroKind::Without => true,
+        }
+    }
+
+    /// Whether the expansion can carry a newline the
+    /// expanded argument does not contain: `%lua` output,
+    /// a `%getenv` value, a `%macrobody` body, and
+    /// `%expand`, which re-expands its expanded argument
+    /// — a `%%`-escaped form in it (`%%{getenv:...}`)
+    /// introduces what the expanded argument only names.
+    /// Every other kind's output is bounded by its
+    /// expanded argument or is a single-line value.
+    pub fn may_introduce_newline(self) -> bool {
+        // Exhaustive on purpose (see `origin`): the
+        // `false` answer is the trusting one, so a new
+        // kind must be judged, not defaulted into it.
+        match self {
+            ProvidedMacroKind::Expand
+            | ProvidedMacroKind::GetEnv
+            | ProvidedMacroKind::Lua
+            | ProvidedMacroKind::MacroBody => true,
+            ProvidedMacroKind::Patch
+            | ProvidedMacroKind::Source
+            | ProvidedMacroKind::Basename
+            | ProvidedMacroKind::Define
+            | ProvidedMacroKind::Dirname
+            | ProvidedMacroKind::Dnl
+            | ProvidedMacroKind::Dump
+            | ProvidedMacroKind::Echo
+            | ProvidedMacroKind::Error
+            | ProvidedMacroKind::Exists
+            | ProvidedMacroKind::Expr
+            | ProvidedMacroKind::GetConfDir
+            | ProvidedMacroKind::GetNCpus
+            | ProvidedMacroKind::Global
+            | ProvidedMacroKind::Gsub
+            | ProvidedMacroKind::Len
+            | ProvidedMacroKind::Load
+            | ProvidedMacroKind::Lower
+            | ProvidedMacroKind::Quote
+            | ProvidedMacroKind::Rep
+            | ProvidedMacroKind::Reverse
+            | ProvidedMacroKind::RpmVersion
+            | ProvidedMacroKind::ShEscape
+            | ProvidedMacroKind::Shrink
+            | ProvidedMacroKind::Sub
+            | ProvidedMacroKind::Suffix
+            | ProvidedMacroKind::Trace
+            | ProvidedMacroKind::U2p
+            | ProvidedMacroKind::Uncompress
+            | ProvidedMacroKind::Undefine
+            | ProvidedMacroKind::Upper
+            | ProvidedMacroKind::Url2Path
+            | ProvidedMacroKind::Verbose
+            | ProvidedMacroKind::Warn
+            | ProvidedMacroKind::Defined
+            | ProvidedMacroKind::Nil
+            | ProvidedMacroKind::Undefined
+            | ProvidedMacroKind::With
+            | ProvidedMacroKind::Without => false,
+        }
+    }
+
+    /// Every provided-macro kind, in table order, over the
+    /// one table (see [`SectionKind::iter`]).
+    pub fn iter() -> impl Iterator<Item = ProvidedMacroKind> {
+        ProvidedMacroKind::TABLE.iter().map(|(_, kind)| *kind)
+    }
+}
+
 /// The separator rpm accepts between a definition keyword,
 /// its options, and the defined name: space and tab only.
 /// A form feed, CR, or VT there is malformed in rpm, never
@@ -3539,6 +4001,190 @@ mod tests {
             assert_eq!(kind.as_str(), *token);
             assert_eq!(SectionKind::classify(token), Some(*kind));
         }
+    }
+
+    #[test]
+    fn provided_macro_classification_is_the_rpm_fact_table() {
+        use ProvidedMacroExpansion::{Aborts, Empty, Text};
+        use ProvidedMacroOrigin::{Builtin, MacroFile};
+
+        // Exact and exact-case, token and bare name alike;
+        // a `%`-prefixed token is no bare name.
+        assert_eq!(
+            ProvidedMacroKind::classify("%lua"),
+            Some(ProvidedMacroKind::Lua)
+        );
+        assert_eq!(
+            ProvidedMacroKind::classify_name("lua"),
+            Some(ProvidedMacroKind::Lua)
+        );
+        assert_eq!(ProvidedMacroKind::classify_name("%lua"), None);
+        assert_eq!(ProvidedMacroKind::classify("lua"), None);
+        assert_eq!(ProvidedMacroKind::classify("%LUA"), None);
+        assert_eq!(ProvidedMacroKind::classify_name("Lua"), None);
+        assert_eq!(
+            ProvidedMacroKind::classify_name("P"),
+            Some(ProvidedMacroKind::Patch)
+        );
+        assert_eq!(ProvidedMacroKind::classify_name("p"), None);
+
+        // Unknown names are no guess: `%discard` is not
+        // rpm-provided, the `%bcond` family is the parser
+        // directive model, and config/tag names are the
+        // consumer's definedness judgement.
+        for unknown in [
+            "discard",
+            "bcond",
+            "bcond_with",
+            "bcond_without",
+            "include",
+            "autopatch",
+            "autosetup",
+            "find_lang",
+            "make_build",
+            "buildroot",
+            "suse_version",
+            "_prefix",
+            "name",
+            "version",
+            "SOURCE0",
+            "luax",
+            "",
+        ] {
+            assert_eq!(
+                ProvidedMacroKind::classify_name(unknown),
+                None,
+                "{unknown} is not rpm-provided"
+            );
+        }
+
+        // The table is rpm's built-in macro functions plus
+        // the macro-file spec-use macros, no duplicates,
+        // every kind round-tripping through its name.
+        let kinds: Vec<_> = ProvidedMacroKind::iter().collect();
+        assert_eq!(kinds.len(), 43);
+        let mut names: Vec<_> = kinds.iter().map(|kind| kind.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), kinds.len());
+        for kind in &kinds {
+            assert_eq!(ProvidedMacroKind::classify_name(kind.name()), Some(*kind));
+        }
+
+        // The full name-to-kind list, so a same-property
+        // name swap (`lower`/`upper`, `P`/`S`) cannot pass.
+        let expected: [(&str, ProvidedMacroKind); 43] = [
+            ("P", ProvidedMacroKind::Patch),
+            ("S", ProvidedMacroKind::Source),
+            ("basename", ProvidedMacroKind::Basename),
+            ("define", ProvidedMacroKind::Define),
+            ("dirname", ProvidedMacroKind::Dirname),
+            ("dnl", ProvidedMacroKind::Dnl),
+            ("dump", ProvidedMacroKind::Dump),
+            ("echo", ProvidedMacroKind::Echo),
+            ("error", ProvidedMacroKind::Error),
+            ("exists", ProvidedMacroKind::Exists),
+            ("expand", ProvidedMacroKind::Expand),
+            ("expr", ProvidedMacroKind::Expr),
+            ("getconfdir", ProvidedMacroKind::GetConfDir),
+            ("getenv", ProvidedMacroKind::GetEnv),
+            ("getncpus", ProvidedMacroKind::GetNCpus),
+            ("global", ProvidedMacroKind::Global),
+            ("gsub", ProvidedMacroKind::Gsub),
+            ("len", ProvidedMacroKind::Len),
+            ("load", ProvidedMacroKind::Load),
+            ("lower", ProvidedMacroKind::Lower),
+            ("lua", ProvidedMacroKind::Lua),
+            ("macrobody", ProvidedMacroKind::MacroBody),
+            ("quote", ProvidedMacroKind::Quote),
+            ("rep", ProvidedMacroKind::Rep),
+            ("reverse", ProvidedMacroKind::Reverse),
+            ("rpmversion", ProvidedMacroKind::RpmVersion),
+            ("shescape", ProvidedMacroKind::ShEscape),
+            ("shrink", ProvidedMacroKind::Shrink),
+            ("sub", ProvidedMacroKind::Sub),
+            ("suffix", ProvidedMacroKind::Suffix),
+            ("trace", ProvidedMacroKind::Trace),
+            ("u2p", ProvidedMacroKind::U2p),
+            ("uncompress", ProvidedMacroKind::Uncompress),
+            ("undefine", ProvidedMacroKind::Undefine),
+            ("upper", ProvidedMacroKind::Upper),
+            ("url2path", ProvidedMacroKind::Url2Path),
+            ("verbose", ProvidedMacroKind::Verbose),
+            ("warn", ProvidedMacroKind::Warn),
+            ("defined", ProvidedMacroKind::Defined),
+            ("nil", ProvidedMacroKind::Nil),
+            ("undefined", ProvidedMacroKind::Undefined),
+            ("with", ProvidedMacroKind::With),
+            ("without", ProvidedMacroKind::Without),
+        ];
+        for (name, kind) in expected {
+            assert_eq!(ProvidedMacroKind::classify_name(name), Some(kind));
+            assert_eq!(kind.name(), name);
+            assert_eq!(kind.as_str(), format!("%{name}"));
+            assert_eq!(ProvidedMacroKind::classify(kind.as_str()), Some(kind));
+        }
+
+        // Origin partition: only the macro-file five are
+        // redefinable; every builtin refuses redefinition.
+        let macro_file: Vec<_> = kinds
+            .iter()
+            .filter(|kind| kind.origin() == MacroFile)
+            .map(|kind| kind.name())
+            .collect();
+        assert_eq!(
+            macro_file,
+            ["defined", "nil", "undefined", "with", "without"]
+        );
+        assert_eq!(ProvidedMacroKind::Lua.origin(), Builtin);
+
+        // Expansion partition: the empty forms act or
+        // discard and leave no text; `%error` aborts;
+        // `%verbose` with no argument expands to the
+        // verbosity level, so it is text; the defined
+        // family expands to `0`/`1` text.
+        let empty: Vec<_> = kinds
+            .iter()
+            .filter(|kind| kind.expansion() == Empty)
+            .map(|kind| kind.name())
+            .collect();
+        assert_eq!(
+            empty,
+            [
+                "define", "dnl", "dump", "echo", "global", "load", "trace", "undefine", "warn",
+                "nil",
+            ]
+        );
+        assert_eq!(ProvidedMacroKind::Error.expansion(), Aborts);
+        assert_eq!(ProvidedMacroKind::Verbose.expansion(), Text);
+        assert_eq!(ProvidedMacroKind::Defined.expansion(), Text);
+        assert_eq!(ProvidedMacroKind::Expand.expansion(), Text);
+
+        // Argument-expansion partition: `%dnl`, `%verbose`,
+        // `%nil`, `%lua` code, and a plain `%define` body
+        // are not macro-expanded; `%global`'s body is.
+        let unexpanded: Vec<_> = kinds
+            .iter()
+            .filter(|kind| !kind.expands_argument())
+            .map(|kind| kind.name())
+            .collect();
+        assert_eq!(unexpanded, ["define", "dnl", "lua", "verbose", "nil"]);
+        assert!(ProvidedMacroKind::Global.expands_argument());
+        assert!(ProvidedMacroKind::Echo.expands_argument());
+
+        // Newline partition: output unbounded by the
+        // expanded argument only from lua, the environment,
+        // a macro body, and `%expand` re-expanding a
+        // `%%`-escaped form its expanded argument only
+        // names. `%expr` is not in it: a string literal's
+        // `\n` stays literal in the result.
+        let newline: Vec<_> = kinds
+            .iter()
+            .filter(|kind| kind.may_introduce_newline())
+            .map(|kind| kind.name())
+            .collect();
+        assert_eq!(newline, ["expand", "getenv", "lua", "macrobody"]);
+        assert!(!ProvidedMacroKind::Expr.may_introduce_newline());
     }
 
     #[test]
