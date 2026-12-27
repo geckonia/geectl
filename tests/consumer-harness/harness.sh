@@ -17,7 +17,11 @@
 #   CONSUMER_HARNESS_OBS_PORT    default 3120 (live tests use 3000/3001)
 #   CONSUMER_HARNESS_GITEA_PORT  default 3121
 #   CONSUMER_HARNESS_PROJECT     compose project, default geectl-consumer
-#   CONSUMER_HARNESS_ENV_FILE    default tests/consumer-harness/.env.local
+#   CONSUMER_HARNESS_ENV_FILE    default
+#                                tests/consumer-harness/.env.local.<project>
+#                                (per project, like the Gitea names,
+#                                so parallel stacks in one checkout do
+#                                not overwrite each other's env/owner)
 #   GEECTL_BIN                   geectl binary for seeding; default
 #                                target/debug/geectl, built if missing
 #   CONTAINER                    Gitea runtime (podman/docker), passed
@@ -44,11 +48,13 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OBS_PORT="${CONSUMER_HARNESS_OBS_PORT:-3120}"
 GITEA_PORT="${CONSUMER_HARNESS_GITEA_PORT:-3121}"
 PROJECT="${CONSUMER_HARNESS_PROJECT:-geectl-consumer}"
-ENV_FILE="${CONSUMER_HARNESS_ENV_FILE:-$SCRIPT_DIR/.env.local}"
+ENV_FILE="${CONSUMER_HARNESS_ENV_FILE:-$SCRIPT_DIR/.env.local.$PROJECT}"
 OBS_SOURCE_DIR="${OBS_SOURCE_DIR:-$REPO_DIR/tests/live/obs-consumer}"
 OBS_URL="http://127.0.0.1:$OBS_PORT"
 GITEA_URL="http://127.0.0.1:$GITEA_PORT"
-GITEA_CONTAINER="${CONSUMER_HARNESS_GITEA_CONTAINER:-$PROJECT-gitea}"
+# Bridge hostname must be DNS-valid: underscores (legal in compose
+# project names) become hyphens in the container name.
+GITEA_CONTAINER="${CONSUMER_HARNESS_GITEA_CONTAINER:-${PROJECT//_/-}-gitea}"
 GITEA_VOLUME="${CONSUMER_HARNESS_GITEA_VOLUME:-$PROJECT-gitea-data}"
 GITEA_TOKEN_FILE="${CONSUMER_HARNESS_GITEA_TOKEN_FILE:-$SCRIPT_DIR/.gitea-token.$PROJECT}"
 # Ownership marker: written by `up` after the foreign-state guards
@@ -56,6 +62,7 @@ GITEA_TOKEN_FILE="${CONSUMER_HARNESS_GITEA_TOKEN_FILE:-$SCRIPT_DIR/.gitea-token.
 # when this marker exists, so a `down` after a refused `up` (or with
 # no `up` at all) never deletes another stack's container/volume.
 OWNER_FILE="${ENV_FILE}.owner"
+OWNER_CONTENT="$PROJECT $GITEA_CONTAINER $GITEA_VOLUME"
 
 fail() {
     echo "consumer-harness: $*" >&2
@@ -133,6 +140,11 @@ geectl_bin() {
 }
 
 seed() {
+    # Never overwrite another stack's env file: if an ownership
+    # marker sits beside it naming different project/names, refuse.
+    if [ -f "$OWNER_FILE" ] && [ "$(cat "$OWNER_FILE")" != "$OWNER_CONTENT" ]; then
+        fail "ownership marker $OWNER_FILE belongs to another stack ($(cat "$OWNER_FILE")); refusing to seed over it (set CONSUMER_HARNESS_ENV_FILE)"
+    fi
     local bin seed_json
     bin="$(geectl_bin)"
     seed_json="$(python3 "$SCRIPT_DIR/seed.py" --obs-url "$OBS_URL" --geectl "$bin")"
@@ -149,7 +161,7 @@ seed() {
     # The tmp env carries the dev password: never leave it behind on
     # a write failure (the .env.local.* gitignore pattern is the
     # second line of defence).
-    trap 'rm -f "$tmp_env"' RETURN
+    trap 'rm -f "$tmp_env"' EXIT RETURN
     chmod 600 "$tmp_env"
     {
         printf '# geectl consumer harness (local instances only; see tests/consumer-harness/README.md)\n'
@@ -168,7 +180,7 @@ seed() {
         printf 'CONSUMER_HARNESS_SR_ID=%q\n' "$request_id"
     } >"$tmp_env"
     mv "$tmp_env" "$ENV_FILE"
-    trap - RETURN
+    trap - EXIT RETURN
     echo "Consumer harness env written to $ENV_FILE (OBS $OBS_URL, Gitea $GITEA_URL, seed SR $request_id)"
 }
 
@@ -193,6 +205,9 @@ up() {
     # unset, which need not be the runtime a naive check picks. An
     # unreachable runtime cannot be the one provision deletes
     # through (it would fail before any removal), so it is skipped.
+    if [ -f "$OWNER_FILE" ]; then
+        fail "ownership marker $OWNER_FILE already exists ($(cat "$OWNER_FILE")); a stack already owns this env file -- down it first or set CONSUMER_HARNESS_PROJECT/ENV_FILE"
+    fi
     local runtime seen=" "
     for runtime in "${CONTAINER:-}" docker podman; do
         [ -n "$runtime" ] || continue
@@ -200,16 +215,24 @@ up() {
         seen="$seen$runtime "
         command -v "$runtime" >/dev/null 2>&1 || continue
         "$runtime" info >/dev/null 2>&1 || continue
-        if "$runtime" container inspect "$GITEA_CONTAINER" >/dev/null 2>&1; then
+        # List-based existence: an inspect error must not read as
+        # absence. If listing itself fails on a reachable runtime,
+        # refuse (fail closed) rather than provision blind.
+        local containers volumes
+        containers="$("$runtime" container ls -a --format '{{.Names}}' 2>/dev/null)" \
+            || fail "cannot list containers on $runtime; refusing to provision blind"
+        volumes="$("$runtime" volume ls --format '{{.Name}}' 2>/dev/null)" \
+            || fail "cannot list volumes on $runtime; refusing to provision blind"
+        if grep -qxF "$GITEA_CONTAINER" <<<"$containers"; then
             fail "container $GITEA_CONTAINER already exists on $runtime; it may belong to another stack, refusing to replace it (tear that stack down or set CONSUMER_HARNESS_PROJECT)"
         fi
-        if "$runtime" volume inspect "$GITEA_VOLUME" >/dev/null 2>&1; then
+        if grep -qxF "$GITEA_VOLUME" <<<"$volumes"; then
             fail "volume $GITEA_VOLUME already exists on $runtime; it may belong to another stack, refusing to replace it (tear that stack down or set CONSUMER_HARNESS_PROJECT)"
         fi
     done
     # Guards passed: this stack owns the names from here on, even if
     # provisioning then fails partway (down must still clean up).
-    (umask 077 && printf '%s\n' "$PROJECT $GITEA_CONTAINER $GITEA_VOLUME" >"$OWNER_FILE")
+    (umask 077 && printf '%s\n' "$OWNER_CONTENT" >"$OWNER_FILE")
     COMPOSE_PROJECT_NAME="$PROJECT" FRONTEND_PORT="$OBS_PORT" \
         OBS_SOURCE_DIR="$OBS_SOURCE_DIR" \
         bash "$REPO_DIR/tests/live/provision.sh"
@@ -231,18 +254,28 @@ down() {
     # refused over a foreign container), and deleting them would
     # destroy another stack. The OBS teardown verifies ownership
     # itself and always runs.
-    if [ -f "$OWNER_FILE" ]; then
+    local owned=0
+    if [ -f "$OWNER_FILE" ] && [ "$(cat "$OWNER_FILE")" = "$OWNER_CONTENT" ]; then
+        owned=1
         GITEA_PORT="$GITEA_PORT" \
             GITEA_CONTAINER_NAME="$GITEA_CONTAINER" \
             GITEA_VOLUME_NAME="$GITEA_VOLUME" \
             GITEA_TOKEN_FILE="$GITEA_TOKEN_FILE" \
             bash "$REPO_DIR/tests/gitea/teardown.sh" || status=1
+    elif [ -f "$OWNER_FILE" ]; then
+        echo "consumer-harness: ownership marker $OWNER_FILE names another stack ($(cat "$OWNER_FILE")); skipping Gitea teardown and leaving env/marker intact" >&2
+        status=1
     else
         echo "consumer-harness: no ownership marker ($OWNER_FILE); skipping Gitea teardown for $GITEA_CONTAINER (not brought up by this harness)" >&2
     fi
     COMPOSE_PROJECT_NAME="$PROJECT" OBS_SOURCE_DIR="$OBS_SOURCE_DIR" \
         bash "$REPO_DIR/tests/live/teardown.sh" || status=1
-    rm -f "$ENV_FILE" "$OWNER_FILE"
+    # Env/marker are removed only for an owned stack whose teardown
+    # succeeded: on failure they stay so a retry down can still
+    # prove ownership and finish the job.
+    if [ "$owned" -eq 1 ] && [ "$status" -eq 0 ]; then
+        rm -f "$ENV_FILE" "$OWNER_FILE"
+    fi
     if [ "$status" -ne 0 ]; then
         fail "teardown reported a failure; check for leftover containers"
     fi

@@ -7,7 +7,7 @@ run filing flows end to end without ever inserting into live OBS.
 
 ```sh
 bash tests/consumer-harness/harness.sh up
-set -a; . tests/consumer-harness/.env.local; set +a
+set -a; . tests/consumer-harness/.env.local.geectl-consumer; set +a
 # ... consumer proof against $GEECTL_OBS_URL / $GEECTL_GITEA_URL ...
 bash tests/consumer-harness/harness.sh down
 ```
@@ -21,11 +21,11 @@ marker-checked). `up` is not idempotent over its own running stack
 `CONSUMER_HARNESS_ENV_FILE`, `GEECTL_BIN`, `CONTAINER`,
 `OBS_SOURCE_DIR` — see the header of `harness.sh`. Parallel stacks
 on one host use a distinct project and ports: the Gitea
-container/volume/token names derive from the project
-(`<project>-gitea`, `<project>-gitea-data`,
-`.gitea-token.<project>`), and the container name is the scmsync
-bridge hostname on that stack's OBS network
-(`http://<project>-gitea:3000`).
+container/volume/token names and the env/owner files derive from
+the project (`<project>-gitea`, `<project>-gitea-data`,
+`.gitea-token.<project>`, `.env.local.<project>`), and the
+container name is the scmsync bridge hostname on that stack's OBS
+network (`http://<project>-gitea:3000`).
 
 ## Design: reuse, do not duplicate
 
@@ -76,8 +76,11 @@ Seeding is fail-closed:
 - `harness.sh up` refuses a busy (listening or bound) port and
   refuses to replace an existing Gitea container/volume under its
   namespaced names on any reachable runtime (docker and podman are
-  both checked), which may belong to another stack. `down` only
-  tears those names down when `up`'s ownership marker exists.
+  both checked), which may belong to another stack, and refuses an
+  env file whose ownership marker already exists. `down` only tears
+  those names down when the marker content matches this stack's
+  project/names, and keeps env/marker on teardown failure so a
+  retry can finish.
 - Re-seeding reuses marker state and identical files; the submit
   request is filed fresh and supersedes the filer's own open
   request for the same hop, so exactly one of the filer's stays

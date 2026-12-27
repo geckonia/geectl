@@ -25,3 +25,4 @@ tests/live/dod-cache/
 /tests/consumer-harness/.env.local
 /tests/consumer-harness/.env.local.*
 /tests/consumer-harness/.gitea-token.*
+/tests/consumer-harness/__pycache__/

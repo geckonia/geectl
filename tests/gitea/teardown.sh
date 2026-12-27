@@ -49,7 +49,10 @@ trap 'rm -f "$TOKEN_FILE"' EXIT
 # Try the configured runtime first, then the other well-known one:
 # the instance may have been provisioned with either (CONTAINER
 # defaults to docker, but a local run may have used podman), and
-# teardown must not leave it behind.
+# teardown must not leave it behind. Bound: the same name on the
+# other runtime is removed too -- callers that namespace names per
+# stack (consumer harness) make that name theirs on both; the
+# historical default names are this script's documented job.
 runtimes=("$CONTAINER")
 for candidate in docker podman; do
     if [ "$candidate" != "$CONTAINER" ]; then
