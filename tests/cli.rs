@@ -2685,7 +2685,16 @@ fn serve_routes_queued(
                         answers.front().unwrap().clone()
                     }
                 })
-                .unwrap_or((404, String::new()));
+                .unwrap_or_else(|| {
+                    // An OSRT:Config read no route names answers
+                    // the empty attributes document a
+                    // config-less project returns.
+                    if path.ends_with("/_attribute/OSRT:Config") {
+                        (200, "<attributes/>\n".to_string())
+                    } else {
+                        (404, String::new())
+                    }
+                });
             let reason = match status {
                 200 => "OK",
                 202 => "Accepted",
@@ -3061,6 +3070,12 @@ fn serve_routes(routes: &[(&str, &str)]) -> std::net::SocketAddr {
                 .find(|(prefix, _)| path.starts_with(prefix.as_str()))
             {
                 Some((_, body)) => (200, "OK", body.clone()),
+                // An OSRT:Config read no route names answers the
+                // empty attributes document a config-less
+                // project returns, so routing defaults stand.
+                None if path.ends_with("/_attribute/OSRT:Config") => {
+                    (200, "OK", "<attributes/>\n".to_string())
+                }
                 None => (404, "Not Found", "<status code=\"not_found\"/>".to_string()),
             };
             let response = format!(

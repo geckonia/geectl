@@ -19,10 +19,15 @@
 //! 401, and a client cannot be constructed without credentials.
 //!
 //! Fail-closed throughout: a malformed config, a malformed
-//! packagelist, or a read that fails for any reason other than the
-//! attribute's own 404 (no config recorded, so the defaults stand)
-//! is an error, never `NotSle`. A verdict of `NotSle` means the
-//! config was read (or proven absent) and neither decline applies.
+//! packagelist, or a failed read is an error, never `NotSle`.
+//! No config recorded is the empty `<attributes/>` answer the
+//! server gives for a project carrying no `OSRT:Config`, or,
+//! on an instance with no such attribute type at all, the 404
+//! naming that missing type; only those answers leave the
+//! defaults standing. Any other 404 is an unknown project,
+//! never an absent config. A verdict of
+//! `NotSle` means the config was read (or proven absent) and
+//! neither decline applies.
 
 use std::collections::BTreeMap;
 
@@ -423,37 +428,72 @@ pub(crate) fn routing_config(
     })
 }
 
-/// The INI body inside an `_attribute/OSRT:Config` response: the
-/// single `OSRT:Config` attribute's single `<value>` text. Any
-/// other shape — no such attribute, a duplicate, a missing or
-/// blank value — is malformed, never an empty config.
-fn parse_attribute_config(body: &str, target_project: &str) -> Result<String, GeectlError> {
+/// The single `<value>` text of one project attribute
+/// (`_attribute/<namespace>:<name>`) response. The server
+/// answers a project carrying no such attribute with an empty
+/// `<attributes/>` document, and only that answer is `None`:
+/// an attribute element naming anything else, a duplicate, or
+/// a missing or blank value is malformed, never an absent
+/// attribute. Shared by the `OSRT:Config` routing read and the
+/// `OBS:UpdateProject` proof leaf, so the empty-attribute
+/// shape is judged once.
+pub(crate) fn parse_project_attribute(
+    body: &str,
+    target_project: &str,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<String>, GeectlError> {
+    let subject = format!("{namespace}:{name}");
     let doc = open_xml_document(body, "attributes", "attribute").map_err(|_| {
         malformed(format!(
-            "unexpected OSRT:Config response for {target_project}: not an <attributes> document"
+            "unexpected {subject} response for {target_project}: not an <attributes> document"
         ))
     })?;
     let inner = doc.inner.unwrap_or("");
+    let attributes = elements(inner, "attribute")?;
+    if attributes.is_empty() {
+        return Ok(None);
+    }
     let mut found: Vec<String> = Vec::new();
-    for (open, attr_inner) in elements(inner, "attribute")? {
-        let namespace = tag_attr(&open, "namespace").map(|v| xml_unescape(&v));
-        let name = tag_attr(&open, "name").map(|v| xml_unescape(&v));
-        if namespace.as_deref() == Some("OSRT") && name.as_deref() == Some("Config") {
-            found.push(attr_inner);
+    for (open, attr_inner) in &attributes {
+        let attr_namespace = tag_attr(open, "namespace").map(|v| xml_unescape(&v));
+        let attr_name = tag_attr(open, "name").map(|v| xml_unescape(&v));
+        if attr_namespace.as_deref() == Some(namespace) && attr_name.as_deref() == Some(name) {
+            found.push(attr_inner.clone());
         }
     }
     let [attr_inner] = found.as_slice() else {
         return Err(malformed(format!(
-            "unexpected OSRT:Config response for {target_project}: {} OSRT:Config attributes, expected one",
+            "unexpected {subject} response for {target_project}: {} {subject} attributes, expected one",
             found.len()
         )));
     };
-    match single_element_text(attr_inner, "value", "attribute", "OSRT:Config response")? {
-        Some(value) => Ok(value),
+    match single_element_text(
+        attr_inner,
+        "value",
+        "attribute",
+        &format!("{subject} response"),
+    )? {
+        Some(value) => Ok(Some(value)),
         None => Err(malformed(format!(
-            "unexpected OSRT:Config response for {target_project}: attribute carries no value"
+            "unexpected {subject} response for {target_project}: attribute carries no value"
         ))),
     }
+}
+
+/// True when `err` is the attribute read's missing-type 404:
+/// the instance records no attribute type of this name, so no
+/// project on it can carry the attribute and its absence is
+/// proven, exactly as the empty `<attributes/>` answer proves
+/// it for one project. The transport carries the server's
+/// `<summary>` in the error context; any other 404 — an
+/// unknown project above all — carries a different diagnosis
+/// and must fail closed, never read as an absent attribute.
+pub(crate) fn attribute_type_missing(err: &GeectlError, subject: &str) -> bool {
+    err.status() == Some(404)
+        && err
+            .context
+            .contains(&format!("Attribute Type {subject} does not exist"))
 }
 
 /// The package names a packagelist file lists: the `name`
@@ -551,14 +591,18 @@ fn packagelist_package_name(
 impl ObsClient<'_> {
     /// The SLE routing config of `target_project`, from its
     /// `OSRT:Config` attribute read authenticated (`GET
-    /// /source/<target>/_attribute/OSRT:Config`). A 404 means the
-    /// target records no config, so the release-tools defaults
-    /// stand; any other failure, and any malformed config, is an
-    /// error — never the defaults. A successful parse, 404
-    /// defaults included, is memoized per target for this
-    /// client's lifetime: every consultation sees the same
-    /// config, and a long-lived consumer picks up a changed
-    /// config only by rebuilding the client.
+    /// /source/<target>/_attribute/OSRT:Config`). A target
+    /// recording no config answers the empty `<attributes/>`
+    /// document and the release-tools defaults stand, as they
+    /// do on an instance with no `OSRT:Config` attribute type
+    /// at all; any other 404 is an unknown project and, like
+    /// any other failure or a malformed config, is an error —
+    /// never the defaults. A
+    /// successful parse, empty-config defaults included, is
+    /// memoized per target for this client's lifetime: every
+    /// consultation sees the same config, and a long-lived
+    /// consumer picks up a changed config only by rebuilding
+    /// the client.
     pub fn sle_routing_config(
         &self,
         target_project: &str,
@@ -579,8 +623,8 @@ impl ObsClient<'_> {
             &[],
         );
         let body = match self.http.get_with(&url, &self.credentials) {
-            Ok(body) => Some(parse_attribute_config(&body, target_project)?),
-            Err(err) if err.status() == Some(404) => None,
+            Ok(body) => parse_project_attribute(&body, target_project, "OSRT", "Config")?,
+            Err(err) if attribute_type_missing(&err, "OSRT:Config") => None,
             Err(err) => return Err(err),
         };
         let config = routing_config(body.as_deref(), target_project)?;
@@ -595,8 +639,7 @@ impl ObsClient<'_> {
     /// the SLE block upstream — answers `NotSle` with no further
     /// reads, then the SLE project existence check, then the
     /// SLFO packagelist. Every read is authenticated; a failure
-    /// anywhere after the config's own 404 is an error, never
-    /// `NotSle`.
+    /// anywhere is an error, never `NotSle`.
     pub fn sle_membership(
         &self,
         target_project: &str,
@@ -681,7 +724,9 @@ mod tests {
 
     #[test]
     fn no_config_attribute_reads_as_defaults() {
-        let http = FakeHttp::new().with_get_error(CONFIG_URL, ErrorKind::NotFound);
+        // The server's no-config answer is the empty
+        // `<attributes/>` document, not a 404.
+        let http = FakeHttp::new().with_get(CONFIG_URL, "<attributes/>\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let membership = client.sle_membership("openSUSE:Leap:16.0", "foo").unwrap();
         assert_eq!(membership.kind, SleMembershipKind::NotSle);
@@ -855,7 +900,6 @@ mod tests {
     #[test]
     fn malformed_attribute_document_is_an_error() {
         for body in [
-            "<attributes/>",
             "<attributes><attribute namespace=\"OSRT\" name=\"Other\"><value>x</value></attribute></attributes>",
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\"/></attributes>",
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>a</value><value>b</value></attribute></attributes>",
@@ -868,6 +912,34 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServerError, "body: {body:?}");
         }
+    }
+
+    #[test]
+    fn missing_attribute_type_reads_as_defaults() {
+        // An instance with no OSRT:Config attribute type at
+        // all: no project on it can carry a config, so the
+        // defaults stand exactly as for the empty answer.
+        let http = FakeHttp::new().with_get_error_text(
+            CONFIG_URL,
+            ErrorKind::NotFound,
+            "Attribute Type OSRT:Config does not exist",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let membership = client.sle_membership("openSUSE:Leap:16.0", "foo").unwrap();
+        assert_eq!(membership.kind, SleMembershipKind::NotSle);
+        assert!(membership.config.allow_source_in_sle);
+    }
+
+    #[test]
+    fn unknown_target_project_is_an_error_never_defaults() {
+        // A 404 on the attribute read is an unknown project;
+        // only the empty `<attributes/>` answer is no config.
+        let http = FakeHttp::new().with_get_error(CONFIG_URL, ErrorKind::NotFound);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .sle_membership("openSUSE:Leap:16.0", "foo")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
     #[test]
