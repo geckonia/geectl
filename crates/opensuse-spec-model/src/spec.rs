@@ -193,7 +193,7 @@ pub fn extract_spec_version(spec_text: &str) -> Option<String> {
             // show, so no version is judged past this line.
             break;
         }
-        if line.macro_depth > 0 {
+        if line.macro_depth > 0 || line.continued {
             continue;
         }
         if matches!(
@@ -251,7 +251,7 @@ pub fn parse_spec(text: &str) -> SpecInfo {
             info.context_inexact = true;
             break;
         }
-        if spec_line.macro_depth > 0 {
+        if spec_line.macro_depth > 0 || spec_line.continued {
             continue;
         }
         let line = spec_line.text;

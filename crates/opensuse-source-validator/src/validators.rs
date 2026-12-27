@@ -6820,7 +6820,7 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
         if !in_files {
             continue;
         }
-        if line.macro_depth > 0 {
+        if line.macro_depth > 0 || line.continued {
             scan.add_unjudgeable("a macro body stands inside %files");
             continue;
         }

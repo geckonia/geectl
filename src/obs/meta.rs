@@ -1030,6 +1030,7 @@ fn parse_spec_meta(spec: &str) -> SpecMeta {
             // ...`) and its body lines are description text,
             // not directives.
             if line.macro_depth == 0
+                && !line.continued
                 && matches!(
                     line.kind,
                     LineKind::Section(_)
@@ -1048,7 +1049,7 @@ fn parse_spec_meta(spec: &str) -> SpecMeta {
                 continue;
             }
         }
-        if line.macro_depth > 0 {
+        if line.macro_depth > 0 || line.continued {
             continue;
         }
         if let LineKind::Section(section) = &line.kind {
