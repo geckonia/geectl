@@ -14,8 +14,11 @@
 //!   the canonical section name, kind enumeration, macro-definition
 //!   parsing, numbered-tag definitions, the
 //!   single-line tag/directive readers (re-exported from
-//!   [`document`], one type each), and the `Source:`/`Patch:`
-//!   value helpers.
+//!   [`document`], one type each), the `Source:`/`Patch:`
+//!   value helpers and registered-macro name, bare-name
+//!   classification beside the `%`-token form, and the rpm
+//!   whitespace / plain-macro-name predicates consumers
+//!   judge directive positions by.
 //! - [`document`]: the line-indexed document model over
 //!   [`spec`]: every line classified with line number, byte
 //!   span, section and conditional context, comment blocks,
