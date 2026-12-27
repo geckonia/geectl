@@ -1484,7 +1484,8 @@ fn config_init_is_dry_run_by_default_and_live_creates_the_template_0600() {
 #[test]
 fn config_init_dry_run_refuses_when_the_config_path_cannot_be_stated() {
     // A regular file where the config directory belongs: stat of
-    // the config path fails with ENOTDIR, not NotFound. The
+    // the config path fails with ENOTDIR on unix (NotFound on
+    // Windows, where the parent probe refuses instead). The
     // dry-run must refuse (ConfigError) instead of promising a
     // create the live run cannot perform. `--format` is explicit
     // so format resolution returns before reading the config
@@ -1508,7 +1509,10 @@ fn config_init_dry_run_refuses_when_the_config_path_cannot_be_stated() {
     assert_eq!(value["error"]["code"], "config_error");
     let context = value["error"]["context"].as_str().unwrap();
     assert!(context.contains(&path.display().to_string()), "{stderr}");
-    assert!(context.contains("cannot check"), "{stderr}");
+    assert!(
+        context.contains("cannot check") || context.contains("is not a directory"),
+        "{stderr}"
+    );
     assert!(!context.contains("already exists"), "{stderr}");
 }
 
