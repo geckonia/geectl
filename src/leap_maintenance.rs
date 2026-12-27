@@ -62,10 +62,15 @@
 //! ([`GiteaClient::repo_tree_complete`]): a truncated or
 //! short listing errors instead of returning the entries
 //! so far. Components are read one by one, so the set is
-//! no atomic snapshot: each component's branch head is
-//! re-read once every component is in, and a head that
-//! moved during the read refuses the whole set instead of
-//! returning a mix of two states as one.
+//! no atomic snapshot: once every tree is in, the Leap
+//! composition meta, every component meta, and every
+//! component branch head are re-read, and any of them
+//! moving during the read discards the whole set instead
+//! of returning a mix of two states as one. The read
+//! retries from scratch at most
+//! [`MAX_SNAPSHOT_ATTEMPTS`] attempts in total and
+//! refuses when the record moves on every attempt; a
+//! caller wanting another try re-runs the read.
 
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaClient, ScmsyncRef, parse_scmsync_url, scmsync_ref};
@@ -78,6 +83,33 @@ use crate::url::{normalize_authority, sanitize_url_for_error, url_has_credential
 /// has not proven and fails closed instead of enumerating
 /// an unbounded project list.
 const MAX_COMPONENTS: usize = 8;
+
+/// The most attempts one maintained-set read makes when
+/// the composition meta, a component meta, or a component
+/// branch head moves during the read: the initial read
+/// plus two retries, each re-reading the composition,
+/// the component metas, and the trees from scratch.
+/// Movement on every attempt refuses the set instead of
+/// retrying without bound against a record that will not
+/// stand still.
+pub const MAX_SNAPSHOT_ATTEMPTS: usize = 3;
+
+/// One attempt's outcome: the set, a refusal that is not
+/// movement (returned at once), or movement during the
+/// read (retried within [`MAX_SNAPSHOT_ATTEMPTS`], then
+/// refused naming the movement). The movement arm carries
+/// the description only; the bound is stated once, where
+/// the attempts run out.
+enum SnapshotRead {
+    Moved(String),
+    Failed(GeectlError),
+}
+
+impl From<GeectlError> for SnapshotRead {
+    fn from(error: GeectlError) -> Self {
+        SnapshotRead::Failed(error)
+    }
+}
 
 /// One maintained package and the component project it
 /// lives in. The same package name may appear once per
@@ -142,12 +174,37 @@ impl<'a> LeapMaintenanceClient<'a> {
     /// (`16.0`): the composition the Leap project's meta
     /// records, read component by component. See the module
     /// docs for the record this reads and the shapes that
-    /// fail closed.
+    /// fail closed. A composition meta, component meta, or
+    /// branch head moving during the read retries the whole
+    /// read, at most [`MAX_SNAPSHOT_ATTEMPTS`] attempts in
+    /// total; movement on every attempt is an error, never
+    /// a set mixed from two states.
     pub fn maintained_packages(&self, release: &str) -> Result<MaintainedLeapSet, GeectlError> {
         validate_leap_release(release)?;
+        let mut moved = String::new();
+        for _ in 0..MAX_SNAPSHOT_ATTEMPTS {
+            match self.maintained_packages_once(release) {
+                Ok(set) => return Ok(set),
+                Err(SnapshotRead::Moved(description)) => moved = description,
+                Err(SnapshotRead::Failed(error)) => return Err(error),
+            }
+        }
+        Err(malformed(format!(
+            "{moved}: refusing a set mixed from two states after {MAX_SNAPSHOT_ATTEMPTS} attempts, retry the read"
+        )))
+    }
+
+    /// One maintained-set attempt: read the composition,
+    /// every component meta, and every component tree, then
+    /// re-read the composition meta, the component metas,
+    /// and the branch heads and report any movement for
+    /// the bounded retry in
+    /// [`LeapMaintenanceClient::maintained_packages`].
+    fn maintained_packages_once(&self, release: &str) -> Result<MaintainedLeapSet, SnapshotRead> {
         let leap_project = format!("openSUSE:Leap:{release}");
         let leap_meta = self.obs.project_meta(&leap_project)?;
         let component_projects = composition(&leap_project, &leap_meta)?;
+        let mut metas = Vec::with_capacity(component_projects.len());
         let mut components = Vec::with_capacity(component_projects.len());
         let mut packages = Vec::new();
         for project in &component_projects {
@@ -157,24 +214,56 @@ impl<'a> LeapMaintenanceClient<'a> {
                 self.obs.project_meta(project)?
             };
             let (component, rows) = self.component_packages(project, &meta)?;
+            metas.push(meta);
             components.push(component);
             packages.extend(rows);
         }
-        // No atomic snapshot across components: a branch that
-        // moved while later components were read makes the
-        // rows a mix of two states. Re-read every head and
-        // refuse a moved one; the caller retries the read.
+        // No atomic snapshot across components: a composition
+        // or component meta, or a branch, that moved while
+        // later components were read makes the rows a mix of
+        // two states. Re-read the metas and every head (the
+        // heads last, as the most volatile record) and report
+        // a moved one for the bounded retry. Only the fields
+        // this read consumes are compared — the composition
+        // paths and each meta's scmsync — so an unrelated meta
+        // edit (a title, a role) is not movement.
+        let reread_leap_meta = self.obs.project_meta(&leap_project)?;
+        // A re-read composition that no longer parses as one
+        // moved away from the composition just read; the
+        // retry surfaces the shape itself if it stands.
+        let reread_composition = composition(&leap_project, &reread_leap_meta).map_err(|_| {
+            SnapshotRead::Moved(format!(
+                "the {leap_project} composition meta moved during the maintained-set read"
+            ))
+        })?;
+        if reread_composition != component_projects || reread_leap_meta.scmsync != leap_meta.scmsync
+        {
+            return Err(SnapshotRead::Moved(format!(
+                "the {leap_project} composition meta moved during the maintained-set read"
+            )));
+        }
+        for (project, meta) in component_projects.iter().zip(&metas) {
+            if *project == leap_project {
+                continue;
+            }
+            let reread_meta = self.obs.project_meta(project)?;
+            if reread_meta.name != meta.name || reread_meta.scmsync != meta.scmsync {
+                return Err(SnapshotRead::Moved(format!(
+                    "the {project} meta moved during the maintained-set read"
+                )));
+            }
+        }
         for component in &components {
             let Some((owner, repo)) = component.repo.split_once('/') else {
-                return Err(malformed(format!(
+                return Err(SnapshotRead::Failed(malformed(format!(
                     "unexpected component repo {:?} for {}: not an owner/repo pair",
                     component.repo, component.project
-                )));
+                ))));
             };
             let head = self.gitea.branch_head(owner, repo, &component.branch)?;
             if head != component.head {
-                return Err(malformed(format!(
-                    "{} branch {} moved during the maintained-set read ({} -> {head}): refusing a set mixed from two states, retry the read",
+                return Err(SnapshotRead::Moved(format!(
+                    "{} branch {} moved during the maintained-set read ({} -> {head})",
                     component.project, component.branch, component.head
                 )));
             }
@@ -1247,23 +1336,168 @@ mod tests {
     fn maintained_packages_refuses_a_component_head_moving_during_the_read() {
         // Components are read one by one; a branch that moves
         // before the set is complete makes the set a mix of
-        // two states, so the read refuses instead of
-        // returning it as one set.
+        // two states. The read retries the whole set within
+        // its stated bound (three attempts) and refuses when
+        // the head moves on every attempt instead of
+        // returning a mix as one set.
         let moved = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let moved_json = format!(
+            r#"{{"name": "slfo-1.2", "commit": {{"id": "{moved}", "message": "head"}}, "protected": true}}"#
+        );
+        let head_json = branch_json("slfo-1.2");
         let http = http_with_set().with_get_sequence(
             "https://src.opensuse.org/api/v1/repos/products/SLFO/branches/slfo-1.2",
             &[
-                &branch_json("slfo-1.2"),
-                &format!(
-                    r#"{{"name": "slfo-1.2", "commit": {{"id": "{moved}", "message": "head"}}, "protected": true}}"#
-                ),
+                &head_json,
+                &moved_json,
+                &head_json,
+                &moved_json,
+                &head_json,
+                &moved_json,
             ],
         );
         let (obs, gitea) = client(&http);
         let err = LeapMaintenanceClient::new(&obs, &gitea)
             .maintained_packages("16.0")
-            .expect_err("a moved head must fail closed");
+            .expect_err("a head moving on every attempt must fail closed");
         assert!(err.to_string().contains("moved"), "{err}");
         assert!(err.to_string().contains("SUSE:SLFO:1.2"), "{err}");
+        assert!(err.to_string().contains("3 attempts"), "{err}");
+    }
+
+    #[test]
+    fn maintained_packages_retries_a_head_that_moves_then_settles() {
+        // One movement inside the bound is not a refusal: the
+        // whole set is re-read at the new head and returned
+        // once every re-read agrees.
+        let moved = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let moved_json = format!(
+            r#"{{"name": "slfo-1.2", "commit": {{"id": "{moved}", "message": "head"}}, "protected": true}}"#
+        );
+        let http = http_with_set()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/products/SLFO/branches/slfo-1.2",
+                &[
+                    &branch_json("slfo-1.2"),
+                    &moved_json,
+                    &moved_json,
+                    &moved_json,
+                ],
+            )
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/products/SLFO/git/trees/{moved}"),
+                &tree_json(&[("bash", "commit"), ("vim", "commit")]),
+            );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        let slfo = set
+            .components
+            .iter()
+            .find(|component| component.project == "SUSE:SLFO:1.2")
+            .unwrap();
+        assert_eq!(slfo.head, moved);
+    }
+
+    #[test]
+    fn maintained_packages_refuses_a_composition_moving_during_the_read() {
+        // The composition meta is re-read after the trees: a
+        // composition that changes under the read (here the
+        // component order flips on every attempt) refuses
+        // after the stated bound instead of returning a set
+        // composed from a meta that no longer stands.
+        let flipped = "<project name=\"openSUSE:Leap:16.0\">\
+         <scmsync>https://src.opensuse.org/openSUSE/Leap#leap-16.0</scmsync>\
+         <repository name=\"standard\"><arch>x86_64</arch>\
+         <path project=\"SUSE:SLFO:1.2\" repository=\"standard\"/>\
+         <path project=\"openSUSE:Backports:SLE-16.0\" repository=\"standard\"/>\
+         </repository></project>";
+        let http = http_with_set().with_get_sequence(
+            "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta",
+            &[
+                leap_meta(),
+                flipped,
+                leap_meta(),
+                flipped,
+                leap_meta(),
+                flipped,
+            ],
+        );
+        let (obs, gitea) = client(&http);
+        let err = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .expect_err("a composition moving on every attempt must fail closed");
+        assert!(err.to_string().contains("composition"), "{err}");
+        assert!(err.to_string().contains("moved"), "{err}");
+        assert!(err.to_string().contains("3 attempts"), "{err}");
+        let meta_reads = http
+            .get_calls()
+            .iter()
+            .filter(|(url, _)| url == "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta")
+            .count();
+        assert_eq!(meta_reads, 6, "base + re-read on each of 3 attempts");
+    }
+
+    #[test]
+    fn maintained_packages_retries_a_composition_that_moves_then_settles() {
+        // The retry re-reads the composition from scratch: a
+        // composition that flips once and then stands returns
+        // the set in the new composition order.
+        let flipped = "<project name=\"openSUSE:Leap:16.0\">\
+         <scmsync>https://src.opensuse.org/openSUSE/Leap#leap-16.0</scmsync>\
+         <repository name=\"standard\"><arch>x86_64</arch>\
+         <path project=\"SUSE:SLFO:1.2\" repository=\"standard\"/>\
+         <path project=\"openSUSE:Backports:SLE-16.0\" repository=\"standard\"/>\
+         </repository></project>";
+        let http = http_with_set().with_get_sequence(
+            "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta",
+            &[leap_meta(), flipped, flipped, flipped],
+        );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        let projects: Vec<&str> = set
+            .components
+            .iter()
+            .map(|component| component.project.as_str())
+            .collect();
+        assert_eq!(
+            projects,
+            vec![
+                "openSUSE:Leap:16.0",
+                "SUSE:SLFO:1.2",
+                "openSUSE:Backports:SLE-16.0"
+            ]
+        );
+    }
+
+    #[test]
+    fn maintained_packages_refuses_a_component_meta_moving_during_the_read() {
+        // A component meta naming a different maintained
+        // branch on the re-read is movement like a moved
+        // head: the rows were read from the repo record the
+        // meta no longer names, so the set refuses after the
+        // stated bound.
+        let before = component_meta(
+            "SUSE:SLFO:1.2",
+            "https://src.opensuse.org/products/SLFO#slfo-1.2",
+        );
+        let after = component_meta(
+            "SUSE:SLFO:1.2",
+            "https://src.opensuse.org/products/SLFO#slfo-1.3",
+        );
+        let http = http_with_set().with_get_sequence(
+            "https://api.opensuse.org/source/SUSE:SLFO:1.2/_meta",
+            &[&before, &after, &before, &after, &before, &after],
+        );
+        let (obs, gitea) = client(&http);
+        let err = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .expect_err("a component meta moving on every attempt must fail closed");
+        assert!(err.to_string().contains("SUSE:SLFO:1.2"), "{err}");
+        assert!(err.to_string().contains("moved"), "{err}");
+        assert!(err.to_string().contains("3 attempts"), "{err}");
     }
 }
