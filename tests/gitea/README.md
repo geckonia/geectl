@@ -58,9 +58,9 @@ Measured cold:
 - live test run: ~5s
 
 Total provisioning + test is ~20s, which is why this runs in the
-per-PR gate (the `test` job) rather than on a schedule like the OBS
-live job. The OBS instance is slow (source checkout +
-frontend build, minutes); Gitea is a single prebuilt image.
+per-PR gate (the `test` job) itself; the OBS live tests need their
+own `live` job because an OBS instance is slow (source checkout +
+frontend build, minutes) where Gitea is a single prebuilt image.
 
 ## The harness
 

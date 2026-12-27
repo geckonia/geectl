@@ -1,7 +1,7 @@
 //! End-to-end flow tests: a submit request travelling home → devel →
 //! Factory, and a maintenance update filed on either forge.
 //!
-//! These are layer 2 of the testing design (see
+//! These are layer 3 of the testing design (see
 //! `docs/architecture.md`): live tests against real (temporary)
 //! instances, asserting on **server state** — whatever geectl files
 //! must reflect what the server actually holds. The flows file real

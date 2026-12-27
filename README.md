@@ -281,17 +281,26 @@ fn main() -> Result<(), GeectlError> {
 
 ## Live tests
 
-Beyond the per-PR fixture tests, a `live` workflow runs
-live tests against a real (temporary) OBS instance, on every pull
-request, weekly on Mondays 06:00 UTC and on demand. It spins up the instance from the OBS
-project's own development containers, runs the tests in
-`tests/live.rs` against it, and tears it down. The assertions are
-on server state — what geectl reads must reflect what the server
-actually holds — which is what catches drift as OBS changes underneath
-us.
+Beyond the per-PR fixture tests, a `live` workflow runs live tests
+against real (temporary) instances, on every pull request, on every
+push to `main`, weekly on Mondays 06:00 UTC and on demand. It spins
+up two OBS instances from the OBS project's own development
+containers plus a disposable Gitea instance, runs the `live`,
+`live_obs`, `live_cross_instance` and `e2e_flow` test targets and
+the live-gated `cli_gitea` library tests against them, and tears
+everything down. The assertions are on server state — what geectl
+reads and files must reflect what the servers actually hold — which
+is what catches drift as OBS and Gitea change underneath us. The
+live Gitea tests (`tests/gitea.rs`) run separately in the per-PR
+`test` job, against their own disposable instance.
 
-The job is a required status check: it gates PRs. The provisioning lives in
-`tests/live/` (see its README).
+The `live` job is a required status check: it gates PRs. The OBS
+provisioning lives in `tests/live/` and the Gitea provisioning in
+`tests/gitea/` (see their READMEs). Two further live jobs do not
+gate PRs: `scmsync-live` (the Gitea↔OBS scmsync bridge harness,
+weekly and on demand) and `local-build-live` (preserved-root chroot
+tests against the real Leap projects, on pushes to `main`, weekly
+and on demand — never on pull requests).
 
 ## Distribution
 

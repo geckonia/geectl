@@ -1,6 +1,6 @@
-# Live tests: scheduled live tests against a live OBS instance.
+# Live tests against temporary OBS and Gitea instances.
 #
-# This is layer 2 of the testing design (see docs/architecture.md). It
+# This is layer 3 of the testing design (see docs/architecture.md). It
 # spins up a real (temporary) OBS instance from the OBS project's own
 # development containers, runs the live tests in `tests/live.rs`,
 # `tests/live_obs.rs`, `tests/live_cross_instance.rs`, and

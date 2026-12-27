@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Provision a live OBS instance for geectl's scheduled live tests.
+# Provision a live OBS instance for geectl's live tests.
 #
 # What it does:
 #   1. Clones the OBS source (depth 1) if it is not already present

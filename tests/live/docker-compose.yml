@@ -1,4 +1,4 @@
-# Live OBS instance for geectl's scheduled live tests.
+# Live OBS instance for geectl's live tests.
 #
 # This is the OBS project's own development container setup, trimmed to
 # what the live tests need: the database, the cache, the backend, and
