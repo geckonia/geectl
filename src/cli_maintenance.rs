@@ -1,5 +1,6 @@
 //! `maintenance` — the maintenance command group: the maintained-instances
-//! listing, maintenance branching, and maintenance submission. The
+//! listing, the maintained Leap package set, maintenance branching,
+//! and maintenance submission. The
 //! listing and branching are thin over `ObsClient`; submission files
 //! through the unified pull-request surface (`PullRequestClient`),
 //! so one operation files an OBS maintenance incident or a Gitea
@@ -34,6 +35,7 @@ use crate::gitea::{
     GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PrCreateOptions, parse_gitea_repo,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
+use crate::leap_maintenance::{LeapMaintenanceClient, MaintainedLeapSet};
 use crate::obs::{
     DryRun, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult,
     MaintenanceIncidentPayload, MaintenanceIncidentResult,
@@ -56,6 +58,14 @@ pub enum MaintenanceCommand {
     /// the OBS:Maintained attribute that the package exists in, with
     /// where a branch would land. Read-only; requires OBS credentials.
     MaintainedInstances(InstancesArgs),
+    /// List the maintained package set of a git-maintained Leap
+    /// release: every package in the component projects the Leap
+    /// project's meta records (the Leap project itself, its
+    /// Backports and SLFO components), read from each component
+    /// repo's tree at its maintained branch. A release with no
+    /// recorded composition fails closed. Read-only; requires OBS
+    /// and Gitea credentials.
+    MaintainedLeapPackages(LeapPackagesArgs),
     /// Branch a maintained package into its maintenance branch project
     /// and report where it landed. A mutation: dry-run is the default
     /// (only the plan is printed); the global `--live` performs the
@@ -180,6 +190,15 @@ pub struct InstancesArgs {
     update_project_attribute: Option<String>,
 }
 
+/// Arguments for `maintenance maintained-leap-packages`.
+#[derive(Debug, Args)]
+pub struct LeapPackagesArgs {
+    /// The Leap release whose maintained package set to list
+    /// (`16.0`, `16.1`).
+    #[arg(long)]
+    release: String,
+}
+
 /// Arguments for `maintenance maintenance-branch`.
 #[derive(Debug, Args)]
 pub struct BranchArgs {
@@ -292,6 +311,9 @@ pub fn run_maintenance(
         MaintenanceCommand::MaintainedInstances(args) => {
             maintained_instances(args, debug, instance)
         }
+        MaintenanceCommand::MaintainedLeapPackages(args) => {
+            maintained_leap_packages(args, debug, instance)
+        }
         MaintenanceCommand::MaintenanceBranch(args) => {
             maintenance_branch(args, debug, live, instance)
         }
@@ -343,6 +365,60 @@ fn maintained_instances(
     });
     let text = render_instances_text(&args.package, &instances)?;
     Ok(CommandOutput::new(payload, text))
+}
+
+fn maintained_leap_packages(
+    args: LeapPackagesArgs,
+    debug: &Debug,
+    instance: Option<&str>,
+) -> Result<CommandOutput, GeectlError> {
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let obs = crate::cli_arms::obs_client_from(&http, debug, instance)?;
+    let gitea = crate::cli_gitea::gitea_client(&http, debug, instance)?;
+    let set = LeapMaintenanceClient::new(&obs, &gitea).maintained_packages(&args.release)?;
+    let payload = leap_packages_json(&set);
+    let text = render_leap_packages_text(&set)?;
+    Ok(CommandOutput::new(payload, text))
+}
+
+/// The maintained Leap set as JSON: the release, the Leap
+/// project, the component records the set was read from, and
+/// one row per maintained package with its component project.
+fn leap_packages_json(set: &MaintainedLeapSet) -> Value {
+    json!({
+        "release": set.release,
+        "project": set.project,
+        "count": set.packages.len(),
+        "components": set.components.iter().map(|component| json!({
+            "project": component.project,
+            "repo": component.repo,
+            "branch": component.branch,
+            "head": component.head,
+            "packages": component.packages,
+        })).collect::<Vec<_>>(),
+        "packages": set.packages.iter().map(|row| json!({
+            "project": row.project,
+            "package": row.package,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Render the maintained Leap set as a table under the
+/// coordinate header: the release, the Leap project, and the
+/// package count, then one row per package.
+fn render_leap_packages_text(set: &MaintainedLeapSet) -> Result<String, GeectlError> {
+    let rows: Vec<[String; 2]> = set
+        .packages
+        .iter()
+        .map(|row| [row.project.clone(), row.package.clone()])
+        .collect();
+    let table = render_table_array(["PROJECT", "PACKAGE"], &rows)?;
+    Ok(format!(
+        "release: {}\nproject: {}\ncount: {}\n{table}",
+        set.release,
+        set.project,
+        set.packages.len()
+    ))
 }
 
 /// One maintained instance as JSON. A missing devel project/package
@@ -1333,6 +1409,7 @@ mod tests {
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1360,6 +1437,7 @@ mod tests {
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1388,6 +1466,7 @@ mod tests {
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1410,6 +1489,7 @@ mod tests {
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
         match maintenance_command(&[
             "geectl",
@@ -1426,6 +1506,7 @@ mod tests {
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1445,6 +1526,7 @@ mod tests {
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1468,6 +1550,7 @@ mod tests {
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1494,6 +1577,7 @@ mod tests {
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1516,6 +1600,7 @@ mod tests {
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1727,6 +1812,7 @@ mod tests {
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
         match maintenance_command(&[
             "geectl",
@@ -1755,6 +1841,7 @@ mod tests {
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -2082,6 +2169,7 @@ mod tests {
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
             MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintainedLeapPackages(_) => panic!("wrong subcommand"),
         }
         assert!(dry_run_for(false, &Debug::disabled()).enabled());
         assert!(!dry_run_for(true, &Debug::disabled()).enabled());
@@ -2111,7 +2199,9 @@ mod tests {
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
-            MaintenanceCommand::PatchinfoCreate(_) | MaintenanceCommand::PatchinfoUpdate(_) => {
+            MaintenanceCommand::PatchinfoCreate(_)
+            | MaintenanceCommand::PatchinfoUpdate(_)
+            | MaintenanceCommand::MaintainedLeapPackages(_) => {
                 panic!("wrong subcommand")
             }
         }
@@ -2233,6 +2323,55 @@ mod tests {
             render_instances_text("foo", &[]).expect("table renders"),
             "no maintained instances for foo"
         );
+    }
+
+    #[test]
+    fn maintained_leap_packages_parses_the_release() {
+        match maintenance_command(&[
+            "geectl",
+            "maintenance",
+            "maintained-leap-packages",
+            "--release",
+            "16.0",
+        ]) {
+            MaintenanceCommand::MaintainedLeapPackages(args) => {
+                assert_eq!(args.release, "16.0");
+            }
+            _ => panic!("wrong subcommand"),
+        }
+    }
+
+    #[test]
+    fn leap_packages_payload_and_text_agree() {
+        let set = MaintainedLeapSet {
+            release: "16.0".to_string(),
+            project: "openSUSE:Leap:16.0".to_string(),
+            components: vec![crate::leap_maintenance::MaintainedLeapComponent {
+                project: "SUSE:SLFO:1.2".to_string(),
+                repo: "products/SLFO".to_string(),
+                branch: "slfo-1.2".to_string(),
+                head: "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68"
+                    .to_string(),
+                packages: 1,
+            }],
+            packages: vec![crate::leap_maintenance::MaintainedLeapPackage {
+                project: "SUSE:SLFO:1.2".to_string(),
+                package: "bash".to_string(),
+            }],
+        };
+        let payload = leap_packages_json(&set);
+        assert_eq!(payload["release"], "16.0");
+        assert_eq!(payload["project"], "openSUSE:Leap:16.0");
+        assert_eq!(payload["count"], 1);
+        assert_eq!(payload["components"][0]["repo"], "products/SLFO");
+        assert_eq!(payload["packages"][0]["package"], "bash");
+        let text = render_leap_packages_text(&set).expect("table renders");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "release: 16.0");
+        assert_eq!(lines[1], "project: openSUSE:Leap:16.0");
+        assert_eq!(lines[2], "count: 1");
+        assert!(lines[4].contains("SUSE:SLFO:1.2"), "text:\n{text}");
+        assert!(lines[4].contains("bash"), "text:\n{text}");
     }
 
     #[test]
