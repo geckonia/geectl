@@ -22,8 +22,8 @@ use crate::gitea_tree::GiteaTreeView;
 use crate::obs::payload::MAX_GITEA_FORWARD_NAME_CHARS;
 use crate::obs::request::{
     AcceptCleanup, AcceptCleanupOutcome, CommentAnchor, ForwardActionResult, ForwardResult,
-    Request, RequestAction, RequestSearch, RequestState, ReviewState, ReviewTarget,
-    validate_comment_body_and_parent, validate_request_id,
+    Request, RequestAction, RequestActionDiff, RequestSearch, RequestState, ReviewState,
+    ReviewTarget, validate_comment_body_and_parent, validate_request_id,
 };
 use crate::obs::{
     BuildResults, CveId, DryRun, ForwardLine, FreshnessOutcome, InstanceBuildResults,
@@ -404,6 +404,34 @@ pub struct PullRequestAction {
     /// Where the change goes to.
     #[serde(default)]
     pub target: PullRequestEndpoint,
+}
+
+/// One action of a pull request with its typed source diff: the
+/// action kind and endpoints (the target endpoint's `commit` is
+/// the exact target revision — srcmd5 — the diff was computed
+/// against, the source endpoint's the source srcmd5), plus the
+/// per-file diff itself. `diff` is `None` only for an action the
+/// server renders no sourcediff for (a role or bugowner action);
+/// a consumer that acts on the change fails closed on `None`
+/// for any action kind it cannot judge without a diff, instead
+/// of acting on the first action's view of a multi-action
+/// request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestActionDiff {
+    /// The action's index in the request, in server order.
+    pub index: usize,
+    /// The action kind, as the backend names it (see
+    /// [`PullRequestAction::kind`]).
+    pub kind: String,
+    /// Where the change comes from; `commit` is the source
+    /// srcmd5 the diff was computed from, when a diff exists.
+    pub source: PullRequestEndpoint,
+    /// Where the change goes to; `commit` is the exact target
+    /// revision (srcmd5) the diff was computed against, when a
+    /// diff exists — the revision a consumer pins before acting.
+    pub target: PullRequestEndpoint,
+    /// The typed per-action diff, when the server rendered one.
+    pub diff: Option<RequestActionDiff>,
 }
 
 /// One pull request, read the same way on both backends. Fields a
@@ -1993,6 +2021,99 @@ impl<'a> PullRequestClient<'a> {
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
                 gitea.pr_diff(owner, repo, *number)
             }
+        }
+    }
+
+    /// Read the typed per-action diffs of a pull request, one
+    /// entry per action in server order: each action's kind and
+    /// endpoints with the exact target revision the diff was
+    /// computed against, and the per-file diff. OBS only: a
+    /// Gitea pull request is single-action by construction and
+    /// its unified diff is [`PullRequestClient::diff`], so a
+    /// Gitea ref is refused instead of fabricating per-action
+    /// entries. This is the surface that un-gates multi-action
+    /// OBS acts for a consumer: every action carries its own
+    /// target revision and diff, so the consumer binds the act
+    /// to all of them and fails closed on any action whose diff
+    /// is `None` or whose endpoints do not match the action it
+    /// reviewed.
+    pub fn action_diffs(
+        &self,
+        reference: &PullRequestRef,
+    ) -> Result<Vec<PullRequestActionDiff>, GeectlError> {
+        match reference {
+            PullRequestRef::Obs(id) => {
+                let obs = self.obs.ok_or_else(missing_obs_arm)?;
+                let request = obs.show_request_with_action_diffs(&id.to_string())?;
+                let pull_request = PullRequest::from_obs(&request)?;
+                // The diff read aligns by index; a document whose
+                // diffs do not align with its actions is refused
+                // whole rather than zipped into a partial view.
+                if request.action_diffs.len() != request.actions.len() {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "OBS diff document for request {id} carries {} action diff(s) for {} action(s)",
+                            request.action_diffs.len(),
+                            request.actions.len()
+                        ),
+                    ));
+                }
+                // A sourcediff naming different endpoints than
+                // its action is a document that does not describe
+                // this request's change: refuse whole instead of
+                // pinning a target revision from another package.
+                for (action, diff) in pull_request.actions.iter().zip(&request.action_diffs) {
+                    let Some(diff) = diff else { continue };
+                    for (endpoint, side) in [
+                        (diff.old.as_ref(), &action.target),
+                        (diff.new.as_ref(), &action.source),
+                    ] {
+                        if let Some(endpoint) = endpoint
+                            && !side.repository.is_empty()
+                            && format!("{}/{}", endpoint.project, endpoint.package)
+                                != side.repository
+                        {
+                            return Err(GeectlError::new(
+                                ErrorKind::ServerError,
+                                format!(
+                                    "OBS diff document for request {id} diffs {}/{} beside an action on {}",
+                                    endpoint.project, endpoint.package, side.repository
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Ok(pull_request
+                    .actions
+                    .into_iter()
+                    .zip(request.action_diffs)
+                    .enumerate()
+                    .map(|(index, (action, diff))| {
+                        let mut source = action.source;
+                        let mut target = action.target;
+                        if let Some(diff) = &diff {
+                            if let Some(new) = &diff.new {
+                                source.commit = Some(new.srcmd5.clone());
+                            }
+                            if let Some(old) = &diff.old {
+                                target.commit = Some(old.srcmd5.clone());
+                            }
+                        }
+                        PullRequestActionDiff {
+                            index,
+                            kind: action.kind,
+                            source,
+                            target,
+                            diff,
+                        }
+                    })
+                    .collect())
+            }
+            PullRequestRef::Gitea { .. } => Err(GeectlError::new(
+                ErrorKind::UnsupportedFlagForBackend,
+                "per-action diffs do not apply to a Gitea pull request: it carries one action and its unified diff is the diff read",
+            )),
         }
     }
 
@@ -8835,6 +8956,64 @@ mod tests {
             .expect_err("--xml on a Gitea ref must fail");
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--xml"));
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn action_diffs_obs_carry_per_action_target_revision_and_diff() {
+        let xml = r#"<request creator="alice" id="1398977">
+  <action type="submit">
+    <source project="home:alice" package="foo" rev="3"/>
+    <target project="devel:example" package="foo"/>
+    <sourcediff key="aaa">
+      <old project="devel:example" package="foo" rev="7" srcmd5="11111111111111111111111111111111"/>
+      <new project="home:alice" package="foo" rev="3" srcmd5="22222222222222222222222222222222"/>
+      <files><file state="changed"><old name="foo.spec" md5="33333333333333333333333333333333" size="1"/><new name="foo.spec" md5="44444444444444444444444444444444" size="2"/><diff lines="1">+x
+</diff></file></files>
+    </sourcediff>
+  </action>
+  <action type="add_role">
+    <target project="devel:example" package="bar"/>
+    <person name="bob" role="maintainer"/>
+  </action>
+  <state name="new" when="2026-12-27T00:00:00" who="alice"/>
+</request>"#;
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request/1398977?cmd=diff&view=xml",
+            xml,
+        );
+        let obs = obs_client(&http);
+        let diffs = PullRequestClient::new(Some(&obs), None)
+            .action_diffs(&obs_ref())
+            .expect("action diffs read");
+        assert_eq!(diffs.len(), 2);
+        assert_eq!(diffs[0].index, 0);
+        assert_eq!(diffs[0].kind, "submit");
+        assert_eq!(
+            diffs[0].target.commit.as_deref(),
+            Some("11111111111111111111111111111111"),
+            "target commit is the exact revision the diff was computed against"
+        );
+        assert_eq!(
+            diffs[0].source.commit.as_deref(),
+            Some("22222222222222222222222222222222")
+        );
+        assert_eq!(diffs[0].diff.as_ref().map(|d| d.files.len()), Some(1));
+        assert_eq!(diffs[1].kind, "add_role");
+        assert!(
+            diffs[1].diff.is_none(),
+            "a non-differ action carries no diff"
+        );
+    }
+
+    #[test]
+    fn action_diffs_gitea_is_refused() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = PullRequestClient::new(None, Some(&gitea))
+            .action_diffs(&gitea_ref())
+            .expect_err("per-action diffs on a Gitea ref must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(http.get_calls().is_empty());
     }
 
