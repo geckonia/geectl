@@ -797,7 +797,10 @@ fn request_forward_check_due_verdict_exits_49() {
     // A complete run whose verdict needs action exits 49: the
     // stub answers every forward-check read for one pair over
     // the authenticated routes — no
-    // own requests, the devel tree holds one spec, no forwards,
+    // own requests, no Factory package records the devel pair
+    // (git-backed shape: the reverse search is empty and the
+    // by-name Factory read covers it), the devel tree holds
+    // one spec, no forwards,
     // Factory holds the package with different files, and the
     // user maintains the package — so the verdict is DUE and the
     // process exits 49, not 0.
@@ -811,6 +814,11 @@ fn request_forward_check_due_verdict_exits_49() {
                     (200, "<collection matches=\"0\"></collection>"),
                     (200, "<collection matches=\"0\"></collection>"),
                 ],
+            ),
+            (
+                "GET",
+                "/search/package",
+                &[(200, "<collection matches=\"0\"></collection>")],
             ),
             (
                 "GET",
