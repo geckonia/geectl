@@ -939,19 +939,44 @@ impl<'a> SpecDocument<'a> {
     /// hazard split: the model names hazards, the consumer
     /// refuses by its own policy.
     pub fn changelog(&self) -> Option<ChangelogSection<'_>> {
-        let (index, line) = self.lines.iter().enumerate().find(|(_, line)| {
-            line.macro_depth == 0
-                && matches!(
-                    &line.kind,
-                    LineKind::Section(SectionLine {
-                        kind: SectionKind::Changelog,
-                        ..
-                    })
-                )
-        })?;
-        let LineKind::Section(directive) = &line.kind else {
-            unreachable!("matched a section line above")
+        // A line continued from the previous line by a
+        // trailing backslash (a `%define`/`%global`/`%dnl`
+        // body, chained as long as each line continues) is
+        // that line's text, not a top-level directive,
+        // whatever its shape.
+        let continued = |index: usize| {
+            index > 0 && {
+                let previous = self.lines[index - 1].text.trim_end();
+                (previous.len() - previous.trim_end_matches('\\').len()) % 2 == 1
+                    && previous.ends_with('\\')
+            }
         };
+        // Candidate by token, not line kind: a continued
+        // or macro-body `%changelog` spelling still flips
+        // the document model's changelog stop, so the real
+        // directive after it classifies as body prose.
+        let (index, line, directive) =
+            self.lines.iter().enumerate().find_map(|(index, line)| {
+                if line.macro_depth > 0 || continued(index) {
+                    return None;
+                }
+                let (token, args) = first_token(line.text)?;
+                if SectionKind::classify(token) != Some(SectionKind::Changelog) {
+                    return None;
+                }
+                let indent = line.text.len() - line.text.trim_start().len();
+                let token_at = line.span.start + indent;
+                Some((
+                    index,
+                    line,
+                    SectionLine {
+                        kind: SectionKind::Changelog,
+                        token,
+                        token_span: token_at..token_at + token.len(),
+                        args,
+                    },
+                ))
+            })?;
         let mut hazards = Vec::new();
         if line.conditional_depth() > 0 {
             hazards.push(ChangelogHazard::Guarded {
@@ -964,15 +989,19 @@ impl<'a> SpecDocument<'a> {
         if !line.context_exact {
             hazards.push(ChangelogHazard::InexactContext);
         }
+        for before in &self.lines[..index] {
+            if before.conditional_issue.is_some() {
+                hazards.push(ChangelogHazard::ConditionalIssue {
+                    line: before.number,
+                });
+            }
+        }
         for body_line in &self.lines[index + 1..] {
             let trimmed = body_line.text.trim_start();
-            let shaped = trimmed.strip_prefix('%').is_some_and(|rest| {
-                rest.starts_with(['{', '('])
-                    || rest
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-            });
+            // Any `%`-initial line but a literal `%%`:
+            // `%word`, `%{...}`, `%?name`, `%!?name`,
+            // `%[expr]`, and kin can all expand or direct.
+            let shaped = trimmed.starts_with('%') && !trimmed.starts_with("%%");
             if shaped {
                 hazards.push(ChangelogHazard::DirectiveInBody {
                     line: body_line.number,
@@ -1032,6 +1061,14 @@ pub enum ChangelogHazard {
         /// The 1-based line number of the shaped line.
         line: usize,
     },
+    /// Invalid conditional structure before the directive
+    /// (unmatched `%endif`, duplicate `%else`, `%elif`
+    /// after `%else`): the guard structure the section
+    /// stands in is not well-formed.
+    ConditionalIssue {
+        /// The 1-based line number of the invalid directive.
+        line: usize,
+    },
     /// Conditional blocks are still open at the end of the
     /// document, so the section's guard structure never
     /// closes.
@@ -1049,24 +1086,26 @@ pub enum ChangelogHazard {
 /// hazards ([`ChangelogSection::is_literal`]) is exactly
 /// the text after an unguarded, argument-free, exact
 /// `%changelog` directive with no directive-shaped line in
-/// it, so replacing that span cannot swallow a section,
-/// conditional, or side effect the model can see.
-/// Generation the model cannot see (an `%include` or macro
-/// expansion elsewhere introducing a section) stays the
-/// consumer's hazard scan, never silently covered here.
+/// it, so replacing that span cannot swallow a section or
+/// conditional the model can see. Generation and macro
+/// side effects — an `%include` or expansion elsewhere or
+/// inside the body text introducing a section or defining
+/// a macro — stay the consumer's hazard scan, never
+/// silently covered here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChangelogSection<'a> {
     /// The 1-based line number of the directive.
     pub directive_line: usize,
     /// The directive as written.
-    pub directive: &'a SectionLine<'a>,
+    pub directive: SectionLine<'a>,
     /// Byte range of the body: after the directive line's
     /// terminator, to the end of the document.
     pub body: Range<usize>,
     /// The body text as written.
     pub body_text: &'a str,
-    /// Every hazard on the span, in line order.
+    /// Every hazard on the span: directive hazards first,
+    /// body hazards in line order, unclosed last.
     pub hazards: Vec<ChangelogHazard>,
 }
 
@@ -2502,6 +2541,45 @@ Prose Name: not a tag read
                 ChangelogHazard::DirectiveInBody { line: 4 },
                 ChangelogHazard::DirectiveInBody { line: 6 },
             ]
+        );
+
+        // Macro-expansion openings in the body are hazards;
+        // a literal %% line stays literal.
+        let doc =
+            parse_document("Name: foo\n%changelog\n%% literal\n%?name\n%!?name\n%[1+1]\n  %-x\n");
+        let section = doc.changelog().expect("changelog");
+        assert_eq!(
+            section.hazards,
+            [
+                ChangelogHazard::DirectiveInBody { line: 4 },
+                ChangelogHazard::DirectiveInBody { line: 5 },
+                ChangelogHazard::DirectiveInBody { line: 6 },
+                ChangelogHazard::DirectiveInBody { line: 7 },
+            ]
+        );
+
+        // A backslash-continued %changelog is definition
+        // body text and opens no section; the real one
+        // after it does.
+        for opener in ["%define foo \\", "%global foo \\", "%dnl \\"] {
+            let text = format!("{opener}\n%changelog\n- entry\n");
+            let doc = parse_document(&text);
+            assert!(doc.changelog().is_none(), "{opener}");
+        }
+        let doc = parse_document("%define foo \\\\ \n%changelog\n- entry\n");
+        assert!(doc.changelog().is_some());
+        let doc = parse_document("%define foo \\\n%changelog\nName: foo\n%changelog\n- entry\n");
+        let section = doc.changelog().expect("changelog");
+        assert_eq!(section.directive_line, 4);
+        assert!(section.is_literal(), "{:?}", section.hazards);
+
+        // Invalid conditional structure before the directive
+        // is a hazard.
+        let doc = parse_document("%endif\n%changelog\n- entry\n");
+        let section = doc.changelog().expect("changelog");
+        assert_eq!(
+            section.hazards,
+            [ChangelogHazard::ConditionalIssue { line: 1 }]
         );
 
         // CRLF directive terminator is not body text.
