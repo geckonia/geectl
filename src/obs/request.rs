@@ -1094,6 +1094,101 @@ impl RequestAction {
     }
 }
 
+/// One side of a per-action source diff: the package the diff was
+/// computed against (`old`, the action's target at diff time) or
+/// from (`new`, the action's source), with the revision and the
+/// srcmd5 the server diffed. The `old` srcmd5 is the exact target
+/// revision the diff binds to: a consumer acting on the diff pins
+/// it, so a target that moved after the diff was computed is a
+/// different change, never silently the reviewed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestActionDiffEndpoint {
+    /// The project on this side of the diff.
+    pub project: String,
+    /// The package on this side of the diff.
+    pub package: String,
+    /// The revision the server diffed, as rendered.
+    pub rev: String,
+    /// The srcmd5 of the revision the server diffed.
+    pub srcmd5: String,
+}
+
+/// One file side of a per-action diff entry: the file's name, md5,
+/// and size on that side. An added file has no `old` side and a
+/// deleted file no `new` side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestActionDiffFileSide {
+    /// The file name.
+    pub name: String,
+    /// The file's md5 on this side.
+    pub md5: String,
+    /// The file's size in bytes on this side.
+    pub size: u64,
+}
+
+/// One file entry of a per-action source diff: how the file
+/// changed (`state`, as the server spells it — `changed`, `added`,
+/// `deleted`, …), both sides when they exist, and the unified diff
+/// text the server rendered for the file (empty for a binary or
+/// unchanged-content entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestActionDiffFile {
+    /// The change state, as the server spells it.
+    pub state: String,
+    /// The target-side file, when it existed before.
+    pub old: Option<RequestActionDiffFileSide>,
+    /// The source-side file, when it exists after.
+    pub new: Option<RequestActionDiffFileSide>,
+    /// The diff line count the server reports for `diff_text`.
+    pub diff_lines: u64,
+    /// The unified diff text for this file, unescaped.
+    pub diff_text: String,
+}
+
+/// One issue a per-action source diff names (from the changelog
+/// entries the diff carries), as the server renders it. Carried
+/// typed so a consumer never re-parses the diff XML for them; the
+/// queue's own CVE judgement stays the consumer's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestActionDiffIssue {
+    /// The issue state, as the server spells it.
+    pub state: String,
+    /// The tracker naming the issue.
+    pub tracker: String,
+    /// The issue name on the tracker.
+    pub name: String,
+    /// The rendered label.
+    pub label: String,
+    /// The issue URL, as rendered.
+    pub url: String,
+}
+
+/// The typed per-action source diff the server injects into a
+/// request document read with `cmd=diff&view=xml` (the
+/// `<sourcediff>` element): the endpoints it diffed — `old` is the
+/// action's target at its exact diffed revision, `new` the
+/// action's source — the per-file entries, and the issues the
+/// diff names. One entry per action, aligned with
+/// [`Request::actions`] in [`Request::action_diffs`]; an action
+/// the server renders no diff for (a role or bugowner action, or
+/// any action in a plain `show_request` read) carries `None`
+/// there, never a fabricated empty diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestActionDiff {
+    /// The server's diff key for this action.
+    pub key: String,
+    /// The target side the diff was computed against, when the
+    /// server renders one (absent for a brand-new package).
+    pub old: Option<RequestActionDiffEndpoint>,
+    /// The source side the diff was computed from, when the
+    /// server renders one (absent for a deletion).
+    pub new: Option<RequestActionDiffEndpoint>,
+    /// The per-file diff entries, in server order.
+    pub files: Vec<RequestActionDiffFile>,
+    /// The issues the diff names, in server order.
+    pub issues: Vec<RequestActionDiffIssue>,
+}
+
 /// The `<state>` element of a request: the state it is in now, who
 /// put it there, and when. The `comment` is the message left with the
 /// last state change; it is empty when the change carried none.
@@ -1179,6 +1274,15 @@ pub struct Request {
     pub description: String,
     /// What the request does, in order.
     pub actions: Vec<RequestAction>,
+    /// The typed per-action source diffs, aligned with `actions`
+    /// by index: `Some` only where the document carried a
+    /// `<sourcediff>` for that action (a `cmd=diff&view=xml`
+    /// read — see [`ObsClient::show_request_with_action_diffs`]).
+    /// Empty when the document carried no diffs at all (a plain
+    /// `show_request` read): empty means "not read", never "no
+    /// change", so a consumer that needs the diffs checks the
+    /// length against `actions` and fails closed on a mismatch.
+    pub action_diffs: Vec<Option<RequestActionDiff>>,
     /// The request's priority, when the document carries one. The
     /// server omits the default `moderate` from its output.
     pub priority: Option<RequestPriority>,
@@ -1224,8 +1328,17 @@ impl Request {
             xml_escape(&self.creator),
             self.id
         ));
-        for action in &self.actions {
-            out.push_str(&action_to_xml(action));
+        for (index, action) in self.actions.iter().enumerate() {
+            let mut rendered = action_to_xml(action);
+            // The sourcediff renders inside its action, before the
+            // closing tag, so a diff document round-trips
+            // structurally like every other part of the request.
+            if let Some(Some(diff)) = self.action_diffs.get(index)
+                && let Some(close) = rendered.rfind("</action>")
+            {
+                rendered.insert_str(close, &sourcediff_to_xml(diff));
+            }
+            out.push_str(&rendered);
         }
         if let Some(priority) = self.priority {
             out.push_str(&format!("  <priority>{}</priority>\n", priority.as_str()));
@@ -1469,6 +1582,7 @@ pub fn parse_request(xml: &str) -> Option<Request> {
         return None;
     }
     let mut actions = Vec::new();
+    let mut action_diffs: Vec<Option<RequestActionDiff>> = Vec::new();
     let mut has_action_element = false;
     let mut has_submit_element = false;
     let mut state: Option<RequestStateInfo> = None;
@@ -1483,11 +1597,14 @@ pub fn parse_request(xml: &str) -> Option<Request> {
         match child.name {
             "action" => {
                 has_action_element = true;
-                actions.push(parse_action(&child)?);
+                let (action, diff) = parse_action(&child)?;
+                actions.push(action);
+                action_diffs.push(diff);
             }
             "submit" => {
                 has_submit_element = true;
                 actions.push(parse_legacy_submit(&child)?);
+                action_diffs.push(None);
             }
             "state" => {
                 if state.is_some() {
@@ -1546,6 +1663,15 @@ pub fn parse_request(xml: &str) -> Option<Request> {
         title,
         description,
         actions,
+        // A document with no sourcediff anywhere reads as "diffs
+        // not read" (empty), not as one None per action: the two
+        // states must stay distinguishable for a consumer that
+        // fails closed on unread diffs.
+        action_diffs: if action_diffs.iter().all(Option::is_none) {
+            Vec::new()
+        } else {
+            action_diffs
+        },
         priority,
         state: state?,
         reviews,
@@ -1629,19 +1755,222 @@ fn parse_root<'a>(xml: &'a str, name: &'a str) -> Option<Element<'a>> {
 /// variant; anything else fails. Each variant takes exactly the
 /// children the server renders for it — a missing required child, a
 /// duplicated singleton, or an unknown child fails the action.
-fn parse_action(element: &Element<'_>) -> Option<RequestAction> {
+fn parse_action(element: &Element<'_>) -> Option<(RequestAction, Option<RequestActionDiff>)> {
     let action_type = attr_value(element.attrs, "type")?;
-    match action_type {
-        "submit" => parse_submit_action(element),
-        "delete" => parse_delete_action(element),
-        "add_role" => parse_add_role_action(element),
-        "set_bugowner" => parse_set_bugowner_action(element),
-        "change_devel" => parse_change_devel_action(element),
-        "maintenance_incident" | "maintenance_release" | "release" => {
-            parse_source_target_action(element, action_type)
+    // The sourcediff rides only the differ actions (submit,
+    // delete, and the source/target maintenance and release
+    // shapes): a sourcediff on any other action is a shape this
+    // library does not model, so the document is refused rather
+    // than the diff dropped or misattributed.
+    let diff = match action_type {
+        "submit" | "delete" | "maintenance_incident" | "maintenance_release" | "release" => {
+            action_sourcediff(element)?
         }
-        _ => None,
+        "add_role" | "set_bugowner" | "change_devel" => {
+            if child_elements(element.inner)?
+                .iter()
+                .any(|child| child.name == "sourcediff")
+            {
+                return None;
+            }
+            None
+        }
+        _ => return None,
+    };
+    let action = match action_type {
+        "submit" => parse_submit_action(element)?,
+        "delete" => parse_delete_action(element)?,
+        "add_role" => parse_add_role_action(element)?,
+        "set_bugowner" => parse_set_bugowner_action(element)?,
+        "change_devel" => parse_change_devel_action(element)?,
+        "maintenance_incident" | "maintenance_release" | "release" => {
+            parse_source_target_action(element, action_type)?
+        }
+        _ => return None,
+    };
+    Some((action, diff))
+}
+
+/// Parse the `<sourcediff>` child of an action element, when it
+/// carries one: at most one, and a malformed one fails the whole
+/// action — a diff read partially is a change reviewed partially.
+fn action_sourcediff(element: &Element<'_>) -> Option<Option<RequestActionDiff>> {
+    let mut diff: Option<RequestActionDiff> = None;
+    for child in child_elements(element.inner)? {
+        if child.name != "sourcediff" {
+            continue;
+        }
+        if diff.is_some() {
+            return None;
+        }
+        diff = Some(parse_sourcediff(&child)?);
     }
+    Some(diff)
+}
+
+/// Parse one `<sourcediff>` element: the `key` attribute, the
+/// `old`/`new` endpoint children (each at most once), the
+/// `<files>` wrapper of `<file>` entries, and the `<issues>`
+/// wrapper of `<issue>` entries. Any other child, a duplicated
+/// singleton, or a missing required attribute fails — the same
+/// strict shape every other element of the request document
+/// reads under, so an exotic diff shape fails closed instead of
+/// being judged on a partial read.
+fn parse_sourcediff(element: &Element<'_>) -> Option<RequestActionDiff> {
+    let key = attr_value(element.attrs, "key")?;
+    if key.is_empty() {
+        return None;
+    }
+    let mut old: Option<RequestActionDiffEndpoint> = None;
+    let mut new: Option<RequestActionDiffEndpoint> = None;
+    let mut files: Vec<RequestActionDiffFile> = Vec::new();
+    let mut seen_files = false;
+    let mut issues: Vec<RequestActionDiffIssue> = Vec::new();
+    let mut seen_issues = false;
+    for child in child_elements(element.inner)? {
+        match child.name {
+            "old" => {
+                if old.is_some() {
+                    return None;
+                }
+                old = Some(parse_sourcediff_endpoint(&child)?);
+            }
+            "new" => {
+                if new.is_some() {
+                    return None;
+                }
+                new = Some(parse_sourcediff_endpoint(&child)?);
+            }
+            "files" => {
+                if seen_files {
+                    return None;
+                }
+                seen_files = true;
+                for file in child_elements(child.inner)? {
+                    if file.name != "file" {
+                        return None;
+                    }
+                    files.push(parse_sourcediff_file(&file)?);
+                }
+            }
+            "issues" => {
+                if seen_issues {
+                    return None;
+                }
+                seen_issues = true;
+                for issue in child_elements(child.inner)? {
+                    if issue.name != "issue" {
+                        return None;
+                    }
+                    issues.push(RequestActionDiffIssue {
+                        state: attr_value(issue.attrs, "state")?.to_string(),
+                        tracker: attr_value(issue.attrs, "tracker")?.to_string(),
+                        name: attr_value(issue.attrs, "name")?.to_string(),
+                        label: attr_value(issue.attrs, "label")?.to_string(),
+                        url: attr_value(issue.attrs, "url")?.to_string(),
+                    });
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(RequestActionDiff {
+        key: key.to_string(),
+        old,
+        new,
+        files,
+        issues,
+    })
+}
+
+/// Parse one `<old>`/`<new>` endpoint of a sourcediff: project,
+/// package, rev, and srcmd5 are all required and non-empty — an
+/// endpoint missing its srcmd5 cannot bind a consumer to the
+/// exact revision diffed, so it fails rather than reading as an
+/// unpinned side.
+fn parse_sourcediff_endpoint(element: &Element<'_>) -> Option<RequestActionDiffEndpoint> {
+    let project = attr_value(element.attrs, "project")?;
+    let package = attr_value(element.attrs, "package")?;
+    let rev = attr_value(element.attrs, "rev")?;
+    let srcmd5 = attr_value(element.attrs, "srcmd5")?;
+    if project.is_empty() || package.is_empty() || rev.is_empty() || srcmd5.is_empty() {
+        return None;
+    }
+    if !child_elements(element.inner)?.is_empty() {
+        return None;
+    }
+    Some(RequestActionDiffEndpoint {
+        project: project.to_string(),
+        package: package.to_string(),
+        rev: rev.to_string(),
+        srcmd5: srcmd5.to_string(),
+    })
+}
+
+/// Parse one `<file>` entry of a sourcediff: the `state`
+/// attribute, the `old`/`new` file sides (each at most once),
+/// and the `<diff lines="…">` text (exactly one; a file entry
+/// without its diff element is a partial read and fails).
+fn parse_sourcediff_file(element: &Element<'_>) -> Option<RequestActionDiffFile> {
+    let state = attr_value(element.attrs, "state")?;
+    if state.is_empty() {
+        return None;
+    }
+    let mut old: Option<RequestActionDiffFileSide> = None;
+    let mut new: Option<RequestActionDiffFileSide> = None;
+    let mut diff: Option<(u64, String)> = None;
+    for child in child_elements(element.inner)? {
+        match child.name {
+            "old" => {
+                if old.is_some() {
+                    return None;
+                }
+                old = Some(parse_sourcediff_file_side(&child)?);
+            }
+            "new" => {
+                if new.is_some() {
+                    return None;
+                }
+                new = Some(parse_sourcediff_file_side(&child)?);
+            }
+            "diff" => {
+                if diff.is_some() {
+                    return None;
+                }
+                let lines = attr_value(child.attrs, "lines")?.parse::<u64>().ok()?;
+                diff = Some((lines, leaf_text(child.inner)?));
+            }
+            _ => return None,
+        }
+    }
+    let (diff_lines, diff_text) = diff?;
+    Some(RequestActionDiffFile {
+        state: state.to_string(),
+        old,
+        new,
+        diff_lines,
+        diff_text,
+    })
+}
+
+/// Parse one `<old>`/`<new>` file side of a sourcediff file
+/// entry: name, md5, and size are required; the size must read
+/// as a number.
+fn parse_sourcediff_file_side(element: &Element<'_>) -> Option<RequestActionDiffFileSide> {
+    let name = attr_value(element.attrs, "name")?;
+    let md5 = attr_value(element.attrs, "md5")?;
+    let size = attr_value(element.attrs, "size")?.parse::<u64>().ok()?;
+    if name.is_empty() || md5.is_empty() {
+        return None;
+    }
+    if !child_elements(element.inner)?.is_empty() {
+        return None;
+    }
+    Some(RequestActionDiffFileSide {
+        name: name.to_string(),
+        md5: md5.to_string(),
+        size,
+    })
 }
 
 /// Parse the `<source>` child of an action element: the project and
@@ -1797,7 +2126,7 @@ fn parse_submit_action(element: &Element<'_>) -> Option<RequestAction> {
     let mut seen_acceptinfo = false;
     for child in child_elements(element.inner)? {
         match child.name {
-            "source" | "target" => {}
+            "source" | "target" | "sourcediff" => {}
             "options" => {
                 if seen_options {
                     return None;
@@ -1887,7 +2216,7 @@ fn parse_option_bool(value: &str) -> Option<bool> {
 /// package when a package (rather than the whole project) goes.
 fn parse_delete_action(element: &Element<'_>) -> Option<RequestAction> {
     for child in child_elements(element.inner)? {
-        if child.name != "target" {
+        if child.name != "target" && child.name != "sourcediff" {
             return None;
         }
     }
@@ -2027,7 +2356,7 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
     let mut seen_acceptinfo = false;
     for child in child_elements(element.inner)? {
         match child.name {
-            "source" | "target" => {}
+            "source" | "target" | "sourcediff" => {}
             "options" => {
                 if seen_options {
                     return None;
@@ -2297,6 +2626,64 @@ fn acceptinfo_to_xml(info: &AcceptInfo) -> String {
         }
     }
     out.push_str(" />\n");
+    out
+}
+
+/// Render one typed per-action diff as the `<sourcediff>` element
+/// the server injects: the same elements and attributes
+/// `parse_sourcediff` reads, so the round-trip is structural.
+fn sourcediff_to_xml(diff: &RequestActionDiff) -> String {
+    let mut out = format!("    <sourcediff key=\"{}\">\n", xml_escape(&diff.key));
+    for (name, endpoint) in [("old", &diff.old), ("new", &diff.new)] {
+        if let Some(endpoint) = endpoint {
+            out.push_str(&format!(
+                "      <{name} project=\"{}\" package=\"{}\" rev=\"{}\" srcmd5=\"{}\"/>\n",
+                xml_escape(&endpoint.project),
+                xml_escape(&endpoint.package),
+                xml_escape(&endpoint.rev),
+                xml_escape(&endpoint.srcmd5),
+            ));
+        }
+    }
+    out.push_str("      <files>\n");
+    for file in &diff.files {
+        out.push_str(&format!(
+            "        <file state=\"{}\">\n",
+            xml_escape(&file.state)
+        ));
+        for (name, side) in [("old", &file.old), ("new", &file.new)] {
+            if let Some(side) = side {
+                out.push_str(&format!(
+                    "          <{name} name=\"{}\" md5=\"{}\" size=\"{}\"/>\n",
+                    xml_escape(&side.name),
+                    xml_escape(&side.md5),
+                    side.size,
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "          <diff lines=\"{}\">{}</diff>\n",
+            file.diff_lines,
+            xml_escape(&file.diff_text)
+        ));
+        out.push_str("        </file>\n");
+    }
+    out.push_str("      </files>\n");
+    if !diff.issues.is_empty() {
+        out.push_str("      <issues>\n");
+        for issue in &diff.issues {
+            out.push_str(&format!(
+                "        <issue state=\"{}\" tracker=\"{}\" name=\"{}\" label=\"{}\" url=\"{}\"/>\n",
+                xml_escape(&issue.state),
+                xml_escape(&issue.tracker),
+                xml_escape(&issue.name),
+                xml_escape(&issue.label),
+                xml_escape(&issue.url),
+            ));
+        }
+        out.push_str("      </issues>\n");
+    }
+    out.push_str("    </sourcediff>\n");
     out
 }
 
@@ -4725,6 +5112,59 @@ impl<'a> ObsClient<'a> {
     /// backend.
     pub fn show_request(&self, id: &str) -> Result<Request, GeectlError> {
         self.fetch_request(id)
+    }
+
+    /// Read submit request `id` with its typed per-action source
+    /// diffs (`POST /request/:id?cmd=diff&view=xml`): the whole
+    /// request document with a `<sourcediff>` injected into each
+    /// differ action, parsed into [`Request::action_diffs`]
+    /// aligned with [`Request::actions`]. This is the read a
+    /// consumer binds a multi-action act to: each diff's `old`
+    /// endpoint names the action's target at the exact revision
+    /// (srcmd5) the diff was computed against, and `new` its
+    /// source, so every action — not just the first — carries a
+    /// target revision and a diff. An action with no sourcediff
+    /// in the answer (a role or bugowner action) reads `None` at
+    /// its index; the consumer decides whether that action kind
+    /// may proceed without one and fails closed otherwise.
+    ///
+    /// The diff is fetched with a POST because that is the only
+    /// way the API offers it — but it changes nothing on the
+    /// server, so it takes no [`DryRun`], like
+    /// [`ObsClient::request_diff`]. A document the parser does
+    /// not recognise in full, or one naming a different request
+    /// id than asked, is a server error, never a partial read.
+    pub fn show_request_with_action_diffs(&self, id: &str) -> Result<Request, GeectlError> {
+        let id = validate_request_id(id)?;
+        let url = build_url(
+            &self.base,
+            &["request", &id.to_string()],
+            &[("cmd", "diff"), ("view", "xml")],
+        );
+        let body = self.http.post_text(&url, "", &self.credentials)?;
+        let request = parse_request(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS diff document for submit request {id}"),
+            )
+        })?;
+        // The diff read was explicit: a document with no
+        // sourcediff anywhere means every action read as no-diff,
+        // aligned by index — not the plain read's "not read".
+        let mut request = request;
+        if request.action_diffs.is_empty() {
+            request.action_diffs = vec![None; request.actions.len()];
+        }
+        if request.id != id {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "OBS diff document names request {} where {id} was asked",
+                    request.id
+                ),
+            ));
+        }
+        Ok(request)
     }
 
     /// Whether a request's pinned source still matches its source's
@@ -11817,6 +12257,7 @@ description</description>
             title: None,
             description: String::new(),
             actions: vec![action],
+            action_diffs: Vec::new(),
             priority: None,
             state: RequestStateInfo {
                 name: RequestState::New,
@@ -11850,6 +12291,7 @@ description</description>
             title: None,
             description: String::new(),
             actions,
+            action_diffs: Vec::new(),
             priority: None,
             state: RequestStateInfo {
                 name: state,
@@ -17035,6 +17477,7 @@ description</description>
             title: None,
             description: String::new(),
             actions,
+            action_diffs: Vec::new(),
             priority: None,
             state: RequestStateInfo {
                 name: RequestState::New,
@@ -17955,6 +18398,152 @@ description</description>
             http.post_calls()[0].0,
             "https://api.opensuse.org/request/42?cmd=diff&view=xml"
         );
+    }
+
+    /// A two-action submit request as the diff read renders it:
+    /// each action carries its own sourcediff with its own target
+    /// revision.
+    const MULTI_ACTION_DIFF_XML: &str = r#"<request creator="alice" id="42">
+  <action type="submit">
+    <source project="home:alice:branches:devel:example" package="foo" rev="3"/>
+    <target project="devel:example" package="foo"/>
+    <sourcediff key="aaa">
+      <old project="devel:example" package="foo" rev="7" srcmd5="11111111111111111111111111111111"/>
+      <new project="home:alice:branches:devel:example" package="foo" rev="3" srcmd5="22222222222222222222222222222222"/>
+      <files>
+        <file state="changed">
+          <old name="foo.spec" md5="33333333333333333333333333333333" size="100"/>
+          <new name="foo.spec" md5="44444444444444444444444444444444" size="101"/>
+          <diff lines="3">--- foo.spec
++++ foo.spec
+@@ -1 +1 @@
+-Version: 1
++Version: 2 &lt;beta&gt;
+</diff>
+        </file>
+        <file state="added">
+          <new name="foo.changes" md5="55555555555555555555555555555555" size="20"/>
+          <diff lines="1">+entry
+</diff>
+        </file>
+      </files>
+      <issues>
+        <issue state="open" tracker="bnc" name="123" label="bnc#123" url="https://bugzilla.example/123"/>
+      </issues>
+    </sourcediff>
+  </action>
+  <action type="submit">
+    <source project="home:alice:branches:devel:example" package="bar" rev="1"/>
+    <target project="devel:example" package="bar"/>
+    <sourcediff key="bbb">
+      <old project="devel:example" package="bar" rev="2" srcmd5="66666666666666666666666666666666"/>
+      <new project="home:alice:branches:devel:example" package="bar" rev="1" srcmd5="77777777777777777777777777777777"/>
+      <files/>
+    </sourcediff>
+  </action>
+  <state name="new" when="2026-12-27T00:00:00" who="alice"/>
+</request>"#;
+
+    #[test]
+    fn parse_request_reads_per_action_sourcediffs_typed() {
+        let request = parse_request(MULTI_ACTION_DIFF_XML).expect("diff document parses");
+        assert_eq!(request.actions.len(), 2);
+        assert_eq!(request.action_diffs.len(), 2);
+        let first = request.action_diffs[0].as_ref().expect("first diff");
+        assert_eq!(first.key, "aaa");
+        let old = first.old.as_ref().expect("old endpoint");
+        assert_eq!(old.project, "devel:example");
+        assert_eq!(old.package, "foo");
+        assert_eq!(old.rev, "7");
+        assert_eq!(old.srcmd5, "11111111111111111111111111111111");
+        let new = first.new.as_ref().expect("new endpoint");
+        assert_eq!(new.srcmd5, "22222222222222222222222222222222");
+        assert_eq!(first.files.len(), 2);
+        assert_eq!(first.files[0].state, "changed");
+        assert_eq!(
+            first.files[0].old.as_ref().map(|side| side.name.as_str()),
+            Some("foo.spec")
+        );
+        assert_eq!(first.files[0].diff_lines, 3);
+        assert!(first.files[0].diff_text.contains("+Version: 2 <beta>"));
+        assert!(first.files[1].old.is_none());
+        assert_eq!(first.issues.len(), 1);
+        assert_eq!(first.issues[0].tracker, "bnc");
+        let second = request.action_diffs[1].as_ref().expect("second diff");
+        assert_eq!(
+            second.old.as_ref().map(|old| old.srcmd5.as_str()),
+            Some("66666666666666666666666666666666")
+        );
+        assert!(second.files.is_empty());
+        // Structural round-trip: the rendered document reads back
+        // as the same request, diffs included.
+        let reparsed = parse_request(&request.to_xml()).expect("rendered document parses");
+        assert_eq!(reparsed, request);
+    }
+
+    #[test]
+    fn parse_request_without_sourcediff_reads_diffs_as_not_read() {
+        let xml = request_document_with_action(
+            r#"<action type="submit"><source project="home:alice" package="foo" rev="1"/><target project="devel:example" package="foo"/></action>"#,
+        );
+        let request = parse_request(&xml).expect("plain document parses");
+        assert!(
+            request.action_diffs.is_empty(),
+            "no sourcediff anywhere reads as not-read, never as no-change"
+        );
+    }
+
+    #[test]
+    fn parse_request_refuses_malformed_sourcediff() {
+        // Missing srcmd5 on the old endpoint: the diff cannot bind
+        // a consumer to the exact target revision, so the whole
+        // document refuses instead of reading an unpinned side.
+        let xml = MULTI_ACTION_DIFF_XML.replace(
+            r#" rev="7" srcmd5="11111111111111111111111111111111""#,
+            r#" rev="7""#,
+        );
+        assert!(parse_request(&xml).is_none());
+        // A sourcediff on a non-differ action is unmodelled shape.
+        let xml = request_document_with_action(
+            r#"<action type="add_role"><target project="devel:example" package="foo"/><person name="bob" role="maintainer"/><sourcediff key="x"><files/></sourcediff></action>"#,
+        );
+        assert!(parse_request(&xml).is_none());
+        // An unknown child inside the sourcediff fails closed.
+        let xml = MULTI_ACTION_DIFF_XML.replace("<files/>", "<bogus/>");
+        assert!(parse_request(&xml).is_none());
+    }
+
+    #[test]
+    fn show_request_with_action_diffs_reads_the_diff_document() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request/42?cmd=diff&view=xml",
+            MULTI_ACTION_DIFF_XML,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = obs
+            .show_request_with_action_diffs("42")
+            .expect("diff document reads");
+        assert_eq!(request.action_diffs.len(), request.actions.len());
+        assert!(request.action_diffs.iter().all(Option::is_some));
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0,
+            "https://api.opensuse.org/request/42?cmd=diff&view=xml"
+        );
+    }
+
+    #[test]
+    fn show_request_with_action_diffs_refuses_a_wrong_id_document() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request/42?cmd=diff&view=xml",
+            &MULTI_ACTION_DIFF_XML.replace(r#"id="42""#, r#"id="43""#),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs
+            .show_request_with_action_diffs("42")
+            .expect_err("a document naming another request refuses");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]
