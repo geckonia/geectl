@@ -2144,9 +2144,11 @@ fn parse_sourcediff_file(element: &Element<'_>) -> Option<RequestActionDiffFile>
                 // It is a canonical count no larger than `lines`,
                 // carried typed so a consumer judges completeness
                 // from the server count, not by inference.
-                let shown = match sourcediff_attr(&child, "shown") {
-                    Some(shown) => {
-                        let shown = canonical_count(&shown)?;
+                // Absent `shown` is fully shown; a present but
+                // malformed value refuses, never reads absent.
+                let shown = match attr_value(child.attrs, "shown") {
+                    Some(_) => {
+                        let shown = canonical_count(&sourcediff_attr(&child, "shown")?)?;
                         if shown > lines {
                             return None;
                         }
@@ -18886,7 +18888,7 @@ description</description>
         // `shown` back and reads as the same request.
         assert!(request.to_xml().contains(r#"shown="0""#));
         assert_eq!(parse_request(&request.to_xml()), Some(request));
-        for shown in ["2", "+0", "00"] {
+        for shown in ["2", "+0", "00", "0&bogus;", "0&1"] {
             let xml = MULTI_ACTION_DIFF_XML.replace(
                 r#"<diff lines="1">+entry
 </diff>"#,
