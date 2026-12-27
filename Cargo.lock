@@ -1195,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "geectl"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "argon2",
  "base64",
@@ -1993,7 +1993,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "opensuse-source-validator"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "encoding_rs",
  "libc",
@@ -2012,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "opensuse-spec-model"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "chardetng",
  "encoding_rs",
