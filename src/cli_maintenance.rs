@@ -63,8 +63,11 @@ pub enum MaintenanceCommand {
     /// project's meta records (the Leap project itself, its
     /// Backports and SLFO components), read from each component
     /// repo's tree at its maintained branch. A release with no
-    /// recorded composition fails closed. Read-only; requires OBS
-    /// and Gitea credentials.
+    /// recorded composition fails closed. The composition and
+    /// component metas and branch heads are re-read after the
+    /// trees; movement during the read retries the whole set,
+    /// at most three attempts, then refuses. Read-only;
+    /// requires OBS and Gitea credentials.
     MaintainedLeapPackages(LeapPackagesArgs),
     /// Branch a maintained package into its maintenance branch project
     /// and report where it landed. A mutation: dry-run is the default
