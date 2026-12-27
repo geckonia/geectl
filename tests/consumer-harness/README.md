@@ -13,10 +13,19 @@ bash tests/consumer-harness/harness.sh down
 ```
 
 `harness.sh seed` re-seeds an already-running stack (idempotent,
-marker-checked). Overrides: `CONSUMER_HARNESS_OBS_PORT` (3120),
-`CONSUMER_HARNESS_GITEA_PORT` (3121), `CONSUMER_HARNESS_PROJECT`
-(`geectl-consumer`), `CONSUMER_HARNESS_ENV_FILE`, `GEECTL_BIN`,
-`CONTAINER`, `OBS_SOURCE_DIR` — see the header of `harness.sh`.
+marker-checked). `up` is not idempotent over its own running stack
+(it refuses the busy ports / existing Gitea names); re-seed with
+`seed`, or `down` first. Overrides: `CONSUMER_HARNESS_OBS_PORT`
+(3120), `CONSUMER_HARNESS_GITEA_PORT` (3121),
+`CONSUMER_HARNESS_PROJECT` (`geectl-consumer`),
+`CONSUMER_HARNESS_ENV_FILE`, `GEECTL_BIN`, `CONTAINER`,
+`OBS_SOURCE_DIR` — see the header of `harness.sh`. Parallel stacks
+on one host use a distinct project and ports: the Gitea
+container/volume/token names derive from the project
+(`<project>-gitea`, `<project>-gitea-data`,
+`.gitea-token.<project>`), and the container name is the scmsync
+bridge hostname on that stack's OBS network
+(`http://<project>-gitea:3000`).
 
 ## Design: reuse, do not duplicate
 
@@ -59,15 +68,20 @@ Seeding is fail-closed:
   refuses anything else before making a request, so it cannot seed
   a live OBS instance.
 - A project or package that already exists without the harness
-  marker title is refused, never overwritten; an unreadable state
-  (non-200/404) refuses too.
-- `harness.sh up` refuses a busy port and refuses to replace an
-  existing `geectl-gitea-live` container, which may belong to
-  another stack (the Gitea provision script's stale-container
-  removal uses that global name).
+  marker `<title>` (exact XML title comparison, preflighted for
+  every target before the first mutation) is refused, never
+  overwritten; an unreadable state (non-200/404, unparsable XML)
+  refuses too. Seed state reads never honour proxy environment
+  variables.
+- `harness.sh up` refuses a busy (listening or bound) port and
+  refuses to replace an existing Gitea container/volume under its
+  namespaced names on any reachable runtime (docker and podman are
+  both checked), which may belong to another stack. `down` only
+  tears those names down when `up`'s ownership marker exists.
 - Re-seeding reuses marker state and identical files; the submit
   request is filed fresh and supersedes the filer's own open
-  request for the same hop, so exactly one stays open.
+  request for the same hop, so exactly one of the filer's stays
+  open (another filer's open request for the hop remains).
 
 Credentials are the OBS development defaults (`Admin` / `opensuse`,
 published in the OBS repo's `src/api/db/seeds.rb`) for a
@@ -81,7 +95,8 @@ carries the Gitea token *path*, never the token.
 | `GEECTL_OBS_URL`, `GEECTL_LIVE_URL` | local OBS base (`http://127.0.0.1:3120`) |
 | `GEECTL_OBS_USERNAME`, `GEECTL_OBS_PASSWORD` | development-default admin |
 | `GEECTL_GITEA_URL` | local Gitea base (`http://127.0.0.1:3121`) |
-| `GEECTL_GITEA_TOKEN_FILE` | 0600 token file from `tests/gitea/provision.sh` |
+| `GEECTL_GITEA_TOKEN_FILE` | 0600 per-stack token file |
+| `CONSUMER_HARNESS_GITEA_CONTAINER` | Gitea container / scmsync bridge hostname |
 | `CONSUMER_HARNESS_SEED_PROJECTS` / `_PACKAGES` | seeded names, comma-separated |
 | `CONSUMER_HARNESS_SR_ID` | the seeded open submit request |
 
@@ -89,8 +104,10 @@ carries the Gitea token *path*, never the token.
 
 - No build worker: the OBS stack omits it (privileged container;
   see `tests/live/README.md`), so build-result legs stay unproven
-  here. Filing, branching, request, and scmsync-bridge legs are
-  the covered surface.
+  here. Filing, branching, and request legs are the covered
+  surface; the scmsync bridge is wired (Gitea on the OBS network)
+  but the bridge route itself is not exercised by this harness's
+  proof — git-backed seed packages are tracked separately.
 - `consumer-home` is a plain project, not a `home:<user>` branch
   project, and the seed request files `--without-cleanup`: accepting
   it does not delete the seed source. A consumer proving cleanup

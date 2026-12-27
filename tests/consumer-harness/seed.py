@@ -15,7 +15,8 @@ Fail-closed bounds:
   (https, a real hostname, userinfo, a path) is refused before any
   request is made, so this can never seed a live OBS instance.
 - A project or package that already exists without this harness's
-  marker title is refused, never overwritten.
+  marker <title> (compared exactly, preflighted for every target
+  before the first mutation) is refused, never overwritten.
 - Credentials are the OBS development defaults seeded by
   tests/live/provision.sh (Admin / opensuse, published in the OBS
   repo's seeds.rb). They are passed to geectl through the
@@ -35,6 +36,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 
 MARKER = "geectl consumer harness fixture"
@@ -63,8 +65,14 @@ def validate_loopback_base(raw):
             f"OBS URL host {parts.hostname!r} is not loopback; "
             "the consumer harness only ever seeds a local instance"
         )
-    if parts.port is None:
+    try:
+        port = parts.port
+    except ValueError as err:
+        raise SeedError(f"OBS URL port is invalid: {err}") from err
+    if port is None:
         raise SeedError("OBS URL must carry an explicit port")
+    if port == 0:
+        raise SeedError("OBS URL port must be in 1-65535, got 0")
     return url
 
 
@@ -111,13 +119,41 @@ class Seeder:
             return None
         if status != 200:
             raise SeedError(f"GET {path} returned {status}; refusing to seed over an unread state")
-        # The marker is the fixture title; anything else is foreign.
-        if MARKER in body:
-            return MARKER
-        return body
+        # The marker is the fixture <title>, compared exactly after
+        # XML parsing: the marker string appearing elsewhere in the
+        # document (description, person, ...) does not make foreign
+        # state ours. Unparsable or title-less state is foreign.
+        try:
+            root = ET.fromstring(body)
+        except ET.ParseError as err:
+            raise SeedError(f"GET {path} returned unparsable XML; refusing to seed") from err
+        title = root.text if root.tag == "title" else root.findtext("title")
+        return title.strip() if title is not None else None
 
-    def ensure_project(self, project):
-        title = self._meta_title(f"/source/{project}/_meta")
+    def preflight(self):
+        """Read every project/package meta before the first mutation.
+
+        Returns {(project, package-or-None): title-or-None}. Any
+        existing state whose title is not exactly the marker refuses
+        here, so a foreign fixture is never half-overwritten before
+        the refusal surfaces.
+        """
+        state = {}
+        targets = [(project, None) for project in PROJECTS]
+        targets += [(project, package) for project in PROJECTS for package in PACKAGES]
+        for project, package in targets:
+            path = f"/source/{project}/_meta" if package is None else f"/source/{project}/{package}/_meta"
+            title = self._meta_title(path)
+            if title is not None and title != MARKER:
+                what = f"project {project}" if package is None else f"package {project}/{package}"
+                raise SeedError(
+                    f"{what} already exists without the harness marker title; "
+                    "refusing to overwrite foreign state (tear the stack down for a fresh seed)"
+                )
+            state[(project, package)] = title
+        return state
+
+    def ensure_project(self, project, title):
         if title is None:
             self.run([
                 "remote", "create-project",
@@ -126,15 +162,9 @@ class Seeder:
                 project,
             ])
             return "created"
-        if title != MARKER:
-            raise SeedError(
-                f"project {project} already exists without the harness marker; "
-                "refusing to overwrite foreign state (tear the stack down for a fresh seed)"
-            )
         return "reused"
 
-    def ensure_package(self, project, package):
-        title = self._meta_title(f"/source/{project}/{package}/_meta")
+    def ensure_package(self, project, package, title):
         if title is None:
             self.run([
                 "remote", "create-package",
@@ -143,11 +173,6 @@ class Seeder:
                 project, package,
             ])
             return "created"
-        if title != MARKER:
-            raise SeedError(
-                f"package {project}/{package} already exists without the harness marker; "
-                "refusing to overwrite foreign state"
-            )
         return "reused"
 
     def ensure_file(self, project, package, filename, content, workdir):
@@ -165,14 +190,15 @@ class Seeder:
         return "uploaded"
 
     def seed(self, workdir):
+        state = self.preflight()
         result = {"projects": {}, "packages": {}}
         for project in PROJECTS:
-            result["projects"][project] = self.ensure_project(project)
+            result["projects"][project] = self.ensure_project(project, state[(project, None)])
         for project in PROJECTS:
             version = VERSIONS[project]
             for package in PACKAGES:
                 key = f"{project}/{package}"
-                result["packages"][key] = self.ensure_package(project, package)
+                result["packages"][key] = self.ensure_package(project, package, state[(project, package)])
                 self.ensure_file(project, package, f"{package}.spec",
                                  spec_content(package, version), workdir)
                 self.ensure_file(project, package, f"{package}.changes",
@@ -186,7 +212,9 @@ class Seeder:
             ])
         # One open SR as the filing-flow fixture. Re-seeding files a
         # fresh one; `request file` supersedes the filer's own open
-        # request for the same hop, so exactly one stays open.
+        # request for the same hop, so exactly one of the filer's
+        # stays open (another filer's open SR for the hop is theirs
+        # and remains).
         filed = self.run([
             "request", "file",
             "--source-project", "consumer-home",
@@ -209,12 +237,17 @@ class Seeder:
 def make_fetch(base, username, password):
     token = base64.b64encode(f"{username}:{password}".encode()).decode()
 
+    # Loopback reads must never honour http_proxy/https_proxy: the
+    # request carries Basic auth, and a proxy could also forge the
+    # state checks that gate seed mutations.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
     def fetch(path):
         request = urllib.request.Request(
             base + path, headers={"Authorization": f"Basic {token}"}
         )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with opener.open(request, timeout=30) as response:
                 return response.status, response.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as err:
             return err.code, err.read().decode("utf-8", "replace")

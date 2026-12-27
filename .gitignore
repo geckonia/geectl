@@ -23,3 +23,5 @@ tests/live/dod-cache/
 # development-default credentials, 0600). Never committed; removed
 # by harness.sh down.
 /tests/consumer-harness/.env.local
+/tests/consumer-harness/.env.local.*
+/tests/consumer-harness/.gitea-token.*
