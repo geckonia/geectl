@@ -31,6 +31,16 @@
 //! revalidate it without re-reading whole-distro metadata.
 //! An unreadable source is an error from both, never a
 //! partial identity or snapshot.
+//!
+//! The candidate side also stands alone:
+//! [`ObsClient::candidate_repo_cells`] returns the judged
+//! cells' candidate binaries beside the target snapshot
+//! identity, probed repomd-only, without reading target
+//! repodata. A consumer holding a cached index of that
+//! identity judges with no target re-read; a consumer
+//! without one reads the target through
+//! [`ObsClient::target_repo_snapshot`] or
+//! [`ObsClient::merged_repo_cells`].
 
 use super::ObsClient;
 use super::ProjectMeta;
@@ -264,6 +274,42 @@ pub struct MergedRepoCell {
     /// winning; the same pkgid with differing metadata is an
     /// error.
     pub target: Vec<RepoBinary>,
+}
+
+/// One judged candidate-only cell: the candidate binaries
+/// built for one repository/architecture cell beside the
+/// identity of the whole published target repository of the
+/// same name in the target project, with no target binaries
+/// read. The candidate side is fully read exactly as in
+/// [`MergedRepoCell`]; the target side is the repomd-only
+/// identity probe, so a consumer holding a cached index of
+/// that identity can judge without a target repodata
+/// re-read, and a consumer without one must still read the
+/// target ([`ObsClient::target_repo_snapshot`] or
+/// [`ObsClient::merged_repo_cells`]): the identity alone
+/// never proves the target snapshot's content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CandidateRepoCell {
+    /// The candidate project the cell was built in.
+    pub candidate_project: String,
+    /// The target project the target repository belongs to.
+    pub target_project: String,
+    /// The repository name, the same on both sides.
+    pub repository: String,
+    /// The cell architecture.
+    pub arch: String,
+    /// The cell is in the judged scope: the package succeeded
+    /// in it. Every returned cell is judged; cells where the
+    /// package did not succeed are not returned.
+    pub judged: bool,
+    /// The identity of the target snapshot, from the repomd
+    /// documents the probe read. The primary and filelists
+    /// metadata it identifies was not downloaded or verified
+    /// by this read.
+    pub target_identity: RepoSnapshotIdentity,
+    /// The candidate binaries, sorted by name, arch, and EVR.
+    pub candidate: Vec<RepoBinary>,
 }
 
 /// The byte cap on downloaded filelists metadata, compressed.
@@ -1534,14 +1580,17 @@ fn join_repodata(
     Ok(binaries)
 }
 
-/// The target-side read cache one `merged_repo_cells` call
-/// shares across its cells: project metas by project, and
-/// whole repodata sources by download URL, so two architecture
-/// cells of one repository download its metadata once.
+/// The target-side read cache one merged-repo or
+/// candidate-only call shares across its cells: project
+/// metas by project, whole repodata sources by download
+/// URL, and repomd identity probes by download URL, so two
+/// cells of one repository download its metadata (or probe
+/// its repomd) once.
 #[derive(Default)]
 struct TargetCache {
     metas: BTreeMap<String, ProjectMeta>,
     sources: BTreeMap<String, CachedSource>,
+    probed: BTreeMap<String, (Option<String>, RepoSnapshotChecksum, RepoSnapshotChecksum)>,
 }
 
 /// One whole repodata source as read and verified: the
@@ -1699,40 +1748,7 @@ impl<'a> ObsClient<'a> {
             ("package", package),
             ("target project", target_project),
         ])?;
-        let results = self.results(
-            candidate_project,
-            &ResultsQuery {
-                package: Some(package.to_string()),
-                multibuild: true,
-                locallink: true,
-                ..ResultsQuery::default()
-            },
-        )?;
-        // The succeeded cells, with the package names (the
-        // package and its flavours) that succeeded in each.
-        let mut cells: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-        for result in &results.results {
-            // A result naming another project never selects a
-            // cell: the candidate binaries are read from
-            // `candidate_project`, so a foreign project's
-            // success cannot establish success for this one.
-            if result.project != candidate_project {
-                continue;
-            }
-            for status in &result.statuses {
-                let matches = status.package == package
-                    || status
-                        .package
-                        .strip_prefix(package)
-                        .is_some_and(|rest| rest.starts_with(':'));
-                if matches && status.code == "succeeded" {
-                    cells
-                        .entry((result.repository.clone(), result.arch.clone()))
-                        .or_default()
-                        .insert(status.package.clone());
-                }
-            }
-        }
+        let cells = self.succeeded_cells(candidate_project, package)?;
         let mut cache = TargetCache::default();
         let mut merged = Vec::new();
         for ((repository, arch), packages) in cells {
@@ -1757,6 +1773,121 @@ impl<'a> ObsClient<'a> {
             });
         }
         Ok(merged)
+    }
+
+    /// The candidate-only cells for `package`: one cell per
+    /// candidate build-results cell (repository/architecture)
+    /// where the package, or one of its multibuild flavours,
+    /// succeeded in `candidate_project`, carrying the
+    /// candidate binaries beside the identity of the whole
+    /// published target repository of the same name in
+    /// `target_project`, without reading target repodata.
+    /// Results naming another project never select a cell.
+    /// No succeeded cell reads as an empty list, and the
+    /// target is not probed for one.
+    ///
+    /// The candidate side is read exactly as
+    /// [`ObsClient::merged_repo_cells`] reads it (the cell's
+    /// `.rpm` files excluding source and debuginfo/debugsource
+    /// binaries, fileinfo and RPM header cross-checked). The
+    /// target side is the repomd-only identity probe of
+    /// [`ObsClient::repo_snapshot_identity`], shared across
+    /// the cells of one call: primary and filelists metadata
+    /// is never downloaded, so a consumer holding a cached
+    /// index of the returned identity judges a submission
+    /// with no whole-distro re-read. The identity alone never
+    /// proves the target snapshot's content: a consumer
+    /// without a cached index for it must still read the
+    /// target through [`ObsClient::target_repo_snapshot`] or
+    /// [`ObsClient::merged_repo_cells`].
+    ///
+    /// A cell is returned only when the candidate side fully
+    /// read and the target identity is whole: a target
+    /// repository with no rpmmd source reachable through its
+    /// paths and downloads, and any reachable source that is
+    /// unsupported, unreadable, malformed, or carries no
+    /// verifiable primary/filelists checksum, is an error,
+    /// never a cell carrying a partial or empty identity.
+    /// Requires credentials; the repomd downloads themselves
+    /// send none, like every mirror download.
+    pub fn candidate_repo_cells(
+        &self,
+        candidate_project: &str,
+        package: &str,
+        target_project: &str,
+    ) -> Result<Vec<CandidateRepoCell>, GeectlError> {
+        validate_obs_names(&[
+            ("candidate project", candidate_project),
+            ("package", package),
+            ("target project", target_project),
+        ])?;
+        let cells = self.succeeded_cells(candidate_project, package)?;
+        let mut cache = TargetCache::default();
+        let mut candidate_cells = Vec::new();
+        for ((repository, arch), packages) in cells {
+            let candidate = self.candidate_binaries(
+                candidate_project,
+                &packages.into_iter().collect::<Vec<_>>(),
+                &repository,
+                &arch,
+            )?;
+            let target_identity =
+                self.repo_snapshot_identity_cached(&mut cache, target_project, &repository, &arch)?;
+            candidate_cells.push(CandidateRepoCell {
+                candidate_project: candidate_project.to_string(),
+                target_project: target_project.to_string(),
+                repository,
+                arch,
+                judged: true,
+                target_identity,
+                candidate,
+            });
+        }
+        Ok(candidate_cells)
+    }
+
+    /// The succeeded build-results cells of `package` (or
+    /// one of its multibuild flavours) in
+    /// `candidate_project`, keyed by repository and
+    /// architecture with the package names that succeeded in
+    /// each. Results naming another project never select a
+    /// cell: the candidate binaries are read from
+    /// `candidate_project`, so a foreign project's success
+    /// cannot establish success for this one.
+    fn succeeded_cells(
+        &self,
+        candidate_project: &str,
+        package: &str,
+    ) -> Result<BTreeMap<(String, String), BTreeSet<String>>, GeectlError> {
+        let results = self.results(
+            candidate_project,
+            &ResultsQuery {
+                package: Some(package.to_string()),
+                multibuild: true,
+                locallink: true,
+                ..ResultsQuery::default()
+            },
+        )?;
+        let mut cells: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for result in &results.results {
+            if result.project != candidate_project {
+                continue;
+            }
+            for status in &result.statuses {
+                let matches = status.package == package
+                    || status
+                        .package
+                        .strip_prefix(package)
+                        .is_some_and(|rest| rest.starts_with(':'));
+                if matches && status.code == "succeeded" {
+                    cells
+                        .entry((result.repository.clone(), result.arch.clone()))
+                        .or_default()
+                        .insert(status.package.clone());
+                }
+            }
+        }
+        Ok(cells)
     }
 
     /// The candidate binaries of one succeeded cell: the
@@ -2077,19 +2208,28 @@ impl<'a> ObsClient<'a> {
             ("arch", arch),
         ])?;
         let mut cache = TargetCache::default();
-        let sources = self.target_sources(&mut cache, project, repository, arch)?;
-        // One repomd read per distinct source URL, however
-        // many downloads name it.
-        let mut probed: BTreeMap<
-            String,
-            (Option<String>, RepoSnapshotChecksum, RepoSnapshotChecksum),
-        > = BTreeMap::new();
+        self.repo_snapshot_identity_cached(&mut cache, project, repository, arch)
+    }
+
+    /// [`ObsClient::repo_snapshot_identity`] sharing `cache`
+    /// across the cells of one candidate-only call: project
+    /// metas and one repomd probe per distinct source URL,
+    /// however many cells or downloads name it. The caller
+    /// validated the names.
+    fn repo_snapshot_identity_cached(
+        &self,
+        cache: &mut TargetCache,
+        project: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<RepoSnapshotIdentity, GeectlError> {
+        let sources = self.target_sources(cache, project, repository, arch)?;
         let mut identity_sources = Vec::new();
         for source in &sources {
-            if !probed.contains_key(&source.url) {
+            if !cache.probed.contains_key(&source.url) {
                 let (_, revision, primary, filelists) =
                     self.read_repomd(&source.url, &source.node_project, &source.node_repository)?;
-                probed.insert(
+                cache.probed.insert(
                     source.url.clone(),
                     (
                         revision,
@@ -2108,7 +2248,7 @@ impl<'a> ObsClient<'a> {
                     ),
                 );
             }
-            let (revision, primary_checksum, filelists_checksum) = &probed[&source.url];
+            let (revision, primary_checksum, filelists_checksum) = &cache.probed[&source.url];
             identity_sources.push(RepoSnapshotSource {
                 url: source.url.clone(),
                 arch: source.arch.clone(),
@@ -3171,6 +3311,172 @@ mod tests {
             http.mirror_calls().iter().all(|(_, authed)| !authed),
             "mirror downloads must not carry credentials: {:?}",
             http.mirror_calls()
+        );
+    }
+
+    #[test]
+    fn candidate_repo_cells_reads_candidate_and_identity_without_target_repodata() {
+        let http = merged_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .candidate_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert_eq!(cells.len(), 1, "{cells:?}");
+        let cell = &cells[0];
+        assert_eq!(cell.candidate_project, "home:alice");
+        assert_eq!(cell.target_project, "openSUSE:Tumbleweed");
+        assert_eq!(cell.repository, "standard");
+        assert_eq!(cell.arch, "x86_64");
+        assert!(cell.judged);
+        assert_eq!(cell.candidate.len(), 1);
+        assert_eq!(cell.candidate[0].name, "bash");
+        assert_eq!(cell.candidate[0].evr, "5.3.21-1.1");
+        // The target side is identity only: repomd is the one
+        // mirror download, never primary or filelists, and the
+        // downloads send no credentials.
+        assert_eq!(
+            http.mirror_calls(),
+            vec![(
+                "https://download.example.com/tumbleweed/repo/oss/repodata/repomd.xml".to_string(),
+                false
+            )]
+        );
+        // The identity is exactly the probe identity, and the
+        // candidate side is exactly the merged read's candidate
+        // side: the leaf drops the target read, nothing else.
+        let identity = client
+            .repo_snapshot_identity("openSUSE:Tumbleweed", "standard", "x86_64")
+            .unwrap();
+        assert_eq!(cell.target_identity, identity);
+        let merged_http = merged_http();
+        let merged_client = ObsClient::with_credentials(&merged_http, basic_credentials()).unwrap();
+        let merged = merged_client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert_eq!(cell.candidate, merged[0].candidate);
+        assert_eq!(cell.target_identity, merged[0].target_identity);
+    }
+
+    #[test]
+    fn candidate_repo_cells_no_succeeded_cell_is_empty_and_reads_no_target() {
+        // No target meta is registered: a target probe would
+        // error, so an empty answer proves the target is not
+        // probed without a judged cell.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+            "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"failed\"/></result></resultlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .candidate_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert!(cells.is_empty());
+        assert!(http.mirror_calls().is_empty());
+    }
+
+    #[test]
+    fn candidate_repo_cells_unreachable_target_is_an_error_never_an_empty_identity() {
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+            "<project name=\"openSUSE:Factory\"><repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .candidate_repo_cells("home:alice", "bash", "openSUSE:Factory")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("no published repodata"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn candidate_repo_cells_unreadable_source_is_an_error_never_partial() {
+        // One readable source beside one whose repomd cannot
+        // be read: no candidate cell with a partial identity
+        // is ever returned.
+        let rows = [("bash", "x86_64", "5.3.20", "11.1")];
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/><download arch=\"x86_64\" url=\"https://download.example.com/b\" repotype=\"rpmmd\"/>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows),
+            &filelists_doc(&rows),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .candidate_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn candidate_repo_cells_shares_the_identity_probe_across_cells() {
+        // Two judged cells whose target repositories reach
+        // the same rpmmd source: the repomd probe is shared,
+        // so the mirror sees one repomd download for both.
+        let mut http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+            "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result><result project=\"home:alice\" repository=\"other\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+        );
+        for repository in ["standard", "other"] {
+            http = http
+                .with_get(
+                    &format!(
+                        "https://api.opensuse.org/build/home:alice/{repository}/x86_64/bash"
+                    ),
+                    "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+                )
+                .with_get(
+                    &format!(
+                        "https://api.opensuse.org/build/home:alice/{repository}/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1"
+                    ),
+                    CANDIDATE_FILEINFO,
+                )
+                .with_get_to_file(
+                    &format!(
+                        "https://api.opensuse.org/build/home:alice/{repository}/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm"
+                    ),
+                    &candidate_rpm(),
+                );
+        }
+        let http = http.with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><path project=\"openSUSE:Tumbleweed\" repository=\"dod\"/><arch>x86_64</arch></repository><repository name=\"other\"><path project=\"openSUSE:Tumbleweed\" repository=\"dod\"/><arch>x86_64</arch></repository><repository name=\"dod\"><download arch=\"x86_64\" url=\"https://download.example.com/tumbleweed/repo/oss\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/tumbleweed/repo/oss",
+            &primary_fixture(),
+            &filelists_fixture(),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .candidate_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert_eq!(cells.len(), 2, "{cells:?}");
+        assert_eq!(cells[0].repository, "other");
+        assert_eq!(cells[1].repository, "standard");
+        assert_eq!(
+            cells[0].target_identity.sources,
+            cells[1].target_identity.sources
+        );
+        assert_eq!(cells[0].target_identity.repository, "other");
+        assert_eq!(cells[1].target_identity.repository, "standard");
+        assert_eq!(
+            http.mirror_calls(),
+            vec![(
+                "https://download.example.com/tumbleweed/repo/oss/repodata/repomd.xml".to_string(),
+                false
+            )]
         );
     }
 
