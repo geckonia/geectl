@@ -438,7 +438,12 @@ pub(crate) fn routing_config(
 /// and direct `<attribute>` children only — junk text, a
 /// foreign element, or an attribute nested in a wrapper is
 /// malformed, never an absent attribute either, and the
-/// attribute element likewise carries only its `<value>`.
+/// attribute element likewise carries only its `<value>`,
+/// whose inner is pure text: literal markup inside it (an
+/// element, comment, CDATA section, or processing
+/// instruction) is malformed, never part of the value. The
+/// server escapes the value text, so a `<` in the value
+/// arrives entity-escaped and stays valid.
 /// Shared by the `OSRT:Config` routing read and the
 /// `OBS:UpdateProject` proof leaf, so the empty-attribute
 /// shape is judged once.
@@ -548,7 +553,21 @@ pub(crate) fn parse_project_attribute(
         }
     }
     let value = match values.as_slice() {
-        [value] => xml_unescape(value),
+        [value] => {
+            // Pure text only, judged on the raw inner: any
+            // literal `<` is markup (element, comment, CDATA,
+            // PI) or malformed text, and taken raw it would
+            // pollute the first `OSRT:Config` INI key into an
+            // unknown key, leaving the allowing defaults
+            // standing. Entity-escaped text carries no literal
+            // `<` and reads as text below.
+            if value.contains('<') {
+                return Err(malformed(format!(
+                    "unexpected {subject} response for {target_project}: <value> carries markup, not text"
+                )));
+            }
+            xml_unescape(value)
+        }
         [] => {
             return Err(malformed(format!(
                 "unexpected {subject} response for {target_project}: attribute carries no value"
@@ -1006,6 +1025,16 @@ mod tests {
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><attribute namespace=\"OSRT\" name=\"Config\"><value>x = y</value></attribute></attribute></attributes>",
             "<attributes><![CDATA[junk]]></attributes>",
             "<attributes><?pi junk?></attributes>",
+            // Markup inside <value> is not text: taken raw it
+            // pollutes the first INI key, the disallowing key
+            // reads as an unknown key, and the allowing
+            // default stands with no error.
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value><value>check-source-allow-source-in-sle = False</value></value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value><foo/>check-source-allow-source-in-sle = False</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value><![CDATA[check-source-allow-source-in-sle = False]]></value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value><!--x-->check-source-allow-source-in-sle = False</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value><?pi x?>check-source-allow-source-in-sle = False</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>< check-source-allow-source-in-sle = False</value></attribute></attributes>",
             "not xml",
         ] {
             let http = FakeHttp::new().with_get(CONFIG_URL, body);
@@ -1015,6 +1044,18 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServerError, "body: {body:?}");
         }
+    }
+
+    #[test]
+    fn entity_escaped_markup_in_config_value_reads_as_text() {
+        // The server escapes the INI text, so a `<` in a
+        // config value arrives as `&lt;` and stays valid;
+        // only literal markup inside <value> refuses.
+        let http = leap_config("check-source-allow-source-in-sle = False\nunrelated = <foo>\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let membership = client.sle_membership("openSUSE:Leap:16.0", "foo").unwrap();
+        assert_eq!(membership.kind, SleMembershipKind::NotSle);
+        assert!(!membership.config.allow_source_in_sle);
     }
 
     #[test]
