@@ -108,16 +108,21 @@ carries the Gitea token *path*, never the token.
 - No build worker: the OBS stack omits it (privileged container;
   see `tests/live/README.md`), so build-result legs stay unproven
   here. Filing, branching, and request legs are the covered
-  surface; the scmsync bridge is wired (Gitea on the OBS network)
-  but the bridge route itself is not exercised by this harness's
-  proof — git-backed seed packages are tracked separately.
+  surface, including the scmsync bridge route below.
 - `consumer-home` is a plain project, not a `home:<user>` branch
   project, and the seed request files `--without-cleanup`: accepting
   it does not delete the seed source. A consumer proving cleanup
   semantics branches its own home project on the instance.
-- No git-backed (scmsync) packages are seeded; the Gitea instance
-  and the shared network are up so a consumer can convert or create
-  them, as `tests/live/scmsync-harness.py` does.
+- A git-backed package `consumer-devel/consumer-pkg-git` is seeded
+  from the Gitea repo `geectl/consumer-pkg-git` (spec and `.changes`
+  at 1.0, marker README), wired with `--scmsync` to the
+  backend-facing Gitea base (`CONSUMER_HARNESS_SCMSYNC_BASE`,
+  default `http://<gitea-container>:3000`). Seeding waits for
+  `_scmsync.obsinfo` to carry the pushed head, so a completed `up`
+  means the bridge sync landed; repo/package/files are
+  marker-checked like the OBS fixture, and the env file carries
+  `CONSUMER_HARNESS_GIT_PROJECT` / `_GIT_PACKAGE` / `_GIT_REPO` /
+  `_GIT_HEAD`.
 - First `up` is slow (OBS checkout plus frontend image build,
   minutes); later runs reuse both. Unit tests for the seed's
   validation and idempotency need no containers:

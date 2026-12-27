@@ -36,6 +36,8 @@
 #                                container name is the scmsync bridge
 #                                hostname on the OBS network:
 #                                http://<name>:3000.
+#   CONSUMER_HARNESS_SCMSYNC_BASE  backend-facing Gitea base,
+#                                default http://<gitea-container>:3000
 #   OBS_SOURCE_DIR               OBS checkout, default tests/live/obs-consumer
 #
 # The instances are loopback-only and ephemeral; the env file is
@@ -63,6 +65,7 @@ GITEA_TOKEN_FILE="${CONSUMER_HARNESS_GITEA_TOKEN_FILE:-$SCRIPT_DIR/.gitea-token.
 # no `up` at all) never deletes another stack's container/volume.
 OWNER_FILE="${ENV_FILE}.owner"
 OWNER_CONTENT="$PROJECT $GITEA_CONTAINER $GITEA_VOLUME"
+SCMSYNC_BASE="${CONSUMER_HARNESS_SCMSYNC_BASE:-http://$GITEA_CONTAINER:3000}"
 
 fail() {
     echo "consumer-harness: $*" >&2
@@ -147,13 +150,20 @@ seed() {
     fi
     local bin seed_json
     bin="$(geectl_bin)"
-    seed_json="$(python3 "$SCRIPT_DIR/seed.py" --obs-url "$OBS_URL" --geectl "$bin")"
+    seed_json="$(python3 "$SCRIPT_DIR/seed.py" --obs-url "$OBS_URL" --geectl "$bin" \
+        --gitea-url "$GITEA_URL" \
+        --gitea-token-file "$GITEA_TOKEN_FILE" \
+        --scmsync-base "$SCMSYNC_BASE")"
     printf '%s\n' "$seed_json"
     # The env file is the consumer contract: source it, then point
     # the consumer at GEECTL_OBS_URL / GEECTL_GITEA_URL. Written
     # atomically at 0600; the Gitea token stays in its own 0600 file.
-    local request_id tmp_env
+    local request_id git_head tmp_env
     request_id="$(printf '%s' "$seed_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["request_id"])')"
+    git_head="$(printf '%s' "$seed_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["git"]["head"])')"
+    case "$git_head" in
+        ''|*[!0-9a-f]*) fail "seed returned a non-hex git head: $git_head" ;;
+    esac
     case "$request_id" in
         ''|*[!0-9]*) fail "seed returned a non-numeric request id: $request_id" ;;
     esac
@@ -178,6 +188,10 @@ seed() {
         printf 'CONSUMER_HARNESS_SEED_PROJECTS=%q\n' "consumer-home,consumer-devel,consumer-target"
         printf 'CONSUMER_HARNESS_SEED_PACKAGES=%q\n' "consumer-pkg-a,consumer-pkg-b,consumer-pkg-c"
         printf 'CONSUMER_HARNESS_SR_ID=%q\n' "$request_id"
+        printf 'CONSUMER_HARNESS_GIT_PROJECT=consumer-devel\n'
+        printf 'CONSUMER_HARNESS_GIT_PACKAGE=consumer-pkg-git\n'
+        printf 'CONSUMER_HARNESS_GIT_REPO=geectl/consumer-pkg-git\n'
+        printf 'CONSUMER_HARNESS_GIT_HEAD=%s\n' "$git_head"
     } >"$tmp_env"
     mv "$tmp_env" "$ENV_FILE"
     trap - EXIT RETURN
