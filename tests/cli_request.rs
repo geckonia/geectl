@@ -1258,8 +1258,10 @@ fn request_file_also_submit_dry_run_files_one_multi_action_request() {
 /// recording every request target. Unmatched requests get a 404, so
 /// an unexpected request fails the test loudly instead of passing
 /// silently — except project-meta reads, which answer a plain
-/// project with the factory-maintainers group as maintainer unless
-/// a route names the read explicitly. The thread is not joined: if the binary never connects,
+/// project with the factory-maintainers group as maintainer, and
+/// `OSRT:Config` reads, which answer the empty `<attributes/>`
+/// document a config-less project returns, unless a route names
+/// either read explicitly. The thread is not joined: if the binary never connects,
 /// the test fails on its own assertion and the thread dies with the
 /// test process.
 fn serve_routes(
@@ -1294,6 +1296,13 @@ fn serve_routes(
                 .find(|(needle, _)| target.contains(needle.as_str()))
                 .map(|(_, body)| body.clone())
                 .or_else(|| {
+                    // OSRT:Config reads the routes do not name:
+                    // the empty attributes document a project
+                    // carrying no config returns, so the routing
+                    // defaults stand as they do live.
+                    if target.ends_with("/_attribute/OSRT:Config") {
+                        return Some("<attributes/>\n".to_string());
+                    }
                     // Project-meta reads the routes do not name: a
                     // plain project with the factory-maintainers
                     // group as maintainer and no scmsync.
