@@ -80,6 +80,10 @@ jobs:
       # python3, so a validation regression fails the PR.
       - name: Run the scmsync harness unit tests
         run: python3 -m unittest discover -s tests/live -p "test_*.py" -v
+      # The consumer harness seed is a standalone Python script: its
+      # loopback/marker validation unit tests need no containers.
+      - name: Run the consumer harness unit tests
+        run: python3 -m unittest discover -s tests/consumer-harness -p "test_*.py" -v
       # The compose-engine selection (engine-backed probe, recorded
       # engine, target verification) is shell logic: its tests run
       # here with stubbed engines, no containers.

@@ -18,3 +18,8 @@ tests/live/.compose-engine-*
 # tests/live/provision.sh (default DOD_CACHE_DIR).
 # Throwaway, never part of geectl.
 tests/live/dod-cache/
+
+# The consumer harness env file (local instance coordinates and the
+# development-default credentials, 0600). Never committed; removed
+# by harness.sh down.
+/tests/consumer-harness/.env.local

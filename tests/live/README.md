@@ -105,6 +105,16 @@ own database. The two stacks share nothing but the host. The second
 checkout exists because the two backends mount the checkout, and
 sharing one between two running backends is unproven.
 
+## Consumer harness
+
+A consumer outside this repo's test suite (freshcrab's batch proof
+legs) needs stable seeded names and an env contract, not per-test
+unique state: `tests/consumer-harness/harness.sh up` reuses this
+provisioning plus the disposable Gitea, seeds
+`consumer-{home,devel,target}` with three packages and one open
+submit request, and writes `tests/consumer-harness/.env.local`.
+See `tests/consumer-harness/README.md`.
+
 ## The instance's credentials
 
 The bootstrap seeds the Admin user `Admin` / `opensuse` — the OBS
