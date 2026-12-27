@@ -31,6 +31,7 @@ use super::remote::is_md5;
 use super::remote::parse_linkinfo;
 use super::strip_xml_comments;
 use super::tag_has_duplicate_attr;
+use super::valid_entity_refs;
 use super::{
     expanded_files, expanded_files_certainly_differ, expanded_files_match, expanded_files_uncertain,
 };
@@ -1849,9 +1850,12 @@ fn unpadded(value: &str) -> bool {
 /// One sourcediff attribute, unescaped once: a tracker url with
 /// a query string renders `&amp;` in the XML and must carry the
 /// real `&`, or the stored value double-escapes on render and
-/// the round-trip breaks.
+/// the round-trip breaks. A bare `&` or an unknown entity is
+/// malformed XML, not a server rendering, and refuses rather
+/// than carrying fabricated text.
 fn sourcediff_attr(element: &Element<'_>, name: &str) -> Option<String> {
-    attr_value(element.attrs, name).map(xml_unescape)
+    let raw = attr_value(element.attrs, name)?;
+    valid_entity_refs(raw).then(|| xml_unescape(raw))
 }
 
 /// A count as the server renders it: canonical decimal digits,
@@ -2022,33 +2026,43 @@ fn is_http_url(url: &str) -> bool {
         return false;
     }
     // Split host and port, bracketed IPv6 included.
-    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+    let (host, port, bracketed) = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((host, after)) = bracketed.split_once(']') else {
             return false;
         };
         match after.strip_prefix(':') {
-            Some(port) => (host, Some(port)),
-            None if after.is_empty() => (host, None),
+            Some(port) => (host, Some(port), true),
+            None if after.is_empty() => (host, None, true),
             None => return false,
         }
     } else {
         match authority.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
+            Some((host, port)) => (host, Some(port), false),
+            None => (authority, None, false),
         }
     };
-    if port.is_some_and(|port| port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit())) {
+    if port.is_some_and(|port| {
+        port.is_empty()
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+    }) {
         return false;
     }
+    if bracketed {
+        return host.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    // A host is dot-separated labels of letters, digits, and
+    // interior hyphens; an underscore, an empty label, or a
+    // hyphen-edged label names no host a consumer could follow.
     !host.is_empty()
-        && host
-            .chars()
-            .any(|character| character.is_ascii_alphanumeric())
-        && host.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '.' | '_' | ':')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
         })
-        && !host.starts_with(['.', '-'])
-        && !host.ends_with(['.', '-'])
 }
 
 /// Parse one `<old>`/`<new>` endpoint of a sourcediff: project
@@ -18917,6 +18931,44 @@ description</description>
             let xml = MULTI_ACTION_DIFF_XML.replace(from, to);
             assert!(parse_request(&xml).is_none(), "padded/url {to}: {xml}");
         }
+        // A bare ampersand or an unknown entity in any
+        // sourcediff attribute is malformed XML, not text to
+        // carry verbatim; a port past the u16 range, an
+        // underscore or double-dot host, and a bracketed
+        // non-IPv6 host name no issue page.
+        for (from, to) in [
+            (r#"key="aaa""#, r#"key="a&bogus;b""#),
+            (r#"label="bnc#123""#, r#"label="a &bogus; b""#),
+            (
+                r#"url="https://bugzilla.example/123""#,
+                r#"url="https://bugzilla.example/show?id=1&v=2""#,
+            ),
+            (
+                r#"url="https://bugzilla.example/123""#,
+                r#"url="https://bugzilla.example:99999999999999999999/123""#,
+            ),
+            (
+                r#"url="https://bugzilla.example/123""#,
+                r#"url="https://bug_zilla.example/123""#,
+            ),
+            (
+                r#"url="https://bugzilla.example/123""#,
+                r#"url="https://bugzilla..example/123""#,
+            ),
+            (
+                r#"url="https://bugzilla.example/123""#,
+                r#"url="https://[v1.fe]/123""#,
+            ),
+        ] {
+            let xml = MULTI_ACTION_DIFF_XML.replace(from, to);
+            assert!(parse_request(&xml).is_none(), "entity/host {to}: {xml}");
+        }
+        // A bracketed IPv6 host with an in-range port parses.
+        let xml = MULTI_ACTION_DIFF_XML.replace(
+            r#"url="https://bugzilla.example/123""#,
+            r#"url="https://[2001:db8::1]:8443/123""#,
+        );
+        assert!(parse_request(&xml).is_some(), "ipv6 url: {xml}");
         // Entity references in issue attributes read unescaped
         // once, as XML renders them: a tracker url with a query
         // string and a label with an ampersand carry their real
