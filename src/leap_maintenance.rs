@@ -22,8 +22,8 @@
 //!   `products/SLFO#slfo-1.2`);
 //! - each component repo's tree at that branch holds one
 //!   submodule (`commit`) entry per package, beside meta
-//!   entries (`patchinfo.*` trees, `000release-packages`,
-//!   `0Backports`, config blobs).
+//!   entries (`patchinfo.*`, `00*`/`_*` meta packages,
+//!   `.gitea`, `0Backports`) and the proven config blobs.
 //!
 //! The SLFO component is the SLE-maintained part of the
 //! release: a row there is maintained for the release, and
@@ -38,22 +38,28 @@
 //! list either) has no proven maintained set here and is an
 //! error, never a guessed composition. A missing or
 //! duplicated `standard` repository, a composition path
-//! naming another repository, a component without a
-//! scmsync branch, a scmsync URL on another Gitea host, an
-//! empty component, a tree entry of an unrecognized kind,
-//! or a package-shaped tree entry (a package stored as a
-//! directory would be silently missed) is likewise an
-//! error, never a partial set. The tree read is the strict
-//! paged read ([`GiteaClient::repo_tree_complete`]): a
-//! truncated or short listing errors instead of returning
-//! the entries so far.
+//! naming another repository, a component whose scmsync
+//! names no maintained branch (a commit pin with no
+//! `trackingbranch`), a credentialed scmsync URL, a
+//! scmsync URL on another Gitea host, an empty component,
+//! a tree entry of an unrecognized kind or with a mode
+//! that does not match its kind, a package-shaped tree or
+//! blob entry (a package stored as a directory or file
+//! would be silently missed), or a submodule entry whose
+//! name is not a package name is likewise an error, never
+//! a partial set. One meta shape classifies every entry
+//! kind, so a meta name is excluded as a submodule and
+//! exempt as a directory, and a package name is a row as
+//! a submodule and an error in any other kind. The tree
+//! read is the strict paged read
+//! ([`GiteaClient::repo_tree_complete`]): a truncated or
+//! short listing errors instead of returning the entries
+//! so far.
 
 use crate::error::{ErrorKind, GeectlError};
-use crate::gitea::{GiteaClient, parse_scmsync_url};
-use crate::obs::sle::accepted_before_sle_block;
+use crate::gitea::{GiteaClient, ScmsyncRef, parse_scmsync_url, scmsync_ref};
 use crate::obs::{ObsClient, ProjectMeta};
-use crate::obs_name::valid_obs_name;
-use crate::url::{normalize_authority, sanitize_url_for_error};
+use crate::url::{normalize_authority, sanitize_url_for_error, url_has_credentials};
 
 /// The most component projects one release composition may
 /// name, the Leap project itself included. The live shape
@@ -127,12 +133,7 @@ impl<'a> LeapMaintenanceClient<'a> {
     /// docs for the record this reads and the shapes that
     /// fail closed.
     pub fn maintained_packages(&self, release: &str) -> Result<MaintainedLeapSet, GeectlError> {
-        if !valid_leap_release(release) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid Leap release: {release:?} (expected a version like 16.0)"),
-            ));
-        }
+        validate_leap_release(release)?;
         let leap_project = format!("openSUSE:Leap:{release}");
         let leap_meta = self.obs.project_meta(&leap_project)?;
         let component_projects = composition(&leap_project, &leap_meta)?;
@@ -176,6 +177,15 @@ impl<'a> LeapMaintenanceClient<'a> {
                 "{project} records no scmsync repo: no maintained package set is proven for it"
             )));
         };
+        // Refused before the parse, like `validate_meta_scmsync`:
+        // the parser strips userinfo, so a credentialed scmsync
+        // would otherwise be silently accepted.
+        if url_has_credentials(scmsync) {
+            return Err(malformed(format!(
+                "{project} records a scmsync URL carrying credentials: {}; a scmsync URL must not embed userinfo or a credential query value",
+                sanitize_url_for_error(scmsync)
+            )));
+        }
         let parsed = parse_scmsync_url(scmsync)?;
         let scheme = if self.gitea.base_url().starts_with("https://") {
             "https"
@@ -195,18 +205,32 @@ impl<'a> LeapMaintenanceClient<'a> {
                 ),
             ));
         }
-        let Some(branch) = parsed.branch.filter(|branch| !branch.is_empty()) else {
-            return Err(malformed(format!(
-                "{project} records a scmsync repo with no maintained branch: {}",
-                sanitize_url_for_error(scmsync)
-            )));
+        // The branch/pin duality is `scmsync_ref`'s, decided
+        // once in the shared layer: a fragment naming a branch
+        // is the maintained branch; a fragment pinning a commit
+        // (full or abbreviated) reads through its tracking
+        // branch and is never sent to the branch read as a
+        // branch name; a pin with no tracking branch and a
+        // scmsync naming no branch at all prove no maintained
+        // branch.
+        let branch = match scmsync_ref(&parsed) {
+            ScmsyncRef::Branch(branch) => branch,
+            ScmsyncRef::ShaPin {
+                tracking: Some(branch),
+            } => branch,
+            ScmsyncRef::ShaPin { tracking: None } => {
+                return Err(malformed(format!(
+                    "{project} records a scmsync commit pin with no tracking branch, so no maintained branch is proven: {}",
+                    sanitize_url_for_error(scmsync)
+                )));
+            }
+            ScmsyncRef::Unnamed => {
+                return Err(malformed(format!(
+                    "{project} records a scmsync repo with no maintained branch: {}",
+                    sanitize_url_for_error(scmsync)
+                )));
+            }
         };
-        if crate::gitea::looks_like_full_commit_sha(&branch) {
-            return Err(malformed(format!(
-                "{project} records a scmsync commit, not a maintained branch: {}",
-                sanitize_url_for_error(scmsync)
-            )));
-        }
         let head = self
             .gitea
             .branch_head(&parsed.owner, &parsed.repo, &branch)?;
@@ -215,19 +239,39 @@ impl<'a> LeapMaintenanceClient<'a> {
             .repo_tree_complete(&parsed.owner, &parsed.repo, &head, false)?;
         let mut rows = Vec::new();
         for entry in &tree.entries {
+            // The mode must match the kind: a submodule is
+            // `160000`, a directory `040000`, a config file
+            // `100644`. Anything else (an executable or
+            // symlinked blob, a kind/mode mismatch) is a shape
+            // this read has not proven.
+            let expected_mode = match entry.entry_type.as_str() {
+                "commit" => "160000",
+                "tree" => "040000",
+                "blob" => "100644",
+                other => {
+                    return Err(malformed(format!(
+                        "unexpected {other:?} entry {:?} in the {}/{} tree of {project}: the maintained set cannot be judged from it",
+                        entry.path, parsed.owner, parsed.repo
+                    )));
+                }
+            };
+            if entry.mode != expected_mode {
+                return Err(malformed(format!(
+                    "unexpected {} entry {:?} with mode {:?} in the {}/{} tree of {project}: the maintained set cannot be judged from it",
+                    entry.entry_type, entry.path, entry.mode, parsed.owner, parsed.repo
+                )));
+            }
             match entry.entry_type.as_str() {
+                // Meta entries are never maintained packages
+                // to sweep, in any entry kind: the one meta
+                // shape below, for submodules and directories
+                // alike.
+                "commit" if is_meta_entry(&entry.path) => {}
                 "commit" => {
-                    // Meta packages are never maintained packages to
-                    // sweep: the one shape `sle_membership`
-                    // accepts before the SLE block.
-                    if accepted_before_sle_block(&entry.path) {
-                        continue;
-                    }
-                    if !valid_obs_name(&entry.path) {
+                    if !valid_package_name(&entry.path) {
                         return Err(malformed(format!(
-                            "unexpected package entry {:?} in the {} tree of {project}: not a package name",
-                            entry.path,
-                            format_args!("{}/{}", parsed.owner, parsed.repo)
+                            "unexpected package entry {:?} in the {}/{} tree of {project}: not a package name",
+                            entry.path, parsed.owner, parsed.repo
                         )));
                     }
                     rows.push(MaintainedLeapPackage {
@@ -235,16 +279,11 @@ impl<'a> LeapMaintenanceClient<'a> {
                         package: entry.path.clone(),
                     });
                 }
-                // Meta directories ride in the project repo
-                // beside the package submodules: patchinfo
-                // packages, the `.gitea` config, and the
-                // `0*`/`_*` meta packages. Any other tree
-                // entry is package-shaped — a package stored
-                // as a directory instead of a submodule —
-                // and reading past it would silently drop
-                // that package from the set.
-                "tree" if is_meta_tree(&entry.path) => {}
-                "blob" => {}
+                "tree" if is_meta_entry(&entry.path) => {}
+                "blob" if is_config_blob(&entry.path) => {}
+                // A package-shaped directory or file: reading
+                // past it would silently drop that package
+                // from the set.
                 other => {
                     return Err(malformed(format!(
                         "unexpected {other:?} entry {:?} in the {}/{} tree of {project}: the maintained set cannot be judged from it",
@@ -327,6 +366,21 @@ fn composition(leap_project: &str, meta: &ProjectMeta) -> Result<Vec<String>, Ge
     Ok(projects)
 }
 
+/// Validate a Leap release version before any credential
+/// resolution or read: the CLI leaf calls this first, so a
+/// bad release is `InvalidInput` with or without
+/// credentials configured.
+pub(crate) fn validate_leap_release(release: &str) -> Result<(), GeectlError> {
+    if valid_leap_release(release) {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid Leap release: {release:?} (expected a version like 16.0)"),
+        ))
+    }
+}
+
 /// A Leap release version (`16.0`): digits, one dot, digits.
 fn valid_leap_release(release: &str) -> bool {
     let Some((major, minor)) = release.split_once('.') else {
@@ -340,15 +394,50 @@ fn valid_leap_release(release: &str) -> bool {
         && minor.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// A meta directory in a component project repo: the
-/// patchinfo packages, the `.gitea` config, and the
-/// `0*`/`_*` meta packages (`000release-packages`,
-/// `0Backports`).
-fn is_meta_tree(path: &str) -> bool {
+/// A meta entry in a component project repo, in any entry
+/// kind: the patchinfo packages, the `00*`/`_*` meta
+/// packages (`000release-packages`, `_config`), the
+/// `.gitea` config directory, and `0Backports`. The one
+/// shape for submodule exclusion and directory exemption
+/// alike — a single leading `0` is a package (`0ad`), not
+/// meta, and no other dot-entry is exempt.
+fn is_meta_entry(path: &str) -> bool {
     path.starts_with("patchinfo.")
-        || path.starts_with('.')
-        || path.starts_with('0')
+        || path.starts_with("00")
         || path.starts_with('_')
+        || matches!(path, ".gitea" | "0Backports")
+}
+
+/// A proven config blob in a component project repo: a meta
+/// entry, or one of the config files the live component
+/// trees carry beside the package submodules. Any other
+/// blob is package-shaped and errors instead of being
+/// silently dropped.
+fn is_config_blob(path: &str) -> bool {
+    is_meta_entry(path)
+        || matches!(
+            path,
+            ".gitattributes"
+                | ".gitignore"
+                | ".gitmodules"
+                | "README.md"
+                | "failed_package"
+                | "staging.config"
+                | "whitelist_maintainership.json"
+                | "workflow.config"
+        )
+}
+
+/// A package name as the component trees carry it: an
+/// alphanumeric first character, then alphanumerics and
+/// `-`, `_`, `.`, `+`. No colon (a project name, not a
+/// package) and no leading dot or sign.
+fn valid_package_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
 }
 
 fn malformed(message: String) -> GeectlError {
@@ -385,11 +474,26 @@ mod tests {
     }
 
     fn tree_json(entries: &[(&str, &str)]) -> String {
-        let entries: Vec<String> = entries
+        let entries: Vec<(&str, &str, &str)> = entries
             .iter()
             .map(|(path, kind)| {
+                let mode = match *kind {
+                    "commit" => "160000",
+                    "blob" => "100644",
+                    _ => "040000",
+                };
+                (*path, *kind, mode)
+            })
+            .collect();
+        tree_json_with_modes(&entries)
+    }
+
+    fn tree_json_with_modes(entries: &[(&str, &str, &str)]) -> String {
+        let entries: Vec<String> = entries
+            .iter()
+            .map(|(path, kind, mode)| {
                 format!(
-                    r#"{{"path": "{path}", "mode": "040000", "type": "{kind}", "size": 0, "sha": "{TREE_SHA}"}}"#
+                    r#"{{"path": "{path}", "mode": "{mode}", "type": "{kind}", "size": 0, "sha": "{TREE_SHA}"}}"#
                 )
             })
             .collect();
@@ -650,5 +754,255 @@ mod tests {
             .maintained_packages("16.0")
             .expect_err("another host must fail closed");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
+    }
+
+    #[test]
+    fn maintained_packages_excludes_meta_entries_in_every_entry_kind() {
+        // One meta shape for every arm: a meta name is never a
+        // package row as a submodule and never package-shaped
+        // as a directory.
+        let http = http_with_set()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+                &tree_json(&[
+                    (".gitea", "commit"),
+                    ("0Backports", "commit"),
+                    ("00Meta", "commit"),
+                    ("_config", "commit"),
+                    ("branding-openSUSE", "commit"),
+                    ("patchinfo.ga", "commit"),
+                ]),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/products/PackageHub/git/trees/{HEAD}"
+                ),
+                &tree_json(&[
+                    (".gitea", "tree"),
+                    ("0Backports", "tree"),
+                    ("000release-packages", "tree"),
+                    ("_meta", "tree"),
+                    ("community-pkg", "commit"),
+                    ("patchinfo.ga", "tree"),
+                ]),
+            );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        let rows: Vec<(&str, &str)> = set
+            .packages
+            .iter()
+            .filter(|row| row.project != "SUSE:SLFO:1.2")
+            .map(|row| (row.project.as_str(), row.package.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("openSUSE:Backports:SLE-16.0", "community-pkg"),
+                ("openSUSE:Leap:16.0", "branding-openSUSE"),
+            ]
+        );
+    }
+
+    #[test]
+    fn maintained_packages_refuses_a_zero_prefixed_package_tree() {
+        // `0ad` is a package, not meta: as a directory it must
+        // error instead of being silently dropped, and as a
+        // submodule it is a row.
+        let leap_tree =
+            format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}");
+        let http = http_with_set().with_get(
+            &leap_tree,
+            &tree_json(&[("0ad", "tree"), ("branding-openSUSE", "commit")]),
+        );
+        let (obs, gitea) = client(&http);
+        let err = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .expect_err("a directory package must not be silently dropped");
+        assert!(err.to_string().contains("0ad"), "{err}");
+
+        let http = http_with_set().with_get(
+            &leap_tree,
+            &tree_json(&[("0ad", "commit"), ("branding-openSUSE", "commit")]),
+        );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        assert!(
+            set.packages
+                .iter()
+                .any(|row| row.project == "openSUSE:Leap:16.0" && row.package == "0ad"),
+            "{:?}",
+            set.packages
+        );
+    }
+
+    #[test]
+    fn maintained_packages_refuses_a_package_shaped_blob() {
+        // Only the proven config blobs ride beside the package
+        // submodules; any other blob could be a package stored
+        // as a file and must not be silently dropped.
+        for blob in ["bash", "foo.config", "notes.txt"] {
+            let http = http_with_set().with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+                &tree_json(&[("branding-openSUSE", "commit"), (blob, "blob")]),
+            );
+            let (obs, gitea) = client(&http);
+            let err = LeapMaintenanceClient::new(&obs, &gitea)
+                .maintained_packages("16.0")
+                .expect_err("a package-shaped blob must fail closed");
+            assert!(err.to_string().contains(blob), "{err}");
+        }
+    }
+
+    #[test]
+    fn maintained_packages_ignores_the_proven_config_blobs() {
+        let http = http_with_set().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+            &tree_json(&[
+                (".gitattributes", "blob"),
+                (".gitignore", "blob"),
+                (".gitmodules", "blob"),
+                ("000-README.txt", "blob"),
+                ("README.md", "blob"),
+                ("_config", "blob"),
+                ("_maintainership.json", "blob"),
+                ("_pbuild", "blob"),
+                ("branding-openSUSE", "commit"),
+                ("failed_package", "blob"),
+                ("staging.config", "blob"),
+                ("whitelist_maintainership.json", "blob"),
+                ("workflow.config", "blob"),
+            ]),
+        );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        assert_eq!(set.components[0].packages, 1);
+    }
+
+    #[test]
+    fn maintained_packages_refuses_non_package_commit_names() {
+        for name in ["foo:bar", ".foo", "-foo", "+foo"] {
+            let http = http_with_set().with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+                &tree_json(&[("branding-openSUSE", "commit"), (name, "commit")]),
+            );
+            let (obs, gitea) = client(&http);
+            let err = LeapMaintenanceClient::new(&obs, &gitea)
+                .maintained_packages("16.0")
+                .expect_err("a non-package name must not become a row");
+            assert!(err.to_string().contains(name), "{err}");
+        }
+    }
+
+    #[test]
+    fn maintained_packages_refuses_an_entry_mode_mismatch() {
+        for (path, kind, mode) in [
+            ("branding-openSUSE", "commit", "040000"),
+            ("patchinfo.ga", "tree", "160000"),
+            ("_config", "blob", "100755"),
+            ("_config", "blob", "120000"),
+        ] {
+            let http = http_with_set().with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+                &tree_json_with_modes(&[
+                    ("branding-openSUSE", "commit", "160000"),
+                    (path, kind, mode),
+                ]),
+            );
+            let (obs, gitea) = client(&http);
+            let err = LeapMaintenanceClient::new(&obs, &gitea)
+                .maintained_packages("16.0")
+                .expect_err("a mode/type mismatch must fail closed");
+            assert!(err.to_string().contains(path), "{err}");
+        }
+    }
+
+    #[test]
+    fn maintained_packages_reads_the_tracking_branch_of_a_pinned_scmsync() {
+        // The fragment pins a commit; the tracking branch is
+        // the maintained branch the set is read from.
+        let http = http_with_set().with_get(
+            "https://api.opensuse.org/source/SUSE:SLFO:1.2/_meta",
+            &component_meta(
+                "SUSE:SLFO:1.2",
+                "https://src.opensuse.org/products/SLFO?trackingbranch=slfo-1.2#4681fa1363c6d1a2218eab370c698ad4532efb14",
+            ),
+        );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        assert_eq!(set.components[2].branch, "slfo-1.2");
+        assert_eq!(set.components[2].packages, 2);
+    }
+
+    #[test]
+    fn maintained_packages_reads_a_trackingbranch_only_scmsync() {
+        let http = http_with_set().with_get(
+            "https://api.opensuse.org/source/SUSE:SLFO:1.2/_meta",
+            &component_meta(
+                "SUSE:SLFO:1.2",
+                "https://src.opensuse.org/products/SLFO?trackingbranch=slfo-1.2",
+            ),
+        );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        assert_eq!(set.components[2].branch, "slfo-1.2");
+    }
+
+    #[test]
+    fn maintained_packages_refuses_a_commit_pin_without_a_tracking_branch() {
+        // Full and abbreviated pins alike: a pin is never sent
+        // to the branch read as a branch name.
+        for pin in [
+            "abc1234",
+            "4681fa1363c6d1a2218eab370c698ad4532ef",
+            "4681fa1363c6d1a2218eab370c698ad4532efb14",
+        ] {
+            let http = http_with_set().with_get(
+                "https://api.opensuse.org/source/SUSE:SLFO:1.2/_meta",
+                &component_meta(
+                    "SUSE:SLFO:1.2",
+                    &format!("https://src.opensuse.org/products/SLFO#{pin}"),
+                ),
+            );
+            let (obs, gitea) = client(&http);
+            let err = LeapMaintenanceClient::new(&obs, &gitea)
+                .maintained_packages("16.0")
+                .expect_err("a pin with no tracking branch must fail closed");
+            assert!(err.to_string().contains("commit pin"), "{err}");
+            assert!(
+                !http
+                    .get_calls()
+                    .iter()
+                    .any(|url| url.0.contains(&format!("branches/{pin}"))),
+                "the pin reached the branch read: {:?}",
+                http.get_calls()
+            );
+        }
+    }
+
+    #[test]
+    fn maintained_packages_refuses_a_credentialed_scmsync() {
+        let http = http_with_set().with_get(
+            "https://api.opensuse.org/source/SUSE:SLFO:1.2/_meta",
+            &component_meta(
+                "SUSE:SLFO:1.2",
+                "https://user:secret@src.opensuse.org/products/SLFO#slfo-1.2",
+            ),
+        );
+        let (obs, gitea) = client(&http);
+        let err = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .expect_err("a credentialed scmsync must fail closed");
+        assert!(err.to_string().contains("credentials"), "{err}");
+        assert!(!err.to_string().contains("secret"), "{err}");
     }
 }
