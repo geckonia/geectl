@@ -939,25 +939,14 @@ impl<'a> SpecDocument<'a> {
     /// hazard split: the model names hazards, the consumer
     /// refuses by its own policy.
     pub fn changelog(&self) -> Option<ChangelogSection<'_>> {
-        // A line continued from the previous line by a
-        // trailing backslash (a `%define`/`%global`/`%dnl`
-        // body, chained as long as each line continues) is
-        // that line's text, not a top-level directive,
-        // whatever its shape.
-        let continued = |index: usize| {
-            index > 0 && {
-                let previous = self.lines[index - 1].text.trim_end();
-                (previous.len() - previous.trim_end_matches('\\').len()) % 2 == 1
-                    && previous.ends_with('\\')
-            }
-        };
+        let continued = definition_continuations(self.lines.iter().map(|line| line.text));
         // Candidate by token, not line kind: a continued
         // or macro-body `%changelog` spelling still flips
         // the document model's changelog stop, so the real
         // directive after it classifies as body prose.
         let (index, line, directive) =
             self.lines.iter().enumerate().find_map(|(index, line)| {
-                if line.macro_depth > 0 || continued(index) {
+                if line.macro_depth > 0 || continued[index] {
                     return None;
                 }
                 let (token, args) = first_token(line.text)?;
@@ -998,10 +987,13 @@ impl<'a> SpecDocument<'a> {
         }
         for body_line in &self.lines[index + 1..] {
             let trimmed = body_line.text.trim_start();
-            // Any `%`-initial line but a literal `%%`:
-            // `%word`, `%{...}`, `%?name`, `%!?name`,
-            // `%[expr]`, and kin can all expand or direct.
-            let shaped = trimmed.starts_with('%') && !trimmed.starts_with("%%");
+            // Any `%`-initial line whose leading `%` run
+            // is odd: `%word`, `%{...}`, `%?name`,
+            // `%!?name`, `%[expr]`, `%%%define`, and kin
+            // can all expand or direct; an even run is
+            // literal percents.
+            let percents = trimmed.len() - trimmed.trim_start_matches('%').len();
+            let shaped = percents % 2 == 1;
             if shaped {
                 hazards.push(ChangelogHazard::DirectiveInBody {
                     line: body_line.number,
@@ -1105,7 +1097,8 @@ pub struct ChangelogSection<'a> {
     /// The body text as written.
     pub body_text: &'a str,
     /// Every hazard on the span: directive hazards first,
-    /// body hazards in line order, unclosed last.
+    /// then conditional-structure and body hazards in
+    /// line order, unclosed last.
     pub hazards: Vec<ChangelogHazard>,
 }
 
@@ -1116,6 +1109,35 @@ impl ChangelogSection<'_> {
     pub fn is_literal(&self) -> bool {
         self.hazards.is_empty()
     }
+}
+
+/// Which lines are backslash continuations of a
+/// `%define`/`%global`/`%dnl` root: the root or its
+/// continuation chain ends with an odd run of backslashes
+/// at exact end of line (a backslash before trailing
+/// whitespace continues nothing, an even run is escaped).
+/// A continuation line is the root's body text, not a
+/// top-level directive, whatever its shape; a backslash
+/// ending any other line continues nothing here.
+fn definition_continuations<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<bool> {
+    let mut continued = Vec::new();
+    let mut chain_open = false;
+    for line in lines {
+        continued.push(chain_open);
+        let root = first_token(line).is_some_and(|(token, _)| {
+            matches!(
+                ParserDirectiveKind::classify(token),
+                Some(
+                    ParserDirectiveKind::Define
+                        | ParserDirectiveKind::Global
+                        | ParserDirectiveKind::Dnl
+                )
+            )
+        });
+        let backslashes = line.len() - line.trim_end_matches('\\').len();
+        chain_open = (root || chain_open) && backslashes % 2 == 1;
+    }
+    continued
 }
 
 /// Classify every line of `text` into a [`SpecDocument`].
@@ -1169,16 +1191,19 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
     // or after the real one are changelog prose and cover
     // nothing either.
     let preliminary = covering_depths(&raw, &spans, &counted);
+    let continued = definition_continuations(raw.iter().map(|range| &text[range.start..range.end]));
     let changelog_at = raw
         .iter()
         .zip(&preliminary.0)
-        .find(|(range, depth)| {
+        .enumerate()
+        .find(|(index, (range, depth))| {
             **depth == 0
+                && !continued[*index]
                 && first_token(&text[range.start..range.end]).is_some_and(|(token, _)| {
                     SectionKind::classify(token) == Some(SectionKind::Changelog)
                 })
         })
-        .map(|(range, _)| range.start);
+        .map(|(_, (range, _))| range.start);
     // Without a top-level `%changelog` the counted set
     // never changes, so the preliminary sweep — depths and
     // context exactness together — is the final one; only a
@@ -1208,7 +1233,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
         // macro-body line keeps its shape kind and leaves
         // section, conditional, changelog, and comment-block
         // state exactly as the body found it.
-        let top_level = macro_depth == 0;
+        let top_level = macro_depth == 0 && !continued[index];
 
         let mut comment_block = None;
         let mut conditional_issue = None;
@@ -2572,6 +2597,50 @@ Prose Name: not a tag read
         let section = doc.changelog().expect("changelog");
         assert_eq!(section.directive_line, 4);
         assert!(section.is_literal(), "{:?}", section.hazards);
+
+        // Backslash before trailing whitespace continues
+        // nothing, and neither does a non-definition root.
+        for text in [
+            "%define foo \\ \n%changelog\n- entry\n",
+            "Name: foo \\\n%changelog\n- entry\n",
+            "%undefine foo \\\n%changelog\n- entry\n",
+        ] {
+            let doc = parse_document(text);
+            let section = doc.changelog().expect("changelog");
+            assert_eq!(section.directive_line, 2, "{text}");
+            assert!(section.is_literal(), "{text}: {:?}", section.hazards);
+        }
+
+        // Conditionals between a continued spelling and
+        // the real directive still track: guarded and
+        // unmatched shapes are hazards, never literal.
+        let doc = parse_document("%define foo \\\n%changelog\n%if 1\n%changelog\n- entry\n");
+        let section = doc.changelog().expect("changelog");
+        assert_eq!(section.directive_line, 4);
+        assert!(
+            section
+                .hazards
+                .contains(&ChangelogHazard::Guarded { depth: 1 })
+        );
+        assert!(
+            section
+                .hazards
+                .contains(&ChangelogHazard::UnclosedConditional)
+        );
+        let doc = parse_document("%define foo \\\n%changelog\n%endif\n%changelog\n- entry\n");
+        let section = doc.changelog().expect("changelog");
+        assert_eq!(
+            section.hazards,
+            [ChangelogHazard::ConditionalIssue { line: 3 }]
+        );
+
+        // Odd leading percents in the body are hazards.
+        let doc = parse_document("Name: foo\n%changelog\n%%%define x y\n%%%% literal\n");
+        let section = doc.changelog().expect("changelog");
+        assert_eq!(
+            section.hazards,
+            [ChangelogHazard::DirectiveInBody { line: 3 }]
+        );
 
         // Invalid conditional structure before the directive
         // is a hazard.
