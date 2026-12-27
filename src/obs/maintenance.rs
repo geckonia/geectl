@@ -9,6 +9,7 @@ use super::ObsClient;
 use super::common::map_maintenance_permission_denied;
 use super::find_element_tag;
 use super::parse_status_ok;
+use super::sle::{attribute_type_missing, parse_project_attribute};
 use super::tag_attr;
 use super::tag_has_duplicate_attr;
 use super::valid_attribute_name;
@@ -618,6 +619,53 @@ impl<'a> ObsClient<'a> {
         })
     }
 
+    /// The update project `project` records in its
+    /// `OBS:UpdateProject` attribute (`GET
+    /// /source/<project>/_attribute/OBS:UpdateProject`), the
+    /// typed proof a maintenance consumer checks before filing
+    /// an incident against a derived update project: `Some`
+    /// names the update project the server itself records, and
+    /// `None` — the empty `<attributes/>` answer, or an
+    /// instance with no `OBS:UpdateProject` attribute type at
+    /// all — proves the project records none, so no incident
+    /// target may be guessed from its name. Any other 404 is
+    /// an unknown project and, like a duplicate, foreign,
+    /// blank or non-project value, is an error, never `None`.
+    /// Requires credentials.
+    pub fn project_update_project(&self, project: &str) -> Result<Option<String>, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        let url = build_url(
+            &self.base,
+            &["source", project, "_attribute", "OBS:UpdateProject"],
+            &[],
+        );
+        let value = match self.http.get_with(&url, &self.credentials) {
+            Ok(body) => parse_project_attribute(&body, project, "OBS", "UpdateProject")?,
+            Err(err) if attribute_type_missing(&err, "OBS:UpdateProject") => None,
+            Err(err) => return Err(err),
+        };
+        match value {
+            None => Ok(None),
+            Some(value) => {
+                let update_project = value.trim();
+                if !valid_obs_name(update_project) {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "unexpected OBS:UpdateProject response for {project}: value is not a project name: {value:?}"
+                        ),
+                    ));
+                }
+                Ok(Some(update_project.to_string()))
+            }
+        }
+    }
+
     /// The Version of `package` in `project`, from the source
     /// revision (`GET /source/<project>/<package>?view=info`):
     /// the `version` attribute of the `<sourceinfo>` element —
@@ -1071,6 +1119,86 @@ mod tests {
                 .unwrap(),
             Vec::<MaintainedInstance>::new()
         );
+    }
+
+    #[test]
+    fn project_update_project_reads_the_recorded_update_project() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Leap:15.6/_attribute/OBS:UpdateProject",
+            "<attributes>\n  <attribute name=\"UpdateProject\" namespace=\"OBS\">\n    <value>openSUSE:Leap:15.6:Update</value>\n  </attribute>\n</attributes>\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.project_update_project("openSUSE:Leap:15.6").unwrap(),
+            Some("openSUSE:Leap:15.6:Update".to_string())
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Leap:15.6/_attribute/OBS:UpdateProject"
+                    .to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn project_update_project_empty_attributes_is_none() {
+        // The server's no-attribute answer: the project records
+        // no update project, so none may be guessed.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/SUSE:SLE-15-SP6:GA/_attribute/OBS:UpdateProject",
+            "<attributes/>\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.project_update_project("SUSE:SLE-15-SP6:GA").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn project_update_project_malformed_or_unknown_is_an_error_never_none() {
+        let url = "https://api.opensuse.org/source/openSUSE:Leap:15.6/_attribute/OBS:UpdateProject";
+        for body in [
+            "<attributes><attribute namespace=\"OBS\" name=\"Other\"><value>x</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"/></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>not a project</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>a</value></attribute><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>b</value></attribute></attributes>",
+        ] {
+            let http = FakeHttp::new().with_get(url, body);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .project_update_project("openSUSE:Leap:15.6")
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "body: {body:?}");
+        }
+        // An instance with no OBS:UpdateProject attribute type
+        // records none anywhere: proven None, not an error.
+        let http = FakeHttp::new().with_get_error_text(
+            url,
+            ErrorKind::NotFound,
+            "Attribute Type OBS:UpdateProject does not exist",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.project_update_project("openSUSE:Leap:15.6").unwrap(),
+            None
+        );
+        // Any other 404 is an unknown project, never no update
+        // project.
+        let http = FakeHttp::new().with_get_error(url, ErrorKind::NotFound);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .project_update_project("openSUSE:Leap:15.6")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        // An invalid project name refuses before any read.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.project_update_project("not a project").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
