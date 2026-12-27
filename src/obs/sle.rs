@@ -1070,6 +1070,7 @@ mod tests {
             // or its value are unmodeled content, never
             // silently ignored beside the judged value.
             "<attributes count=\"1\"><attribute namespace=\"OSRT\" name=\"Config\"><value>x = y</value></attribute></attributes>",
+            "<attributes count=\"1\"/>",
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\" extra=\"1\"><value>x = y</value></attribute></attributes>",
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value extra=\"1\">x = y</value></attribute></attributes>",
             "not xml",

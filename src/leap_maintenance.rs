@@ -56,9 +56,10 @@
 //! directory — never a package row, and never silently
 //! excluded either, so a package that ever took such a
 //! name fails loudly instead of vanishing from the set. A
-//! bare `patchinfo` is the same: the meta shape is
-//! `patchinfo.*`, and the dotless name is unproven in
-//! every kind. The tree read is the strict paged read
+//! bare `patchinfo` is exempt in no kind, blob included:
+//! the meta shape is `patchinfo.*`, and the dotless name
+//! is unproven as submodule, directory, and blob alike.
+//! The tree read is the strict paged read
 //! ([`GiteaClient::repo_tree_complete`]): a truncated or
 //! short listing errors instead of returning the entries
 //! so far. Components are read one by one, so the set is
@@ -762,6 +763,15 @@ mod tests {
         )
     }
 
+    /// How many GETs of `url` the fake answered: the
+    /// attempt count a snapshot pin asserts on.
+    fn get_reads(http: &FakeHttp, url: &str) -> usize {
+        http.get_calls()
+            .iter()
+            .filter(|(called, _)| called == url)
+            .count()
+    }
+
     #[test]
     fn maintained_packages_reads_the_recorded_composition() {
         let http = http_with_set();
@@ -1241,6 +1251,9 @@ mod tests {
         // meta shape is `patchinfo.*`, so the dotless name is
         // neither meta nor a proven package.
         for name in [
+            ".gitattributes",
+            ".gitignore",
+            ".gitmodules",
             "README.md",
             "failed_package",
             "staging.config",
@@ -1499,5 +1512,223 @@ mod tests {
         assert!(err.to_string().contains("SUSE:SLFO:1.2"), "{err}");
         assert!(err.to_string().contains("moved"), "{err}");
         assert!(err.to_string().contains("3 attempts"), "{err}");
+    }
+
+    #[test]
+    fn maintained_packages_returns_an_auth_error_without_retrying() {
+        // Movement is the only retryable outcome: an auth
+        // failure is not movement, so it returns at once
+        // instead of re-reading against a refused credential
+        // within the snapshot bound. The canned success
+        // behind each error would answer a retry, so a
+        // retried read would return a set, not the error.
+        let leap_url = "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta";
+        let http = http_with_set()
+            .with_get_result_sequence(leap_url, &[Err(ErrorKind::AuthFailed), Ok(leap_meta())]);
+        let (obs, gitea) = client(&http);
+        let err = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .expect_err("an auth failure must fail closed");
+        assert_eq!(err.kind(), ErrorKind::AuthFailed, "{err}");
+        assert_eq!(get_reads(&http, leap_url), 1);
+        assert_eq!(
+            http.get_calls().len(),
+            1,
+            "no read follows the auth failure"
+        );
+
+        // The same after movement: a composition that moves
+        // on the first attempt does not mask an auth failure
+        // on the retry, and the auth failure ends the read
+        // instead of spending the remaining attempt.
+        let flipped = "<project name=\"openSUSE:Leap:16.0\">\
+         <scmsync>https://src.opensuse.org/openSUSE/Leap#leap-16.0</scmsync>\
+         <repository name=\"standard\"><arch>x86_64</arch>\
+         <path project=\"SUSE:SLFO:1.2\" repository=\"standard\"/>\
+         <path project=\"openSUSE:Backports:SLE-16.0\" repository=\"standard\"/>\
+         </repository></project>";
+        let http = http_with_set().with_get_result_sequence(
+            leap_url,
+            &[
+                Ok(leap_meta()),
+                Ok(flipped),
+                Err(ErrorKind::AuthFailed),
+                Ok(leap_meta()),
+            ],
+        );
+        let (obs, gitea) = client(&http);
+        let err = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .expect_err("an auth failure after movement must fail closed");
+        assert_eq!(err.kind(), ErrorKind::AuthFailed, "{err}");
+        assert_eq!(get_reads(&http, leap_url), 3);
+    }
+
+    #[test]
+    fn maintained_packages_retries_a_component_meta_that_moves_then_settles() {
+        // One component-meta movement inside the bound is
+        // not a refusal: the whole set is re-read from the
+        // meta as it now stands and returned once every
+        // re-read agrees, naming the new maintained branch.
+        let before = component_meta(
+            "SUSE:SLFO:1.2",
+            "https://src.opensuse.org/products/SLFO#slfo-1.2",
+        );
+        let after = component_meta(
+            "SUSE:SLFO:1.2",
+            "https://src.opensuse.org/products/SLFO#slfo-1.3",
+        );
+        let slfo_url = "https://api.opensuse.org/source/SUSE:SLFO:1.2/_meta";
+        let http = http_with_set()
+            .with_get_sequence(slfo_url, &[&before, &after, &after, &after])
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/products/SLFO/branches/slfo-1.3",
+                &branch_json("slfo-1.3"),
+            );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        let slfo = set
+            .components
+            .iter()
+            .find(|component| component.project == "SUSE:SLFO:1.2")
+            .unwrap();
+        assert_eq!(slfo.branch, "slfo-1.3");
+        assert_eq!(
+            get_reads(&http, slfo_url),
+            4,
+            "base + re-read on 2 attempts"
+        );
+    }
+
+    #[test]
+    fn maintained_packages_retries_a_leap_scmsync_only_movement() {
+        // The composition paths stand but the Leap meta's
+        // own scmsync names a different maintained branch on
+        // the re-read: the Leap rows were read from the
+        // record the meta no longer names, so the read
+        // retries and returns the set at the new branch.
+        let moved = "<project name=\"openSUSE:Leap:16.0\">\
+         <scmsync>https://src.opensuse.org/openSUSE/Leap#leap-16.1</scmsync>\
+         <repository name=\"standard\"><arch>x86_64</arch>\
+         <path project=\"openSUSE:Backports:SLE-16.0\" repository=\"standard\"/>\
+         <path project=\"SUSE:SLFO:1.2\" repository=\"standard\"/>\
+         </repository></project>";
+        let leap_url = "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta";
+        let http = http_with_set()
+            .with_get_sequence(leap_url, &[leap_meta(), moved, moved, moved])
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/branches/leap-16.1",
+                &branch_json("leap-16.1"),
+            );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        assert_eq!(set.components[0].project, "openSUSE:Leap:16.0");
+        assert_eq!(set.components[0].branch, "leap-16.1");
+        assert_eq!(
+            get_reads(&http, leap_url),
+            4,
+            "base + re-read on 2 attempts"
+        );
+    }
+
+    #[test]
+    fn maintained_packages_ignores_an_unrelated_meta_edit() {
+        // Only the consumed fields are compared on the
+        // re-read — the composition paths and each meta's
+        // scmsync — so a title or role edit landing during
+        // the read is not movement and the set returns on
+        // the first attempt.
+        let leap_edited = "<project name=\"openSUSE:Leap:16.0\">\
+         <title>Edited title</title>\
+         <group groupid=\"factory-maintainers\" role=\"maintainer\"/>\
+         <scmsync>https://src.opensuse.org/openSUSE/Leap#leap-16.0</scmsync>\
+         <repository name=\"standard\"><arch>x86_64</arch>\
+         <path project=\"openSUSE:Backports:SLE-16.0\" repository=\"standard\"/>\
+         <path project=\"SUSE:SLFO:1.2\" repository=\"standard\"/>\
+         </repository></project>";
+        let slfo_before = component_meta(
+            "SUSE:SLFO:1.2",
+            "https://src.opensuse.org/products/SLFO#slfo-1.2",
+        );
+        let slfo_edited = "<project name=\"SUSE:SLFO:1.2\">\
+         <title>Edited title</title>\
+         <group groupid=\"factory-maintainers\" role=\"maintainer\"/>\
+         <scmsync>https://src.opensuse.org/products/SLFO#slfo-1.2</scmsync></project>";
+        let leap_url = "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta";
+        let slfo_url = "https://api.opensuse.org/source/SUSE:SLFO:1.2/_meta";
+        let http = http_with_set()
+            .with_get_sequence(leap_url, &[leap_meta(), leap_edited])
+            .with_get_sequence(slfo_url, &[&slfo_before, slfo_edited]);
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        assert_eq!(set.packages.len(), 6);
+        assert_eq!(get_reads(&http, leap_url), 2, "base + re-read, one attempt");
+        assert_eq!(get_reads(&http, slfo_url), 2, "base + re-read, one attempt");
+    }
+
+    #[test]
+    fn maintained_packages_surfaces_a_standing_unparsable_composition() {
+        // A re-read composition that no longer parses is
+        // movement, and the retry reads it from scratch:
+        // when the broken shape stands, the retry surfaces
+        // the shape itself at once instead of reporting
+        // movement or spending the remaining attempt. The
+        // canned good meta behind it would answer a further
+        // retry, so a read that kept retrying would return
+        // a set, not the shape error.
+        let broken = "<project name=\"openSUSE:Leap:16.0\">\
+         <scmsync>https://src.opensuse.org/openSUSE/Leap#leap-16.0</scmsync></project>";
+        let leap_url = "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta";
+        let http = http_with_set()
+            .with_get_sequence(leap_url, &[leap_meta(), broken, broken, leap_meta()]);
+        let (obs, gitea) = client(&http);
+        let err = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .expect_err("a standing broken composition must fail closed");
+        assert!(
+            err.to_string().contains("records no standard repository"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("attempts"), "{err}");
+        assert_eq!(get_reads(&http, leap_url), 3);
+    }
+
+    #[test]
+    fn maintained_packages_retries_a_first_component_head_that_moves_then_settles() {
+        // The first component is read before every later
+        // one, so its head moving while the later
+        // components are read is the widest mix window: the
+        // re-read covers it like the last component, and
+        // the retry returns the set at the new head.
+        let moved = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let moved_json = format!(
+            r#"{{"name": "leap-16.0", "commit": {{"id": "{moved}", "message": "head"}}, "protected": true}}"#
+        );
+        let http = http_with_set()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/branches/leap-16.0",
+                &[
+                    &branch_json("leap-16.0"),
+                    &moved_json,
+                    &moved_json,
+                    &moved_json,
+                ],
+            )
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{moved}"),
+                &tree_json(&[("branding-openSUSE", "commit"), ("shared-pkg", "commit")]),
+            );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        assert_eq!(set.components[0].project, "openSUSE:Leap:16.0");
+        assert_eq!(set.components[0].head, moved);
     }
 }

@@ -1187,6 +1187,7 @@ mod tests {
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>x</value></attribute><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>openSUSE:Leap:15.6:Update</value></attribute></attributes>",
             "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>openSUSE:Leap:15.6:Update</value></attribute><attribute namespace=\"OSRT\" name=\"Config\"><value>x</value></attribute></attributes>",
             "<attributes count=\"1\"><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>openSUSE:Leap:15.6:Update</value></attribute></attributes>",
+            "<attributes count=\"1\"/>",
             "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\" extra=\"1\"><value>openSUSE:Leap:15.6:Update</value></attribute></attributes>",
             "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value extra=\"1\">openSUSE:Leap:15.6:Update</value></attribute></attributes>",
         ] {
