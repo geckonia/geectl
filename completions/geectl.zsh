@@ -3386,6 +3386,18 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(maintained-leap-packages)
+_arguments "${_arguments_options[@]}" : \
+'--release=[The Leap release whose maintained package set to list (\`16.0\`, \`16.1\`)]:RELEASE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (maintenance-branch)
 _arguments "${_arguments_options[@]}" : \
 '--package=[The package to branch into its maintenance branch project]:PACKAGE:_default' \
@@ -3485,6 +3497,10 @@ _arguments "${_arguments_options[@]}" : \
         curcontext="${curcontext%:*:*}:geectl-maintenance-help-command-$line[1]:"
         case $line[1] in
             (maintained-instances)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(maintained-leap-packages)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5942,6 +5958,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(maintained-leap-packages)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (maintenance-branch)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -8046,6 +8066,7 @@ _geectl__subcmd__help__subcmd__local-build__subcmd__wipe_commands() {
 _geectl__subcmd__help__subcmd__maintenance_commands() {
     local commands; commands=(
 'maintained-instances:List the maintained instances of a package\: the projects carrying the OBS\:Maintained attribute that the package exists in, with where a branch would land. Read-only; requires OBS credentials' \
+'maintained-leap-packages:List the maintained package set of a git-maintained Leap release\: every package in the component projects the Leap project'\''s meta records (the Leap project itself, its Backports and SLFO components), read from each component repo'\''s tree at its maintained branch. A release with no recorded composition fails closed. Read-only; requires OBS and Gitea credentials' \
 'maintenance-branch:Branch a maintained package into its maintenance branch project and report where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the branch' \
 'create-incident:Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow\: only a responsible maintenance team may do this. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` creates it' \
 'submit:File a maintenance update on the named forge\: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull-request surface\: the caller names the forge with \`--backend\`, and the returned handle records where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` files it' \
@@ -8063,6 +8084,11 @@ _geectl__subcmd__help__subcmd__maintenance__subcmd__create-incident_commands() {
 _geectl__subcmd__help__subcmd__maintenance__subcmd__maintained-instances_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help maintenance maintained-instances commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__maintenance__subcmd__maintained-leap-packages_commands] )) ||
+_geectl__subcmd__help__subcmd__maintenance__subcmd__maintained-leap-packages_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help maintenance maintained-leap-packages commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__maintenance__subcmd__maintenance-branch_commands] )) ||
 _geectl__subcmd__help__subcmd__maintenance__subcmd__maintenance-branch_commands() {
@@ -9119,6 +9145,7 @@ _geectl__subcmd__local-build__subcmd__wipe_commands() {
 _geectl__subcmd__maintenance_commands() {
     local commands; commands=(
 'maintained-instances:List the maintained instances of a package\: the projects carrying the OBS\:Maintained attribute that the package exists in, with where a branch would land. Read-only; requires OBS credentials' \
+'maintained-leap-packages:List the maintained package set of a git-maintained Leap release\: every package in the component projects the Leap project'\''s meta records (the Leap project itself, its Backports and SLFO components), read from each component repo'\''s tree at its maintained branch. A release with no recorded composition fails closed. Read-only; requires OBS and Gitea credentials' \
 'maintenance-branch:Branch a maintained package into its maintenance branch project and report where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the branch' \
 'create-incident:Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow\: only a responsible maintenance team may do this. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` creates it' \
 'submit:File a maintenance update on the named forge\: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull-request surface\: the caller names the forge with \`--backend\`, and the returned handle records where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` files it' \
@@ -9137,6 +9164,7 @@ _geectl__subcmd__maintenance__subcmd__create-incident_commands() {
 _geectl__subcmd__maintenance__subcmd__help_commands() {
     local commands; commands=(
 'maintained-instances:List the maintained instances of a package\: the projects carrying the OBS\:Maintained attribute that the package exists in, with where a branch would land. Read-only; requires OBS credentials' \
+'maintained-leap-packages:List the maintained package set of a git-maintained Leap release\: every package in the component projects the Leap project'\''s meta records (the Leap project itself, its Backports and SLFO components), read from each component repo'\''s tree at its maintained branch. A release with no recorded composition fails closed. Read-only; requires OBS and Gitea credentials' \
 'maintenance-branch:Branch a maintained package into its maintenance branch project and report where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the branch' \
 'create-incident:Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow\: only a responsible maintenance team may do this. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` creates it' \
 'submit:File a maintenance update on the named forge\: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull-request surface\: the caller names the forge with \`--backend\`, and the returned handle records where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` files it' \
@@ -9160,6 +9188,11 @@ _geectl__subcmd__maintenance__subcmd__help__subcmd__help_commands() {
 _geectl__subcmd__maintenance__subcmd__help__subcmd__maintained-instances_commands() {
     local commands; commands=()
     _describe -t commands 'geectl maintenance help maintained-instances commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__maintenance__subcmd__help__subcmd__maintained-leap-packages_commands] )) ||
+_geectl__subcmd__maintenance__subcmd__help__subcmd__maintained-leap-packages_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl maintenance help maintained-leap-packages commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__maintenance__subcmd__help__subcmd__maintenance-branch_commands] )) ||
 _geectl__subcmd__maintenance__subcmd__help__subcmd__maintenance-branch_commands() {
@@ -9185,6 +9218,11 @@ _geectl__subcmd__maintenance__subcmd__help__subcmd__submit_commands() {
 _geectl__subcmd__maintenance__subcmd__maintained-instances_commands() {
     local commands; commands=()
     _describe -t commands 'geectl maintenance maintained-instances commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__maintenance__subcmd__maintained-leap-packages_commands] )) ||
+_geectl__subcmd__maintenance__subcmd__maintained-leap-packages_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl maintenance maintained-leap-packages commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__maintenance__subcmd__maintenance-branch_commands] )) ||
 _geectl__subcmd__maintenance__subcmd__maintenance-branch_commands() {
