@@ -239,6 +239,16 @@ impl<'a> LeapMaintenanceClient<'a> {
             .repo_tree_complete(&parsed.owner, &parsed.repo, &head, false)?;
         let mut rows = Vec::new();
         for entry in &tree.entries {
+            // The tree read is non-recursive: every entry is a
+            // top-level name, so a path carrying a slash is a
+            // malformed listing, never a meta entry to exempt
+            // by its prefix.
+            if entry.path.contains('/') {
+                return Err(malformed(format!(
+                    "unexpected nested entry {:?} in the {}/{} tree of {project}: the maintained set cannot be judged from it",
+                    entry.path, parsed.owner, parsed.repo
+                )));
+            }
             // The mode must match the kind: a submodule is
             // `160000`, a directory `040000`, a config file
             // `100644`. Anything else (an executable or
@@ -431,13 +441,17 @@ fn is_config_blob(path: &str) -> bool {
 /// A package name as the component trees carry it: an
 /// alphanumeric first character, then alphanumerics and
 /// `-`, `_`, `.`, `+`. No colon (a project name, not a
-/// package) and no leading dot or sign.
+/// package), no leading dot or sign, and no trailing or
+/// doubled dot (`python3.11` is a name, `a.` and `a..b` are
+/// not shapes the live trees carry).
 fn valid_package_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
         .is_some_and(|first| first.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+        && !name.ends_with('.')
+        && !name.contains("..")
 }
 
 fn malformed(message: String) -> GeectlError {
@@ -837,6 +851,42 @@ mod tests {
             "{:?}",
             set.packages
         );
+    }
+
+    #[test]
+    fn maintained_packages_refuses_a_nested_tree_entry() {
+        // The tree read is non-recursive, so a path carrying
+        // a slash is a malformed listing: a meta-shaped
+        // prefix must not silently exempt it.
+        for (path, kind) in [
+            ("patchinfo.x/y", "tree"),
+            ("_x/y", "commit"),
+            ("00x/y", "blob"),
+            ("foo/bar", "commit"),
+        ] {
+            let http = http_with_set().with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+                &tree_json(&[("branding-openSUSE", "commit"), (path, kind)]),
+            );
+            let (obs, gitea) = client(&http);
+            let err = LeapMaintenanceClient::new(&obs, &gitea)
+                .maintained_packages("16.0")
+                .expect_err("a nested tree entry must fail closed");
+            assert!(err.to_string().contains(path), "{err}");
+        }
+        // A trailing or doubled dot is no package name the
+        // live trees carry.
+        for package in ["a.", "a..b"] {
+            let http = http_with_set().with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+                &tree_json(&[("branding-openSUSE", "commit"), (package, "commit")]),
+            );
+            let (obs, gitea) = client(&http);
+            let err = LeapMaintenanceClient::new(&obs, &gitea)
+                .maintained_packages("16.0")
+                .expect_err("a dotted package name must fail closed");
+            assert!(err.to_string().contains(package), "{err}");
+        }
     }
 
     #[test]
