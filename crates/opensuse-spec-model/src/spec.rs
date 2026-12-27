@@ -579,9 +579,19 @@ impl SectionKind {
     /// case-insensitively, or `None` when it opens no
     /// section.
     pub fn classify(token: &str) -> Option<SectionKind> {
+        SectionKind::classify_name(token.strip_prefix('%')?)
+    }
+
+    /// The section kind a bare name opens, without the `%`:
+    /// the name form of [`SectionKind::classify`], over the
+    /// one table and the same case-insensitive exact match,
+    /// for a consumer holding a composed or spliced name
+    /// rather than a directive token. A `%`-prefixed token
+    /// is no name and classifies as nothing.
+    pub fn classify_name(name: &str) -> Option<SectionKind> {
         SectionKind::TABLE
             .iter()
-            .find(|(name, _)| token.eq_ignore_ascii_case(name))
+            .find(|(token, _)| name.eq_ignore_ascii_case(&token[1..]))
             .map(|(_, kind)| *kind)
     }
 
@@ -674,9 +684,18 @@ impl ConditionalKind {
     /// Classify a directive token exactly and exact-case,
     /// or `None` when it is no conditional directive.
     pub fn classify(token: &str) -> Option<ConditionalKind> {
+        ConditionalKind::classify_name(token.strip_prefix('%')?)
+    }
+
+    /// The conditional kind a bare name opens, without the
+    /// `%`: the name form of [`ConditionalKind::classify`],
+    /// over the one table and the same exact-case exact
+    /// match. A `%`-prefixed token is no name and
+    /// classifies as nothing.
+    pub fn classify_name(name: &str) -> Option<ConditionalKind> {
         ConditionalKind::TABLE
             .iter()
-            .find(|(name, _)| token == *name)
+            .find(|(token, _)| name == &token[1..])
             .map(|(_, kind)| *kind)
     }
 
@@ -780,9 +799,18 @@ impl ParserDirectiveKind {
     /// Classify a directive token exactly and exact-case,
     /// or `None` when it is no parser directive.
     pub fn classify(token: &str) -> Option<ParserDirectiveKind> {
+        ParserDirectiveKind::classify_name(token.strip_prefix('%')?)
+    }
+
+    /// The parser-directive kind a bare name opens, without
+    /// the `%`: the name form of
+    /// [`ParserDirectiveKind::classify`], over the one table
+    /// and the same exact-case exact match. A `%`-prefixed
+    /// token is no name and classifies as nothing.
+    pub fn classify_name(name: &str) -> Option<ParserDirectiveKind> {
         ParserDirectiveKind::TABLE
             .iter()
-            .find(|(name, _)| token == *name)
+            .find(|(token, _)| name == &token[1..])
             .map(|(_, kind)| *kind)
     }
 
@@ -822,9 +850,24 @@ pub fn is_parser_directive(token: &str) -> bool {
 /// The separator rpm accepts between a definition keyword,
 /// its options, and the defined name: space and tab only.
 /// A form feed, CR, or VT there is malformed in rpm, never
-/// a separator this model reads past.
-fn is_separator_whitespace(c: char) -> bool {
+/// a separator this model reads past. Public so a consumer
+/// scanning definition text judges the separator by the
+/// same bound instead of keeping its own copy.
+pub fn is_separator_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t')
+}
+
+/// Whether `name`, taken whole, is a macro name as this
+/// model reads one: an ASCII letter or `_`, then ASCII
+/// letters, digits, or `_`. The one grammar definition
+/// parsing judges by, applied there to the maximal
+/// `[A-Za-z0-9_]` run it extracts: a definition reads
+/// `%define a-b body` as defining `a` with body `-b body`,
+/// while a consumer holding a composed whole name is
+/// judged stricter, so `is_macro_name("a-b")` is false.
+pub fn is_macro_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn trim_separator_start(text: &str) -> &str {
@@ -926,7 +969,7 @@ fn definition_from_argument<'a>(
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
     let (name, tail) = rest.split_at(end);
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+    if !is_macro_name(name) {
         return None;
     }
     let (body, options) = if let Some(params) = tail.strip_prefix('(') {
@@ -1001,9 +1044,8 @@ pub fn parse_macro_undefinition(line: &str) -> Option<&str> {
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
     let (name, tail) = rest.split_at(end);
-    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && (tail.is_empty() || tail.starts_with(is_separator_whitespace)))
-    .then_some(name)
+    (is_macro_name(name) && (tail.is_empty() || tail.starts_with(is_separator_whitespace)))
+        .then_some(name)
 }
 
 /// The number of a numbered tag definition: absent (bare
@@ -3218,6 +3260,116 @@ pub fn resolves_via_obscpio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_name_reads_bare_names_with_classify_case_rules() {
+        // Sections are case-insensitive, like classify.
+        assert_eq!(
+            SectionKind::classify_name("changelog"),
+            Some(SectionKind::Changelog)
+        );
+        assert_eq!(
+            SectionKind::classify_name("CHANGELOG"),
+            Some(SectionKind::Changelog)
+        );
+        assert_eq!(
+            SectionKind::classify_name("ChangeLog"),
+            Some(SectionKind::Changelog)
+        );
+        assert_eq!(
+            SectionKind::classify_name("Generate_BuildRequires"),
+            Some(SectionKind::GenerateBuildRequires)
+        );
+        assert_eq!(
+            SectionKind::classify_name("generate_buildrequires"),
+            Some(SectionKind::GenerateBuildRequires)
+        );
+        // Conditional and parser directives are exact-case.
+        assert_eq!(
+            ConditionalKind::classify_name("ifarch"),
+            Some(ConditionalKind::IfArch)
+        );
+        assert_eq!(ConditionalKind::classify_name("IFARCH"), None);
+        assert_eq!(ConditionalKind::classify_name("IfArch"), None);
+        assert_eq!(ConditionalKind::classify_name("ELIFOS"), None);
+        assert_eq!(
+            ConditionalKind::classify_name("elifos"),
+            Some(ConditionalKind::ElifOs)
+        );
+        assert_eq!(
+            ParserDirectiveKind::classify_name("define"),
+            Some(ParserDirectiveKind::Define)
+        );
+        assert_eq!(ParserDirectiveKind::classify_name("Define"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("DEFINE"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("BCOND_WITH"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("bcond_With"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("DNL"), None);
+        assert_eq!(
+            ParserDirectiveKind::classify_name("bcond_with"),
+            Some(ParserDirectiveKind::BcondWith)
+        );
+        assert_eq!(
+            ParserDirectiveKind::classify_name("dnl"),
+            Some(ParserDirectiveKind::Dnl)
+        );
+        // A %-prefixed token is classify's input, never a name.
+        assert_eq!(SectionKind::classify_name("%changelog"), None);
+        assert_eq!(ConditionalKind::classify_name("%if"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("%define"), None);
+        assert_eq!(SectionKind::classify_name(""), None);
+        assert_eq!(SectionKind::classify_name("changelogx"), None);
+        // Padded or suffixed names are no name either.
+        assert_eq!(SectionKind::classify_name(" changelog"), None);
+        assert_eq!(SectionKind::classify_name("changelog "), None);
+        assert_eq!(ConditionalKind::classify_name(" ifarch"), None);
+        assert_eq!(ConditionalKind::classify_name("ifarch "), None);
+        assert_eq!(ConditionalKind::classify_name("ifarchx"), None);
+        assert_eq!(ParserDirectiveKind::classify_name(" define"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("define\t"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("definex"), None);
+        assert_eq!(ConditionalKind::classify_name(""), None);
+        assert_eq!(ParserDirectiveKind::classify_name(""), None);
+        // Every kind round-trips through its bare name.
+        for kind in SectionKind::iter() {
+            assert_eq!(SectionKind::classify_name(kind.name()), Some(kind));
+        }
+        for kind in ConditionalKind::iter() {
+            assert_eq!(ConditionalKind::classify_name(kind.name()), Some(kind));
+        }
+        for kind in ParserDirectiveKind::iter() {
+            assert_eq!(ParserDirectiveKind::classify_name(kind.name()), Some(kind));
+        }
+    }
+
+    #[test]
+    fn is_macro_name_is_the_definition_name_grammar() {
+        assert!(is_macro_name("name"));
+        assert!(is_macro_name("_name9"));
+        assert!(is_macro_name("with_x"));
+        assert!(is_macro_name("_"));
+        assert!(is_macro_name("_9"));
+        assert!(is_macro_name("Z9_"));
+        assert!(!is_macro_name(""));
+        assert!(!is_macro_name("9name"));
+        assert!(!is_macro_name("na-me"));
+        assert!(!is_macro_name("na me"));
+        assert!(!is_macro_name("%name"));
+        assert!(!is_macro_name("na.me"));
+        assert!(!is_macro_name("na:me"));
+        assert!(!is_macro_name("\u{e9}name"));
+        assert!(!is_macro_name("name\u{e9}"));
+    }
+
+    #[test]
+    fn separator_whitespace_is_space_and_tab_only() {
+        assert!(is_separator_whitespace(' '));
+        assert!(is_separator_whitespace('\t'));
+        assert!(!is_separator_whitespace('\n'));
+        assert!(!is_separator_whitespace('\r'));
+        assert!(!is_separator_whitespace('\u{b}'));
+        assert!(!is_separator_whitespace('\u{c}'));
+    }
 
     const SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        %{name}-%{version}.tar.gz\nSource1:        foo.service\nPatch0:         fix-crash.patch\nBuildRequires:  pkgconfig\nRequires:       bar >= 1.0\n%package -n foo-doc\nSummary: docs\n%package devel\nSummary: devel\n%changelog\n";
 
