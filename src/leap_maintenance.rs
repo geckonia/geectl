@@ -49,12 +49,23 @@
 //! name is not a package name is likewise an error, never
 //! a partial set. One meta shape classifies every entry
 //! kind, so a meta name is excluded as a submodule and
-//! exempt as a directory, and a package name is a row as
-//! a submodule and an error in any other kind. The tree
-//! read is the strict paged read
+//! exempt as a directory or blob, and a package name is a
+//! row as a submodule and an error in any other kind. The
+//! proven config names are narrower: exempt as the blobs
+//! the live trees carry, an error as a submodule or
+//! directory — never a package row, and never silently
+//! excluded either, so a package that ever took such a
+//! name fails loudly instead of vanishing from the set. A
+//! bare `patchinfo` is the same: the meta shape is
+//! `patchinfo.*`, and the dotless name is unproven in
+//! every kind. The tree read is the strict paged read
 //! ([`GiteaClient::repo_tree_complete`]): a truncated or
 //! short listing errors instead of returning the entries
-//! so far.
+//! so far. Components are read one by one, so the set is
+//! no atomic snapshot: each component's branch head is
+//! re-read once every component is in, and a head that
+//! moved during the read refuses the whole set instead of
+//! returning a mix of two states as one.
 
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaClient, ScmsyncRef, parse_scmsync_url, scmsync_ref};
@@ -148,6 +159,25 @@ impl<'a> LeapMaintenanceClient<'a> {
             let (component, rows) = self.component_packages(project, &meta)?;
             components.push(component);
             packages.extend(rows);
+        }
+        // No atomic snapshot across components: a branch that
+        // moved while later components were read makes the
+        // rows a mix of two states. Re-read every head and
+        // refuse a moved one; the caller retries the read.
+        for component in &components {
+            let Some((owner, repo)) = component.repo.split_once('/') else {
+                return Err(malformed(format!(
+                    "unexpected component repo {:?} for {}: not an owner/repo pair",
+                    component.repo, component.project
+                )));
+            };
+            let head = self.gitea.branch_head(owner, repo, &component.branch)?;
+            if head != component.head {
+                return Err(malformed(format!(
+                    "{} branch {} moved during the maintained-set read ({} -> {head}): refusing a set mixed from two states, retry the read",
+                    component.project, component.branch, component.head
+                )));
+            }
         }
         packages.sort_by(|a, b| (&a.project, &a.package).cmp(&(&b.project, &b.package)));
         Ok(MaintainedLeapSet {
@@ -249,11 +279,15 @@ impl<'a> LeapMaintenanceClient<'a> {
                     entry.path, parsed.owner, parsed.repo
                 )));
             }
-            // The mode must match the kind: a submodule is
+            // The mode must match the kind, as the exact
+            // strings the server emits: a submodule is
             // `160000`, a directory `040000`, a config file
-            // `100644`. Anything else (an executable or
-            // symlinked blob, a kind/mode mismatch) is a shape
-            // this read has not proven.
+            // `100644`. Anything else — an executable or
+            // symlinked blob, a kind/mode mismatch, or a
+            // format drift to the unpadded git spelling
+            // (`40000`, `644`) — is a shape this read has
+            // not proven and refuses loudly rather than
+            // guessing the mapping.
             let expected_mode = match entry.entry_type.as_str() {
                 "commit" => "160000",
                 "tree" => "040000",
@@ -277,6 +311,16 @@ impl<'a> LeapMaintenanceClient<'a> {
                 // shape below, for submodules and directories
                 // alike.
                 "commit" if is_meta_entry(&entry.path) => {}
+                // A proven config name (or a bare `patchinfo`)
+                // as a submodule is unproven: refusing keeps
+                // it from becoming a package row without
+                // silently excluding a package of that name.
+                "commit" | "tree" if is_config_name(&entry.path) => {
+                    return Err(malformed(format!(
+                        "unexpected {} entry {:?} in the {}/{} tree of {project}: a config name in this kind is unproven, the maintained set cannot be judged from it",
+                        entry.entry_type, entry.path, parsed.owner, parsed.repo
+                    )));
+                }
                 "commit" => {
                     if !valid_package_name(&entry.path) {
                         return Err(malformed(format!(
@@ -391,17 +435,22 @@ pub(crate) fn validate_leap_release(release: &str) -> Result<(), GeectlError> {
     }
 }
 
-/// A Leap release version (`16.0`): digits, one dot, digits.
+/// A Leap release version (`16.0`): digits, one dot, digits,
+/// neither side carrying a leading zero (`016.0` and `16.00`
+/// name no Leap project and refuse here instead of failing
+/// the project lookup; a single `0` side is not a leading
+/// zero).
 fn valid_leap_release(release: &str) -> bool {
     let Some((major, minor)) = release.split_once('.') else {
         return false;
     };
-    !major.is_empty()
-        && !minor.is_empty()
-        && major.len() <= 3
-        && minor.len() <= 3
-        && major.bytes().all(|byte| byte.is_ascii_digit())
-        && minor.bytes().all(|byte| byte.is_ascii_digit())
+    let side = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 3
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+    };
+    side(major) && side(minor)
 }
 
 /// A meta entry in a component project repo, in any entry
@@ -410,7 +459,11 @@ fn valid_leap_release(release: &str) -> bool {
 /// `.gitea` config directory, and `0Backports`. The one
 /// shape for submodule exclusion and directory exemption
 /// alike — a single leading `0` is a package (`0ad`), not
-/// meta, and no other dot-entry is exempt.
+/// meta, and no other dot-entry is exempt. The `00*`/`_*`
+/// exclusion is the OBS meta convention itself, the same
+/// shape upstream accepts before the SLE block: a package
+/// taking a `00*` name would be meta by that convention
+/// everywhere, not a maintained package this read drops.
 fn is_meta_entry(path: &str) -> bool {
     path.starts_with("patchinfo.")
         || path.starts_with("00")
@@ -418,40 +471,62 @@ fn is_meta_entry(path: &str) -> bool {
         || matches!(path, ".gitea" | "0Backports")
 }
 
+/// A proven config name in a component project repo: one of
+/// the config files the live component trees carry beside
+/// the package submodules, or a bare `patchinfo` (the meta
+/// shape is `patchinfo.*`; the dotless name is proven in no
+/// kind). The config files are exempt as blobs only; as a
+/// submodule or directory every name here errors, never a
+/// package row and never silently excluded.
+fn is_config_name(path: &str) -> bool {
+    matches!(
+        path,
+        ".gitattributes"
+            | ".gitignore"
+            | ".gitmodules"
+            | "README.md"
+            | "failed_package"
+            | "patchinfo"
+            | "staging.config"
+            | "whitelist_maintainership.json"
+            | "workflow.config"
+    )
+}
+
 /// A proven config blob in a component project repo: a meta
-/// entry, or one of the config files the live component
-/// trees carry beside the package submodules. Any other
-/// blob is package-shaped and errors instead of being
-/// silently dropped.
+/// entry, or one of the config names. Any other blob is
+/// package-shaped and errors instead of being silently
+/// dropped. A bare `patchinfo` blob is not exempt either:
+/// it errors here like every other kind.
 fn is_config_blob(path: &str) -> bool {
-    is_meta_entry(path)
-        || matches!(
-            path,
-            ".gitattributes"
-                | ".gitignore"
-                | ".gitmodules"
-                | "README.md"
-                | "failed_package"
-                | "staging.config"
-                | "whitelist_maintainership.json"
-                | "workflow.config"
-        )
+    is_meta_entry(path) || (is_config_name(path) && path != "patchinfo")
 }
 
 /// A package name as the component trees carry it: an
 /// alphanumeric first character, then alphanumerics and
 /// `-`, `_`, `.`, `+`. No colon (a project name, not a
-/// package), no leading dot or sign, and no trailing or
-/// doubled dot (`python3.11` is a name, `a.` and `a..b` are
-/// not shapes the live trees carry).
+/// package), no leading dot or sign, a dot flanked by
+/// alphanumerics on both sides (`python3.11` is a name;
+/// `a.`, `a..b`, `a.+b`, and `a-.b` are not shapes the live
+/// trees carry), and no trailing `-` or `_`. A trailing
+/// `+` is a live shape (`gtk+`, `gcc-c++`), so `a+` stays
+/// valid beside them.
 fn valid_package_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
-        && !name.ends_with('.')
-        && !name.contains("..")
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+        && !name.ends_with(['-', '_'])
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            *byte != b'.'
+                || (index > 0
+                    && bytes[index - 1].is_ascii_alphanumeric()
+                    && bytes
+                        .get(index + 1)
+                        .is_some_and(|next| next.is_ascii_alphanumeric()))
+        })
 }
 
 fn malformed(message: String) -> GeectlError {
@@ -655,7 +730,19 @@ mod tests {
     fn maintained_packages_rejects_a_bad_release_before_any_read() {
         let http = FakeHttp::new();
         let (obs, gitea) = client(&http);
-        for release in ["", "16", "leap-16.0", "16.0.1", "16.x", "../16.0"] {
+        for release in [
+            "",
+            "16",
+            "leap-16.0",
+            "16.0.1",
+            "16.x",
+            "../16.0",
+            // Leading zeros name no Leap project: refused up
+            // front instead of failing the project lookup.
+            "016.0",
+            "16.00",
+            "016.00",
+        ] {
             let err = LeapMaintenanceClient::new(&obs, &gitea)
                 .maintained_packages(release)
                 .expect_err("a bad release must not read");
@@ -1054,5 +1141,129 @@ mod tests {
             .expect_err("a credentialed scmsync must fail closed");
         assert!(err.to_string().contains("credentials"), "{err}");
         assert!(!err.to_string().contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn maintained_packages_refuses_config_names_as_submodules() {
+        // The proven config blobs are exempt as blobs only: as
+        // a submodule (or directory) the same name is an
+        // unproven shape, never a package row and never
+        // silently excluded. A bare `patchinfo` likewise: the
+        // meta shape is `patchinfo.*`, so the dotless name is
+        // neither meta nor a proven package.
+        for name in [
+            "README.md",
+            "failed_package",
+            "staging.config",
+            "whitelist_maintainership.json",
+            "workflow.config",
+            "patchinfo",
+        ] {
+            for kind in ["commit", "tree"] {
+                let http = http_with_set().with_get(
+                    &format!(
+                        "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"
+                    ),
+                    &tree_json(&[("branding-openSUSE", "commit"), (name, kind)]),
+                );
+                let (obs, gitea) = client(&http);
+                let err = LeapMaintenanceClient::new(&obs, &gitea)
+                    .maintained_packages("16.0")
+                    .expect_err("a config name outside a blob must fail closed");
+                assert!(err.to_string().contains(name), "{kind} {name}: {err}");
+            }
+        }
+        // A bare `patchinfo` blob is not exempt either.
+        let http = http_with_set().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+            &tree_json(&[("branding-openSUSE", "commit"), ("patchinfo", "blob")]),
+        );
+        let (obs, gitea) = client(&http);
+        let err = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .expect_err("a bare patchinfo blob must fail closed");
+        assert!(err.to_string().contains("patchinfo"), "{err}");
+    }
+
+    #[test]
+    fn maintained_packages_refuses_separator_shaped_package_names() {
+        // A dot is flanked by alphanumerics in the live names
+        // (`python3.11`); a trailing `-`/`_` is no live shape.
+        // A trailing `+` is live (`gtk+`, `gcc-c++`), so `a+`
+        // stays a row beside them.
+        for name in ["a.+b", "a-.b", "a-", "a_"] {
+            let http = http_with_set().with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+                &tree_json(&[("branding-openSUSE", "commit"), (name, "commit")]),
+            );
+            let (obs, gitea) = client(&http);
+            let err = LeapMaintenanceClient::new(&obs, &gitea)
+                .maintained_packages("16.0")
+                .expect_err("a separator-shaped name must fail closed");
+            assert!(err.to_string().contains(name), "{name}: {err}");
+        }
+        let http = http_with_set().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+            &tree_json(&[
+                ("a+", "commit"),
+                ("gcc-c++", "commit"),
+                ("gtk+", "commit"),
+                ("python3.11", "commit"),
+            ]),
+        );
+        let (obs, gitea) = client(&http);
+        let set = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .unwrap();
+        assert_eq!(set.components[0].packages, 4);
+    }
+
+    #[test]
+    fn maintained_packages_refuses_unpadded_tree_modes() {
+        // The exact mode strings are the proven server format:
+        // a drift to the unpadded git spelling (`40000`,
+        // `644`) is a loud refusal, never a guessed mapping.
+        for (path, kind, mode) in [
+            ("patchinfo.ga", "tree", "40000"),
+            ("_config", "blob", "644"),
+            ("branding-openSUSE", "commit", "16000"),
+        ] {
+            let http = http_with_set().with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+                &tree_json_with_modes(&[
+                    ("branding-openSUSE", "commit", "160000"),
+                    (path, kind, mode),
+                ]),
+            );
+            let (obs, gitea) = client(&http);
+            let err = LeapMaintenanceClient::new(&obs, &gitea)
+                .maintained_packages("16.0")
+                .expect_err("an unpadded mode must fail closed");
+            assert!(err.to_string().contains(path), "{err}");
+        }
+    }
+
+    #[test]
+    fn maintained_packages_refuses_a_component_head_moving_during_the_read() {
+        // Components are read one by one; a branch that moves
+        // before the set is complete makes the set a mix of
+        // two states, so the read refuses instead of
+        // returning it as one set.
+        let moved = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let http = http_with_set().with_get_sequence(
+            "https://src.opensuse.org/api/v1/repos/products/SLFO/branches/slfo-1.2",
+            &[
+                &branch_json("slfo-1.2"),
+                &format!(
+                    r#"{{"name": "slfo-1.2", "commit": {{"id": "{moved}", "message": "head"}}, "protected": true}}"#
+                ),
+            ],
+        );
+        let (obs, gitea) = client(&http);
+        let err = LeapMaintenanceClient::new(&obs, &gitea)
+            .maintained_packages("16.0")
+            .expect_err("a moved head must fail closed");
+        assert!(err.to_string().contains("moved"), "{err}");
+        assert!(err.to_string().contains("SUSE:SLFO:1.2"), "{err}");
     }
 }
