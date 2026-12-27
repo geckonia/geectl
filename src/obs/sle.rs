@@ -32,7 +32,7 @@
 use std::collections::BTreeMap;
 
 use super::ObsClient;
-use super::common::{open_xml_document, tag_attr, tag_has_duplicate_attr};
+use super::common::{open_xml_document, tag_attr, tag_attr_names, tag_has_duplicate_attr};
 use super::common::{validate_obs_names, validate_project_package};
 use super::valid_obs_filename;
 use crate::error::{ErrorKind, GeectlError};
@@ -432,18 +432,23 @@ pub(crate) fn routing_config(
 /// (`_attribute/<namespace>:<name>`) response. The server
 /// answers a project carrying no such attribute with an empty
 /// `<attributes/>` document, and only that answer is `None`:
-/// an attribute element naming anything else, a duplicate, or
-/// a missing or blank value is malformed, never an absent
-/// attribute. The root inner carries whitespace, comments,
-/// and direct `<attribute>` children only — junk text, a
-/// foreign element, or an attribute nested in a wrapper is
-/// malformed, never an absent attribute either, and the
-/// attribute element likewise carries only its `<value>`,
-/// whose inner is pure text: literal markup inside it (an
+/// an attribute element naming anything else — beside the
+/// matching one included — a duplicate, or a missing or
+/// blank value is malformed, never an absent attribute. The
+/// root carries no attributes of its own, and its inner
+/// carries whitespace, comments, and direct `<attribute>`
+/// children only — junk text, a foreign element, or an
+/// attribute nested in a wrapper is malformed, never an
+/// absent attribute either. The attribute element carries
+/// exactly its `namespace` and `name` attributes and only
+/// its `<value>`, which carries no attributes and whose
+/// inner is pure text: literal markup inside it (an
 /// element, comment, CDATA section, or processing
-/// instruction) is malformed, never part of the value. The
-/// server escapes the value text, so a `<` in the value
-/// arrives entity-escaped and stays valid.
+/// instruction) is malformed, never part of the value. An
+/// unknown attribute on any of the three elements is
+/// unmodeled content and refuses the same way. The server
+/// escapes the value text, so a `<` in the value arrives
+/// entity-escaped and stays valid.
 /// Shared by the `OSRT:Config` routing read and the
 /// `OBS:UpdateProject` proof leaf, so the empty-attribute
 /// shape is judged once.
@@ -459,6 +464,11 @@ pub(crate) fn parse_project_attribute(
             "unexpected {subject} response for {target_project}: not an <attributes> document"
         ))
     })?;
+    if tag_has_duplicate_attr(doc.open_tag) || !tag_attr_names(doc.open_tag).is_empty() {
+        return Err(malformed(format!(
+            "unexpected {subject} response for {target_project}: malformed <attributes> element"
+        )));
+    }
     let inner = doc.inner.unwrap_or("");
     // Direct children only, judged strictly: a descendant
     // search would read junk or a foreign wrapper as an
@@ -506,11 +516,27 @@ pub(crate) fn parse_project_attribute(
     }
     let mut found: Vec<&str> = Vec::new();
     for (open, attr_inner) in &attributes {
+        // Exactly `namespace` and `name`: an unknown attribute
+        // is unmodeled content beside the judged identity.
+        let mut attr_names = tag_attr_names(open);
+        attr_names.sort();
+        if attr_names != ["name", "namespace"] {
+            return Err(malformed(format!(
+                "unexpected {subject} response for {target_project}: malformed <attribute> element"
+            )));
+        }
         let attr_namespace = tag_attr(open, "namespace").map(|v| xml_unescape(&v));
         let attr_name = tag_attr(open, "name").map(|v| xml_unescape(&v));
-        if attr_namespace.as_deref() == Some(namespace) && attr_name.as_deref() == Some(name) {
-            found.push(attr_inner);
+        if attr_namespace.as_deref() != Some(namespace) || attr_name.as_deref() != Some(name) {
+            // The endpoint answers for the one attribute it
+            // was asked for: a foreign attribute, beside the
+            // matching one or instead of it, is not that
+            // answer.
+            return Err(malformed(format!(
+                "unexpected {subject} response for {target_project}: foreign attribute {attr_namespace:?}:{attr_name:?}"
+            )));
         }
+        found.push(attr_inner);
     }
     let [attr_inner] = found.as_slice() else {
         return Err(malformed(format!(
@@ -534,7 +560,7 @@ pub(crate) fn parse_project_attribute(
                 ..
             }) => {
                 let open = &attr_inner[start + 1 + "value".len()..tag_end - 1];
-                if tag_has_duplicate_attr(open) {
+                if tag_has_duplicate_attr(open) || !tag_attr_names(open).is_empty() {
                     return Err(malformed(format!(
                         "unexpected {subject} response for {target_project}: malformed <value> element"
                     )));
@@ -1035,6 +1061,17 @@ mod tests {
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value><!--x-->check-source-allow-source-in-sle = False</value></attribute></attributes>",
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value><?pi x?>check-source-allow-source-in-sle = False</value></attribute></attributes>",
             "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>< check-source-allow-source-in-sle = False</value></attribute></attributes>",
+            // A foreign attribute beside the matching one is
+            // not the single-attribute answer this endpoint
+            // gives, in either order.
+            "<attributes><attribute namespace=\"OBS\" name=\"Other\"><value>x</value></attribute><attribute namespace=\"OSRT\" name=\"Config\"><value>x = y</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>x = y</value></attribute><attribute namespace=\"OBS\" name=\"Other\"><value>x</value></attribute></attributes>",
+            // Unknown attributes on the root, the attribute,
+            // or its value are unmodeled content, never
+            // silently ignored beside the judged value.
+            "<attributes count=\"1\"><attribute namespace=\"OSRT\" name=\"Config\"><value>x = y</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\" extra=\"1\"><value>x = y</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value extra=\"1\">x = y</value></attribute></attributes>",
             "not xml",
         ] {
             let http = FakeHttp::new().with_get(CONFIG_URL, body);

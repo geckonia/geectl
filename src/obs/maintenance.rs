@@ -1181,6 +1181,14 @@ mod tests {
             "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value><!--x-->openSUSE:Leap:15.6:Update</value></attribute></attributes>",
             "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value><?pi x?>openSUSE:Leap:15.6:Update</value></attribute></attributes>",
             "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>< openSUSE:Leap:15.6:Update</value></attribute></attributes>",
+            // A foreign attribute beside the matching one, and
+            // unknown attributes on the root, the attribute, or
+            // its value, refuse in the shared parser.
+            "<attributes><attribute namespace=\"OSRT\" name=\"Config\"><value>x</value></attribute><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>openSUSE:Leap:15.6:Update</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>openSUSE:Leap:15.6:Update</value></attribute><attribute namespace=\"OSRT\" name=\"Config\"><value>x</value></attribute></attributes>",
+            "<attributes count=\"1\"><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>openSUSE:Leap:15.6:Update</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\" extra=\"1\"><value>openSUSE:Leap:15.6:Update</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value extra=\"1\">openSUSE:Leap:15.6:Update</value></attribute></attributes>",
         ] {
             let http = FakeHttp::new().with_get(url, body);
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
