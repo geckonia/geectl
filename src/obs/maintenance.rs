@@ -1171,6 +1171,16 @@ mod tests {
             "<attributes>junk</attributes>",
             "<attributes><foo/></attributes>",
             "<attributes><wrap><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>openSUSE:Leap:15.6:Update</value></attribute></wrap></attributes>",
+            // Markup inside <value> is not text either: the
+            // value is pure text or the document is malformed,
+            // judged in the shared parser, not by the project
+            // name check downstream.
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value><value>openSUSE:Leap:15.6:Update</value></value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value><foo/>openSUSE:Leap:15.6:Update</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value><![CDATA[openSUSE:Leap:15.6:Update]]></value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value><!--x-->openSUSE:Leap:15.6:Update</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value><?pi x?>openSUSE:Leap:15.6:Update</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"UpdateProject\"><value>< openSUSE:Leap:15.6:Update</value></attribute></attributes>",
         ] {
             let http = FakeHttp::new().with_get(url, body);
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
