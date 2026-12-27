@@ -616,7 +616,7 @@ fn collect_defs(text: &str) -> std::collections::HashMap<String, Option<String>>
             // macro body or changelog prose.
             break;
         }
-        if line.macro_depth > 0 {
+        if line.macro_depth > 0 || line.continued {
             continue;
         }
         // ParserDirective lines, plus the glued-option

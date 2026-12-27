@@ -826,6 +826,15 @@ pub struct SpecLine<'a> {
     /// state. Spans opening in a `#`/`%dnl` comment or at
     /// or after the top-level `%changelog` do not count.
     pub macro_depth: usize,
+    /// Whether this line is a backslash continuation of a
+    /// `%define`/`%global`/`%dnl` root (glued-option
+    /// `%define-eg` included): it is that definition's
+    /// body text, not a top-level tag or directive,
+    /// whatever its shape, and it mutates no section,
+    /// conditional, changelog, or comment-block state.
+    /// Consumers judging lines by kind skip continued
+    /// lines exactly as they skip macro-body lines.
+    pub continued: bool,
     /// Whether this line's context — [`SpecLine::macro_depth`],
     /// [`SpecLine::section`], [`SpecLine::conditionals`],
     /// [`SpecLine::comment_block`], and the `%changelog` stop
@@ -927,7 +936,11 @@ impl<'a> SpecDocument<'a> {
     /// reads.
     pub fn numbered_tags(&self, name: &str) -> impl Iterator<Item = (&SpecLine<'a>, &TagLine<'a>)> {
         self.tags().filter(move |(line, tag)| {
-            line.macro_depth == 0 && line.context_exact && tag.qualifier.is_none() && tag.is(name)
+            line.macro_depth == 0
+                && !line.continued
+                && line.context_exact
+                && tag.qualifier.is_none()
+                && tag.is(name)
         })
     }
 
@@ -940,10 +953,9 @@ impl<'a> SpecDocument<'a> {
     /// refuses by its own policy.
     pub fn changelog(&self) -> Option<ChangelogSection<'_>> {
         let continued = definition_continuations(self.lines.iter().map(|line| line.text));
-        // Candidate by token, not line kind: a continued
-        // or macro-body `%changelog` spelling still flips
-        // the document model's changelog stop, so the real
-        // directive after it classifies as body prose.
+        // Candidate by token, not line kind, so the
+        // continued/macro-body exclusion is judged here
+        // on the same predicate the document model uses.
         let (index, line, directive) =
             self.lines.iter().enumerate().find_map(|(index, line)| {
                 if line.macro_depth > 0 || continued[index] {
@@ -1132,7 +1144,7 @@ fn definition_continuations<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec
                         | ParserDirectiveKind::Global
                         | ParserDirectiveKind::Dnl
                 )
-            )
+            ) || token.starts_with("%define-")
         });
         let backslashes = line.len() - line.trim_end_matches('\\').len();
         chain_open = (root || chain_open) && backslashes % 2 == 1;
@@ -1362,6 +1374,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
             conditional_issue,
             comment_block,
             macro_depth,
+            continued: continued[index],
             context_exact: context_exact[index],
         });
     }
@@ -2640,6 +2653,33 @@ Prose Name: not a tag read
         assert_eq!(
             section.hazards,
             [ChangelogHazard::DirectiveInBody { line: 3 }]
+        );
+
+        // Glued-option definition roots continue too.
+        for opener in ["%define-eg foo \\", "%define-e foo \\", "%define-g foo \\"] {
+            let text = format!("{opener}\n%changelog\n- entry\n");
+            let doc = parse_document(&text);
+            assert!(doc.changelog().is_none(), "{opener}");
+            assert!(doc.line(2).expect("line").continued, "{opener}");
+        }
+
+        // Continued lines are body text for every kind
+        // consumer: no tag, version, numbered definition,
+        // or changelog stop reads through one.
+        let doc = parse_document(
+            "%define foo \\\nVersion: 9.9\nName: foo\nVersion: 1.0\n%define bar \\\nPatch0: evil.patch\n%changelog\n- entry\n",
+        );
+        assert!(doc.line(2).expect("line").continued);
+        assert!(doc.numbered_tags("Patch").next().is_none());
+        let info = crate::spec::parse_spec(
+            "%define foo \\\nVersion: 9.9\nName: foo\nVersion: 1.0\n%changelog\n- entry\n",
+        );
+        assert_eq!(info.version.as_deref(), Some("1.0"));
+        assert!(info.has_changelog);
+        assert_eq!(
+            crate::spec::extract_spec_version("%define foo \\\nVersion: 9.9\nVersion: 1.0\n")
+                .as_deref(),
+            Some("1.0")
         );
 
         // Invalid conditional structure before the directive
