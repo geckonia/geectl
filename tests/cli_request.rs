@@ -965,6 +965,10 @@ fn request_file_dry_run_returns_a_null_id() {
 fn request_file_dry_run_devel_target_without_recorded_devel_names_the_command_in_the_plan() {
     let (obs_addr, _seen) = serve_routes(vec![
         (
+            "/search/package".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+        (
             "/source/openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
         ),
@@ -1019,12 +1023,12 @@ fn request_file_dry_run_devel_target_without_recorded_devel_names_the_command_in
     let plan = value["plan"].as_array().expect("payload carries a plan");
     assert!(
         plan.iter().any(|line| line.as_str()
-            == Some("[dry-run] openSUSE:Factory/foo records no devel project for devel:languages:python/foo")),
+            == Some("[dry-run] no openSUSE:Factory package records devel devel:languages:python/foo: submission from home:scarabeus_iv:branches:devel:languages:python/foo to devel:languages:python/foo proceeds without Factory-record verification")),
         "plan: {plan:?}"
     );
     assert!(
         plan.iter().any(|line| line.as_str()
-            == Some("[dry-run] remediation: record the devel project first: geectl request file-change-devel --source-project 'devel:languages:python' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:languages:python as the devel project of openSUSE:Factory/foo' --live")),
+            == Some("[dry-run] remediation: name the intended openSUSE:Factory package explicitly, or record devel:languages:python/foo as its devel project first")),
         "plan: {plan:?}"
     );
     // Text mode carries the same command as its own line.
@@ -1039,7 +1043,7 @@ fn request_file_dry_run_devel_target_without_recorded_devel_names_the_command_in
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "dry-run: would file request for home:scarabeus_iv:branches:devel:languages:python/foo to devel:languages:python/foo (CVE-2026-12345)\nremediation: record the devel project first: geectl request file-change-devel --source-project 'devel:languages:python' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:languages:python as the devel project of openSUSE:Factory/foo' --live"
+        "dry-run: would file request for home:scarabeus_iv:branches:devel:languages:python/foo to devel:languages:python/foo (CVE-2026-12345)\nremediation: name the intended openSUSE:Factory package explicitly, or record devel:languages:python/foo as its devel project first"
     );
 }
 
@@ -1050,6 +1054,10 @@ fn request_file_dry_run_devel_target_without_recorded_devel_names_the_command_in
 #[test]
 fn request_file_multi_action_dry_run_names_no_devel_remediation_in_text_and_plan() {
     let (obs_addr, _seen) = serve_routes(vec![
+        (
+            "/search/package".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
         (
             "/source/openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
@@ -1094,7 +1102,7 @@ fn request_file_multi_action_dry_run_names_no_devel_remediation_in_text_and_plan
     let plan = value["plan"].as_array().expect("payload carries a plan");
     assert!(
         plan.iter().any(|line| line.as_str()
-            == Some("[dry-run] remediation: record the devel project first: geectl request file-change-devel --source-project 'devel:languages:python' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:languages:python as the devel project of openSUSE:Factory/foo' --live")),
+            == Some("[dry-run] remediation: name the intended openSUSE:Factory package explicitly, or record devel:languages:python/foo as its devel project first")),
         "plan: {plan:?}"
     );
     // Text mode carries the same command as its own line.
@@ -1113,7 +1121,7 @@ fn request_file_multi_action_dry_run_names_no_devel_remediation_in_text_and_plan
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "dry-run: would file multi-action request with 2 actions\naction 1: submit home:alice:branches:devel:languages:python/foo -> devel:languages:python/foo\naction 2: add_role person alice as maintainer on devel:languages:python/foo\nremediation: record the devel project first: geectl request file-change-devel --source-project 'devel:languages:python' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:languages:python as the devel project of openSUSE:Factory/foo' --live"
+        "dry-run: would file multi-action request with 2 actions\naction 1: submit home:alice:branches:devel:languages:python/foo -> devel:languages:python/foo\naction 2: add_role person alice as maintainer on devel:languages:python/foo\nremediation: name the intended openSUSE:Factory package explicitly, or record devel:languages:python/foo as its devel project first"
     );
 }
 
@@ -1128,6 +1136,10 @@ fn request_file_multi_action_dry_run_names_no_devel_remediation_in_text_and_plan
 #[test]
 fn request_file_also_submit_dry_run_files_one_multi_action_request() {
     let (obs_addr, _seen) = serve_routes(vec![
+        (
+            "/search/package".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
         (
             "/source/openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
@@ -1362,6 +1374,10 @@ fn request_file_live_stale_git_backed_source_refuses() {
     )]);
     let (obs_addr, obs_seen) = serve_routes(vec![
         (
+            "/search/package".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+        (
             "/source/science/gsl/_meta".to_string(),
             format!(
                 "<package name=\"gsl\" project=\"science\"><scmsync>http://{gitea_addr}/adamm/gsl.git#factory</scmsync></package>"
@@ -1448,6 +1464,10 @@ fn request_file_live_current_git_backed_source_files() {
     )]);
     let (obs_addr, obs_seen) = serve_routes(vec![
         (
+            "/search/package".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+        (
             "/source/science/gsl/_meta".to_string(),
             format!(
                 "<package name=\"gsl\" project=\"science\"><scmsync>http://{gitea_addr}/adamm/gsl.git#factory</scmsync></package>"
@@ -1520,6 +1540,10 @@ fn request_file_live_version_downgrade_refuses() {
         ),
     )]);
     let (obs_addr, obs_seen) = serve_routes(vec![
+        (
+            "/search/package".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
         (
             "/source/science/gsl/_meta".to_string(),
             format!(
@@ -1881,6 +1905,10 @@ fn request_file_live_without_gitea_token_files_with_skip_recorded() {
         ),
     )]);
     let (obs_addr, obs_seen) = serve_routes(vec![
+        (
+            "/search/package".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
         (
             "/source/science/gsl/_meta".to_string(),
             format!(
@@ -3871,11 +3899,11 @@ fn pull_request_merge_obs_live_no_link_parent_forwards_nothing() {
     assert_eq!(value["forward"]["actions"][0]["outcome"], "skipped");
     assert_eq!(
         value["forward"]["actions"][0]["reason"],
-        "openSUSE:Factory/foo records no devel for devel:languages:python/foo"
+        "no openSUSE:Factory package records devel for devel:languages:python/foo"
     );
     assert_eq!(
         value["forward"]["actions"][0]["no_recorded_devel_remediation"],
-        "record the devel project: geectl request file-change-devel --source-project 'devel:languages:python' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:languages:python as the devel project of openSUSE:Factory/foo' --live"
+        "name the intended openSUSE:Factory package explicitly, or record devel:languages:python/foo as its devel project first"
     );
     {
         let seen = seen.lock().unwrap();
@@ -3906,7 +3934,7 @@ fn pull_request_merge_obs_live_no_link_parent_forwards_nothing() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "merged obs:42 (now merged); request 42: nothing forwarded\nskipped devel:languages:python/foo: openSUSE:Factory/foo records no devel for devel:languages:python/foo\nremediation: record the devel project: geectl request file-change-devel --source-project 'devel:languages:python' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:languages:python as the devel project of openSUSE:Factory/foo' --live"
+        "merged obs:42 (now merged); request 42: nothing forwarded\nskipped devel:languages:python/foo: no openSUSE:Factory package records devel for devel:languages:python/foo\nremediation: name the intended openSUSE:Factory package explicitly, or record devel:languages:python/foo as its devel project first"
     );
 }
 
