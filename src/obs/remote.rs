@@ -1094,9 +1094,22 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
 }
 
 /// A 32-hex-digit md5, the shape a checksum attribute must have:
-/// anything else is malformed server data, not a checksum.
+/// anything else is malformed server data, not a checksum. Either
+/// case reads: a directory listing's srcmd5 may render uppercase,
+/// and its consumers compare case-insensitively.
 pub(crate) fn is_md5(value: &str) -> bool {
     value.len() == 32 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A lowercase 32-hex-digit md5, the shape a pin hash must have:
+/// a consumer pins the exact revision by string compare, so an
+/// uppercase spelling is malformed server data, not a pin that
+/// merely fails to match the revision it names.
+pub(crate) fn is_lowercase_md5(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Parse an OBS source directory listing (`<directory>...</directory>`
