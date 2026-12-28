@@ -27,9 +27,10 @@ the seed fails, never silently passes.
 Fail-closed bounds:
 - The OBS and Gitea bases must be bare http:// loopback URLs. The
   scmsync base (the URL the OBS backend fetches) must be http://
-  naming the stack's own Gitea container or loopback. Anything else
-  is refused before any request is made, so this can never seed a
-  live OBS or Gitea instance.
+  naming exactly the stack's own Gitea container
+  (--gitea-container, a single DNS label) or loopback. Anything
+  else is refused before any request is made, so this can never
+  seed a live OBS or Gitea instance.
 - Every project/package/repository/repo state is preflighted before
   the first mutation: a project or package that already exists
   without this harness's exact marker title (the parsed <title>,
@@ -40,10 +41,20 @@ Fail-closed bounds:
   foreign branches, tags, extra tracked files, or non-regular
   (symlink/gitlink/executable) entries before writing any fixture
   file, and its git environment is hermetic (no inherited GIT_*
-  or system/global git config).
-- State-check reads never honour proxy environment variables: the
-  opener carries an empty ProxyHandler, so loopback reads (and the
-  credentials on them) stay on the machine.
+  or system/global git config). Marker packages are preflighted
+  to file contents too: a drifted spec/.changes or a devel
+  linkage naming another project/package refuses pre-write, and
+  an exact linkage is left untouched. A build cell that already
+  read `succeeded` before a worker-affecting mutation in this
+  run never proves the leg: the wait requires a clean (non-dirty)
+  cell under a changed results state.
+- State-check reads never honour proxy environment variables or
+  redirects: the opener carries an empty ProxyHandler and a
+  no-redirect handler, so loopback reads (and the credentials on
+  them) stay on the machine and a 3xx is unread state, never a
+  hop that forwards Authorization to another host. The git seed
+  pins http.followRedirects=false for the same reason. Transport
+  and subprocess failures are SeedError refusals, not tracebacks.
 - Credentials are the OBS development defaults seeded by
   tests/live/provision.sh (Admin / opensuse, published in the OBS
   repo's seeds.rb) and the disposable Gitea token file. They are
@@ -53,6 +64,7 @@ Usage:
   seed.py --obs-url http://127.0.0.1:3120 --geectl target/debug/geectl \
       [--gitea-url http://127.0.0.1:3121 \
        --gitea-token-file tests/gitea/.gitea-token-geectl-consumer \
+       --gitea-container geectl-consumer-gitea \
        --scmsync-base http://geectl-consumer-gitea:3000] \
       [--worker-arch x86_64 --prjconf-file tests/consumer-harness/prjconf]
 Prints one JSON object: the seeded names and the request id.
@@ -89,7 +101,13 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 # integer-IP spelling (2130706433 is 127.0.0.1 to a resolver),
 # never a container name. A digit-start name such as 9stack-gitea
 # stays valid.
-CONTAINER_HOST_RE = re.compile(r"(?=.*[a-z-])[a-z0-9]([a-z0-9_-]*[a-z0-9])?")
+# A container bridge hostname is one DNS label: underscores are
+# legal in container names but not in hostnames, so a name
+# carrying one can never be the scmsync fetch target.
+CONTAINER_HOST_RE = re.compile(r"(?=.*[a-z-])[a-z0-9]([a-z0-9-]*[a-z0-9])?")
+# The fixture login is interpolated into API, push and scmsync
+# paths: one path-safe token, never a slash or dot segment.
+GITEA_USER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 HEX_IP_HOST_RE = re.compile(r"0x[0-9a-f]+")
 ARCH_RE = re.compile(r"[A-Za-z0-9_]+")
 
@@ -129,16 +147,36 @@ def validate_loopback_base(raw, label="OBS"):
     return url
 
 
-def validate_scmsync_base(raw):
+def validate_container_name(raw):
+    """The stack's Gitea container name: one DNS label. Pure."""
+    name = (raw or "").strip().lower()
+    if not CONTAINER_HOST_RE.fullmatch(name) or HEX_IP_HOST_RE.fullmatch(name):
+        raise SeedError(
+            f"gitea container name {raw!r} is not a single DNS label; "
+            "it is the scmsync bridge hostname, so dotted, underscored, "
+            "and numeric/hex IP spellings are refused")
+    return name
+
+
+def validate_gitea_user(raw):
+    if not GITEA_USER_RE.fullmatch(raw or ""):
+        raise SeedError(
+            f"gitea user must match ^[A-Za-z0-9][A-Za-z0-9_-]*$, got {raw!r}")
+    return raw
+
+
+def validate_scmsync_base(raw, container=None):
     """The backend-facing Gitea base: loopback or the stack's container.
 
     The OBS backend fetches the scmsync repo over the compose
-    network, where Gitea answers under its container name (one
-    label, e.g. geectl-consumer-gitea). Any other host -- a dotted
-    name, a public address, an integer/hex IP spelling such as
-    2130706433 or 0x7f000001 (both 127.0.0.1 to a resolver, and
-    neither naming this stack's Gitea) -- is refused before any
-    request.
+    network, where Gitea answers under its container name. When
+    the container is named (harness.sh always names it), the host
+    must be exactly that container or loopback: any other single
+    label is some other service on the network, not this stack's
+    Gitea. Without a container the bound is a single DNS label;
+    a dotted name, a public address, and integer/hex IP spellings
+    such as 2130706433 or 0x7f000001 (both 127.0.0.1 to a
+    resolver) are refused either way, before any request.
     """
     url = raw.strip().rstrip("/").strip()
     parts = urlsplit(url)
@@ -149,13 +187,19 @@ def validate_scmsync_base(raw):
     if parts.path or parts.query or parts.fragment:
         raise SeedError("scmsync base must be a bare base URL (no path, query, or fragment)")
     host = (parts.hostname or "").lower()
-    if host not in LOOPBACK_HOSTS and (
-            not CONTAINER_HOST_RE.fullmatch(host)
-            or HEX_IP_HOST_RE.fullmatch(host)):
+    if container is not None:
+        container = validate_container_name(container)
+    if host in LOOPBACK_HOSTS:
+        pass
+    elif container is not None:
+        if host != container:
+            raise SeedError(
+                f"scmsync base host {parts.hostname!r} is not this stack's "
+                f"Gitea container {container!r}; refusing a foreign fetch target")
+    elif not CONTAINER_HOST_RE.fullmatch(host) or HEX_IP_HOST_RE.fullmatch(host):
         raise SeedError(
             f"scmsync base host {parts.hostname!r} is neither loopback nor a "
-            "single-label container name; refusing a foreign fetch target"
-        )
+            "single-label container name; refusing a foreign fetch target")
     _validated_port(parts, "scmsync base")
     return url
 
@@ -220,7 +264,7 @@ def changes_content(package, project):
 def parse_meta(body, what):
     """Parse a project/package _meta document. Pure.
 
-    Returns {title, scmsync, repositories}. The title is the parsed
+    Returns {title, scmsync, devel, repositories}. The title is the parsed
     <title> text exactly -- a marker string sitting in the
     description of a foreign project must not read as ours.
     Unparsable state refuses: seeding over unread state is how
@@ -234,6 +278,11 @@ def parse_meta(body, what):
     title = (title_el.text or "").strip() if title_el is not None else ""
     scmsync_el = root.find("scmsync")
     scmsync = (scmsync_el.text or "").strip() if scmsync_el is not None else None
+    devel_el = root.find("devel")
+    devel = None
+    if devel_el is not None:
+        devel = {"project": devel_el.get("project"),
+                 "package": devel_el.get("package")}
     repositories = []
     for repo in root.findall("repository"):
         downloads = [
@@ -249,7 +298,8 @@ def parse_meta(body, what):
                 for p in repo.findall("path")
             ],
         })
-    return {"title": title, "scmsync": scmsync, "repositories": repositories}
+    return {"title": title, "scmsync": scmsync, "devel": devel,
+            "repositories": repositories}
 
 
 def expected_repository(arch):
@@ -273,6 +323,7 @@ class Seeder:
 
     def __init__(self, fetch, run, gitea_fetch=None, gitea_run=None,
                  git_seed=None, gitea_user="geectl", scmsync_base=None,
+                 gitea_container=None,
                  worker_arch=None, prjconf_content=None,
                  sync_timeout=180, build_timeout=1800, poll_interval=5,
                  sleep=time.sleep, clock=time.monotonic):
@@ -281,8 +332,13 @@ class Seeder:
         self.gitea_fetch = gitea_fetch
         self.gitea_run = gitea_run
         self.git_seed = git_seed
-        self.gitea_user = gitea_user
-        self.scmsync_base = scmsync_base
+        self.gitea_user = validate_gitea_user(gitea_user)
+        self.gitea_container = (
+            validate_container_name(gitea_container)
+            if gitea_container is not None else None)
+        self.scmsync_base = (
+            validate_scmsync_base(scmsync_base, self.gitea_container)
+            if scmsync_base is not None else None)
         self.worker_arch = worker_arch
         self.prjconf_content = prjconf_content
         self.sync_timeout = sync_timeout
@@ -318,8 +374,9 @@ class Seeder:
         repository/prjconf state. Any foreign or unread state raises
         here, while nothing has been written yet.
         """
-        plan = {"projects": {}, "packages": {}}
+        plan = {"projects": {}, "packages": {}, "devel": {}}
         project_metas = {}
+        package_metas = {}
         for project in PROJECTS:
             meta = self._meta_state(f"/source/{project}/_meta", f"project {project}")
             project_metas[project] = meta
@@ -336,6 +393,7 @@ class Seeder:
             for package in PACKAGES:
                 meta = self._meta_state(
                     f"/source/{project}/{package}/_meta", f"package {project}/{package}")
+                package_metas[f"{project}/{package}"] = meta
                 if meta is None:
                     plan["packages"][f"{project}/{package}"] = "created"
                 elif meta["title"] != MARKER:
@@ -345,11 +403,46 @@ class Seeder:
                     )
                 else:
                     plan["packages"][f"{project}/{package}"] = "reused"
+                    self._preflight_files(project, package)
+        for package in PACKAGES:
+            meta = package_metas[f"consumer-target/{package}"]
+            devel = meta["devel"] if meta else None
+            expected = {"project": "consumer-devel", "package": package}
+            if devel is None:
+                plan["devel"][package] = "set"
+            elif devel != expected:
+                raise SeedError(
+                    f"package consumer-target/{package} devel linkage is "
+                    f"{devel!r}, not {expected!r}; refusing to rewrite "
+                    "foreign state")
+            else:
+                plan["devel"][package] = "reused"
         if self.git_enabled:
             plan["git"] = self._preflight_git()
         if self.worker_enabled:
             plan["worker"] = self._preflight_worker(project_metas[WORKER_PROJECT])
         return plan
+
+    def _preflight_files(self, project, package):
+        # A marker package whose files drifted is not the fixture:
+        # refuse pre-write instead of overwriting the drift. A
+        # missing file is the one upload case seed() still fills.
+        version = VERSIONS[project]
+        for filename, content in (
+                (f"{package}.spec", spec_content(package, version)),
+                (f"{package}.changes", changes_content(package, project))):
+            status, body = self.fetch(f"/source/{project}/{package}/{filename}")
+            if status == 404:
+                continue
+            if status != 200:
+                raise SeedError(
+                    f"GET {project}/{package}/{filename} returned {status}; "
+                    "refusing to seed over an unread state")
+            if body != content:
+                raise SeedError(
+                    f"{project}/{package}/{filename} already exists with "
+                    "different content; refusing to overwrite drifted "
+                    "fixture state (tear the stack down for a fresh seed)")
 
     def _preflight_git(self):
         meta = self._meta_state(
@@ -437,14 +530,34 @@ class Seeder:
                 "refusing to overwrite foreign build configuration")
         else:
             prjconf_state = "reused"
+        # Baseline results state before any mutation: a succeeded
+        # cell under this same state after a worker-affecting
+        # mutation in this run is the pre-mutation cell, not proof.
+        # A repository this run creates has no prior cell ("absent").
+        baseline_state = "absent"
+        if repository_state == "reused":
+            baseline_state = self._build_results().get("state")
         return {"repository": repository_state, "prjconf": prjconf_state,
-                "arch": self.worker_arch, "name": WORKER_REPOSITORY}
+                "arch": self.worker_arch, "name": WORKER_REPOSITORY,
+                "baseline_state": baseline_state}
+
+    def _build_results(self):
+        return self.run([
+            "build", "results", WORKER_PROJECT,
+            "--package", WORKER_PACKAGE,
+            "--repository", WORKER_REPOSITORY,
+            "--arch", self.worker_arch,
+        ])
 
     def ensure_file(self, project, package, filename, content, workdir):
         status, body = self.fetch(f"/source/{project}/{package}/{filename}")
         if status == 200 and body == content:
             return "reused"
-        if status not in (200, 404):
+        if status == 200:
+            raise SeedError(
+                f"{project}/{package}/{filename} drifted from the fixture; "
+                "refusing to overwrite it")
+        if status != 404:
             raise SeedError(f"GET {project}/{package}/{filename} returned {status}; refusing to seed")
         path = os.path.join(workdir, filename)
         with open(path, "w", encoding="utf-8") as handle:
@@ -527,7 +640,7 @@ class Seeder:
                     "the git-backed fixture is not proven")
             self.sleep(self.poll_interval)
 
-    def _wait_for_build(self):
+    def _wait_for_build(self, baseline_state="absent", mutated=False):
         # Poll the results matrix directly: wait-for-results
         # settles on the broken/unresolvable cell a fresh
         # download-on-demand repository shows while bs_dodup is
@@ -535,15 +648,18 @@ class Seeder:
         # can dispatch. Broken/unknown/blocked/scheduled/building
         # are pending here; only succeeded proves the leg, a failed
         # package refuses at once, and the deadline bounds the rest.
+        # Freshness: when this run mutated worker-affecting state
+        # over a reused repository, a clean succeeded cell counts
+        # only under a results state different from the preflight
+        # baseline (or, when the server reports no state, only
+        # after a pending/dirty cell was observed) -- the stale
+        # pre-mutation cell must not satisfy the wait. A dirty
+        # cell is pending even when its package reads succeeded.
         deadline = self.clock() + self.build_timeout
         last = "no cell yet"
+        saw_pending = False
         while True:
-            payload = self.run([
-                "build", "results", WORKER_PROJECT,
-                "--package", WORKER_PACKAGE,
-                "--repository", WORKER_REPOSITORY,
-                "--arch", self.worker_arch,
-            ])
+            payload = self._build_results()
             for cell in payload.get("results", []):
                 if cell.get("repository") != WORKER_REPOSITORY or cell.get("arch") != self.worker_arch:
                     continue
@@ -552,15 +668,24 @@ class Seeder:
                     if status.get("package") != WORKER_PACKAGE:
                         continue
                     last = f"package {status.get('code')!r}"
-                    if status.get("code") == "succeeded":
-                        return {"project": WORKER_PROJECT, "package": WORKER_PACKAGE,
-                                "repository": WORKER_REPOSITORY, "arch": self.worker_arch,
-                                "code": "succeeded"}
                     if status.get("code") == "failed":
                         raise SeedError(
                             f"build of {WORKER_PROJECT}/{WORKER_PACKAGE} in "
                             f"{WORKER_REPOSITORY}/{self.worker_arch} failed; "
                             "the worker leg is not proven")
+                    if status.get("code") != "succeeded" or cell.get("dirty"):
+                        saw_pending = True
+                        continue
+                    if mutated and baseline_state not in (None, "absent") \
+                            and payload.get("state") == baseline_state:
+                        last = "stale succeeded cell (results state unchanged)"
+                        continue
+                    if mutated and baseline_state is None and not saw_pending:
+                        last = "succeeded cell not yet proven fresh"
+                        continue
+                    return {"project": WORKER_PROJECT, "package": WORKER_PACKAGE,
+                            "repository": WORKER_REPOSITORY, "arch": self.worker_arch,
+                            "code": "succeeded"}
             if self.clock() >= deadline:
                 raise SeedError(
                     f"build of {WORKER_PROJECT}/{WORKER_PACKAGE} in "
@@ -580,9 +705,16 @@ class Seeder:
                     "--description", f"{MARKER}: {project}",
                     project,
                 ])
+        worker_mutated = False
         if self.worker_enabled:
+            worker_mutated = (
+                plan["worker"]["repository"] == "created"
+                or plan["worker"]["prjconf"] == "created"
+                or plan["packages"][f"{WORKER_PROJECT}/{WORKER_PACKAGE}"] == "created")
             self._seed_worker_config(plan, workdir)
-            result["worker"] = dict(plan["worker"])
+            result["worker"] = {
+                key: plan["worker"][key]
+                for key in ("repository", "prjconf", "arch", "name")}
         for project in PROJECTS:
             version = VERSIONS[project]
             for package in PACKAGES:
@@ -593,11 +725,18 @@ class Seeder:
                         "--description", f"{MARKER}: {project}/{package}",
                         project, package,
                     ])
-                self.ensure_file(project, package, f"{package}.spec",
-                                 spec_content(package, version), workdir)
-                self.ensure_file(project, package, f"{package}.changes",
-                                 changes_content(package, project), workdir)
+                for filename, content in (
+                        (f"{package}.spec", spec_content(package, version)),
+                        (f"{package}.changes",
+                         changes_content(package, project))):
+                    uploaded = self.ensure_file(
+                        project, package, filename, content, workdir)
+                    if uploaded == "uploaded" and project == WORKER_PROJECT \
+                            and package == WORKER_PACKAGE:
+                        worker_mutated = True
         for package in PACKAGES:
+            if plan["devel"][package] == "reused":
+                continue
             self.run([
                 "remote", "set-package-meta",
                 "--devel-project", "consumer-devel",
@@ -626,48 +765,73 @@ class Seeder:
         result["seed_projects"] = list(PROJECTS)
         result["seed_packages"] = list(PACKAGES)
         if self.worker_enabled:
-            result["build"] = self._wait_for_build()
+            result["build"] = self._wait_for_build(
+                baseline_state=plan["worker"]["baseline_state"],
+                mutated=worker_mutated)
         return result
 
 
-def make_fetch(base, username, password):
-    token = base64.b64encode(f"{username}:{password}".encode()).decode()
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: a 3xx is unread state, never a hop.
+
+    The default handler re-sends Authorization to the redirect
+    target, so a squatted seed port or redirecting endpoint would
+    leak the OBS password / Gitea token to an arbitrary host and
+    could forge the marker state the seed decisions rest on.
+    Returning None turns the 3xx into an HTTPError the fetch
+    wrapper converts to a SeedError.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _make_fetch(base, authorization, label):
     # Empty ProxyHandler: loopback state reads must never follow
     # http_proxy into a proxy that would see the credentials or
     # forge the marker state the seed decisions rest on.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect())
 
     def fetch(path):
         request = urllib.request.Request(
-            base + path, headers={"Authorization": f"Basic {token}"}
-        )
+            base + path, headers={"Authorization": authorization})
         try:
             with opener.open(request, timeout=30) as response:
-                return response.status, response.read().decode("utf-8", "replace")
+                status = response.status
+                body = response.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as err:
-            return err.code, err.read().decode("utf-8", "replace")
+            status = err.code
+            body = err.read().decode("utf-8", "replace")
+        except (urllib.error.URLError, OSError) as err:
+            raise SeedError(
+                f"GET {path} on the local {label} instance failed: {err}; "
+                "refusing to seed over an unread state") from err
+        if 300 <= status < 400:
+            raise SeedError(
+                f"GET {path} on the local {label} instance returned "
+                f"redirect {status}; refusing to follow it with "
+                "credentials attached")
+        return status, body
 
     return fetch
+
+
+def make_fetch(base, username, password):
+    token = base64.b64encode(
+        f"{username}:{password}".encode("utf-8")).decode("ascii")
+    return _make_fetch(base, f"Basic {token}", "OBS")
 
 
 def make_gitea_fetch(base, token_file):
-    with open(token_file, encoding="utf-8") as handle:
-        token = handle.read().strip()
+    try:
+        with open(token_file, encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except OSError as err:
+        raise SeedError(f"cannot read gitea token file {token_file}: {err}") from err
     if not token:
         raise SeedError(f"gitea token file is empty: {token_file}")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-    def fetch(path):
-        request = urllib.request.Request(
-            base + path, headers={"Authorization": f"token {token}"}
-        )
-        try:
-            with opener.open(request, timeout=30) as response:
-                return response.status, response.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as err:
-            return err.code, err.read().decode("utf-8", "replace")
-
-    return fetch
+    return _make_fetch(base, f"token {token}", "Gitea")
 
 
 def _clean_env(home, extra):
@@ -688,6 +852,29 @@ def _clean_env(home, extra):
     return env
 
 
+def _run_geectl(geectl, env, args):
+    try:
+        proc = subprocess.run(
+            [geectl, "--format", "json", "--live", *args],
+            env=env, capture_output=True, text=True, timeout=300,
+        )
+    except subprocess.TimeoutExpired as err:
+        raise SeedError(
+            f"geectl {' '.join(args[:2])} timed out after 300s") from err
+    except OSError as err:
+        raise SeedError(
+            f"cannot run geectl {' '.join(args[:2])}: {err}") from err
+    if proc.returncode != 0:
+        raise SeedError(
+            f"geectl {' '.join(args[:2])} failed ({proc.returncode}): "
+            f"{proc.stderr.strip()[-500:]}"
+        )
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as err:
+        raise SeedError(f"geectl {' '.join(args[:2])} returned non-JSON stdout") from err
+
+
 def make_run(geectl, base, username, password, home):
     def run(args):
         env = _clean_env(home, {
@@ -695,20 +882,7 @@ def make_run(geectl, base, username, password, home):
             "GEECTL_OBS_USERNAME": username,
             "GEECTL_OBS_PASSWORD": password,
         })
-        timeout = 300
-        proc = subprocess.run(
-            [geectl, "--format", "json", "--live", *args],
-            env=env, capture_output=True, text=True, timeout=timeout,
-        )
-        if proc.returncode != 0:
-            raise SeedError(
-                f"geectl {' '.join(args[:2])} failed ({proc.returncode}): "
-                f"{proc.stderr.strip()[-500:]}"
-            )
-        try:
-            return json.loads(proc.stdout)
-        except json.JSONDecodeError as err:
-            raise SeedError(f"geectl {' '.join(args[:2])} returned non-JSON stdout") from err
+        return _run_geectl(geectl, env, args)
 
     return run
 
@@ -719,19 +893,7 @@ def make_gitea_run(geectl, base, token_file, home):
             "GEECTL_GITEA_URL": base,
             "GEECTL_GITEA_TOKEN_FILE": token_file,
         })
-        proc = subprocess.run(
-            [geectl, "--format", "json", "--live", *args],
-            env=env, capture_output=True, text=True, timeout=300,
-        )
-        if proc.returncode != 0:
-            raise SeedError(
-                f"geectl {' '.join(args[:2])} failed ({proc.returncode}): "
-                f"{proc.stderr.strip()[-500:]}"
-            )
-        try:
-            return json.loads(proc.stdout)
-        except json.JSONDecodeError as err:
-            raise SeedError(f"geectl {' '.join(args[:2])} returned non-JSON stdout") from err
+        return _run_geectl(geectl, env, args)
 
     return run
 
@@ -762,14 +924,25 @@ def make_git_seed(gitea_base, token_file, gitea_user, home, push_url=None):
             "GIT_ASKPASS": askpass,
             "GIT_TERMINAL_PROMPT": "0",
         })
+        # http.followRedirects=false: clone/push carry the askpass
+        # token, and a redirecting loopback endpoint must not hop
+        # it to another host (same bound as the state-read fetch).
         pins = ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
-                "-c", "push.gpgsign=false", "-c", "credential.helper="]
+                "-c", "push.gpgsign=false", "-c", "credential.helper=",
+                "-c", "http.followRedirects=false"]
 
         def git(*args, cwd=None):
-            proc = subprocess.run(
-                ["git", *pins, *args], cwd=cwd, env=env,
-                capture_output=True, text=True, timeout=300,
-            )
+            try:
+                proc = subprocess.run(
+                    ["git", *pins, *args], cwd=cwd, env=env,
+                    capture_output=True, text=True, timeout=300,
+                )
+            except subprocess.TimeoutExpired as err:
+                raise SeedError(
+                    f"git {' '.join(args[:1])} timed out after 300s") from err
+            except OSError as err:
+                raise SeedError(
+                    f"cannot run git {' '.join(args[:1])}: {err}") from err
             if proc.returncode != 0:
                 raise SeedError(
                     f"git {' '.join(args[:1])} failed ({proc.returncode}): "
@@ -858,6 +1031,9 @@ def main(argv=None):
     parser.add_argument("--scmsync-base",
                         help="backend-facing Gitea base (the stack's Gitea "
                              "container name on the compose network)")
+    parser.add_argument("--gitea-container",
+                        help="the stack's Gitea container name; the "
+                             "scmsync base must name exactly it")
     parser.add_argument("--worker-arch",
                         help="single build arch; enables the worker leg")
     parser.add_argument("--prjconf-file",
@@ -868,10 +1044,12 @@ def main(argv=None):
     try:
         base = validate_loopback_base(args.obs_url)
         password = os.environ.get(args.password_env) or "opensuse"
-        git_args = [args.gitea_url, args.gitea_token_file, args.scmsync_base]
+        git_args = [args.gitea_url, args.gitea_token_file, args.scmsync_base,
+                    args.gitea_container]
         if any(git_args) and not all(git_args):
             raise SeedError(
-                "--gitea-url, --gitea-token-file and --scmsync-base go together")
+                "--gitea-url, --gitea-token-file, --gitea-container and "
+                "--scmsync-base go together")
         if bool(args.worker_arch) != bool(args.prjconf_file):
             raise SeedError("--worker-arch and --prjconf-file go together")
         with tempfile.TemporaryDirectory(prefix="consumer-harness-seed-") as home:
@@ -885,12 +1063,20 @@ def main(argv=None):
                         args.geectl, gitea_base, args.gitea_token_file, home),
                     "git_seed": make_git_seed(
                         gitea_base, args.gitea_token_file, args.gitea_user, home),
-                    "gitea_user": args.gitea_user,
-                    "scmsync_base": validate_scmsync_base(args.scmsync_base),
+                    "gitea_user": validate_gitea_user(args.gitea_user),
+                    "gitea_container": validate_container_name(
+                        args.gitea_container),
+                    "scmsync_base": validate_scmsync_base(
+                        args.scmsync_base, args.gitea_container),
                 })
             if args.worker_arch:
-                with open(args.prjconf_file, encoding="utf-8") as handle:
-                    prjconf = handle.read()
+                try:
+                    with open(args.prjconf_file, encoding="utf-8") as handle:
+                        prjconf = handle.read()
+                except OSError as err:
+                    raise SeedError(
+                        f"cannot read prjconf file {args.prjconf_file}: {err}"
+                    ) from err
                 if not prjconf.strip():
                     raise SeedError(f"prjconf file is empty: {args.prjconf_file}")
                 kwargs.update({

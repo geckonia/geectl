@@ -124,9 +124,15 @@ provisioning plus the disposable Gitea (under per-stack
 container/volume/token names, so parallel stacks cannot delete each
 other), seeds `consumer-{home,devel,target}` with three packages,
 one git-backed scmsync package and one open submit request, and
-writes `tests/consumer-harness/.env.local`.
+writes `tests/consumer-harness/.env.local.<project>`.
 `CONSUMER_HARNESS_WORKER=1` adds the worker and a succeeded-build
 proof. See `tests/consumer-harness/README.md`.
+
+Boolean opt-ins in `provision.sh` (`LIVE_WORKER`,
+`LIVE_ENABLE_DOD`, `LIVE_CACHE`, `DOD_CACHE`) are exactly `1` to
+enable and unset/`0` to disable; any other value refuses before
+any side effect, so an ambient `LIVE_WORKER=0` never starts the
+privileged worker.
 
 ## The instance's credentials
 

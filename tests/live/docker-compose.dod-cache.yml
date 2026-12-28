@@ -1,7 +1,7 @@
 # CI-only download-on-demand payload cache for the local-build e2e job.
 #
 # This is an override file, loaded only when provision.sh runs with
-# DOD_CACHE set (the `local-build-e2e` workflow sets it). It is NOT
+# DOD_CACHE=1 (the `local-build-e2e` workflow sets it). It is NOT
 # loaded by default: local runs (docker or podman) fetch fresh, exactly
 # as before.
 #

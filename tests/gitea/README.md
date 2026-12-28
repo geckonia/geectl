@@ -49,7 +49,12 @@ token file, so two stacks on one host cannot delete each other. The
 scmsync bridge name for a stack is its container name:
 `SCMSYNC_GITEA_URL=http://<GITEA_CONTAINER_NAME>:3000`, with
 `GITEA_NETWORK` set to that stack's compose network. The consumer
-harness derives all three names from its project name.
+harness derives all three names from its project name. The
+container name must be one DNS label (it is that bridge
+hostname); `CONTAINER` must be `docker` or `podman`. Teardown is
+list-based on both runtimes, an explicit `CONTAINER` restricts it
+to that runtime, and removal failures propagate instead of
+reporting a clean teardown.
 
 `provision.sh` creates the test user (`geectl`, admin) and an API token
 with the minimal scopes the tests need

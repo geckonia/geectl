@@ -7,15 +7,19 @@ run filing flows end to end without ever inserting into live OBS.
 
 ```sh
 bash tests/consumer-harness/harness.sh up
-set -a; . tests/consumer-harness/.env.local; set +a
+set -a; . tests/consumer-harness/.env.local.geectl-consumer; set +a
 # ... consumer proof against $GEECTL_OBS_URL / $GEECTL_GITEA_URL ...
 bash tests/consumer-harness/harness.sh down
 ```
 
 `harness.sh seed` re-seeds an already-running stack (idempotent,
 marker-checked). `up` is not idempotent over its own running stack:
-it refuses a busy port and its own existing Gitea container/volume,
-so restart is `down` then `up`. Overrides:
+it refuses a busy port, its ownership marker, and its own existing
+Gitea container/volume, so restart is `down` then `up`. The env
+file is per project (`.env.local.<project>`, with the ownership
+marker beside it at `.env.local.<project>.owner`), like the Gitea
+names, so parallel stacks in one checkout do not overwrite each
+other's env or marker. Overrides:
 `CONSUMER_HARNESS_OBS_PORT` (3120), `CONSUMER_HARNESS_GITEA_PORT`
 (3121), `CONSUMER_HARNESS_PROJECT` (`geectl-consumer`),
 `CONSUMER_HARNESS_ENV_FILE`, `CONSUMER_HARNESS_GITEA_CONTAINER` /
@@ -42,7 +46,9 @@ is only:
   (`<project>-gitea`, `<project>-gitea-data`,
   `tests/gitea/.gitea-token-<project>`), so parallel stacks on one
   host cannot delete each other's Gitea — provision's stale
-  removal and teardown are scoped to the named container/volume;
+  removal and teardown are scoped to the named container/volume,
+  and `down` is gated on the ownership marker `up` wrote (with
+  the runtime holding the container recorded in it);
 - Gitea attached to the OBS compose network under that container
   name, so the scmsync bridge route is
   `SCMSYNC_GITEA_URL=http://<project>-gitea:3000` for this stack;
@@ -77,28 +83,51 @@ wiring a consumer must still exercise first.
 Seeding is fail-closed:
 
 - `seed.py` only accepts bare `http://` loopback OBS/Gitea bases
-  and a scmsync base naming loopback or this stack's single-label
-  Gitea container (integer/hex IP spellings such as `2130706433`
+  and a scmsync base naming loopback or exactly this stack's
+  Gitea container (`--gitea-container`, one DNS label; dotted,
+  underscored, and integer/hex IP spellings such as `2130706433`
   or `0x7f000001` are refused; a digit-start name such as
   `9stack-gitea` is valid), refusing anything else before any
   request, so it cannot seed a live instance. State-check reads
-  never honour proxy environment variables, and subprocesses run
-  with a hermetic environment (no inherited `GIT_*` or
-  system/global git config).
+  never honour proxy environment variables or redirects (a 3xx is
+  unread state, never a hop forwarding credentials; the git seed
+  pins `http.followRedirects=false`), and subprocesses run with a
+  hermetic environment (no inherited `GIT_*` or system/global
+  git config).
 - All fixture state is preflighted before the first mutation: a
   project or package whose parsed `<title>` is not exactly the
-  harness marker, a git package wired to another repo, a Gitea
+  harness marker, a marker package whose spec/`.changes` drifted
+  from the fixture, a devel linkage naming another
+  project/package, a git package wired to another repo, a Gitea
   token belonging to another login, a foreign Gitea repo,
   repository or prjconf, or an unreadable state is refused
-  pre-write, never overwritten. The git seed refuses a repo
+  pre-write, never overwritten (an exact devel linkage is left
+  untouched, not rewritten). The git seed refuses a repo
   carrying foreign branches, tags, extra tracked files, or
   non-regular (symlink/gitlink/executable) entries before writing
   any fixture file.
-- `harness.sh up` refuses a busy port and refuses to replace its
-  own Gitea container/volume found on any runtime that could hold
-  them (explicit `CONTAINER`, docker, podman). `down` only tears
-  the Gitea names down when the harness env file or its own
-  container shows this stack brought them up.
+- `harness.sh up` refuses a busy (listening or bound) port and
+  refuses to replace its own Gitea container/volume found
+  list-based on any runtime that could hold them (explicit
+  `CONTAINER`, docker, podman; a listing failure on a reachable
+  runtime refuses rather than provisioning blind). It then writes
+  the ownership marker atomically — the concurrent-`up` lock —
+  before provisioning, and records the runtime holding the
+  container in it. `down` only tears the stack down when that
+  marker names this stack, removes the Gitea names from the
+  recorded runtime only, and keeps env/marker when teardown
+  fails so a retry can finish. Without a marker `down` deletes
+  nothing.
+- Ambient environment does not decide the stack:
+  `CONSUMER_HARNESS_WORKER` is exactly `0` or `1`, the OBS
+  provision runs with `LIVE_WORKER`/`LIVE_ENABLE_DOD` set from it
+  (unset at `0`, whatever ambient `LIVE_*` says) and the cache
+  opt-ins stripped, and the Gitea provision runs with the fixture
+  user pinned and ambient password/email/`GITHUB_ENV` stripped.
+  In `tests/live/provision.sh` itself every boolean opt-in
+  (`LIVE_WORKER`, `LIVE_ENABLE_DOD`, `LIVE_CACHE`, `DOD_CACHE`)
+  is exactly `1` to enable, unset/`0` to disable, anything else
+  refused before any side effect.
 - Re-seeding reuses marker state and identical files; the submit
   request is filed fresh and supersedes the filer's own open
   request for the same hop.
@@ -122,7 +151,12 @@ lines dropped or expanded — the full config is refused by
 `prjconf set` validation and is more than a fixture needs), and
 waits for `consumer-devel/consumer-pkg-a` to build `succeeded`
 there before reporting success. A settled non-succeeded code or a
-timeout fails the seed — build proof is never faked. Teardown
+timeout fails the seed — build proof is never faked, and a
+`succeeded` cell that already existed before a worker-affecting
+mutation in the same run (repository/prjconf created, package
+created or files uploaded over a reused repository) does not
+count: the wait requires a clean, non-dirty cell under a changed
+results state. Teardown
 removes the worker with the compose project (the live teardown
 always loads the worker override, so no orphan survives `down`).
 
@@ -148,7 +182,7 @@ branching, request and scmsync legs do not need it.
 | `CONSUMER_HARNESS_SEED_PROJECTS` / `_PACKAGES` | seeded names, comma-separated |
 | `CONSUMER_HARNESS_GIT_PACKAGE` / `_GIT_REPO` | git-backed package / repo |
 | `CONSUMER_HARNESS_GIT_HEAD` | pushed git fixture HEAD the bridge synced |
-| `CONSUMER_HARNESS_WORKER` | `1` when the worker leg ran |
+| `CONSUMER_HARNESS_WORKER` | `1` when the worker leg ran, `0` otherwise |
 | `CONSUMER_HARNESS_BUILD_REPOSITORY` | worker leg only: `consumer-devel/standard/<arch>` |
 | `CONSUMER_HARNESS_SR_ID` | the seeded open submit request |
 
@@ -161,7 +195,12 @@ branching, request and scmsync legs do not need it.
 - The worker leg is single-arch, one repository, on
   `consumer-devel` only; other projects carry no repository, so
   their build cells stay empty by design.
+- A stack brought up before the ownership marker existed has no
+  marker, so `down` will not tear it down: remove its containers
+  by hand once, or `up` fresh. `seed` alone never writes a
+  marker and never authorises a teardown.
 - First `up` is slow (OBS checkout plus frontend image build,
   minutes); later runs reuse both. Unit tests for the seed's
-  validation, preflight and idempotency need no containers:
+  validation, preflight and idempotency, and for the harness
+  shell boundary against stub runtimes, need no containers:
   `python3 -m unittest discover -s tests/consumer-harness -p "test_*.py"`.

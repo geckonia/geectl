@@ -13,39 +13,97 @@
 #     bash tests/gitea/teardown.sh
 #   (the same names provision.sh was given; defaults unchanged.
 #   Teardown removes exactly the named container/volume/token.)
+#
+# An explicit CONTAINER restricts teardown to that runtime: the
+# consumer harness records the runtime that holds its container
+# and passes it here, so a same-named foreign container on the
+# other runtime is never touched. Without CONTAINER both
+# well-known runtimes are checked (the instance may have been
+# provisioned with either). Existence is list-based on both
+# runtimes (`container exists` is podman-only) and removal
+# failures propagate: a volume that cannot be removed reports a
+# failed teardown, never a clean one. Absent names are success.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONTAINER="${CONTAINER:-docker}"
 CONTAINER_NAME="${GITEA_CONTAINER_NAME:-geectl-gitea-live}"
 VOLUME_NAME="${GITEA_VOLUME_NAME:-geectl-gitea-data}"
-for name_pair in "GITEA_CONTAINER_NAME:$CONTAINER_NAME" "GITEA_VOLUME_NAME:$VOLUME_NAME"; do
-    case "${name_pair#*:}" in
-        ''|*[!A-Za-z0-9_.-]*)
-            echo "${name_pair%%:*} must match ^[A-Za-z0-9_.-]+$: got '${name_pair#*:}'" >&2
-            exit 1
-            ;;
-    esac
-done
+# The container name is the scmsync bridge hostname: one DNS
+# label, same bound as provision.sh. The volume name is one token.
+case "$CONTAINER_NAME" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9-]*|*-)
+        echo "GITEA_CONTAINER_NAME must be a single DNS label; got '$CONTAINER_NAME'" >&2
+        exit 1
+        ;;
+esac
+if [[ "$CONTAINER_NAME" =~ ^[0-9]+$ || "$CONTAINER_NAME" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+    echo "GITEA_CONTAINER_NAME must not be a numeric/hex IP spelling; got '$CONTAINER_NAME'" >&2
+    exit 1
+fi
+case "$VOLUME_NAME" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*)
+        echo "GITEA_VOLUME_NAME must match ^[A-Za-z0-9][A-Za-z0-9_.-]*$: got '$VOLUME_NAME'" >&2
+        exit 1
+        ;;
+esac
+# CONTAINER names an executable teardown runs: only the two
+# runtimes this script knows, never an ambient binary path.
+case "${CONTAINER:-}" in
+    ''|docker|podman) ;;
+    *)
+        echo "CONTAINER must be docker or podman; got '$CONTAINER'" >&2
+        exit 1
+        ;;
+esac
 TOKEN_FILE="${GITEA_TOKEN_FILE:-$SCRIPT_DIR/.gitea-token}"
 # The token must not outlive the instance even if a step below fails
 # midway: remove it on any exit, not only on the happy path.
 trap 'rm -f "$TOKEN_FILE"' EXIT
 
-# Try the configured runtime first, then the other well-known one:
-# the instance may have been provisioned with either (CONTAINER
-# defaults to docker, but a local run may have used podman), and
-# teardown must not leave it behind.
-runtimes=("$CONTAINER")
-for candidate in docker podman; do
-    if [ "$candidate" != "$CONTAINER" ]; then
-        runtimes+=("$candidate")
+if [ -n "${CONTAINER:-}" ]; then
+    runtimes=("$CONTAINER")
+else
+    runtimes=(docker podman)
+fi
+
+status=0
+for runtime in "${runtimes[@]}"; do
+    if ! command -v "$runtime" >/dev/null 2>&1; then
+        if [ -n "${CONTAINER:-}" ]; then
+            echo "CONTAINER=$runtime but no $runtime binary on PATH; cannot tear down" >&2
+            status=1
+        fi
+        continue
+    fi
+    if ! "$runtime" info >/dev/null 2>&1; then
+        if [ -n "${CONTAINER:-}" ]; then
+            echo "CONTAINER=$runtime is not reachable ($runtime info failed); cannot tear down" >&2
+            status=1
+        else
+            echo "note: $runtime is not reachable; skipping it in teardown" >&2
+        fi
+        continue
+    fi
+    if ! containers="$("$runtime" container ls -a --format '{{.Names}}' 2>/dev/null)"; then
+        echo "cannot list containers on $runtime; refusing to report teardown" >&2
+        status=1
+        continue
+    fi
+    if grep -qxF "$CONTAINER_NAME" <<<"$containers"; then
+        "$runtime" rm -f "$CONTAINER_NAME" >/dev/null || status=1
+    fi
+    if ! volumes="$("$runtime" volume ls --format '{{.Name}}' 2>/dev/null)"; then
+        echo "cannot list volumes on $runtime; refusing to report teardown" >&2
+        status=1
+        continue
+    fi
+    if grep -qxF "$VOLUME_NAME" <<<"$volumes"; then
+        "$runtime" volume rm "$VOLUME_NAME" >/dev/null || status=1
     fi
 done
-for runtime in "${runtimes[@]}"; do
-    "$runtime" stop "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    "$runtime" rm "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    "$runtime" volume rm "$VOLUME_NAME" >/dev/null 2>&1 || true
-done
 rm -f "$TOKEN_FILE"
+if [ "$status" -ne 0 ]; then
+    echo "Disposable Gitea teardown reported a failure; check for leftover container/volume." >&2
+    exit 1
+fi
 echo "Disposable Gitea instance torn down (container, volume, and token file removed)."

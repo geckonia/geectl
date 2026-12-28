@@ -125,6 +125,16 @@ RUNDIR_PREFIX = "/tmp/scmsync-harness-"
 # backend-facing URL may name.
 SCMSYNC_CONTAINER_NAME = os.environ.get(
     "GITEA_CONTAINER_NAME", "geectl-gitea-live")
+# The container name is the bridge hostname: one DNS label (the
+# same bound seed.py, the harness, and tests/e2e_flow.rs enforce).
+# A dotted/underscored name is not a hostname and a numeric/hex
+# name is an address spelling, never this stack's Gitea.
+if not re.fullmatch(r"(?=.*[A-Za-z-])[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?",
+                    SCMSYNC_CONTAINER_NAME) \
+        or re.fullmatch(r"0[xX][0-9a-fA-F]+", SCMSYNC_CONTAINER_NAME):
+    raise RuntimeError(
+        "GITEA_CONTAINER_NAME must be a single DNS label; "
+        f"got {SCMSYNC_CONTAINER_NAME!r}")
 
 
 def log(msg):
@@ -192,9 +202,11 @@ def geectl(*args, timeout=CALL_TIMEOUT):
 
 def git(*args, cwd=None, env=None):
     # Signing off: a developer's global signing config must not
-    # sign fixture commits or pushes.
+    # sign fixture commits or pushes. Redirects off: clone/push
+    # carry the askpass token, and a redirecting loopback endpoint
+    # must not hop it to another host.
     pins = ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
-            "-c", "push.gpgsign=false"]
+            "-c", "push.gpgsign=false", "-c", "http.followRedirects=false"]
     return run(["git", *pins, *args], cwd=cwd, env=env or dict(os.environ))
 
 
