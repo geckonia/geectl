@@ -28,6 +28,12 @@
 //!   and the macro-span contract, plus the single-line
 //!   `parse_tag_line` / `parse_directive_line` readers over
 //!   the same line types.
+//! - [`prjconf`]: the literal prjconf (project
+//!   configuration / buildconfig) grammar — line kinds,
+//!   conditional recognition, macro definitions, bounded
+//!   macro expansion and `%if` condition evaluation,
+//!   fail-closed. Directive policy, solver state and
+//!   rendering stay in the consumer.
 //! - [`version`]: the one RPM version ordering and the typed
 //!   EVR parsed fail-closed over it.
 //! - [`rpm_file_name`]: the literal
@@ -78,6 +84,7 @@
 //! ```
 
 pub mod document;
+pub mod prjconf;
 pub mod rpm_file_name;
 pub mod spec;
 pub mod text;

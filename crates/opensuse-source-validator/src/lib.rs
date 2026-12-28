@@ -9,9 +9,10 @@
 //! - [`changelog`]: the `.changes` parsers and, with the
 //!   `registry` feature, the validation rules over them.
 //! - [`error`]: the crate error type the seams return.
-//! - [`document`], [`rpm_file_name`], [`spec`], [`text`] and
-//!   [`version`]: the spec model in `opensuse-spec-model`,
-//!   re-exported here so existing paths compile unchanged. The model's stable
+//! - [`document`], [`prjconf`], [`rpm_file_name`], [`spec`],
+//!   [`text`] and [`version`]: the spec model in
+//!   `opensuse-spec-model`, re-exported here so existing paths
+//!   compile unchanged. The model's stable
 //!   surface is the classification, document, and value
 //!   helpers; its scanner internals stay doc-hidden seam
 //!   items for this crate, not stable API.
@@ -35,6 +36,7 @@ pub mod changelog;
 #[doc(hidden)]
 pub mod check;
 pub use opensuse_spec_model::document;
+pub use opensuse_spec_model::prjconf;
 pub mod error;
 pub use opensuse_spec_model::rpm_file_name;
 pub use opensuse_spec_model::spec;
