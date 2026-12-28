@@ -208,8 +208,9 @@ pub struct MacroArgument<'a> {
 /// What one `%` construct is, by its literal interior.
 /// The plausible shapes are typed exact; a constructed
 /// name (`%{{name}}`), an exotic tail (`%{foo-bar}`), a
-/// whitespace-form definition keyword, or a brace span
-/// read under the exotic fallback is
+/// whitespace-form definition keyword, an unconditional
+/// brace `%include` (bare or carrying an argument), or a
+/// brace span read under the exotic fallback is
 /// [`MacroConstructKind::Unsupported`] — refused as a
 /// shape, never guessed at, so a consumer judging by
 /// the interior fails closed on it.
@@ -456,21 +457,21 @@ pub fn parse_macro_construct(text: &str, start: usize) -> Option<MacroConstruct<
                 ));
             };
             let name_at = inner_end - rest.len();
-            let argument = if tail.is_empty() {
-                None
-            } else if conditional.is_none() && name == "include" {
+            let argument = if conditional.is_none() && name == "include" {
                 // An unconditional brace `%include` is an
-                // unknown tag in rpm, literal text with
-                // either separator, never an invocation
-                // carrying an argument. The conditional
-                // form is the generic conditional value
-                // form and stands below.
+                // unknown tag in rpm, literal text bare or
+                // with either separator, never an
+                // invocation. The conditional form is the
+                // generic conditional value form and
+                // stands below.
                 return Some(construct(
                     end,
                     span.closed,
                     true,
                     MacroConstructKind::Unsupported,
                 ));
+            } else if tail.is_empty() {
+                None
             } else if let Some(argument) = tail.strip_prefix(':') {
                 let at = inner_end - argument.len();
                 Some(MacroArgument {
@@ -961,6 +962,10 @@ pub struct CommentLine<'a> {
 /// What opened a backslash continuation: a macro
 /// definition, whose body chains its continuation lines,
 /// or a consuming `%dnl`, which consumes exactly one.
+/// The opener is judged at its own offset: one spelled
+/// after a multiline span's closer on the same line
+/// stands top-level and grants, one a counted span
+/// still covers grants nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ContinuationKind {
@@ -1657,36 +1662,53 @@ fn line_continues(physical: &str) -> bool {
     backslashes % 2 == 1
 }
 
-/// What one line opens for the lines after it, by literal
-/// shape alone.
-enum LineOpener {
-    /// A plain definition: continuation lines chain.
-    Definition,
-    /// A consuming `%dnl`: exactly one continuation line,
-    /// and the text from `discard_at` on this line is
-    /// inert.
-    Dnl { discard_at: usize },
-    /// A column-0 `%dnl`: no continuation, but the text
-    /// from `discard_at` on this line is inert.
-    DiscardOnly { discard_at: usize },
+/// One candidate opener on a line, by literal shape
+/// alone: `at` is its byte offset in the line, where
+/// the standing pass judges whether a counted span
+/// covers it.
+struct LineOpener {
+    at: usize,
+    kind: LineOpenerKind,
 }
 
-/// Scan one line's top-level constructs for the first
-/// plain definition or `%dnl` that decides its
-/// continuation standing. A definition nested inside a
-/// construct argument does not reach the physical line
-/// end and opens nothing; a `%dnl` reached first discards
-/// the rest of the line, definition spellings included.
-/// Conditional (`%?define`) and backslash-escaped
-/// (`\%define`) spellings open nothing. A `%dnl` glued
-/// to a preceding construct, with no literal text before
-/// it, consumes only when that construct expands to
-/// text: expansion judgement the literal model refuses,
-/// recording no opener so the next line stands live and
-/// the consumer's policy judges the uncertainty.
-fn scan_line_opener(line: &str) -> Option<LineOpener> {
+enum LineOpenerKind {
+    /// A plain definition: continuation lines chain.
+    Definition,
+    /// A consuming `%dnl`: exactly one continuation
+    /// line, and the text from the opener on this line
+    /// is inert.
+    Dnl,
+    /// A column-0 `%dnl`: no continuation, but the text
+    /// from the opener on this line is inert.
+    DiscardOnly,
+    /// A `%dnl` glued to a preceding construct, with no
+    /// literal text before it: it consumes only when
+    /// that construct expands to text, expansion
+    /// judgement the literal model refuses, so a
+    /// standing one records no opener and decides the
+    /// line — the next line stands live and the
+    /// consumer's policy judges the uncertainty.
+    GluedDnl,
+}
+
+/// Scan one line's top-level constructs for every plain
+/// definition or `%dnl` candidate, in offset order. A
+/// definition nested inside a construct argument does
+/// not reach the physical line end and is no candidate;
+/// conditional (`%?define`) and backslash-escaped
+/// (`\%define`) spellings are none either. Which
+/// candidate decides the line is the standing pass's
+/// judgement at each candidate's offset: a covered
+/// candidate is inert body text and the scan's next
+/// candidate may stand after the closer, while the
+/// first standing candidate decides — a definition
+/// reached first makes a later `%dnl` body text, a
+/// `%dnl` reached first discards the rest of the line,
+/// definition spellings included.
+fn scan_line_openers(line: &str) -> Vec<LineOpener> {
     let trimmed = line.trim_start_matches(is_rpm_whitespace);
     let indent = line.len() - trimmed.len();
+    let mut openers = Vec::new();
     let mut index = 0;
     let mut literal = false;
     while index < trimmed.len() {
@@ -1706,35 +1728,44 @@ fn scan_line_opener(line: &str) -> Option<LineOpener> {
             index += c.len_utf8();
             continue;
         }
-        let construct = parse_macro_construct(trimmed, index)?;
-        match &construct.kind {
-            MacroConstructKind::Escaped => literal = true,
-            MacroConstructKind::Plain {
-                name,
-                conditional: None,
-                ..
-            } => match *name {
+        let Some(construct) = parse_macro_construct(trimmed, index) else {
+            break;
+        };
+        if let MacroConstructKind::Escaped = construct.kind {
+            literal = true;
+        }
+        if let MacroConstructKind::Plain {
+            name,
+            conditional: None,
+            ..
+        } = &construct.kind
+        {
+            match *name {
                 "define" | "global" if parse_macro_definition(&trimmed[index..]).is_some() => {
-                    return Some(LineOpener::Definition);
+                    openers.push(LineOpener {
+                        at: indent + index,
+                        kind: LineOpenerKind::Definition,
+                    });
                 }
                 "dnl" => {
-                    if literal || indent > 0 {
-                        return Some(LineOpener::Dnl {
-                            discard_at: indent + index,
-                        });
-                    }
-                    if index == 0 {
-                        return Some(LineOpener::DiscardOnly { discard_at: indent });
-                    }
-                    return None;
+                    let kind = if literal || indent > 0 {
+                        LineOpenerKind::Dnl
+                    } else if index == 0 {
+                        LineOpenerKind::DiscardOnly
+                    } else {
+                        LineOpenerKind::GluedDnl
+                    };
+                    openers.push(LineOpener {
+                        at: indent + index,
+                        kind,
+                    });
                 }
                 _ => {}
-            },
-            _ => {}
+            }
         }
         index = construct.span.end.max(index + 1);
     }
-    None
+    openers
 }
 
 /// Classify every line of `text` into a [`SpecDocument`].
@@ -1777,52 +1808,46 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
         .iter()
         .map(|range| &text[range.start..range.end])
         .collect();
-    // One left-to-right standing pass: continuation
-    // standing, macro depth, context exactness, and the
-    // `%changelog` stop are one judgement, because each
-    // feeds the next. A line's standing depends only on
-    // counted spans that opened on earlier lines, so the
-    // pass decides a span's counted standing where it
-    // opens, under the standing of its opening line: a
-    // span opening in a `#` comment, in the inert tail
-    // of a `%dnl`, on a line a consuming `%dnl`
-    // swallows, or in changelog prose is raw text, not
-    // a macro body covering later lines, while a span
+    // One left-to-right standing pass, every judgement
+    // keyed at its own offset: continuation standing,
+    // macro depth, context exactness, the `%changelog`
+    // stop, the comment and `%dnl`-discard suppressors,
+    // and each span's counted standing are one
+    // judgement, because each feeds the next. The pass
+    // walks each line's events in offset order — the
+    // `#` of a comment line, the `%changelog` token,
+    // each definition/`%dnl` candidate, and each span
+    // opening on the line — against the counted spans
+    // still covering that offset, so a spelling after a
+    // multiline span's closer stands where a line-start
+    // reading would refuse it, and a spelling a counted
+    // span still covers (before the closer, or after an
+    // inner closer the outer span covers) is inert body
+    // text that decides nothing: the next candidate
+    // after the closer may still stand. A span opening
+    // under a standing comment or discard tail, on a
+    // line a consuming `%dnl` swallows, or at or after
+    // the top-level `%changelog` is raw text, not a
+    // macro body covering later lines, while a span
     // opening in a definition body counts — a `#` or
     // `%dnl` spelling there is body text, not a comment
     // or discard, and a multiline macro there covers
-    // the lines after the chain ends. An opener spelled
-    // inside a macro body or in changelog prose grants
-    // no continuation, so a `%dnl` tail after such a
-    // spelling stays inert: suppression follows the
-    // standing the line classification reads, never the
-    // textual spelling alone. Counted span ends ride a
-    // min-heap, so depth is the spans still covering
-    // the line start and the cost stays linearithmic in
-    // spans; from the first line an inexact counted
-    // span covers, the context is the fallback reading
-    // and stays inexact to the end of the document,
-    // because lines the fallback swallowed or released
-    // may have mutated state the exact boundary would
-    // not.
-    let comment_line: Vec<bool> = contents
-        .iter()
-        .map(|line| line.trim_start().starts_with('#'))
-        .collect();
-    let discard_at: Vec<Option<usize>> = contents
-        .iter()
-        .map(|line| {
-            match line
-                .contains("dnl")
-                .then(|| scan_line_opener(line))
-                .flatten()
-            {
-                Some(LineOpener::Dnl { discard_at })
-                | Some(LineOpener::DiscardOnly { discard_at }) => Some(discard_at),
-                _ => None,
-            }
-        })
-        .collect();
+    // the lines after the chain ends. A guarded opener
+    // consumes regardless of branch truth, which the
+    // model never evaluates. Counted span ends ride a
+    // min-heap popped as the event offset advances, so
+    // covering at any offset is the heap's size and the
+    // cost stays linearithmic in spans; from the first
+    // line an inexact counted span covers, the context
+    // is the fallback reading and stays inexact to the
+    // end of the document, because lines the fallback
+    // swallowed or released may have mutated state the
+    // exact boundary would not. `macro_depth` alone is
+    // the line-start reading its contract states: the
+    // line-kind classification below keys on it exactly,
+    // because a section, conditional, tag, or comment
+    // token stands at the line's indent and a closer
+    // before it would start the token instead.
     let mut continuations: Vec<Option<LineContinuation>> = Vec::with_capacity(raw.len());
     let mut depths: Vec<usize> = Vec::with_capacity(raw.len());
     let mut context_exact: Vec<bool> = Vec::with_capacity(raw.len());
@@ -1847,41 +1872,105 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
         {
             inexact_ends.pop();
         }
-        let macro_depth = active_ends.len();
+        depths.push(active_ends.len());
         tainted = tainted || !inexact_ends.is_empty();
-        depths.push(macro_depth);
         context_exact.push(!tainted);
         let continuation = pending_continuation.take();
         continuations.push(continuation);
         let line_text = contents[index];
         let in_changelog_before = in_changelog;
-        // The top-level `%changelog` opens where the line
-        // classification opens it: no counted span covers
-        // it, no continuation carries it, and no earlier
-        // changelog stands. Spans opening on its line or
-        // in its prose cover nothing.
-        let opens_changelog = continuation.is_none()
-            && macro_depth == 0
-            && !in_changelog_before
-            && first_token(line_text).is_some_and(|(token, _)| {
-                SectionKind::classify(token) == Some(SectionKind::Changelog)
-            });
-        if opens_changelog {
-            in_changelog = true;
-        }
-        let definition_body = continuation.is_some_and(|c| c.kind == ContinuationKind::Definition);
         let dnl_swallowed = continuation.is_some_and(|c| c.kind == ContinuationKind::Dnl);
-        while span_index < spans.len()
-            && (index + 1 == raw.len() || spans[span_index].span.start < raw[index + 1].start)
+        let trimmed = line_text.trim_start();
+        let indent = line_text.len() - trimmed.len();
+        let mut comment_at = trimmed.starts_with('#').then_some(range.start + indent);
+        let mut changelog_at = first_token(line_text).and_then(|(token, _)| {
+            (SectionKind::classify(token) == Some(SectionKind::Changelog))
+                .then_some(range.start + indent)
+        });
+        // Candidates stand only where a fresh opener can
+        // take effect: no continuation carries the line
+        // and no earlier changelog stands. The
+        // `%changelog` directive line itself still grants
+        // — its own opener is judged before the stop.
+        let mut candidates = if continuation.is_none()
+            && !in_changelog_before
+            && (line_text.contains("define")
+                || line_text.contains("global")
+                || line_text.contains("dnl"))
         {
+            scan_line_openers(line_text).into_iter().peekable()
+        } else {
+            Vec::new().into_iter().peekable()
+        };
+        let mut comment_standing = false;
+        let mut discard_standing = false;
+        let mut opens_changelog = false;
+        let mut opener_decided = false;
+        let mut grant: Option<ContinuationKind> = None;
+        loop {
+            let span_at = spans
+                .get(span_index)
+                .filter(|span| index + 1 == raw.len() || span.span.start < raw[index + 1].start)
+                .map(|span| span.span.start);
+            let candidate_at = candidates
+                .peek()
+                .map(|candidate| range.start + candidate.at);
+            // The next event offset; a suppressor,
+            // candidate, or changelog token at a span's
+            // offset is judged before the span.
+            let Some(at) = [comment_at, changelog_at, candidate_at, span_at]
+                .into_iter()
+                .flatten()
+                .min()
+            else {
+                break;
+            };
+            while active_ends.peek().is_some_and(|Reverse(end)| *end <= at) {
+                active_ends.pop();
+            }
+            while inexact_ends.peek().is_some_and(|Reverse(end)| *end <= at) {
+                inexact_ends.pop();
+            }
+            let covering = active_ends.len();
+            if comment_at == Some(at) {
+                comment_at = None;
+                comment_standing = continuation.is_none() && !in_changelog_before && covering == 0;
+                continue;
+            }
+            if changelog_at == Some(at) {
+                changelog_at = None;
+                opens_changelog = continuation.is_none() && !in_changelog_before && covering == 0;
+                continue;
+            }
+            if candidate_at == Some(at) {
+                let candidate = candidates.next().expect("candidate peeked");
+                if opener_decided || covering > 0 {
+                    continue;
+                }
+                opener_decided = true;
+                match candidate.kind {
+                    LineOpenerKind::Definition => {
+                        if line_continues(physical[index]) {
+                            grant = Some(ContinuationKind::Definition);
+                        }
+                    }
+                    LineOpenerKind::Dnl => {
+                        discard_standing = true;
+                        if line_continues(physical[index]) {
+                            grant = Some(ContinuationKind::Dnl);
+                        }
+                    }
+                    LineOpenerKind::DiscardOnly => discard_standing = true,
+                    LineOpenerKind::GluedDnl => {}
+                }
+                continue;
+            }
             let span = &spans[span_index];
-            let in_discard_tail = !definition_body
-                && discard_at[index].is_some_and(|at| span.span.start >= range.start + at);
             let counted = !in_changelog_before
                 && !opens_changelog
-                && !(comment_line[index] && !definition_body)
-                && !dnl_swallowed
-                && !in_discard_tail;
+                && !comment_standing
+                && !discard_standing
+                && !dnl_swallowed;
             if counted {
                 active_ends.push(Reverse(span.span.end));
                 if !span.exact {
@@ -1890,36 +1979,25 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
             }
             span_index += 1;
         }
+        if opens_changelog {
+            in_changelog = true;
+        }
         // The next line's continuation standing: a
         // definition chain carries while each line ends
         // with an odd backslash run, a consumed `%dnl`
-        // line never chains, and a fresh opener takes
-        // effect only where it stands top-level — a
-        // definition spelled in a macro body or in
-        // changelog prose consumes nothing, and a guarded
-        // opener consumes regardless of branch truth,
-        // which the model never evaluates.
+        // line never chains, and a fresh grant is the
+        // standing candidate's, judged at its offset
+        // above.
         pending_continuation = match continuation {
             Some(continuation) if continuation.chains && line_continues(physical[index]) => {
                 Some(continuation)
             }
             Some(_) => None,
-            None if macro_depth == 0 && !in_changelog_before && line_continues(physical[index]) => {
-                match scan_line_opener(line_text) {
-                    Some(LineOpener::Definition) => Some(LineContinuation {
-                        opener_line: index + 1,
-                        kind: ContinuationKind::Definition,
-                        chains: true,
-                    }),
-                    Some(LineOpener::Dnl { .. }) => Some(LineContinuation {
-                        opener_line: index + 1,
-                        kind: ContinuationKind::Dnl,
-                        chains: false,
-                    }),
-                    _ => None,
-                }
-            }
-            None => None,
+            None => grant.map(|kind| LineContinuation {
+                opener_line: index + 1,
+                kind,
+                chains: kind == ContinuationKind::Definition,
+            }),
         };
     }
 
@@ -3506,12 +3584,13 @@ Prose Name: not a tag read
         }
 
         // An unconditional brace `%include` is an unknown
-        // tag in rpm, literal text, never an invocation
-        // carrying an argument; the conditional form is
-        // the generic conditional value form, and the
+        // tag in rpm, literal text bare or carrying an
+        // argument, never an invocation; the conditional
+        // form is the generic conditional value form, and
+        // the
         // brace `%dnl`/`%bcond_with` forms are real
         // macros.
-        for text in ["%{include file}", "%{include:file}"] {
+        for text in ["%{include}", "%{include file}", "%{include:file}"] {
             let construct = parse_macro_construct(text, 0).expect(text);
             assert!(
                 matches!(construct.kind, MacroConstructKind::Unsupported),
@@ -3519,7 +3598,12 @@ Prose Name: not a tag read
             );
             assert_eq!(construct.name(), None, "{text}");
         }
-        for text in ["%{?include:file}", "%{dnl:foo}", "%{bcond_with foo}"] {
+        for text in [
+            "%{?include}",
+            "%{?include:file}",
+            "%{dnl:foo}",
+            "%{bcond_with foo}",
+        ] {
             let construct = parse_macro_construct(text, 0).expect(text);
             assert!(
                 matches!(construct.kind, MacroConstructKind::Brace { .. }),
@@ -3710,13 +3794,17 @@ Prose Name: not a tag read
         assert_eq!(doc.changelog().expect("changelog").directive_line, 4);
 
         // A definition spelled inside a macro body or in
-        // changelog prose grants no continuation, so a
-        // `%dnl` tail on the line after it stays inert
-        // discard there: suppression follows the final
-        // standing, never the textual spelling alone.
+        // changelog prose grants no continuation, and a
+        // `%dnl` spelled inside the body discards
+        // nothing there: the span in its tail is a
+        // nested counted span, released by its own
+        // closer before the outer one. Suppression
+        // follows the standing at the spelling offset,
+        // never the textual spelling alone.
         let doc = parse_document("%{expand:\n%define x \\\nfoo %dnl %{expand:\n}\n}\nName: foo\n");
         assert!(!doc.line(3).expect("line").continued);
-        assert_eq!(doc.line(4).expect("line").macro_depth, 1);
+        assert_eq!(doc.line(4).expect("line").macro_depth, 2);
+        assert_eq!(doc.line(5).expect("line").macro_depth, 1);
         assert_eq!(doc.line(6).expect("name").macro_depth, 0);
         let doc = parse_document("%changelog\n%define x \\\nfoo %dnl %{expand:\nName: foo\n}\n");
         assert!(!doc.line(3).expect("line").continued);
@@ -3769,6 +3857,126 @@ Prose Name: not a tag read
             );
         }
         assert_eq!(doc.changelog().expect("changelog").directive_line, 4);
+
+        // Standing is judged at the opener's offset, not
+        // the line start: a definition or consuming
+        // `%dnl` after a multiline span's closer stands
+        // top-level and grants its continuation, even
+        // though the line starts inside the span.
+        for (opener, kind) in [
+            ("} %define x \\", ContinuationKind::Definition),
+            ("} foo %dnl x \\", ContinuationKind::Dnl),
+        ] {
+            let text = format!("%{{expand:\n{opener}\n%changelog\n%changelog\n- entry\n");
+            let doc = parse_document(&text);
+            assert_eq!(doc.line(2).expect("closer").macro_depth, 1, "{opener}");
+            let line = doc.line(3).expect("continued");
+            assert!(line.continued, "{opener}");
+            assert_eq!(
+                line.kind,
+                LineKind::Continuation(LineContinuation {
+                    opener_line: 2,
+                    kind,
+                    chains: kind == ContinuationKind::Definition,
+                }),
+                "{opener}"
+            );
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                4,
+                "{opener}"
+            );
+        }
+        // The same grant past a definition chain whose
+        // body opened the span.
+        let doc = parse_document(
+            "%define a \\\n%{expand:\n} %define b \\\n%changelog\n%changelog\n- entry\n",
+        );
+        assert!(doc.line(2).expect("body").continued);
+        assert_eq!(doc.line(3).expect("closer").macro_depth, 1);
+        assert!(doc.line(4).expect("continued").continued);
+        assert_eq!(doc.changelog().expect("changelog").directive_line, 5);
+
+        // An opener before the closer, or after an inner
+        // closer the outer span still covers, stands
+        // inside the body and grants nothing.
+        for text in [
+            "%{expand:\n%define x } \\\n%changelog\n- entry\n",
+            "%{expand:\nfoo %dnl } \\\n%changelog\n- entry\n",
+            "%{expand: %{expand:\n} %define x \\\n%changelog\n}\n%changelog\n- entry\n",
+            "%{expand: %{expand:\n} foo %dnl x \\\n%changelog\n}\n%changelog\n- entry\n",
+        ] {
+            let doc = parse_document(text);
+            assert!(!doc.line(3).expect("line").continued, "{text}");
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                if text.contains("%{expand: %{") { 5 } else { 3 },
+                "{text}"
+            );
+        }
+
+        // A covered opener spelling is inert and does not
+        // decide the line: the first opener that stands
+        // uncovered after the closer grants.
+        for opener in ["%define x } %define y \\", "%dnl } %define y \\"] {
+            let text = format!("%{{expand:\n{opener}\n%changelog\n%changelog\n- entry\n");
+            let doc = parse_document(&text);
+            assert!(doc.line(3).expect("continued").continued, "{opener}");
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                4,
+                "{opener}"
+            );
+        }
+
+        // The suppressors are offset-judged alike: a
+        // `%dnl` or `#` spelled inside a macro body
+        // discards and comments nothing, so a span
+        // opening after the closer counts; spelled after
+        // the closer, the discard stands and the span in
+        // its tail covers nothing.
+        for opener in ["foo %dnl } %{expand:", "# } %{expand:"] {
+            let text = format!("%{{expand:\n{opener}\n%changelog\n}}\nName: foo\n");
+            let doc = parse_document(&text);
+            assert_eq!(doc.line(3).expect("covered").macro_depth, 1, "{opener}");
+            assert!(doc.changelog().is_none(), "{opener}");
+            assert_eq!(doc.line(5).expect("name").macro_depth, 0, "{opener}");
+        }
+        let doc = parse_document("%{expand:\n} foo %dnl %{expand:\nName: foo\n}\n");
+        assert_eq!(doc.line(3).expect("name").macro_depth, 0);
+        // A `%changelog` after a closer is no section
+        // token: the closer starts the line's token, so
+        // only the line-start directive opens.
+        let doc = parse_document("%{expand:\n} %changelog\n%changelog\n- entry\n");
+        assert_eq!(doc.changelog().expect("changelog").directive_line, 3);
+
+        // A shell span's closer releases the opener the
+        // same way, and `%global` grants like `%define`.
+        for text in [
+            "%(echo\n) %define x \\\n%changelog\n%changelog\n- entry\n",
+            "%{expand:\n} %global x \\\n%changelog\n%changelog\n- entry\n",
+        ] {
+            let doc = parse_document(text);
+            assert!(doc.line(3).expect("continued").continued, "{text}");
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                4,
+                "{text}"
+            );
+        }
+        // A glued `%dnl` decides the line only where it
+        // stands: covered, it is inert and a definition
+        // after the closer grants; standing, it records
+        // no continuation and a later definition
+        // spelling grants nothing either.
+        let doc = parse_document(
+            "%{expand:\n%{nil}%dnl } %define y \\\n%changelog\n%changelog\n- entry\n",
+        );
+        assert!(doc.line(3).expect("continued").continued);
+        assert_eq!(doc.changelog().expect("changelog").directive_line, 4);
+        let doc = parse_document("%{nil}%dnl %define y \\\n%changelog\n- entry\n");
+        assert!(!doc.line(2).expect("line").continued);
+        assert_eq!(doc.changelog().expect("changelog").directive_line, 2);
 
         // Backslash-CR continues nothing; even runs and
         // trailing whitespace continue nothing.
