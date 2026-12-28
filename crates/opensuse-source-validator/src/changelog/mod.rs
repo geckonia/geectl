@@ -5,6 +5,7 @@
 
 pub mod changes;
 pub mod files;
+pub mod stock;
 pub mod upstream;
 pub mod validate;
 pub use crate::spec;
