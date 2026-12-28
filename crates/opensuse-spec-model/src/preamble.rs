@@ -605,14 +605,8 @@ fn macro_named_tag(trimmed: &str) -> Option<TagSeed> {
                 return Some(TagSeed::MacroNamed(key.to_string()));
             }
         }
-        for (prefix, macro_prefix) in [("source", "SOURCE"), ("patch", "PATCH")] {
-            if let Some(digits) = strip_ascii_case_prefix(&literal, prefix)
-                && digits.bytes().all(|byte| byte.is_ascii_digit())
-            {
-                let number = digits.trim_start_matches('0');
-                let number = if number.is_empty() { "0" } else { number };
-                return Some(TagSeed::MacroNamed(format!("{macro_prefix}{number}")));
-            }
+        if let Some(prefix) = family_of_literal(&literal) {
+            return Some(TagSeed::MacroNumbered(prefix));
         }
     }
     if trimmed.starts_with('%')
@@ -828,23 +822,26 @@ enum EmittedTag {
     Family(&'static str),
 }
 
-/// The numbered family a macro-numbered tag spelling
-/// (`Source%{n}:`, `Patch1%{n}:`) may land in.
-fn macro_numbered_family(rest: &str) -> Option<&'static str> {
+/// The numbered family a macro-carrying tag spelling may
+/// land in: any literal concatenation spelling Source or
+/// Patch plus digits, however the macros decorate it
+/// (`Source%{n}1:`, `Sour%{?y}ce%{n}:`), poisons the
+/// whole family. The exact slot is unknowable without
+/// evaluating the macros, so the boundary is family-wide
+/// fail-closed rather than a definite exact slot.
+fn family_of_literal(literal: &str) -> Option<&'static str> {
     for (tag, prefix) in [("source", "SOURCE"), ("patch", "PATCH")] {
-        let Some(after) = strip_ascii_case_prefix(rest, tag) else {
-            continue;
-        };
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        let after = &after[digits..];
-        if after.starts_with('%')
-            && after_macro_tokens(after)
-                .is_some_and(|tail| tail.starts_with(':') || tag_colon_follows(tail))
+        if let Some(digits) = strip_ascii_case_prefix(literal, tag)
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
         {
             return Some(prefix);
         }
     }
     None
+}
+
+fn macro_numbered_family(rest: &str) -> Option<&'static str> {
+    family_of_literal(&macro_split_tag_literal(rest)?)
 }
 
 fn emitted_tags(line: &str) -> Vec<EmittedTag> {
@@ -2381,6 +2378,19 @@ mod tests {
             ),
             ("Version: 1\n%{?x:Version %{?y}: 9}\n", "version"),
             ("Version: 1\n%{?x:Ver%{?y}sion %{?z}: 9}\n", "version"),
+            (
+                "Source21: a.tar.gz\n%{?x:Source%{n}1: b.tar.gz}\n",
+                "SOURCE21",
+            ),
+            (
+                "Source1: a.tar.gz\n%{?x:Sour%{?y}ce%{n}: b.tar.gz}\n",
+                "SOURCE1",
+            ),
+            (
+                "Source12: a.tar.gz\n%{?x:Source%{?y}1%{n}: b.tar.gz}\n",
+                "SOURCE12",
+            ),
+            ("Source21: a.tar.gz\nSource%{n}1: b.tar.gz\n", "SOURCE21"),
         ] {
             assert_eq!(
                 frozen(spec, MacroDuplicatePolicy::LastWins, key),
