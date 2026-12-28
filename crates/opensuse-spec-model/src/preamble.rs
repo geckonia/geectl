@@ -22,13 +22,95 @@
 //! shapes and leaves exotic ones unresolvable.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
-use crate::document::scan_line_openers;
+use crate::document::{MacroKind, macro_spans_budgeted, scan_line_openers};
 use crate::spec::{
     SectionKind, consume_one_macro_number, macro_definition_argument_may_set_name,
     macro_definition_may_set_name, parse_macro_definition, parse_macro_definition_argument,
     parse_macro_undefinition,
 };
+
+/// The brace-span depth at a byte offset, read from
+/// the document span model under one shared
+/// quote-simulation budget: how many `%{...}` spans
+/// opened before the offset still cover it. Naive
+/// brace counting decrements twice for a quoted
+/// closer inside an exact token (`%{?x:"}"}`), so
+/// every preamble reader that judges by depth --
+/// the value token, the comment strip, the emitted
+/// tag scan -- reads this one model instead. A span
+/// read under the exotic fallback only reads longer,
+/// so its depth is a superset of the exact reading
+/// and a reader judging by it fails closed, never
+/// truncating at the quoted closer. The opener
+/// itself stands outside its own span: a tag spelled
+/// at the `%` is the construct, not text inside it,
+/// while a tag after a nested token still stands
+/// inside the outer span that covers it. Callers
+/// walk offsets left to right.
+struct BraceDepth {
+    spans: Vec<Range<usize>>,
+    next: usize,
+    active: Vec<usize>,
+}
+
+impl BraceDepth {
+    fn new(text: &str) -> Self {
+        let mut budget = text.len().saturating_mul(8).saturating_add(4096);
+        Self::with_budget(text, &mut budget).0
+    }
+
+    /// The depth reader over `text` under a
+    /// caller-shared quote-simulation `budget`, with
+    /// the quote-decision work the span scan spent
+    /// for the caller to charge against its own scan
+    /// budget.
+    fn with_budget(text: &str, budget: &mut usize) -> (Self, usize) {
+        if !text.contains("%{") {
+            return (
+                Self {
+                    spans: Vec::new(),
+                    next: 0,
+                    active: Vec::new(),
+                },
+                0,
+            );
+        }
+        let (spans, work) = macro_spans_budgeted(text, budget);
+        let spans = spans
+            .into_iter()
+            .filter(|span| span.kind == MacroKind::Brace)
+            .map(|span| span.span)
+            .collect();
+        (
+            Self {
+                spans,
+                next: 0,
+                active: Vec::new(),
+            },
+            work,
+        )
+    }
+
+    fn depth_at(&mut self, at: usize) -> usize {
+        while self.next < self.spans.len() && self.spans[self.next].start < at {
+            let span = self.spans[self.next].clone();
+            // A sibling that ended before this span
+            // opened no longer covers anything; the
+            // enclosing span, ending after it, stays.
+            while self.active.last().is_some_and(|end| *end <= span.start) {
+                self.active.pop();
+            }
+            self.active.push(span.end);
+            self.next += 1;
+        }
+        while self.active.last().is_some_and(|end| *end <= at) {
+            self.active.pop();
+        }
+        self.active.len()
+    }
+}
 
 /// The first token of a spec tag value: whitespace ends
 /// it, except inside a `%{...}` macro, whose body may
@@ -39,17 +121,15 @@ use crate::spec::{
 /// is the one token reader every spec tag value uses.
 fn spec_value_token(rest: &str) -> &str {
     let rest = rest.trim_ascii_start();
-    let mut nesting = 0usize;
-    let mut previous = '\0';
+    let mut depth = BraceDepth::new(rest);
     for (offset, ch) in rest.char_indices() {
         match ch {
-            '{' if previous == '%' => nesting += 1,
-            '}' => nesting = nesting.saturating_sub(1),
-            '#' if nesting == 0 && offset == 0 => return &rest[..offset],
-            ch if nesting == 0 && ch.is_ascii_whitespace() => return &rest[..offset],
+            '#' if offset == 0 => return &rest[..offset],
+            ch if ch.is_ascii_whitespace() && depth.depth_at(offset) == 0 => {
+                return &rest[..offset];
+            }
             _ => {}
         }
-        previous = ch;
     }
     rest
 }
@@ -146,16 +226,14 @@ fn spec_tag_presence(line: &str, tag: &str) -> Option<Option<String>> {
 /// fails closed downstream instead of truncating to a
 /// plausible prefix.
 fn strip_spec_comment(value: &str) -> &str {
-    let mut nesting = 0usize;
+    let mut depth = BraceDepth::new(value);
     let mut previous = '\0';
     for (offset, ch) in value.char_indices() {
-        match ch {
-            '{' if previous == '%' => nesting += 1,
-            '}' => nesting = nesting.saturating_sub(1),
-            '#' if nesting == 0 && (offset == 0 || previous.is_ascii_whitespace()) => {
-                return &value[..offset];
-            }
-            _ => {}
+        if ch == '#'
+            && (offset == 0 || previous.is_ascii_whitespace())
+            && depth.depth_at(offset) == 0
+        {
+            return &value[..offset];
         }
         previous = ch;
     }
@@ -181,19 +259,37 @@ fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bo
                 Some(rest) => (rest, false),
                 None => (trimmed.strip_prefix("%{global:")?, true),
             };
-            // The brace close is matched, not the last `}`:
-            // trailing text past it is no plain definition,
-            // so parse for the name and poison it.
-            let close = scan_brace_close(argument.as_bytes(), 0, 1);
-            let (inner, trailing) = match close {
-                Some(at) => (&argument[..at], &argument[at + 1..]),
-                None => (argument, ""),
+            // The brace close is the span model's, not
+            // naive counting: a quoted closer inside the
+            // body ends nothing early, and trailing text
+            // past the real close is no plain definition,
+            // so poison the name it may set. An unclosed
+            // or inexact span is no exact definition
+            // either; the head alone still names the
+            // poison target, parametric spelling included.
+            let mut budget = trimmed.len().saturating_mul(8).saturating_add(4096);
+            let (spans, _work) = macro_spans_budgeted(trimmed, &mut budget);
+            let outer = spans
+                .into_iter()
+                .find(|span| span.span.start == 0 && span.kind == MacroKind::Brace);
+            let exact = outer.filter(|span| span.exact && span.closed);
+            let Some(span) = exact else {
+                let name = macro_definition_argument_may_set_name(argument, global)?;
+                return Some((name.to_string(), None, false, true));
             };
-            let definition = parse_macro_definition_argument(inner, global)?;
-            if close.is_none() || !strip_spec_comment(trailing).trim_ascii().is_empty() {
-                return Some((definition.name.to_string(), None, false, true));
+            let inner = &argument[..span.span.end - 1 - (trimmed.len() - argument.len())];
+            let trailing = &trimmed[span.span.end..];
+            if !strip_spec_comment(trailing).trim_ascii().is_empty() {
+                let name = macro_definition_argument_may_set_name(inner, global)?;
+                return Some((name.to_string(), None, false, true));
             }
-            definition
+            match parse_macro_definition_argument(inner, global) {
+                Some(definition) => definition,
+                None => {
+                    let name = macro_definition_argument_may_set_name(inner, global)?;
+                    return Some((name.to_string(), None, false, true));
+                }
+            }
         }
     };
     let value = strip_spec_comment(definition.body).trim_ascii();
@@ -453,11 +549,19 @@ enum TagSeed {
 /// (`%{...}`, `%(...)`, `%[...]`, `%?name`, `%!?name`,
 /// `%?!name`, `%!name`, `%name`), or the bytes the
 /// failed token scan read when no token stands there.
-/// The bracket forms match their closer by depth,
-/// scanning only the token itself; an unclosed token
-/// ends nowhere judgable and its closer search read
-/// the whole remaining suffix, while a failed bare
-/// token read only its marker.
+/// This is the fallback beside the span reader in
+/// [`after_macro_tokens`]: an exact closed brace or
+/// paren token is consumed there under the shared
+/// quote budget, quoted closers included, so the
+/// plain depth counting here only ever reads the
+/// forms that reader refuses -- the expression form,
+/// whose bracket counting is rpm's own, and an
+/// inexact or unclosed brace or paren token, whose
+/// fallback end only ever adds a poison when a tag
+/// colon follows it. An unclosed token ends nowhere
+/// judgable and its closer search read the whole
+/// remaining suffix, while a failed bare token read
+/// only its marker.
 fn macro_token_end(rest: &str) -> Result<usize, usize> {
     let bytes = rest.as_bytes();
     if bytes.first() != Some(&b'%') {
@@ -935,8 +1039,19 @@ fn scan_work_budget(line: &str) -> usize {
 fn emitted_tags(line: &str) -> Vec<EmittedTag> {
     let bytes = line.as_bytes();
     let mut literals = Vec::new();
-    let mut depth = 0usize;
     let mut at = 0;
+    // Depth is the span model's, under one shared
+    // quote-simulation budget: naive brace counting
+    // decrements twice for a quoted closer inside an
+    // exact nested token (`%{?z:%{?x:"}"}Version: 9}`),
+    // dropping the tag after the token to depth zero
+    // and reading the first tag definite. The span
+    // scan's quote-decision work charges the scan
+    // budget below, so a quote-bearing line cannot
+    // spend the simulation for free beside the
+    // spelling scans.
+    let mut quote_budget = line.len().saturating_mul(8).saturating_add(4096);
+    let (mut depth, sim_work) = BraceDepth::with_budget(line, &mut quote_budget);
     // Overlapping spellings each scan the remaining
     // suffix (`%{?x:a%{?y}a%{?y}...}` with no colon), so
     // the scan work is budgeted against the line length:
@@ -949,18 +1064,12 @@ fn emitted_tags(line: &str) -> Vec<EmittedTag> {
     // -- so one scan past the budget is bounded by its
     // own charge and the total stays linear.
     let budget = scan_work_budget(line);
-    let mut scanned = 0usize;
+    let mut scanned = sim_work;
+    if scanned > budget {
+        literals.push(EmittedTag::All);
+        return literals;
+    }
     while at < bytes.len() {
-        if bytes[at] == b'%' && bytes.get(at + 1) == Some(&b'{') {
-            depth += 1;
-            at += 2;
-            continue;
-        }
-        if bytes[at] == b'}' {
-            depth = depth.saturating_sub(1);
-            at += 1;
-            continue;
-        }
         // A tag spelling at a brace-body boundary, literal
         // or macro-carrying (`Ver%{?y}sion:`,
         // `%{?y}Version:`, `Source%{n}:`): the same
@@ -971,7 +1080,17 @@ fn emitted_tags(line: &str) -> Vec<EmittedTag> {
                     .chars()
                     .next_back()
                     .is_some_and(|ch| matches!(ch, ':' | '{' | '}') || ch.is_whitespace());
-        if depth > 0 && boundary && (bytes[at].is_ascii_alphabetic() || bytes[at] == b'%') {
+        // A brace opener itself is the construct, not a
+        // tag spelling inside it: the tag after its
+        // token stands at its own boundary, and scanning
+        // from every nested opener would charge the
+        // unclosed suffix per opener on a line of
+        // repeated definitions.
+        if boundary
+            && (bytes[at].is_ascii_alphabetic()
+                || bytes[at] == b'%' && bytes.get(at + 1) != Some(&b'{'))
+            && depth.depth_at(at) > 0
+        {
             let rest = &line[at..];
             // One scan, reused for the family and literal
             // readings alike.
@@ -1898,8 +2017,9 @@ impl<'a> Expander<'a> {
         }
         let bytes = input.as_bytes();
         let mut i = 0;
-        // The matching `}` for every `{`, computed once on
-        // the first braced opener (see `matching_braces`).
+        // The matching `}` for every braced opener,
+        // computed once on the first one (see
+        // `brace_span_matches`).
         let mut brace_matches: Option<HashMap<usize, usize>> = None;
         while i < bytes.len() {
             if bytes[i] != b'%' {
@@ -1940,10 +2060,11 @@ impl<'a> Expander<'a> {
                 continue;
             }
             if bytes[i + 1] == b'{' {
-                // The matching close, counting nested braces
+                // The matching close from the span model,
                 // so a conditional value carrying a macro
-                // (`%{?dist:%{sfx}}`) parses whole.
-                let matches = brace_matches.get_or_insert_with(|| matching_braces(bytes));
+                // (`%{?dist:%{sfx}}`) or a quoted closer
+                // (`%{?x:"}"}`) parses whole.
+                let matches = brace_matches.get_or_insert_with(|| brace_span_matches(input));
                 let Some(&close) = matches.get(&(i + 1)) else {
                     if !self.append(out, b"%") {
                         return false;
@@ -2260,30 +2381,31 @@ fn scan_brace_close(bytes: &[u8], start: usize, mut depth: usize) -> Option<usiz
     None
 }
 
-/// The matching `}` index for every `{` in `bytes` that
-/// has one, counting nested braces. One stack pass:
-/// searching from each braced opener instead rescans the
-/// suffix per opener, quadratic on repeated unclosed
-/// openers (`%{` repeated), and an unclosed opener charges
-/// no macro use, so neither budget bounds that scanning.
-/// A later opener can still match when an earlier one does
-/// not (`%{unclosed %{a}`), so one failed search does not
-/// settle the rest; the whole matching is computed once.
-fn matching_braces(bytes: &[u8]) -> HashMap<usize, usize> {
-    let mut open: Vec<usize> = Vec::new();
-    let mut matches = HashMap::new();
-    for (at, byte) in bytes.iter().enumerate() {
-        match byte {
-            b'{' => open.push(at),
-            b'}' => {
-                if let Some(start) = open.pop() {
-                    matches.insert(start, at);
-                }
-            }
-            _ => {}
-        }
-    }
-    matches
+/// The matching `}` index for every exact closed
+/// brace span in `input`, by its `{` index, from the
+/// document span model under one shared
+/// quote-simulation budget. Naive brace counting
+/// closes at a quoted closer (`%{?x:"}"}` reads its
+/// inner as `?x:"`), expanding a truncated plausible
+/// value; the span model ends the token at its real
+/// closer. Searching from each braced opener instead
+/// rescans the suffix per opener, quadratic on
+/// repeated unclosed openers (`%{` repeated), and an
+/// unclosed opener charges no macro use, so neither
+/// budget bounds that scanning: the whole matching
+/// is computed once, in one span scan. A later opener
+/// can still match when an earlier one does not
+/// (`%{unclosed %{a}`), and an unclosed or inexact
+/// span matches nothing, so its opener stays literal
+/// instead of expanding by the fallback end.
+fn brace_span_matches(input: &str) -> HashMap<usize, usize> {
+    let mut budget = input.len().saturating_mul(8).saturating_add(4096);
+    let (spans, _work) = macro_spans_budgeted(input, &mut budget);
+    spans
+        .into_iter()
+        .filter(|span| span.kind == MacroKind::Brace && span.exact && span.closed)
+        .map(|span| (span.span.start + 1, span.span.end - 1))
+        .collect()
 }
 
 /// True for a macro name this reader expands: non-empty,
@@ -2525,6 +2647,25 @@ mod tests {
                 "SOURCE12",
             ),
             ("Source21: a.tar.gz\nSource%{n}1: b.tar.gz\n", "SOURCE21"),
+            // A quoted closer inside a nested token ends
+            // that token alone: the tag spelled after it
+            // still stands inside the outer construct, in
+            // the conditional, expand, macro-split, and
+            // macro-prefixed spellings alike, exactly as
+            // the tag spelled before the token does.
+            ("Version: 1\n%{?z:%{?x:\"}\"}Version: 9}\n", "version"),
+            ("Version: 1\n%{expand:%{?x:\"}\"}Version: 9}\n", "version"),
+            ("Version: 1\n%{?z:%{?x:\"}\"}Ver%{?y}sion: 9}\n", "version"),
+            ("Version: 1\n%{?z:%{?x:\"}\"}%{?y}Version: 9}\n", "version"),
+            ("Version: 1\n%{?z:%{?x:'}'}Version: 9}\n", "version"),
+            (
+                "Source0: a.tar.gz\n%{?z:%{?x:\"}\"}Source0: b.tar.gz}\n",
+                "SOURCE0",
+            ),
+            (
+                "Source0: a.tar.gz\n%{?z:%{?x:\"}\"}Source%{n}: b.tar.gz}\n",
+                "SOURCE0",
+            ),
         ] {
             assert_eq!(
                 frozen(spec, MacroDuplicatePolicy::LastWins, key),
@@ -2534,6 +2675,16 @@ mod tests {
         }
         let lines = spec_preamble_lines("%if 0\nVersion: 9\n%endif \nRelease: 1\n");
         assert!(!lines[3].1, "release after endif trailing ws: {lines:?}");
+        // The same tag spelled after the outer construct
+        // closes emits nothing: the definite tag reads.
+        assert_eq!(
+            frozen(
+                "Version: 1\n# %{?z:%{?x:\"}\"}} Version: 9\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Value("1".to_string())
+        );
         // A macro-named second occurrence counts against
         // a generic frozen tag too, not only seedable ones.
         assert_eq!(
@@ -3410,6 +3561,10 @@ mod tests {
                 FrozenTag::Ambiguous,
             ),
             (
+                format!("Version: 1\n%{{?z:{quoted}Version: 9}}\n"),
+                FrozenTag::Ambiguous,
+            ),
+            (
                 format!("# {quoted}\nVersion: 1\n"),
                 FrozenTag::Value("1".to_string()),
             ),
@@ -3432,6 +3587,61 @@ mod tests {
             #[cfg(debug_assertions)]
             let _ = started;
         }
+    }
+
+    #[test]
+    fn quoted_closers_do_not_corrupt_depth_readers() {
+        // Every depth reader in the preamble reads the
+        // span model, so a quoted closer inside an exact
+        // token decrements nothing twice: the value
+        // token, the comment strip, the brace-definition
+        // close, and the expander's brace matching all
+        // end the token at its real closer, never at
+        // the quoted one truncating to a plausible
+        // prefix.
+        for (spec, key, expected) in [
+            (
+                "%define x 1\nName: %{?x:foo'}' bar}\n",
+                "name",
+                "foo'}' bar",
+            ),
+            (
+                "%define x 1\nSource0: %{?x:foo'}' bar}\n",
+                "SOURCE0",
+                "foo'}' bar",
+            ),
+            (
+                "%define x 1\nSummary: %{?x:foo'}' # bar}\n",
+                "summary",
+                "foo'}' # bar",
+            ),
+            (
+                "%define x 1\n%define foo %{?x:bar'}' # baz}\nName: %{foo}\n",
+                "name",
+                "bar'}' # baz",
+            ),
+            (
+                "%define x 1\n%{define:foo %{?x:bar'}'}}\nName: %{foo}\n",
+                "name",
+                "bar'}'",
+            ),
+        ] {
+            assert_eq!(
+                frozen(spec, MacroDuplicatePolicy::LastWins, key),
+                FrozenTag::Value(expected.to_string()),
+                "{spec:?}"
+            );
+        }
+        let mut defs = HashMap::new();
+        defs.insert("x".to_string(), Some("1".to_string()));
+        assert_eq!(
+            expand_spec_macros("%{?x:foo'}'}", &defs, false).as_deref(),
+            Some("foo'}'")
+        );
+        assert_eq!(
+            expand_spec_macros("%{?x:foo\"}\"}", &defs, false).as_deref(),
+            Some("foo\"}\"")
+        );
     }
 
     #[test]

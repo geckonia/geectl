@@ -630,6 +630,15 @@ pub fn macro_spans(text: &str) -> Vec<MacroSpan> {
     scan_macro_spans(text, false, None).0
 }
 
+/// Every span in `text` under a caller-shared
+/// quote-simulation budget, with the quote-decision
+/// work the scan spent, for a caller charging that
+/// work against its own scan budget: the whole-text
+/// form of [`first_macro_span_budgeted`].
+pub(crate) fn macro_spans_budgeted(text: &str, budget: &mut usize) -> (Vec<MacroSpan>, usize) {
+    scan_macro_spans(text, false, Some(budget))
+}
+
 /// The first span in `text`, under a caller-shared
 /// quote-simulation budget when one stands, with the
 /// quote-decision work the scan spent.
