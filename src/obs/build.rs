@@ -5703,14 +5703,30 @@ fn is_queued_state(state: &str) -> bool {
 }
 
 /// The capability a solver token names: the token up to a
-/// version comparison, with a leading paren stripped. The
+/// version comparison, with a leading paren stripped. Only
+/// an operator at parenthesis depth zero is a version
+/// comparison — one inside balanced parentheses is part of
+/// the name (`font(:lang=aa)`), and truncating there would
+/// collide distinct capabilities to one prefix. The
 /// matching trailing paren is the group loop's to remove —
 /// it knows the paren balance, so this never re-strips `)`,
 /// which would corrupt a name ending in one (`foo(64bit)`).
 fn capability_name(token: &str) -> Option<String> {
-    let mut token = token.split(['=', '<', '>']).next().unwrap_or("");
-    token = token.strip_prefix('(').unwrap_or(token);
-    token = token.trim_end_matches([',', '.', ';', ':']);
+    let token = token.strip_prefix('(').unwrap_or(token);
+    let mut depth = 0usize;
+    let mut end = token.len();
+    for (index, ch) in token.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '=' | '<' | '>' if depth == 0 => {
+                end = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let token = token[..end].trim_end_matches([',', '.', ';', ':']);
     if token.is_empty() {
         None
     } else {
@@ -8750,6 +8766,29 @@ mod tests {
         assert_eq!(
             unresolvable_capabilities(Some("nothing provides libfoo.so.1()(64bit)")),
             BTreeSet::from(["libfoo.so.1()(64bit)".to_string()])
+        );
+        // An operator inside balanced parentheses is part of
+        // the capability name (`font(:lang=aa)` in real
+        // Tumbleweed metadata), not a version comparison:
+        // distinct languages must not collide to one truncated
+        // name, or a newly missing language would judge
+        // pre-existing against a different one. A glued version
+        // comparison after the closing paren still splits.
+        assert_eq!(
+            unresolvable_capabilities(Some("nothing provides font(:lang=aa)")),
+            BTreeSet::from(["font(:lang=aa)".to_string()])
+        );
+        assert_ne!(
+            unresolvable_capabilities(Some("nothing provides font(:lang=aa)")),
+            unresolvable_capabilities(Some("nothing provides font(:lang=bb)"))
+        );
+        assert_eq!(
+            unresolvable_capabilities(Some("nothing provides font(:lang=aa)>=1")),
+            BTreeSet::from(["font(:lang=aa)".to_string()])
+        );
+        assert_eq!(
+            unresolvable_capabilities(Some("nothing provides (font(:lang=aa) or font(:lang=bb))")),
+            BTreeSet::from(["font(:lang=aa)".to_string(), "font(:lang=bb)".to_string()])
         );
     }
 

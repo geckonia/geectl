@@ -381,15 +381,21 @@ fn valid_name_component(value: &str) -> bool {
 
 /// Whether a capability name is well-formed for the
 /// `name [operator EVR]` spelling: a valid component whose
-/// parentheses balance, with no whitespace or operator
-/// spelling outside a parenthesised rich-dependency
-/// expression. A rich dependency is the whole name
+/// parentheses balance, with no whitespace anywhere in a
+/// non-rich name and no operator spelling at parenthesis
+/// depth zero. A rich dependency is the whole name
 /// parenthesised — `(bash or zsh)`, `(foo >= 1.0 or bar)` —
 /// and legitimately carries spaces and operators inside the
 /// parentheses. A parenthesised non-rich name
-/// (`perl(Foo::Bar)`, `libc.so.6()(64bit)`) carries neither:
-/// whitespace or an operator anywhere in it would make the
-/// emitted string parse as a different capability.
+/// (`perl(Foo::Bar)`, `libc.so.6()(64bit)`) carries no
+/// whitespace, but a parenthesised qualifier may carry an
+/// operator spelling inside the parentheses
+/// (`font(:lang=aa)`, as real Tumbleweed primary metadata
+/// provides): the parentheses delimit it, so the emitted
+/// string still parses as that one capability. Whitespace
+/// anywhere in a non-rich name, or an operator at depth
+/// zero, would make the emitted string parse as a different
+/// capability.
 fn valid_capability_name(name: &str) -> bool {
     if !valid_component(name) {
         return false;
@@ -425,7 +431,8 @@ fn valid_capability_name(name: &str) -> bool {
                 }
                 depth -= 1;
             }
-            _ if ch.is_whitespace() || matches!(ch, '<' | '>' | '=') => return false,
+            _ if ch.is_whitespace() => return false,
+            _ if depth == 0 && matches!(ch, '<' | '>' | '=') => return false,
             _ => {}
         }
     }
@@ -2891,6 +2898,27 @@ mod tests {
             format_capability("perl(Foo::Bar)", None, None, None, None).unwrap(),
             "perl(Foo::Bar)"
         );
+        // A parenthesised qualifier may carry an operator
+        // spelling inside the parentheses: real Tumbleweed
+        // primary metadata provides `font(:lang=aa)`, and the
+        // parentheses delimit it, so the emitted string still
+        // parses as that one capability. An operator at depth
+        // zero, before or after a parenthesised part, stays
+        // malformed.
+        assert_eq!(
+            format_capability("font(:lang=aa)", None, None, None, None).unwrap(),
+            "font(:lang=aa)"
+        );
+        assert_eq!(
+            format_capability("font(:lang=aa)", Some("EQ"), None, Some("1"), None).unwrap(),
+            "font(:lang=aa) = 1"
+        );
+        assert!(valid_capability_string("font(:lang=aa)"));
+        assert!(valid_capability_string("font(:lang=aa) = 1"));
+        assert!(!valid_capability_string("font(:lang=aa)=1"));
+        assert!(format_capability("foo(bar)=1", None, None, None, None).is_err());
+        assert!(format_capability("foo(bar>=1)baz<2", None, None, None, None).is_err());
+        assert!(format_capability("foo(bar(baz=1)", None, None, None, None).is_err());
         assert_eq!(
             format_capability("libc.so.6()(64bit)", None, None, None, None).unwrap(),
             "libc.so.6()(64bit)"
