@@ -1843,7 +1843,7 @@ impl HttpClient for FakeHttp {
                 })?;
             if body.len() as u64 > max_bytes {
                 return Err(GeectlError::new(
-                    ErrorKind::ServerError,
+                    ErrorKind::ContentTooLarge,
                     format!("mirror download of {current} exceeds the {max_bytes}-byte cap"),
                 ));
             }
@@ -2779,7 +2779,7 @@ mod tests {
                 10,
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
         assert!(err.context.contains("cap"), "{err:?}");
         assert!(!path.exists());
     }

@@ -1201,8 +1201,9 @@ pub trait HttpClient: Sync {
     /// credentials past the first hop, because the caller's
     /// credentials are the mirror's to keep, not the redirect
     /// target's. The body is capped at `max_bytes`: a body over the
-    /// cap fails with `ServerError` instead of filling the disk, and
-    /// the caller falls back to its other source. The file is
+    /// cap fails with [`ErrorKind::ContentTooLarge`] instead of
+    /// filling the disk, and the caller falls back to its other
+    /// source. The file is
     /// created exclusively, like `get_to_file`, and a failure
     /// mid-stream leaves a partial file for the caller to delete.
     /// The default implementation refuses: a client that only reads
@@ -3117,7 +3118,7 @@ impl UreqClient {
                         && content_length > max_bytes
                     {
                         return Err(GeectlError::new(
-                            ErrorKind::ServerError,
+                            ErrorKind::ContentTooLarge,
                             format!(
                                 "mirror download of {} exceeds the {max_bytes}-byte cap (Content-Length: {content_length})",
                                 sanitize_url_for_error(url),
@@ -3151,7 +3152,7 @@ impl UreqClient {
                         }
                         if stream_chunk_exceeds_cap(bytes, n, max_bytes) {
                             return Err(GeectlError::new(
-                                ErrorKind::ServerError,
+                                ErrorKind::ContentTooLarge,
                                 format!(
                                     "mirror download of {} exceeds the {max_bytes}-byte cap",
                                     sanitize_url_for_error(url),
@@ -11218,10 +11219,29 @@ pub(crate) mod tests {
         let err = client
             .get_to_file_mirror(&url, &Credentials::None, &path, 10)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
         assert!(err.context.contains("cap"), "{err:?}");
         assert!(!path.exists());
         server.join().expect("server thread");
+        // No declared length to pre-check: a chunked body
+        // crossing the cap mid-stream fails the same way, and
+        // the partial file never exceeds the limit.
+        let response = raw_chunked_response(
+            "200 OK",
+            &[("Transfer-Encoding", "chunked")],
+            &vec![b'a'; 4096],
+        );
+        let server = LoopbackServer::serve_raw(response);
+        let err = client
+            .get_to_file_mirror(&server.url(), &Credentials::None, &path, 1024)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(
+            std::fs::metadata(&path).unwrap().len() <= 1024,
+            "the partial file is bounded by the cap"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = server.request();
     }
 
     #[test]

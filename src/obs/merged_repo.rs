@@ -78,8 +78,15 @@ use std::io::Read;
 /// candidate files come from the candidate RPM's header, which
 /// reports the directory/ghost kind, digest, link target, mode,
 /// and owner; target files come from repodata filelists, which
-/// report the directory/ghost kind and nothing else, so their
-/// digest, link target, mode, and owner are `None`.
+/// report the directory/ghost kind and nothing else. In a
+/// merged cell, a target binary co-owning a candidate path
+/// carries the same header identity, read from its own RPM
+/// after the download verifies against its primary pkgid; every
+/// other target file's digest, link target, mode, and owner are
+/// `None`. Digests carry no algorithm tag on either side:
+/// comparing two digests assumes both headers record the same
+/// `FILEDIGESTALGO`, the judged precondition stated in
+/// `docs/merged-repo-file-identity-design.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RepoFile {
@@ -91,18 +98,21 @@ pub struct RepoFile {
     pub ghost: Option<bool>,
     /// The file digest, when the source reports one: the
     /// candidate header's `FILEDIGESTS` value as recorded
-    /// (without its algorithm tag). Repodata carries no
-    /// per-file digests, so target files are `None` here.
+    /// (without its algorithm tag). A co-owning target binary
+    /// in a merged cell carries its header's value; other
+    /// target files are `None` here.
     pub digest: Option<String>,
     /// The link target, when the source reports one: a
-    /// candidate symlink's target. Repodata carries none, so
-    /// target files are `None` here.
+    /// candidate symlink's target, or a co-owning target
+    /// binary's header value in a merged cell; other target
+    /// files are `None` here.
     pub link_target: Option<String>,
     /// The file mode, when the source reports one, as an octal
     /// string with the type bits included (`100644`, `40755`,
     /// `120777`): the candidate header's `FILEMODES` value
-    /// formatted in octal. Repodata carries no modes, so
-    /// target files are `None` here.
+    /// formatted in octal. A co-owning target binary in a
+    /// merged cell carries its header's value; other target
+    /// files are `None` here.
     pub mode: Option<String>,
     /// The file owner, when the source reports one.
     pub owner: Option<String>,
@@ -671,6 +681,31 @@ fn merge_file(
     index.insert(file.path.clone(), files.len());
     files.push(file);
     Ok(())
+}
+
+/// Merge one RPM-header file into a co-owning target binary's
+/// repodata file list. The one reconciliation ordinary merges
+/// refuse: repodata spells a ghost directory `type="ghost"`
+/// (not a directory, ghost) and the header read normalises it
+/// the installcheck way (directory, not ghost), so that pair
+/// reconciles to the header spelling. The reverse pair is an
+/// error: a normalized header `(false, true)` describes a
+/// ghost file, never a directory the repodata called plain.
+fn merge_coowner_header_file(
+    files: &mut Vec<RepoFile>,
+    index: &mut HashMap<String, usize>,
+    file: RepoFile,
+) -> Result<(), String> {
+    if let Some(&at) = index.get(&file.path) {
+        let existing = &mut files[at];
+        if (existing.is_dir, existing.ghost) == (Some(false), Some(true))
+            && (file.is_dir, file.ghost) == (Some(true), Some(false))
+        {
+            existing.is_dir = Some(true);
+            existing.ghost = Some(false);
+        }
+    }
+    merge_file(files, index, file)
 }
 
 /// The file a repodata `<file>` element reports: the `type`
@@ -1661,33 +1696,12 @@ struct SourceBinary {
     /// The digest type the pkgid is spelled in (`sha256` or
     /// `sha512`): the binding a per-file identity fetch
     /// verifies the fetched binary against.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained binding material for the bounded per-file identity read; the fetch leaf that reads it is gated on the design decisions in docs/merged-repo-file-identity-design.md"
-        )
-    )]
     checksum_type: String,
     /// The location href the binary is fetched from, relative
     /// to the source base.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained binding material for the bounded per-file identity read; the fetch leaf that reads it is gated on the design decisions in docs/merged-repo-file-identity-design.md"
-        )
-    )]
     location_href: String,
     /// The declared package size, when the primary row
     /// carries one, for the fetch cap check.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained binding material for the bounded per-file identity read; the fetch leaf that reads it is gated on the design decisions in docs/merged-repo-file-identity-design.md"
-        )
-    )]
     package_size: Option<u64>,
     binary: RepoBinary,
 }
@@ -1745,7 +1759,8 @@ fn usrmerge_alias(path: &str) -> Option<String> {
 
 /// Plan a bounded per-file identity read: the indices of the
 /// target rows whose filelists paths overlap a candidate
-/// path, usrmerge aliases included, in target order. This is
+/// non-directory path, usrmerge aliases included, in target
+/// order. Known candidate directories never select a row. This is
 /// path overlap only — which overlapping rows are co-owning
 /// survivors (co-installable, not obsoleted, conflicting, or
 /// replaced by the candidate) is the judge's call, made
@@ -1754,21 +1769,21 @@ fn usrmerge_alias(path: &str) -> Option<String> {
 /// whole co-owner set would judge the unplanned remainder on
 /// missing identity, so the caller decides the cap and the
 /// refusal, never a partial fetch.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "planner for the bounded per-file identity read; the fetch leaf that calls it is gated on the design decisions in docs/merged-repo-file-identity-design.md"
-    )
-)]
 fn coowning_survivors(
     candidate: &[RepoBinary],
-    target: &[SourceBinary],
+    target: &[RepoBinary],
     cap: usize,
 ) -> Result<Vec<usize>, String> {
     let mut paths: BTreeSet<String> = BTreeSet::new();
     for binary in candidate {
         for file in &binary.files {
+            // A shared directory alone never selects a download:
+            // skip known candidate directories before inserting
+            // either spelling, so 65 rows sharing only /usr/bin
+            // cannot refuse the cell at the count cap.
+            if file.is_dir == Some(true) {
+                continue;
+            }
             paths.insert(file.path.clone());
             if let Some(alias) = usrmerge_alias(&file.path) {
                 paths.insert(alias);
@@ -1776,13 +1791,8 @@ fn coowning_survivors(
         }
     }
     let mut selected = Vec::new();
-    for (at, source_binary) in target.iter().enumerate() {
-        if source_binary
-            .binary
-            .files
-            .iter()
-            .any(|file| paths.contains(&file.path))
-        {
+    for (at, binary) in target.iter().enumerate() {
+        if binary.files.iter().any(|file| paths.contains(&file.path)) {
             if selected.len() >= cap {
                 return Err(format!(
                     "more than {cap} target binaries co-own a candidate path: the per-file identity read refuses past its cap"
@@ -1894,11 +1904,40 @@ struct TargetCache {
     probed: BTreeMap<String, (Option<String>, RepoSnapshotChecksum, RepoSnapshotChecksum)>,
 }
 
+/// The most co-owning target RPMs one merged cell reads file
+/// identity from. Past it the cell read refuses whole, never a
+/// partial fill a judge would read as the whole co-owner set.
+const MAX_COOWNER_IDENTITY_RPMS: usize = 64;
+
+/// The largest co-owning target RPM one merged cell downloads
+/// whole to verify against its primary pkgid and read its
+/// header. Past it the cell read is an error, never a partial
+/// header read as identity.
+const MAX_COOWNER_RPM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The most bytes one merged cell downloads across every
+/// co-owning target RPM it reads identity from.
+const MAX_COOWNER_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// The retained binding material for one snapshot binary's
+/// per-file identity read, parallel to the snapshot's binaries:
+/// the source base its location resolves against, the location
+/// itself, the pkgid checksum binding a downloaded RPM to the
+/// row, and the declared package size when the row carries one.
+struct CoownerRef {
+    base: String,
+    location: String,
+    checksum_type: String,
+    pkgid: String,
+    package_size: Option<u64>,
+}
+
 /// One whole repodata source as read and verified: the
 /// identity material of its `repomd.xml` beside its binaries,
 /// so a snapshot's identity comes from the same document
 /// whose checksums the read verified, never a re-probe.
 struct CachedSource {
+    base: String,
     repomd_revision: Option<String>,
     primary_checksum: RepoSnapshotChecksum,
     filelists_checksum: RepoSnapshotChecksum,
@@ -2022,9 +2061,17 @@ impl<'a> ObsClient<'a> {
     /// metadata is an error. Primary
     /// and filelists are checksum-verified, parsed whole under
     /// caps, and joined by pkgid, so target files carry their
-    /// directory/ghost kind. Per-file digest, link target,
-    /// mode, and owner are `None`: repodata does not carry
-    /// them.
+    /// directory/ghost kind. Repodata carries no per-file
+    /// digest, link target, mode, or owner, so those fields
+    /// are `None` except on a target binary co-owning a
+    /// candidate non-directory path (usrmerge aliases
+    /// included; a shared directory alone never triggers a
+    /// read): its RPM is downloaded from its source
+    /// repository, verified against the primary row, and its
+    /// header per-file identity filled in. The read is
+    /// bounded and refuses the whole cell past a bound, never
+    /// a partial fill: at most 64 co-owning RPMs per cell,
+    /// each at most 2 GiB, 8 GiB across the cell.
     ///
     /// `complete` is that whole published repository, fully
     /// read. Binaries built in the target or an intermediate
@@ -2059,8 +2106,9 @@ impl<'a> ObsClient<'a> {
                 &repository,
                 &arch,
             )?;
-            let snapshot =
+            let (mut snapshot, coowners) =
                 self.target_snapshot_cached(&mut cache, target_project, &repository, &arch)?;
+            self.fill_coowner_identity(&candidate, &mut snapshot.binaries, &coowners)?;
             merged.push(MergedRepoCell {
                 candidate_project: candidate_project.to_string(),
                 target_project: target_project.to_string(),
@@ -2100,7 +2148,11 @@ impl<'a> ObsClient<'a> {
     /// proves the target snapshot's content: a consumer
     /// without a cached index for it must still read the
     /// target through [`ObsClient::target_repo_snapshot`] or
-    /// [`ObsClient::merged_repo_cells`].
+    /// [`ObsClient::merged_repo_cells`]. A cached target index
+    /// carries no per-file co-owner identity, so on this path
+    /// a co-owned file stays undecided, fail-closed, until the
+    /// consumer re-reads the merged cell; it is never assumed
+    /// identical or different from the candidate side alone.
     ///
     /// A cell is returned only when the candidate side fully
     /// read and the target identity is whole: a target
@@ -2622,7 +2674,12 @@ impl<'a> ObsClient<'a> {
             ("arch", arch),
         ])?;
         let mut cache = TargetCache::default();
-        self.target_snapshot_cached(&mut cache, project, repository, arch)
+        // Without a candidate there is no co-ownership to bound
+        // a per-file identity read by, so a snapshot alone fills
+        // no target file identity.
+        let (snapshot, _coowners) =
+            self.target_snapshot_cached(&mut cache, project, repository, arch)?;
+        Ok(snapshot)
     }
 
     /// The whole published target repository for one cell,
@@ -2652,7 +2709,7 @@ impl<'a> ObsClient<'a> {
         target_project: &str,
         repository: &str,
         arch: &str,
-    ) -> Result<RepoSnapshot, GeectlError> {
+    ) -> Result<(RepoSnapshot, Vec<CoownerRef>), GeectlError> {
         let sources = self.target_sources(cache, target_project, repository, arch)?;
         // pkgid to the index in `binaries` of the binary it
         // first named: deduplication is on the exact binary
@@ -2666,6 +2723,7 @@ impl<'a> ObsClient<'a> {
         // the output.
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         let mut binaries: Vec<RepoBinary> = Vec::new();
+        let mut coowners: Vec<CoownerRef> = Vec::new();
         let mut identity_sources = Vec::new();
         for source in &sources {
             if !cache.sources.contains_key(&source.url) {
@@ -2728,6 +2786,13 @@ impl<'a> ObsClient<'a> {
                     Some(_) => {}
                     None => {
                         seen.insert(source_binary.pkgid.clone(), binaries.len());
+                        coowners.push(CoownerRef {
+                            base: cached.base.clone(),
+                            location: source_binary.location_href.clone(),
+                            checksum_type: source_binary.checksum_type.clone(),
+                            pkgid: source_binary.pkgid.clone(),
+                            package_size: source_binary.package_size,
+                        });
                         binaries.push(binary.clone());
                     }
                 }
@@ -2741,11 +2806,206 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        Ok(RepoSnapshot {
-            identity: snapshot_identity(target_project, repository, arch, identity_sources),
-            complete: true,
-            binaries,
-        })
+        Ok((
+            RepoSnapshot {
+                identity: snapshot_identity(target_project, repository, arch, identity_sources),
+                complete: true,
+                binaries,
+            },
+            coowners,
+        ))
+    }
+
+    /// Fill per-file identity for the target binaries co-owning
+    /// a candidate path: plan the overlapping rows (usrmerge
+    /// aliases included, refusing whole past the count cap),
+    /// download each planned RPM whole from its source
+    /// repository, verify it against the primary row's pkgid
+    /// checksum, cross-check its header against the row, and
+    /// merge the header's per-file identity in. Every bound
+    /// refuses whole: past the count cap, a declared or
+    /// streamed size past the per-binary or total byte cap, a
+    /// location resolving outside its source repository, a
+    /// pkgid that does not verify, or a header disagreeing with
+    /// the row is an error, never a partial fill a judge would
+    /// read as the whole co-owner set. Downloads send no
+    /// credentials, like every mirror download.
+    fn fill_coowner_identity(
+        &self,
+        candidate: &[RepoBinary],
+        target: &mut [RepoBinary],
+        coowners: &[CoownerRef],
+    ) -> Result<(), GeectlError> {
+        self.fill_coowner_identity_capped(
+            candidate,
+            target,
+            coowners,
+            MAX_COOWNER_IDENTITY_RPMS,
+            MAX_COOWNER_RPM_BYTES,
+            MAX_COOWNER_TOTAL_BYTES,
+        )
+    }
+
+    fn fill_coowner_identity_capped(
+        &self,
+        candidate: &[RepoBinary],
+        target: &mut [RepoBinary],
+        coowners: &[CoownerRef],
+        max_rpms: usize,
+        max_rpm_bytes: u64,
+        max_total_bytes: u64,
+    ) -> Result<(), GeectlError> {
+        let planned = coowning_survivors(candidate, target, max_rpms)
+            .map_err(|detail| GeectlError::new(ErrorKind::ContentTooLarge, detail))?;
+        if planned.is_empty() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir().map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot create a temporary directory for co-owner binaries: {err}"),
+            )
+        })?;
+        let mut total_bytes: u64 = 0;
+        for at in planned {
+            let coowner = &coowners[at];
+            let binary = &target[at];
+            let (name, arch, evr) = (binary.name.clone(), binary.arch.clone(), binary.evr.clone());
+            if let Some(size) = coowner.package_size
+                && (size > max_rpm_bytes || total_bytes.saturating_add(size) > max_total_bytes)
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ContentTooLarge,
+                    format!(
+                        "the co-owning target binary {name} {arch} {evr} declares {size} bytes, past the per-file identity read cap"
+                    ),
+                ));
+            }
+            let url = resolve_repodata_href(&coowner.base, &coowner.location).ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the co-owning target binary {name} {arch} {evr} carries a location {:?} that does not resolve inside its source repository",
+                        coowner.location
+                    ),
+                )
+            })?;
+            let dest = dir.path().join(format!("coowner-{at}.rpm"));
+            let cap = max_rpm_bytes.min(max_total_bytes.saturating_sub(total_bytes));
+            let downloaded = match self.download_mirror_to_file(&url, &dest, cap) {
+                Ok(downloaded) => downloaded,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(err);
+                }
+            };
+            total_bytes = total_bytes.saturating_add(downloaded);
+            verify_metadata_checksum(&dest, "co-owner RPM", &coowner.checksum_type, &coowner.pkgid)
+                .map_err(|err| {
+                    GeectlError::new(
+                        err.kind(),
+                        format!(
+                            "the co-owning target binary {name} {arch} {evr} does not verify against its primary pkgid: {}",
+                            err.context
+                        ),
+                    )
+                })?;
+            let header = crate::rpm::read_rpm(&dest).map_err(|err| {
+                if err.kind() == ErrorKind::InternalError {
+                    err
+                } else {
+                    GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!("{name} {arch} {evr}: {}", err.context),
+                    )
+                }
+            })?;
+            let header_evr = match (&header.version, &header.release) {
+                (Some(version), Some(release)) => {
+                    Some(format_evr(header.epoch.as_deref(), version, release))
+                }
+                _ => None,
+            };
+            if header.name != name
+                || header.arch.as_deref() != Some(arch.as_str())
+                || header_evr.as_deref() != Some(evr.as_str())
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the co-owning target binary {name} {arch} {evr} carries an RPM header naming {} {:?} {:?}: the identity read does not describe the row",
+                        header.name, header.arch, header_evr
+                    ),
+                ));
+            }
+            let binary = &mut target[at];
+            let repodata_paths: BTreeSet<&str> =
+                binary.files.iter().map(|file| file.path.as_str()).collect();
+            let header_paths: BTreeSet<&str> =
+                header.files.iter().map(|file| file.path.as_str()).collect();
+            if header_paths != repodata_paths || header_paths.len() != header.files.len() {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the co-owning target binary {name} {arch} {evr} carries {} repodata file paths and {} RPM header file paths, and they disagree",
+                        repodata_paths.len(),
+                        header.files.len()
+                    ),
+                ));
+            }
+            let mut index: HashMap<String, usize> = binary
+                .files
+                .iter()
+                .enumerate()
+                .map(|(at, file)| (file.path.clone(), at))
+                .collect();
+            for file in &header.files {
+                if !valid_component(&file.path) {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "the co-owning target binary {name} {arch} {evr} carries a malformed RPM header file path {:?}",
+                            file.path
+                        ),
+                    ));
+                }
+                // The same normalisation the candidate header
+                // read applies, so both sides of a co-owned
+                // file compare in one spelling.
+                let identity = RepoFile {
+                    path: file.path.clone(),
+                    is_dir: Some(file.is_dir),
+                    ghost: Some(file.flags & crate::rpm::FLAG_GHOST != 0),
+                    digest: file.digest.clone(),
+                    link_target: if file.is_symlink && !file.link_target.is_empty() {
+                        Some(file.link_target.clone())
+                    } else {
+                        None
+                    },
+                    mode: Some(format!("{:o}", file.mode)),
+                    owner: if file.owner.is_empty() {
+                        None
+                    } else {
+                        Some(file.owner.clone())
+                    },
+                };
+                merge_coowner_header_file(&mut binary.files, &mut index, identity).map_err(|detail| {
+                    GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "the co-owning target binary {name} {arch} {evr} carries contradictory file identity: {detail}"
+                        ),
+                    )
+                })?;
+            }
+            std::fs::remove_file(&dest).map_err(|err| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot delete the downloaded co-owner binary {name}: {err}"),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// The serving download-on-demand sources of one target
@@ -3036,6 +3296,7 @@ impl<'a> ObsClient<'a> {
             }
         }
         Ok(CachedSource {
+            base,
             repomd_revision,
             primary_checksum,
             filelists_checksum,
@@ -3542,6 +3803,14 @@ mod tests {
         );
     }
 
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     fn sha512_hex(bytes: &[u8]) -> String {
         use sha2::Digest;
         sha2::Sha512::digest(bytes)
@@ -3661,6 +3930,61 @@ mod tests {
     /// The target side of the standard fake: `openSUSE:Tumbleweed`
     /// standard paths to `dod`, which downloads the fixture
     /// repodata.
+    /// The target bash RPMs the merged fake serves for the
+    /// co-owner identity read: the x86_64 row carrying the
+    /// filelists paths, and the i586 multilib row.
+    fn target_bash_rpm(arch: &str) -> Vec<u8> {
+        let files: &[(&str, u16, u32, &str, &str)] = if arch == "i586" {
+            &[("/bin/bash", 0o100755, 0, "", "ddd444")]
+        } else {
+            &[
+                ("/bin/bash", 0o100755, 0, "", "ccc333"),
+                ("/etc/bash_completion.d", 0o040755, 0, "", ""),
+                ("/run/bash.pid", 0o100644, 64, "", ""),
+                ("/etc/bash.bashrc", 0o100644, 0, "", "eee555"),
+            ]
+        };
+        crate::rpm::build_rpm_with_identity(
+            "bash",
+            &crate::rpm::RpmIdentity {
+                arch,
+                epoch: None,
+                version: "5.3.20",
+                release: "11.1",
+                source_rpm: Some("bash-5.3.20-11.1.src.rpm"),
+            },
+            &[],
+            files,
+        )
+    }
+
+    /// The merged fake's primary document: the fixture rows
+    /// with the bash rows' pkgids bound to the RPMs the fake
+    /// serves, so the co-owner identity read verifies.
+    fn merged_primary() -> String {
+        primary_fixture()
+            .replace(
+                ">aaa<",
+                &format!(">{}<", sha256_hex(&target_bash_rpm("x86_64"))),
+            )
+            .replace(
+                ">ccc<",
+                &format!(">{}<", sha256_hex(&target_bash_rpm("i586"))),
+            )
+    }
+
+    fn merged_filelists() -> String {
+        filelists_fixture()
+            .replace(
+                "pkgid=\"aaa\"",
+                &format!("pkgid=\"{}\"", sha256_hex(&target_bash_rpm("x86_64"))),
+            )
+            .replace(
+                "pkgid=\"ccc\"",
+                &format!("pkgid=\"{}\"", sha256_hex(&target_bash_rpm("i586"))),
+            )
+    }
+
     fn merged_http() -> FakeHttp {
         let http = candidate_http().with_get(
             "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
@@ -3669,8 +3993,16 @@ mod tests {
         with_source(
             http,
             "https://download.example.com/tumbleweed/repo/oss",
-            &primary_fixture(),
-            &filelists_fixture(),
+            &merged_primary(),
+            &merged_filelists(),
+        )
+        .with_mirror_file(
+            "https://download.example.com/tumbleweed/repo/oss/x86_64/bash-5.3.20-11.1.x86_64.rpm",
+            &target_bash_rpm("x86_64"),
+        )
+        .with_mirror_file(
+            "https://download.example.com/tumbleweed/repo/oss/i586/bash-5.3.20-11.1.i586.rpm",
+            &target_bash_rpm("i586"),
         )
     }
 
@@ -3732,8 +4064,10 @@ mod tests {
         );
         assert_eq!(candidate.files[4].mode.as_deref(), Some("120777"));
         // Target: the whole published repository, the i586
-        // multilib row kept beside x86_64 and noarch, file kinds
-        // known, digest/link/mode/owner unknown from repodata.
+        // multilib row kept beside x86_64 and noarch. The bash
+        // rows co-own candidate paths, so their file identity
+        // is filled from their verified RPM headers; bash-doc
+        // co-owns nothing and stays unknown.
         let target: Vec<(&str, &str)> = cell
             .target
             .iter()
@@ -3744,7 +4078,11 @@ mod tests {
             vec![("bash", "x86_64"), ("bash-doc", "noarch"), ("bash", "i586")]
         );
         assert_eq!(cell.target[0].files[1].is_dir, Some(true));
-        assert!(cell.target[0].files.iter().all(|file| file.digest.is_none()
+        assert_eq!(cell.target[0].files[0].digest.as_deref(), Some("ccc333"));
+        assert_eq!(cell.target[0].files[0].mode.as_deref(), Some("100755"));
+        assert_eq!(cell.target[0].files[0].owner.as_deref(), Some("root"));
+        assert_eq!(cell.target[2].files[0].digest.as_deref(), Some("ddd444"));
+        assert!(cell.target[1].files.iter().all(|file| file.digest.is_none()
             && file.link_target.is_none()
             && file.mode.is_none()
             && file.owner.is_none()));
@@ -3752,6 +4090,238 @@ mod tests {
         assert!(
             http.mirror_calls().iter().all(|(_, authed)| !authed),
             "mirror downloads must not carry credentials: {:?}",
+            http.mirror_calls()
+        );
+    }
+
+    fn coowner_rpm(name: &str) -> Vec<u8> {
+        crate::rpm::build_rpm_with_identity(
+            name,
+            &crate::rpm::RpmIdentity {
+                arch: "x86_64",
+                epoch: None,
+                version: "1.0",
+                release: "1",
+                source_rpm: None,
+            },
+            &[],
+            &[("/etc/bash.bashrc", 0o100644, 0, "", "ccc333")],
+        )
+    }
+
+    /// One co-owning survivor row, `bash-compat`, with the given
+    /// primary checksum element and extra primary elements.
+    fn coowner_http(checksum: &str, extra: &str, filelists_files: &str) -> FakeHttp {
+        let primary = format!(
+            concat!(
+                "<metadata packages=\"1\">",
+                "<package type=\"rpm\"><name>bash-compat</name><arch>x86_64</arch>",
+                "<version epoch=\"0\" ver=\"1.0\" rel=\"1\"/>{checksum}{extra}",
+                "<location href=\"x86_64/bash-compat-1.0-1.x86_64.rpm\"/>",
+                "<format/></package></metadata>"
+            ),
+            checksum = checksum,
+            extra = extra
+        );
+        let pkgid = checksum
+            .split('>')
+            .nth(1)
+            .and_then(|rest| rest.split('<').next())
+            .unwrap_or("");
+        let filelists = format!(
+            concat!(
+                "<filelists packages=\"1\">",
+                "<package pkgid=\"{pkgid}\" name=\"bash-compat\" arch=\"x86_64\">",
+                "<version epoch=\"0\" ver=\"1.0\" rel=\"1\"/>{files}</package></filelists>"
+            ),
+            pkgid = pkgid,
+            files = filelists_files
+        );
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/tumbleweed/repo/oss\" repotype=\"rpmmd\"/>",
+            ),
+        );
+        with_source(
+            http,
+            "https://download.example.com/tumbleweed/repo/oss",
+            &primary,
+            &filelists,
+        )
+    }
+
+    #[test]
+    fn merged_repo_coowner_identity_mismatch_is_an_error() {
+        // The downloaded RPM does not verify against the row's
+        // pkgid: contradictory published metadata, never an
+        // identity filled from an unbound download.
+        let survivor = coowner_rpm("bash-compat");
+        let wrong = sha256_hex(b"not the survivor");
+        let http = coowner_http(
+            &format!("<checksum type=\"sha256\" pkgid=\"YES\">{wrong}</checksum>"),
+            "",
+            "<file>/etc/bash.bashrc</file>",
+        )
+        .with_mirror_file(
+            "https://download.example.com/tumbleweed/repo/oss/x86_64/bash-compat-1.0-1.x86_64.rpm",
+            &survivor,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("does not verify"), "{}", err.context);
+
+        // The pkgid verifies but the header names another
+        // binary than the row: the identity read does not
+        // describe the row.
+        let other = coowner_rpm("other");
+        let pkgid = sha256_hex(&other);
+        let http = coowner_http(
+            &format!("<checksum type=\"sha256\" pkgid=\"YES\">{pkgid}</checksum>"),
+            "",
+            "<file>/etc/bash.bashrc</file>",
+        )
+        .with_mirror_file(
+            "https://download.example.com/tumbleweed/repo/oss/x86_64/bash-compat-1.0-1.x86_64.rpm",
+            &other,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(
+            err.context.contains("does not describe the row"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn merged_repo_coowner_ghost_directory_reconciles_spellings() {
+        // Repodata spells a ghost directory `type="ghost"`; the
+        // header read normalises it to a plain directory. The
+        // identity merge reconciles the two spellings of the
+        // same file instead of refusing the cell, and a ghost
+        // file keeps its ghost kind from both sources.
+        let survivor = crate::rpm::build_rpm_with_identity(
+            "bash-compat",
+            &crate::rpm::RpmIdentity {
+                arch: "x86_64",
+                epoch: None,
+                version: "1.0",
+                release: "1",
+                source_rpm: None,
+            },
+            &[],
+            &[
+                ("/etc/bash.bashrc", 0o100644, 0, "", "ccc333"),
+                ("/run/bash-compat.pid", 0o100644, 64, "", ""),
+                ("/var/lib/bash-compat", 0o40755, 64, "", ""),
+            ],
+        );
+        let pkgid = sha256_hex(&survivor);
+        let http = coowner_http(
+            &format!("<checksum type=\"sha256\" pkgid=\"YES\">{pkgid}</checksum>"),
+            "",
+            "<file>/etc/bash.bashrc</file><file type=\"ghost\">/run/bash-compat.pid</file><file type=\"ghost\">/var/lib/bash-compat</file>",
+        )
+        .with_mirror_file(
+            "https://download.example.com/tumbleweed/repo/oss/x86_64/bash-compat-1.0-1.x86_64.rpm",
+            &survivor,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        let files: Vec<(&str, Option<bool>, Option<bool>)> = cells[0].target[0]
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.is_dir, file.ghost))
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                ("/etc/bash.bashrc", Some(false), Some(false)),
+                ("/run/bash-compat.pid", Some(false), Some(true)),
+                ("/var/lib/bash-compat", Some(true), Some(false)),
+            ]
+        );
+        assert_eq!(
+            cells[0].target[0].files[0].digest.as_deref(),
+            Some("ccc333")
+        );
+    }
+
+    #[test]
+    fn merged_repo_coowner_past_caps_refuses_whole() {
+        // More co-owners than the count cap: the cell read
+        // refuses whole instead of filling a truncated set a
+        // judge would read as every co-owner.
+        let count = MAX_COOWNER_IDENTITY_RPMS + 1;
+        let mut primary = format!("<metadata packages=\"{count}\">");
+        let mut filelists = format!("<filelists packages=\"{count}\">");
+        for at in 0..count {
+            let name = format!("co{at:02}");
+            let pkgid = sha256_hex(&coowner_rpm(&name));
+            primary.push_str(&format!(
+                "<package type=\"rpm\"><name>{name}</name><arch>x86_64</arch><version epoch=\"0\" ver=\"1.0\" rel=\"1\"/><checksum type=\"sha256\" pkgid=\"YES\">{pkgid}</checksum><location href=\"x86_64/{name}-1.0-1.x86_64.rpm\"/><format/></package>"
+            ));
+            filelists.push_str(&format!(
+                "<package pkgid=\"{pkgid}\" name=\"{name}\" arch=\"x86_64\"><version epoch=\"0\" ver=\"1.0\" rel=\"1\"/><file>/etc/bash.bashrc</file></package>"
+            ));
+        }
+        primary.push_str("</metadata>");
+        filelists.push_str("</filelists>");
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/tumbleweed/repo/oss\" repotype=\"rpmmd\"/>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/tumbleweed/repo/oss",
+            &primary,
+            &filelists,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(
+            http.mirror_calls()
+                .iter()
+                .all(|(url, _)| !url.ends_with(".rpm")),
+            "no co-owner is fetched past the cap: {:?}",
+            http.mirror_calls()
+        );
+
+        // A declared package size past the byte cap refuses
+        // before any download.
+        let survivor = coowner_rpm("bash-compat");
+        let pkgid = sha256_hex(&survivor);
+        let http = coowner_http(
+            &format!("<checksum type=\"sha256\" pkgid=\"YES\">{pkgid}</checksum>"),
+            &format!("<size package=\"{}\"/>", MAX_COOWNER_RPM_BYTES + 1),
+            "<file>/etc/bash.bashrc</file>",
+        )
+        .with_mirror_file(
+            "https://download.example.com/tumbleweed/repo/oss/x86_64/bash-compat-1.0-1.x86_64.rpm",
+            &survivor,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(
+            http.mirror_calls()
+                .iter()
+                .all(|(url, _)| !url.ends_with(".rpm")),
+            "an oversize declared size is never fetched: {:?}",
             http.mirror_calls()
         );
     }
@@ -3941,13 +4511,13 @@ mod tests {
         assert_eq!(source.arch.as_deref(), Some("x86_64"));
         assert_eq!(source.archfilter, None);
         assert_eq!(source.repomd_revision.as_deref(), Some("1700000000"));
-        let primary = zstd::encode_all(primary_fixture().as_bytes(), 3).unwrap();
+        let primary = zstd::encode_all(merged_primary().as_bytes(), 3).unwrap();
         assert_eq!(source.primary_checksum.algorithm, "sha512");
         assert_eq!(source.primary_checksum.value, sha512_hex(&primary));
         assert_eq!(source.filelists_checksum.algorithm, "sha512");
         assert_eq!(
             source.filelists_checksum.value,
-            sha512_hex(filelists_fixture().as_bytes())
+            sha512_hex(merged_filelists().as_bytes())
         );
         // Cheap: the probe downloads repomd only, never the
         // primary or filelists metadata it identifies.
@@ -3989,7 +4559,19 @@ mod tests {
             .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
             .unwrap();
         assert_eq!(cells[0].target_identity, identity);
-        assert_eq!(cells[0].target, snapshot.binaries);
+        // The snapshot alone fills no file identity; the merged
+        // cell fills the co-owning bash rows from their RPMs.
+        assert!(
+            snapshot
+                .binaries
+                .iter()
+                .flat_map(|binary| &binary.files)
+                .all(|file| file.digest.is_none())
+        );
+        assert_eq!(
+            cells[0].target[0].files[0].digest.as_deref(),
+            Some("ccc333")
+        );
     }
 
     #[test]
@@ -5101,6 +5683,10 @@ mod tests {
             // overlaps bash-doc.
             files: vec![candidate_file("/usr/bin/bash")],
         }];
+        let target: Vec<RepoBinary> = target
+            .into_iter()
+            .map(|source_binary| source_binary.binary)
+            .collect();
         assert_eq!(
             coowning_survivors(&candidate, &target, 8).unwrap(),
             vec![0, 2]
@@ -5117,5 +5703,63 @@ mod tests {
             coowning_survivors(&disjoint, &target, 0).unwrap(),
             Vec::<usize>::new()
         );
+        // A shared directory alone never selects a download:
+        // candidate /usr/bin (a known directory) overlaps the
+        // target rows carrying /bin and /usr/bin only as a
+        // directory, so even a zero cap selects nothing.
+        let mut target = target;
+        target[0].files.push(RepoFile {
+            is_dir: Some(true),
+            ..candidate_file("/bin")
+        });
+        let dir_only = vec![RepoBinary {
+            files: vec![RepoFile {
+                is_dir: Some(true),
+                ..candidate_file("/usr/bin")
+            }],
+            ..candidate[0].clone()
+        }];
+        assert_eq!(
+            coowning_survivors(&dir_only, &target, 0).unwrap(),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn ordinary_file_merge_is_strict_on_ghost_directory_spellings() {
+        // Two ordinary (repodata) reports disagreeing on the
+        // ghost/directory kind are malformed in either order:
+        // only the co-owner header merge reconciles a repodata
+        // ghost against a normalized header directory.
+        let file = |is_dir: bool, ghost: bool| RepoFile {
+            path: "/var/lib/bash".to_string(),
+            is_dir: Some(is_dir),
+            ghost: Some(ghost),
+            digest: None,
+            link_target: None,
+            mode: None,
+            owner: None,
+        };
+        for (first, second) in [
+            ((false, true), (true, false)),
+            ((true, false), (false, true)),
+        ] {
+            let mut files = vec![file(first.0, first.1)];
+            let mut index = HashMap::from([("/var/lib/bash".to_string(), 0)]);
+            assert!(
+                merge_file(&mut files, &mut index, file(second.0, second.1)).is_err(),
+                "ordinary merge {first:?} then {second:?} must refuse"
+            );
+        }
+        // The co-owner header merge reconciles only a repodata
+        // ghost against a normalized header directory; the
+        // reverse mismatch is an error.
+        let mut files = vec![file(false, true)];
+        let mut index = HashMap::from([("/var/lib/bash".to_string(), 0)]);
+        merge_coowner_header_file(&mut files, &mut index, file(true, false)).unwrap();
+        assert_eq!((files[0].is_dir, files[0].ghost), (Some(true), Some(false)));
+        let mut files = vec![file(true, false)];
+        let mut index = HashMap::from([("/var/lib/bash".to_string(), 0)]);
+        assert!(merge_coowner_header_file(&mut files, &mut index, file(false, true)).is_err());
     }
 }

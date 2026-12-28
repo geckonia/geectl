@@ -65,44 +65,34 @@ same source the candidate side already reads.
   is carried. A binary past its cap is an error, never a
   partial header read as identity.
 
-## Open decisions
+## Decisions
 
-These change consumer-visible semantics, so they are decided
-before the fetch leaf lands, not invented in it:
-
-1. **Whole-file verification or header-range fetch?** The
-   pkgid is a whole-file checksum: verifying it means
-   downloading the whole survivor RPM (capped), which binds
-   the header to the snapshot row exactly. A `Range` fetch of
-   the header alone is far cheaper for large co-owners but
-   cannot verify the pkgid; binding then rests on the href
-   plus the header cross-checks above, and a server ignoring
-   `Range` must still be capped mid-stream. Which binding is
-   required, and at what per-binary and total byte caps?
-2. **Past-cap behaviour.** The planner refuses whole past
-   its count cap. Is that the consumer contract (the cell
-   read errors), or does the leaf report the unplanned
-   remainder so the judge keeps exactly those rows Unknown
-   while judging the planned ones? The same question applies
-   to a survivor past the byte cap.
-3. **Candidate-only cache-hit path.** A consumer judging
-   from a cached target index holds no target filelists, so
-   overlap cannot be computed on that path. Options: store
-   per-file identity at index build (a whole-repository
-   fetch, against the bounded rule), a two-pass leaf that
-   takes candidate paths beside the snapshot identity and
-   re-reads repodata to plan and fetch survivors only, or
-   co-owned stays Unknown on cache hits, stated in the leaf
-   contract. Which one?
-4. **Digest algorithm and group.** `RepoFile.digest` carries
-   no algorithm tag and there is no group field. Header
-   digests are comparable only within one
-   `FILEDIGESTALGO`; candidate and survivor headers normally
-   agree, but nothing carried proves it. Carry the algorithm
-   (and group) on `RepoFile`, refuse a non-default algorithm
-   at read, or state same-algorithm as a judged precondition?
-
-Until these are decided, target identity stays `None` and
-the bucket stays Unknown; the retained binding material and
-the capped planner are the first slice, with no fetch and no
-public API change.
+1. **Whole-file verification.** The pkgid is a whole-file
+   checksum, so the fetch downloads the whole survivor RPM
+   and verifies it against the pkgid before reading its
+   header; the header is then bound to the snapshot row
+   exactly. A header-range fetch cannot verify the pkgid and
+   is not used. Caps: at most 64 co-owning RPMs per cell, at
+   most 2 GiB per RPM, at most 8 GiB across the cell, each
+   enforced during the stream and against the declared
+   package size before the download starts when one is
+   carried.
+2. **Past-cap behaviour is refusal whole.** Past the count
+   cap the planner refuses, and a survivor past a byte cap
+   is an error: the cell read fails rather than returning a
+   partial fill a judge could read as the whole co-owner
+   set. There is no unplanned-remainder report.
+3. **Candidate-only cache-hit path stays Unknown.** A cached
+   target index carries no per-file co-owner identity, so a
+   co-owned file judged from the cache stays undecided,
+   fail-closed, until the consumer re-reads the merged cell.
+   Storing identity at index build (a whole-repository fetch)
+   and a two-pass re-read leaf are both rejected for now.
+4. **Digest algorithm is a stated precondition.**
+   `RepoFile.digest` carries no algorithm tag and no group
+   field on either side. Comparing candidate and survivor
+   digests assumes both headers record the same
+   `FILEDIGESTALGO`; nothing carried proves it, and a
+   consumer that cannot accept that precondition keeps the
+   bucket Unknown. Carrying the algorithm is a later leaf if
+   a consumer needs it.
