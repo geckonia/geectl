@@ -752,7 +752,7 @@ pub enum BaselibsReferenceLine {
 /// configuration directive. Header configuration naming
 /// no package — prefixes alone, the `arch <src> <dst>`
 /// pair for a known target architecture, a `targetname`
-/// template, an `arch` target declaration — and indented
+/// template, a target declaration — and indented
 /// or prefixed directive, filter, and `block!` lines are
 /// silent: nothing they name can be stale. Comments and
 /// blank lines are ignored. Anything else — a multi-token
@@ -882,16 +882,22 @@ fn judge_reference_remainder(
         judge_package_segments(tokens, 0, line_no, lines);
         return;
     }
+    if first == "targets" {
+        // A target declaration, bare, indented, or
+        // arch-prefixed, is header configuration naming
+        // no package, as the directive grammar models
+        // it. The word alone is a bare naming, handled
+        // above.
+        return;
+    }
     // A directive, shaping, or filter line with a value
     // names no built package itself. Unindented and
     // unprefixed it is outside the judged shapes and
     // reported unjudged, as before; indented or prefixed
     // it belongs to the package above it and is silent.
-    // An `arch` target declaration is configuration.
     if BaselibsDirectiveKind::from_word(first).is_some()
         || BaselibsShapingKind::from_word(first).is_some()
         || first.starts_with(['+', '-', '"'])
-        || (prefixed && first == "targets")
     {
         if !prefixed && !indented {
             push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
@@ -1003,7 +1009,9 @@ fn is_known_arch(value: &str) -> bool {
             | "i686"
             | "aarch64"
             | "armv6l"
+            | "armv6hl"
             | "armv7l"
+            | "armv7hl"
             | "ppc"
             | "ppc64"
             | "ppc64le"
@@ -1268,14 +1276,14 @@ mod tests {
     fn references_bare_plus_and_package_segments() {
         assert_eq!(
             references(
-                "# 32-bit libraries\narch i586 x86_64\ntargettype 32bit\ntargetarch x86_64\ntargetname <name>-<targettype>\nlibfoo1\n\t+/etc/foo.conf\n\trequires \"libfoo1-<targettype> = <version>\"\n+libbar2 # trailing\narch ppc package libfoo1 package libbaz3\nlib.dotted\n"
+                "# 32-bit libraries\narch i586 x86_64\narch aarch64 armv7hl\narch aarch64 armv6hl\ntargettype 32bit\ntargetarch x86_64\ntargetname <name>-<targettype>\nlibfoo1\n\t+/etc/foo.conf\n\trequires \"libfoo1-<targettype> = <version>\"\n+libbar2 # trailing\narch ppc package libfoo1 package libbaz3\nlib.dotted\n"
             ),
             [
-                reference(6, "libfoo1"),
-                reference(9, "libbar2"),
-                reference(10, "libfoo1"),
-                reference(10, "libbaz3"),
-                reference(11, "lib.dotted"),
+                reference(8, "libfoo1"),
+                reference(11, "libbar2"),
+                reference(12, "libfoo1"),
+                reference(12, "libbaz3"),
+                reference(13, "lib.dotted"),
             ]
         );
     }
@@ -1360,12 +1368,15 @@ mod tests {
         // judged: prefixed bare, the `package` form, and
         // indented naming. Header configuration naming no
         // package stays silent: prefixes alone, the
-        // `arch <src> <dst>` pair, and the `targetname`
-        // template. Indented directives, filters, and
-        // `block!` name no built package and stay silent.
+        // `arch <src> <dst>` pair, the `targetname`
+        // template, and target declarations bare,
+        // indented, or arch-prefixed; the `targets` word
+        // alone is a bare naming. Indented directives,
+        // filters, and `block!` name no built package and
+        // stay silent.
         assert_eq!(
             references(
-                "arch i586 libgone1\ntargettype 32bit libgone2\ntargetarch x86_64 libgone3\narch i586 targettype 32bit targetarch x86_64 libgone4\narch i586 x86_64\ntargettype 32bit\narch i586\ntargetname <name>-<targettype>\npackage libgone5\n  libgone6\n  package libgone7\n  arch i586 libgone8\n\trequires \"libfoo1 = <version>\"\n\t+/etc/foo.conf\n  block!\narch i586 requires \"libfoo1 = <version>\"\narch i586 block!\narch i586 targets x86_64:32bit\narch i586 +/etc/foo.conf\ntargettype 32bit -/usr/lib/libfoo.so.*\n"
+                "arch i586 libgone1\ntargettype 32bit libgone2\ntargetarch x86_64 libgone3\narch i586 targettype 32bit targetarch x86_64 libgone4\narch i586 x86_64\ntargettype 32bit\narch i586\ntargetname <name>-<targettype>\npackage libgone5\n  libgone6\n  package libgone7\n  arch i586 libgone8\n\trequires \"libfoo1 = <version>\"\n\t+/etc/foo.conf\n  block!\narch i586 requires \"libfoo1 = <version>\"\narch i586 block!\narch i586 targets x86_64:32bit\narch i586 +/etc/foo.conf\ntargettype 32bit -/usr/lib/libfoo.so.*\ntargets x86_64:32bit ppc64\n  targets x86_64\ntargets\n"
             ),
             [
                 reference(1, "libgone1"),
@@ -1376,6 +1387,7 @@ mod tests {
                 reference(10, "libgone6"),
                 reference(11, "libgone7"),
                 reference(12, "libgone8"),
+                reference(23, "targets"),
             ]
         );
     }
