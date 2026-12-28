@@ -1288,17 +1288,33 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
             if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
                 continue;
             }
-            let Some(name) = spec_keyword_name(&line[at..], keyword) else {
-                continue;
-            };
-            if keyword == "%undefine" {
-                if let Some(name) = spec_macro_undefinition(&line[at..]) {
-                    poisons.push(EmbeddedPoison::Macro(name));
-                }
-            } else if matches!(keyword, "%define" | "%global") {
+            if matches!(keyword, "%define" | "%global") {
                 if let Some(name) = embedded_definition_name(&line[at..]) {
                     poisons.push(EmbeddedPoison::Macro(name));
                 }
+                continue;
+            }
+            // The name is the alphanumeric run after the
+            // keyword and its whitespace: a trailing `}`
+            // from the enclosing form glues to the token
+            // (`%{expand:%undefine version}`) and must not
+            // hide the target. No whitespace means a glued
+            // longer invocation, never the directive.
+            let rest = &line[at + keyword.len()..];
+            if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                continue;
+            }
+            let rest = rest.trim_ascii_start();
+            let name_len = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            if name_len == 0 {
+                continue;
+            }
+            let name = rest[..name_len].to_string();
+            if keyword == "%undefine" {
+                poisons.push(EmbeddedPoison::Macro(name));
             } else {
                 poisons.push(EmbeddedPoison::Bcond(name));
             }
@@ -1446,7 +1462,14 @@ pub fn collect_spec_macros_and_tags(
     ) {
         let (emitted_keys, emitted_families) = emitted_tag_keys(line);
         for prefix in emitted_families {
-            macro_numbered_families.insert(prefix);
+            // Scan once per family: later family keys seed
+            // guarded through `macro_numbered_families`, and
+            // a later define/undefine of a family key
+            // tombstones at its own branch, so a repeat
+            // scan would only re-tombstone the same keys.
+            if !macro_numbered_families.insert(prefix) {
+                continue;
+            }
             let family_keys: Vec<String> = defs
                 .keys()
                 .chain(tag_values.keys())
@@ -1522,6 +1545,12 @@ pub fn collect_spec_macros_and_tags(
                 apply_undefine(&mut defs, &mut snapshot, "version", *guarded);
             }
             apply_undefine(&mut defs, &mut snapshot, &name, *guarded);
+            if numbered_family(&name).is_some_and(|family| macro_numbered_families.contains(family))
+                && !matches!(defs.get(&name), Some(State::Ambiguous))
+            {
+                defs.insert(name.clone(), State::Guarded);
+                sync(&mut snapshot, &name, Some(&State::Guarded));
+            }
         } else if let Some((name, value, global, poison)) = spec_macro_definition_parts(line) {
             // A definition whose body continues on the next
             // line is unresolved until its full body can be
@@ -1588,6 +1617,7 @@ pub fn collect_spec_macros_and_tags(
                     policy,
                 );
             }
+            let defined_name = name.clone();
             if poison {
                 if !matches!(defs.get(&name), Some(State::Ambiguous)) {
                     defs.insert(name.clone(), State::Guarded);
@@ -1595,6 +1625,14 @@ pub fn collect_spec_macros_and_tags(
                 }
             } else {
                 apply_define(&mut defs, &mut snapshot, name, &value, guarded, policy);
+            }
+            if numbered_family(&defined_name)
+                .is_some_and(|family| macro_numbered_families.contains(family))
+                && !matches!(defs.get(&defined_name), Some(State::Ambiguous))
+            {
+                tag_values.remove(&defined_name);
+                defs.insert(defined_name.clone(), State::Guarded);
+                sync(&mut snapshot, &defined_name, Some(&State::Guarded));
             }
         } else if let Some(name) = spec_keyword_name(line, "%bcond") {
             // Plain `%bcond name default`: the default this
@@ -1670,7 +1708,9 @@ pub fn collect_spec_macros_and_tags(
                     // The macro number may duplicate any slot
                     // of the family: poison the slots already
                     // seeded and refuse later ones definite.
-                    macro_numbered_families.insert(prefix);
+                    if !macro_numbered_families.insert(prefix) {
+                        continue;
+                    }
                     let poisoned: Vec<String> = defs
                         .keys()
                         .filter(|key| numbered_family(key) == Some(prefix))
@@ -1710,6 +1750,16 @@ pub fn collect_spec_macros_and_tags(
             // unguarded one makes the macro unresolvable in
             // either order.
             if !*guarded && slot_tags.contains(&macro_name) {
+                // A duplicated tag is rejected by rpm, so
+                // neither value is definite: poison the
+                // macro and the frozen slot instead of
+                // keeping the first reading proven.
+                tag_values.remove(&macro_name);
+                seeded_tags.remove(&macro_name);
+                if !matches!(defs.get(&macro_name), Some(State::Ambiguous)) {
+                    defs.insert(macro_name.clone(), State::Guarded);
+                    sync(&mut snapshot, &macro_name, Some(&State::Guarded));
+                }
                 continue;
             }
             let expanded = token.and_then(|token| {
@@ -3858,5 +3908,41 @@ mod tests {
             expand_spec_macros_bounded(&unclosed, &defs, false, unclosed.len()),
             unclosed
         );
+    }
+    #[test]
+    fn embedded_undefine_and_bcond_glued_to_brace_poison() {
+        for spec in [
+            "Version: 1.0\n%{expand:%undefine version}\n",
+            "%define foo 1\n%{expand:%undefine foo}\n",
+        ] {
+            let lines = spec_preamble_lines(spec);
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            let key = if spec.contains("Version") {
+                "version"
+            } else {
+                "foo"
+            };
+            assert_eq!(defs.get(key), Some(&None), "{spec}");
+        }
+        let lines = spec_preamble_lines("%bcond_with foo\n%{expand:%bcond_without foo}\n");
+        let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert_eq!(defs.get("with_foo"), Some(&None));
+    }
+
+    #[test]
+    fn duplicate_unguarded_tag_poisons_macro_and_slot() {
+        let lines = spec_preamble_lines(
+            "Version: 1.0\nVersion: 2.0\nSource0: foo-%{version}.tgz\n%global x %{version}\n",
+        );
+        let (defs, tag_values) =
+            collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert_eq!(defs.get("version"), Some(&None));
+        assert!(!tag_values.contains_key("version"));
+        assert_ne!(
+            tag_values.get("source0").map(String::as_str),
+            Some("foo-1.0.tgz")
+        );
+        assert_eq!(defs.get("x"), Some(&None));
     }
 }

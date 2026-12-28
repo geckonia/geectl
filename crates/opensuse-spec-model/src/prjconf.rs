@@ -598,20 +598,25 @@ fn expand_braced(
         .strip_prefix("!?")
         .or_else(|| inner.strip_prefix("?!"))
     {
-        let (name, expr) = split_colon_expr(body);
+        let Some((name, expr)) = split_colon_expr(body) else {
+            return Err(Unevaluatable);
+        };
         if macros.unknown.contains(&name) {
             return Err(Unevaluatable);
         }
         if !macros.defs.contains_key(&name) {
             return match expr {
                 Some(expr) => expand_macros(expr, macros, depth + 1),
-                None => Err(Unevaluatable),
+                // The bare negated form is empty either way.
+                None => Ok(String::new()),
             };
         }
         return Ok(String::new());
     }
     if let Some(body) = inner.strip_prefix('?') {
-        let (name, expr) = split_colon_expr(body);
+        let Some((name, expr)) = split_colon_expr(body) else {
+            return Err(Unevaluatable);
+        };
         if macros.unknown.contains(&name) {
             return Err(Unevaluatable);
         }
@@ -658,10 +663,11 @@ fn expand_braced(
         if macros.unknown.contains(name) {
             return Err(Unevaluatable);
         }
-        if let Some(value) = macros.defs.get(name)
-            && !value.is_empty()
-        {
-            return expand_macros(value, macros, depth + 1);
+        if let Some(value) = macros.defs.get(name) {
+            let expanded = expand_macros(value, macros, depth + 1)?;
+            if !expanded.is_empty() {
+                return Ok(expanded);
+            }
         }
         return expand_macros(default, macros, depth + 1);
     }
@@ -676,15 +682,23 @@ fn expand_braced(
 
 /// Split a `%{?name...}` / `%{!?name...}` / `%{?!name...}` body into the name and the
 /// optional `:expr` after it.
-fn split_colon_expr(body: &str) -> (String, Option<&str>) {
+fn split_colon_expr(body: &str) -> Option<(String, Option<&str>)> {
     let name: String = body
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
+    if name.is_empty() {
+        return None;
+    }
     let rest = &body[name.len()..];
     match rest.strip_prefix(':') {
-        Some(expr) => (name, Some(expr)),
-        None => (name, None),
+        // An empty conditional value is the bare form.
+        Some("") => Some((name, None)),
+        Some(expr) => Some((name, Some(expr))),
+        None if rest.is_empty() => Some((name, None)),
+        // A malformed tail is unevaluatable, never a
+        // definite bare conditional.
+        None => None,
     }
 }
 
@@ -1455,5 +1469,16 @@ mod tests {
         assert_eq!(lines[1].text, "Prefer: x");
         // A final line ending in a backslash drops it.
         assert_eq!(logical_lines("Prefer: foo \\")[0].text, "Prefer: foo ");
+    }
+    #[test]
+    fn conditional_expansion_validates_tail_and_emptiness() {
+        let table = macros(&[("foo", "bar"), ("emptyish", "%{nil}"), ("nil", "")]);
+        assert_eq!(table.expand("%{?foo:}"), Ok("bar".to_string()));
+        assert_eq!(table.expand("%{?foo-bar:baz}"), Err(Unevaluatable));
+        assert_eq!(table.expand("%{?foo bar}"), Err(Unevaluatable));
+        assert_eq!(table.expand("%{emptyish:-def}"), Ok("def".to_string()));
+        assert_eq!(table.expand("%{!?missing}"), Ok(String::new()));
+        assert_eq!(table.expand("%{?!missing}"), Ok(String::new()));
+        assert_eq!(table.expand("%{!?foo}"), Ok(String::new()));
     }
 }
