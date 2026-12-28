@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-maintenance-maintained-leap-packages 1  "geectl-maintenance-maintained-leap-packages 0.5.6" 
+.TH geectl-maintenance-maintained-leap-packages 1  "geectl-maintenance-maintained-leap-packages 0.5.7" 
 .SH NAME
 geectl\-maintenance\-maintained\-leap\-packages \- List the maintained package set of a git\-maintained Leap release: every package in the component projects the Leap project\*(Aqs meta records (the Leap project itself, its Backports and SLFO components), read from each component repo\*(Aqs tree at its maintained branch. A release with no recorded composition fails closed. The composition and component metas and branch heads are re\-read after the trees; movement during the read retries the whole set, at most three attempts, then refuses. Read\-only; requires OBS and Gitea credentials
 .SH SYNOPSIS
@@ -15,4 +15,4 @@ The Leap release whose maintained package set to list (`16.0`, `16.1`)
 \fB\-h\fR, \fB\-\-help\fR
 Print help
 .SH VERSION
-v0.5.6
+v0.5.7
