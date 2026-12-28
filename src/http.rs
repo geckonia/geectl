@@ -1544,20 +1544,35 @@ fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> Option<ureq::Pro
 }
 
 /// Force CONNECT tunnelling on an explicit proxy (see
-/// [`with_no_proxy`]) when that loses nothing: a proxy that
-/// already tunnels, or one the caller built with settings the
-/// rebuild cannot carry (a `NO_PROXY` list, which ureq exposes
-/// no accessor for, or a URI path), is kept as given — the
-/// equality check against a plain rebuild detects exactly
-/// those cases. A plain `Proxy::new` proxy, which cannot set
-/// tunnelling at all, always normalises.
+/// [`with_no_proxy`]) when that loses nothing. A proxy that
+/// already tunnels is kept. A plain `Proxy::new` proxy, which
+/// cannot set tunnelling at all, always normalises: it is
+/// recognised by equality with a plain rebuild, or — for
+/// non-canonical URIs the builder never emits (no explicit
+/// port, unencoded credential punctuation) — by the rebuild
+/// changing the URI. A `Proxy::try_from_env` proxy normalises
+/// only when no `NO_PROXY` variable is set, so it cannot be
+/// carrying a list the rebuild would drop. Anything else —
+/// a caller-built proxy with a `NO_PROXY` list (ureq exposes
+/// no accessor for it), or a URI path the rebuild cannot
+/// carry — is kept as given.
 fn force_tunnel_if_plain(proxy: ureq::Proxy) -> ureq::Proxy {
     if proxy.force_tunnel() {
         return proxy;
     }
-    match rebuild_proxy(&proxy, false, None) {
-        Some(plain) if plain == proxy => rebuild_proxy(&proxy, true, None).unwrap_or(proxy),
-        _ => proxy,
+    let Some(plain) = rebuild_proxy(&proxy, false, None) else {
+        return proxy;
+    };
+    let path = proxy.uri().path();
+    let normalises = plain == proxy
+        || (proxy.is_from_env()
+            && crate::env::var("NO_PROXY").is_err()
+            && crate::env::var("no_proxy").is_err())
+        || (!proxy.is_from_env() && plain.uri() != proxy.uri() && (path.is_empty() || path == "/"));
+    if normalises {
+        rebuild_proxy(&proxy, true, None).unwrap_or(proxy)
+    } else {
+        proxy
     }
 }
 
@@ -14015,10 +14030,22 @@ pub(crate) mod tests {
         // the client normalises it: plain HTTP goes through
         // CONNECT, not absolute-form forwarding. A caller-built
         // proxy carrying a `NO_PROXY` list is kept as given.
-        let proxy = ureq::Proxy::new("http://127.0.0.1:9").unwrap();
-        let client =
-            UreqClient::with_auth_and_proxy(Timeout::default(), None, Some(proxy)).unwrap();
-        assert!(client.agent.config().proxy().unwrap().force_tunnel());
+        for url in [
+            "http://127.0.0.1:9",
+            // No explicit port and punctuated credentials are
+            // non-canonical URIs the builder never emits; they
+            // still normalise.
+            "http://proxy.example.com",
+            "http://user.name:pa-ss_1.2~@127.0.0.1:9",
+        ] {
+            let proxy = ureq::Proxy::new(url).unwrap();
+            let client =
+                UreqClient::with_auth_and_proxy(Timeout::default(), None, Some(proxy)).unwrap();
+            assert!(
+                client.agent.config().proxy().unwrap().force_tunnel(),
+                "{url}"
+            );
+        }
         let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
             .host("127.0.0.1")
             .port(9)
