@@ -10,8 +10,13 @@ the single-line tag/directive readers over the same line types
 (`document`, re-exported from `spec`), the literal capability and
 rich-dependency grammar (`capability`), the one RPM version
 ordering and typed EVR (`version`), the literal RPM
-file-name grammar (`rpm_file_name`), and the mixed-encoding
-text decoding the model reads through (`text`).
+file-name grammar (`rpm_file_name`), the mixed-encoding
+text decoding the model reads through (`text`), and the
+literal `baselibs.conf` grammar (`baselibs`: the
+`mkbaselibs` directive model and the package-reference
+grammar, with unrecognised/unjudged lines recorded;
+generation, refusal, and staleness policy stay in the
+consumers).
 
 Model only, no validation rules: `opensuse-source-validator`
 depends on this crate and re-exports it, so model-only consumers
