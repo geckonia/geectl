@@ -1291,79 +1291,594 @@ fn judge_patch(name: &str, bytes: &[u8]) -> ByteOutcome {
     }
 }
 
-/// Whether the patch bytes carry a plausible diff: a unified
-/// hunk under a `---`/`+++` file header pair, a context-diff
-/// hunk, a normal-diff command with its `<`/`>` lines, or a git
-/// binary patch or mode/rename-only change. Lines are read
-/// lossily; a diff header is ASCII in every plausible shape.
+/// Whether the patch bytes carry a plausible diff, body
+/// included: a unified hunk under a `---`/`+++` file header
+/// pair whose body lines satisfy the hunk counts and change
+/// a line, a context-diff hunk with both ranges and their
+/// body lines, a normal-diff command with the `<`/`>` lines
+/// its ranges name, a git binary patch with its literal/delta
+/// block, or a complete git mode/rename/copy change (a new
+/// or deleted empty file is its mode line alone). A header,
+/// banner, or half a pair with no body modifies nothing and
+/// carries no diff. Lines are read lossily; a diff header is
+/// ASCII in every plausible shape.
 fn patch_carries_diff(bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(bytes);
-    let mut old_header = false;
-    let mut new_header = false;
-    let mut git_header = false;
-    let mut normal_command = false;
-    for line in text.lines() {
-        if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
-            git_header = true;
-        } else if git_header
-            && (line.starts_with("old mode ")
-                || line.starts_with("new mode ")
-                || line.starts_with("new file mode ")
-                || line.starts_with("deleted file mode ")
-                || line.starts_with("rename from ")
-                || line.starts_with("rename to ")
-                || line.starts_with("copy from ")
-                || line.starts_with("copy to "))
+    let mut scan = PatchDiffScan::default();
+    text.lines().any(|line| scan.feed(line))
+}
+
+/// The pending-shape state of `patch_carries_diff`: at most
+/// one incomplete shape is open at a time, and a line that
+/// cannot complete it closes it and reads as a fresh line,
+/// so pieces of two truncated shapes never combine into a
+/// diff neither carries.
+#[derive(Default)]
+struct PatchDiffScan {
+    old_header: bool,
+    new_header: bool,
+    git_header: bool,
+    /// The git pair line the next line must carry: the
+    /// `new mode` after `old mode`, the `rename to` after
+    /// `rename from`, the `copy to` after `copy from`.
+    git_pair: Option<&'static str>,
+    unified: Option<UnifiedHunk>,
+    context: Option<ContextHunk>,
+    normal: Option<NormalHunk>,
+    binary: Option<BinaryHunk>,
+}
+
+/// A unified hunk being read: the old/new line counts its
+/// header still owes, and whether a body line changed
+/// anything. A combined (`@@@`) hunk owes one old count per
+/// parent.
+struct UnifiedHunk {
+    old_remaining: Vec<u64>,
+    new_remaining: u64,
+    changed: bool,
+    combined: bool,
+}
+
+/// A context hunk being read: the stage it stands in and
+/// the body lines the current range still owes.
+struct ContextHunk {
+    stage: ContextStage,
+    remaining: u64,
+    changed: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum ContextStage {
+    /// The banner read; the `*** N,M ****` range is next.
+    OldRange,
+    /// Reading the old body; the `--- N,M ----` range
+    /// follows it.
+    OldBody,
+    /// The old body read; the new range is next. The old
+    /// range owed no lines, so no body line stands between
+    /// the ranges.
+    NewRange,
+    /// Reading the new body.
+    NewBody,
+}
+
+/// A normal-diff command being read: the `<` lines, the
+/// `---` separator of a change, and the `>` lines it owes.
+struct NormalHunk {
+    old_remaining: u64,
+    separator: bool,
+    new_remaining: u64,
+}
+
+/// A git binary patch being read: its literal/delta header,
+/// then the encoded block.
+#[derive(PartialEq, Eq)]
+enum BinaryHunk {
+    Header,
+    Data,
+}
+
+impl PatchDiffScan {
+    /// Feed one line: true when the line completes a diff
+    /// shape.
+    fn feed(&mut self, line: &str) -> bool {
+        if self.unified.is_some() {
+            match self.feed_unified(line) {
+                Feed::Complete => return true,
+                Feed::Consumed => return false,
+                Feed::Reprocess => {}
+            }
+        }
+        if self.context.is_some() {
+            match self.feed_context(line) {
+                Feed::Complete => return true,
+                Feed::Consumed => return false,
+                Feed::Reprocess => {}
+            }
+        }
+        if self.normal.is_some() {
+            match self.feed_normal(line) {
+                Feed::Complete => return true,
+                Feed::Consumed => return false,
+                Feed::Reprocess => {}
+            }
+        }
+        if self.binary.is_some() {
+            match self.feed_binary(line) {
+                Feed::Complete => return true,
+                Feed::Consumed => return false,
+                Feed::Reprocess => {}
+            }
+        }
+        if let Some(pair) = self.git_pair.take()
+            && line.starts_with(pair)
         {
             return true;
-        } else if line == "GIT binary patch" {
-            // The literal/delta block follows; the header alone
-            // is the shape `git apply` validates.
-            return true;
+        }
+        self.feed_fresh(line)
+    }
+
+    /// Read a line with no shape open.
+    fn feed_fresh(&mut self, line: &str) -> bool {
+        if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
+            self.git_header = true;
+            self.old_header = false;
+            self.new_header = false;
+            return false;
+        }
+        if self.git_header {
+            // A complete metadata change: a mode, rename,
+            // or copy pair, or the creation/deletion of an
+            // empty file, which is its mode line alone.
+            // Half a pair opens the pending state and
+            // carries nothing by itself.
+            for (opening, pair) in [
+                ("old mode ", "new mode "),
+                ("rename from ", "rename to "),
+                ("copy from ", "copy to "),
+            ] {
+                if line.starts_with(opening) {
+                    self.git_pair = Some(pair);
+                    return false;
+                }
+            }
+            if line.starts_with("new file mode ") || line.starts_with("deleted file mode ") {
+                return true;
+            }
+        }
+        if line == "GIT binary patch" {
+            self.binary = Some(BinaryHunk::Header);
         } else if line.starts_with("--- ") || line.starts_with("---\t") {
-            old_header = true;
+            self.old_header = true;
+            self.new_header = false;
         } else if line.starts_with("+++ ") || line.starts_with("+++\t") {
-            new_header = true;
-        } else if old_header && new_header && unified_hunk_header(line) {
-            return true;
+            if self.old_header {
+                self.new_header = true;
+            }
+        } else if self.old_header
+            && self.new_header
+            && let Some(hunk) = unified_hunk(line)
+        {
+            // A hunk owing no lines changes nothing;
+            // the headers stand for a following hunk.
+            if hunk.old_remaining.iter().any(|count| *count > 0) || hunk.new_remaining > 0 {
+                self.unified = Some(hunk);
+            }
         } else if line.starts_with("***************") {
-            // Context diff: the star banner opens a hunk whose
-            // `*** N,M ****` / `--- N,M ----` ranges follow.
-            return true;
-        } else if normal_diff_command(line) {
-            normal_command = true;
-        } else if normal_command && (line.starts_with("< ") || line.starts_with("> ")) {
-            return true;
+            self.context = Some(ContextHunk {
+                stage: ContextStage::OldRange,
+                remaining: 0,
+                changed: false,
+            });
+        } else if let Some(hunk) = normal_hunk(line) {
+            self.normal = Some(hunk);
+        }
+        false
+    }
+
+    /// Feed a line to the open unified hunk.
+    fn feed_unified(&mut self, line: &str) -> Feed {
+        let hunk = self.unified.as_mut().expect("checked by caller");
+        if line.starts_with('\\') {
+            // The `\ No newline at end of file` marker
+            // consumes no count.
+            return Feed::Consumed;
+        }
+        let consumed = if hunk.combined {
+            feed_combined_body(hunk, line)
+        } else if line.starts_with('-') {
+            match hunk.old_remaining.first_mut() {
+                Some(remaining) if *remaining > 0 => {
+                    *remaining -= 1;
+                    hunk.changed = true;
+                    true
+                }
+                _ => false,
+            }
+        } else if line.starts_with('+') {
+            if hunk.new_remaining > 0 {
+                hunk.new_remaining -= 1;
+                hunk.changed = true;
+                true
+            } else {
+                false
+            }
+        } else if line.starts_with(' ') || line.is_empty() {
+            // A context line; an empty line is the empty
+            // context line with its space stripped, which
+            // the patch reader still consumes as context.
+            let old = hunk.old_remaining.first_mut();
+            match old {
+                Some(remaining) if *remaining > 0 && hunk.new_remaining > 0 => {
+                    *remaining -= 1;
+                    hunk.new_remaining -= 1;
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !consumed {
+            // The body broke before the counts were met:
+            // a truncated hunk, and the line reads fresh.
+            self.unified = None;
+            return Feed::Reprocess;
+        }
+        let hunk = self.unified.as_ref().expect("checked by caller");
+        if hunk.old_remaining.iter().all(|count| *count == 0) && hunk.new_remaining == 0 {
+            let changed = hunk.changed;
+            self.unified = None;
+            if changed {
+                return Feed::Complete;
+            }
+            // A context-only hunk changes nothing; the
+            // headers stand for a following hunk.
+            return Feed::Consumed;
+        }
+        Feed::Consumed
+    }
+
+    /// Feed a line to the open context hunk.
+    fn feed_context(&mut self, line: &str) -> Feed {
+        let hunk = self.context.as_mut().expect("checked by caller");
+        match hunk.stage {
+            ContextStage::OldRange => match context_range(line, "*** ", " ****") {
+                Some(count) => {
+                    hunk.remaining = count;
+                    hunk.stage = if count == 0 {
+                        ContextStage::NewRange
+                    } else {
+                        ContextStage::OldBody
+                    };
+                    Feed::Consumed
+                }
+                None => {
+                    self.context = None;
+                    Feed::Reprocess
+                }
+            },
+            ContextStage::OldBody => {
+                if context_body_line(line, &['!', '-']) {
+                    hunk.changed |= context_body_changed(line);
+                    hunk.remaining -= 1;
+                    if hunk.remaining == 0 {
+                        hunk.stage = ContextStage::NewRange;
+                    }
+                    Feed::Consumed
+                } else {
+                    self.context = None;
+                    Feed::Reprocess
+                }
+            }
+            ContextStage::NewRange => match context_range(line, "--- ", " ----") {
+                Some(count) => {
+                    hunk.remaining = count;
+                    if count == 0 {
+                        let changed = hunk.changed;
+                        self.context = None;
+                        if changed {
+                            Feed::Complete
+                        } else {
+                            Feed::Consumed
+                        }
+                    } else {
+                        hunk.stage = ContextStage::NewBody;
+                        Feed::Consumed
+                    }
+                }
+                None => {
+                    self.context = None;
+                    Feed::Reprocess
+                }
+            },
+            ContextStage::NewBody => {
+                if context_body_line(line, &['!', '+']) {
+                    hunk.changed |= context_body_changed(line);
+                    hunk.remaining -= 1;
+                    if hunk.remaining == 0 {
+                        let changed = hunk.changed;
+                        self.context = None;
+                        if changed {
+                            return Feed::Complete;
+                        }
+                    }
+                    Feed::Consumed
+                } else {
+                    self.context = None;
+                    Feed::Reprocess
+                }
+            }
         }
     }
-    false
+
+    /// Feed a line to the open normal-diff command.
+    fn feed_normal(&mut self, line: &str) -> Feed {
+        let hunk = self.normal.as_mut().expect("checked by caller");
+        if hunk.old_remaining > 0 {
+            if line == "<" || line.starts_with("< ") {
+                hunk.old_remaining -= 1;
+                if hunk.old_remaining == 0 && !hunk.separator && hunk.new_remaining == 0 {
+                    self.normal = None;
+                    return Feed::Complete;
+                }
+                return Feed::Consumed;
+            }
+        } else if hunk.separator {
+            if line == "---" {
+                hunk.separator = false;
+                return Feed::Consumed;
+            }
+        } else if hunk.new_remaining > 0 && (line == ">" || line.starts_with("> ")) {
+            hunk.new_remaining -= 1;
+            if hunk.new_remaining == 0 {
+                self.normal = None;
+                return Feed::Complete;
+            }
+            return Feed::Consumed;
+        }
+        self.normal = None;
+        Feed::Reprocess
+    }
+
+    /// Feed a line to the open git binary patch.
+    fn feed_binary(&mut self, line: &str) -> Feed {
+        match self.binary {
+            Some(BinaryHunk::Header) => {
+                if binary_block_header(line) {
+                    self.binary = Some(BinaryHunk::Data);
+                    Feed::Consumed
+                } else {
+                    self.binary = None;
+                    Feed::Reprocess
+                }
+            }
+            Some(BinaryHunk::Data) => {
+                // The encoded block carries no whitespace;
+                // a spaced line is the next header, and the
+                // block it should have carried is missing.
+                if line.is_empty() || line.contains([' ', '\t']) {
+                    self.binary = None;
+                    Feed::Reprocess
+                } else {
+                    // The encoded block itself: the header
+                    // alone, with no block, is corrupt.
+                    self.binary = None;
+                    Feed::Complete
+                }
+            }
+            None => Feed::Reprocess,
+        }
+    }
+}
+
+/// How a pending shape took a line.
+enum Feed {
+    /// The line completed a diff shape.
+    Complete,
+    /// The line belongs to the pending shape.
+    Consumed,
+    /// The pending shape broke; the line reads fresh.
+    Reprocess,
+}
+
+/// Feed one combined-diff body line: two prefix columns,
+/// one per parent — `++` added, `--` removed from both,
+/// `- `/` -` removed from one, `+ `/` +` present in the
+/// result and one parent, two spaces context. False when
+/// the line is no combined body line or overruns a count.
+fn feed_combined_body(hunk: &mut UnifiedHunk, line: &str) -> bool {
+    let mut prefix = line.chars();
+    let (Some(first), Some(second)) = (prefix.next(), prefix.next()) else {
+        return false;
+    };
+    if hunk.old_remaining.len() != 2 {
+        return false;
+    }
+    let (old_first, old_second, new, changed) = match (first, second) {
+        ('+', '+') => (0, 0, 1, true),
+        ('-', '-') => (1, 1, 0, true),
+        ('-', ' ') => (1, 0, 0, true),
+        (' ', '-') => (0, 1, 0, true),
+        ('+', ' ') => (0, 1, 1, true),
+        (' ', '+') => (1, 0, 1, true),
+        (' ', ' ') => (1, 1, 1, false),
+        _ => return false,
+    };
+    if hunk.old_remaining[0] < old_first
+        || hunk.old_remaining[1] < old_second
+        || hunk.new_remaining < new
+    {
+        return false;
+    }
+    hunk.old_remaining[0] -= old_first;
+    hunk.old_remaining[1] -= old_second;
+    hunk.new_remaining -= new;
+    hunk.changed |= changed;
+    true
 }
 
 /// A unified-diff hunk header: `@@ -a[,b] +c[,d] @@`, the
-/// combined-diff `@@@` form included.
-fn unified_hunk_header(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("@@") else {
-        return false;
+/// combined-diff `@@@ -a[,b] -c[,d] +e[,f] @@@` form
+/// included, read as the counts its body owes.
+fn unified_hunk(line: &str) -> Option<UnifiedHunk> {
+    let rest = line.strip_prefix("@@")?;
+    let (combined, rest) = match rest.strip_prefix('@') {
+        Some(rest) => (true, rest),
+        None => (false, rest),
     };
-    let rest = rest.strip_prefix('@').unwrap_or(rest);
-    rest.starts_with(" -") && rest.contains(" +") && rest.contains(" @@")
+    let mut old_remaining = Vec::new();
+    let mut new_remaining = None;
+    let mut terminated = false;
+    for token in rest.split_whitespace() {
+        if token == "@@" || token == "@@@" {
+            terminated = true;
+            break;
+        }
+        if let Some(count) = token.strip_prefix('-') {
+            old_remaining.push(hunk_count(count)?);
+        } else {
+            let count = token.strip_prefix('+')?;
+            if new_remaining.replace(hunk_count(count)?).is_some() {
+                return None;
+            }
+        }
+    }
+    if !terminated || old_remaining.is_empty() || (combined && old_remaining.len() != 2) {
+        return None;
+    }
+    Some(UnifiedHunk {
+        old_remaining,
+        new_remaining: new_remaining?,
+        changed: false,
+        combined,
+    })
 }
 
-/// A normal-diff command line: `1,3c1,3`, `2a3`, `4d3` — digits
-/// and ranges around one `a`/`c`/`d` verb, nothing else.
-fn normal_diff_command(line: &str) -> bool {
-    let Some(verb) = line.find(['a', 'c', 'd']) else {
-        return false;
+/// The line count of one hunk range: `a` is one line,
+/// `a,b` is `b` lines.
+fn hunk_count(range: &str) -> Option<u64> {
+    let (start, count) = match range.split_once(',') {
+        Some((start, count)) => (start, Some(count)),
+        None => (range, None),
     };
-    let (left, right) = line.split_at(verb);
-    let right = &right[1..];
-    let range = |text: &str| {
-        !text.is_empty()
-            && text
-                .split(',')
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    };
-    range(left) && range(right)
+    if start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match count {
+        Some(count) => {
+            if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            count.parse().ok()
+        }
+        None => Some(1),
+    }
+}
+
+/// A context-diff range line, `*** 1,3 ****` or
+/// `--- 1,3 ----`, read as the body lines it owes: a range
+/// owes its span, a lone `0` owes nothing, a lone number
+/// owes one line.
+fn context_range(line: &str, opening: &str, closing: &str) -> Option<u64> {
+    let range = line.strip_prefix(opening)?.strip_suffix(closing)?;
+    match range.split_once(',') {
+        Some((start, end)) => {
+            let start: u64 = start.parse().ok()?;
+            let end: u64 = end.parse().ok()?;
+            if start == 0 || end < start {
+                return None;
+            }
+            Some(end - start + 1)
+        }
+        None => {
+            let start: u64 = range.parse().ok()?;
+            Some(u64::from(start != 0))
+        }
+    }
+}
+
+/// A context-diff body line: a two-column prefix — two
+/// spaces for context, or a change marker and a space.
+fn context_body_line(line: &str, markers: &[char]) -> bool {
+    // An empty line is the empty context line with its
+    // two-space prefix stripped.
+    if line.is_empty() || line == " " || line.starts_with("  ") {
+        return true;
+    }
+    let mut chars = line.chars();
+    match (chars.next(), chars.next()) {
+        (Some(marker), Some(' ')) => markers.contains(&marker),
+        // A marker alone is the changed empty line with
+        // its trailing space stripped.
+        (Some(marker), None) => markers.contains(&marker),
+        _ => false,
+    }
+}
+
+/// Whether a context body line changes a line: a marker
+/// prefix, never context.
+fn context_body_changed(line: &str) -> bool {
+    line.starts_with(['!', '-', '+'])
+}
+
+/// A normal-diff command, `1,3c1,3`, `2a3`, `4d3`, read as
+/// the lines it owes: an addition owes its `>` lines, a
+/// deletion its `<` lines, a change both around the `---`
+/// separator. A command owing no changed line is no diff.
+fn normal_hunk(line: &str) -> Option<NormalHunk> {
+    let verb_at = line.find(['a', 'c', 'd'])?;
+    let (left, rest) = line.split_at(verb_at);
+    let verb = rest.chars().next()?;
+    let right = &rest[verb.len_utf8()..];
+    let old = normal_range_count(left)?;
+    let new = normal_range_count(right)?;
+    match verb {
+        'a' if new > 0 => Some(NormalHunk {
+            old_remaining: 0,
+            separator: false,
+            new_remaining: new,
+        }),
+        'd' if old > 0 => Some(NormalHunk {
+            old_remaining: old,
+            separator: false,
+            new_remaining: 0,
+        }),
+        'c' if old > 0 && new > 0 => Some(NormalHunk {
+            old_remaining: old,
+            separator: true,
+            new_remaining: new,
+        }),
+        _ => None,
+    }
+}
+
+/// The line count of one normal-diff range: `a,b` owes its
+/// span, a lone `0` owes nothing, a lone number owes one
+/// line.
+fn normal_range_count(range: &str) -> Option<u64> {
+    match range.split_once(',') {
+        Some((start, end)) => {
+            let start: u64 = start.parse().ok()?;
+            let end: u64 = end.parse().ok()?;
+            if start == 0 || end < start {
+                return None;
+            }
+            Some(end - start + 1)
+        }
+        None => {
+            let start: u64 = range.parse().ok()?;
+            Some(u64::from(start != 0))
+        }
+    }
+}
+
+/// A git binary block header: `literal N` or `delta N`.
+fn binary_block_header(line: &str) -> bool {
+    ["literal ", "delta "].iter().any(|opening| {
+        line.strip_prefix(opening)
+            .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// The zip rules: an encrypted entry refuses (upstream refuses
@@ -16265,7 +16780,7 @@ mod byte_content_tests {
         ByteContentValidator.skipped(&view(files), None, ValidationCtx::default())
     }
 
-    const UNIFIED: &[u8] = b"--- a/foo.c\n+++ b/foo.c\n@@ -1,3 +1,3 @@\n-old\n+new\n";
+    const UNIFIED: &[u8] = b"--- a/foo.c\n+++ b/foo.c\n@@ -1,2 +1,2 @@\n ctx\n-old\n+new\n";
 
     #[test]
     fn byte_outcomes_compute_once_per_view() {
@@ -16327,10 +16842,135 @@ mod byte_content_tests {
         assert!(rules(&[("fix.patch", mode)]).is_empty());
         let binary = b"diff --git a/x.bin b/x.bin\nGIT binary patch\nliteral 3\nabc\n";
         assert!(rules(&[("fix.patch", binary)]).is_empty());
-        let context = b"*** a/foo\n--- b/foo\n***************\n*** 1,3 ****\n";
+        let context =
+            b"*** a/foo\n--- b/foo\n***************\n*** 1,3 ****\n  a\n! b\n  c\n--- 1,3 ----\n  a\n! x\n  c\n";
         assert!(rules(&[("fix.patch", context)]).is_empty());
-        let normal = b"1,3c1,3\n< old\n---\n> new\n";
+        let normal = b"1c1\n< old\n---\n> new\n";
         assert!(rules(&[("fix.patch", normal)]).is_empty());
+    }
+
+    #[test]
+    fn header_only_patch_shapes_refuse() {
+        // Every diff shape with its body missing or half
+        // present modifies nothing and refuses: the binary
+        // header without its block, the context banner
+        // without ranges or body, half a git pair, half a
+        // normal command, a unified hunk with no body, a
+        // context-only body, or counts the body breaks.
+        for (label, bytes) in [
+            ("lone binary header", &b"GIT binary patch\n"[..]),
+            (
+                "binary header, no block",
+                &b"diff --git a/x b/x\nGIT binary patch\nliteral 3\n"[..],
+            ),
+            (
+                "binary block header, next diff",
+                &b"GIT binary patch\nliteral 3\ndiff --git a/y b/y\n"[..],
+            ),
+            ("lone context banner", &b"***************\n"[..]),
+            (
+                "context range, no body",
+                &b"*** a/foo\n--- b/foo\n***************\n*** 1,3 ****\n"[..],
+            ),
+            (
+                "context old body only",
+                &b"***************\n*** 1,1 ****\n! b\n"[..],
+            ),
+            (
+                "context context-only",
+                &b"***************\n*** 1,1 ****\n  a\n--- 1,1 ----\n  a\n"[..],
+            ),
+            (
+                "rename from only",
+                &b"diff --git a/x b/y\nrename from x\n"[..],
+            ),
+            ("rename to only", &b"diff --git a/x b/y\nrename to y\n"[..]),
+            ("copy from only", &b"diff --git a/x b/y\ncopy from x\n"[..]),
+            (
+                "old mode only",
+                &b"diff --git a/x b/x\nold mode 100644\n"[..],
+            ),
+            (
+                "new mode only",
+                &b"diff --git a/x b/x\nnew mode 100755\n"[..],
+            ),
+            ("half normal change", &b"1,3c1,3\n< old\n"[..]),
+            ("normal change, no new lines", &b"1c1\n< old\n---\n"[..]),
+            ("normal addition, no lines", &b"0a1\n"[..]),
+            ("normal deletion, short", &b"1,2d0\n< old\n"[..]),
+            (
+                "unified hunk, no body",
+                &b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n"[..],
+            ),
+            (
+                "unified context only",
+                &b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n x\n"[..],
+            ),
+            (
+                "unified counts broken",
+                &b"--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n-a\n+b\n"[..],
+            ),
+            (
+                "unified zero hunk",
+                &b"--- a/x\n+++ b/x\n@@ -0,0 +0,0 @@\n"[..],
+            ),
+        ] {
+            assert_eq!(
+                rules(&[("fix.patch", bytes)]),
+                ["patch-non-validating"],
+                "{label} refuses"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_diff_shapes_pass() {
+        for (label, bytes) in [
+            (
+                "rename pair",
+                &b"diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to y\n"[..],
+            ),
+            (
+                "copy pair",
+                &b"diff --git a/x b/y\nsimilarity index 100%\ncopy from x\ncopy to y\n"[..],
+            ),
+            (
+                "new empty file",
+                &b"diff --git a/x b/x\nnew file mode 100644\n"[..],
+            ),
+            (
+                "deleted empty file",
+                &b"diff --git a/x b/x\ndeleted file mode 100644\n"[..],
+            ),
+            (
+                "binary delta block",
+                &b"diff --git a/x b/x\nGIT binary patch\ndelta 3\nabc\n"[..],
+            ),
+            (
+                "context addition",
+                &b"***************\n*** 0 ****\n--- 1,2 ----\n+ a\n+ b\n"[..],
+            ),
+            (
+                "context deletion",
+                &b"***************\n*** 1,2 ****\n- a\n- b\n--- 0 ----\n"[..],
+            ),
+            ("normal addition", &b"0a1,2\n> a\n> b\n"[..]),
+            ("normal deletion", &b"1,2d0\n< a\n< b\n"[..]),
+            (
+                "unified addition only",
+                &b"--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+new\n"[..],
+            ),
+            (
+                "unified deletion only",
+                &b"--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"[..],
+            ),
+            (
+                "combined hunk",
+                &b"diff --cc x\n--- a/x\n+++ b/x\n@@@ -1,2 -1,2 +1,2 @@@\n  a\n- b\n -b\n++x\n"[..],
+            ),
+        ] {
+            assert!(rules(&[("fix.patch", bytes)]).is_empty(), "{label} passes");
+        }
     }
 
     /// One central-directory entry plus its end record: the
