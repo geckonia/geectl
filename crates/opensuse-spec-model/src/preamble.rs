@@ -123,6 +123,13 @@ fn tag_colon_rest<'a>(trimmed: &'a str, name: &str) -> Option<Option<&'a str>> {
 fn spec_tag_presence(line: &str, tag: &str) -> Option<Option<String>> {
     let trimmed = line.trim_ascii_start();
     let name = tag.strip_suffix(':').unwrap_or(tag);
+    // Leading exotic whitespace is present-refused like
+    // exotic whitespace before the colon, never absent.
+    if trimmed.starts_with(|c: char| c.is_whitespace())
+        && tag_colon_rest(trimmed.trim_start(), name).is_some()
+    {
+        return Some(None);
+    }
     let rest = match tag_colon_rest(trimmed, name)? {
         Some(rest) => rest,
         None => return Some(None),
@@ -293,15 +300,26 @@ fn consuming_dnl(line: &str) -> bool {
 /// rest of the line, definition spellings included, and
 /// decides the line instead.
 fn definition_opens_continuation(line: &str) -> bool {
-    if spec_macro_definition_parts(line).is_some()
-        || line.contains("%{define:")
-        || line.contains("%{global:")
+    if spec_macro_definition_parts(line).is_some() {
+        return true;
+    }
+    let openers = scan_line_openers(line);
+    if let Some(first) = openers.first()
+        && first.definition
     {
         return true;
     }
-    scan_line_openers(line)
-        .first()
-        .is_some_and(|opener| opener.definition)
+    // A brace directive spelled before any `%dnl` opener
+    // consumes its continuation; one in the discarded
+    // text after it, or escaped, opens nothing.
+    let dnl_at = openers.first().map(|opener| opener.at);
+    ["%{define:", "%{global:", "%{undefine:", "%{bcond"]
+        .iter()
+        .filter_map(|keyword| line.find(keyword))
+        .any(|at| {
+            dnl_at.is_none_or(|dnl_at| at < dnl_at)
+                && (at - line[..at].trim_end_matches('\\').len()).is_multiple_of(2)
+        })
 }
 
 /// The spec preamble: every line before the first section
@@ -336,10 +354,20 @@ pub fn spec_preamble_lines(spec_text: &str) -> Vec<(&str, bool)> {
         let directive = line.split_ascii_whitespace().next().unwrap_or("");
         if spec_if_directive(directive) {
             depth += 1;
-        } else if directive == "%endif" {
-            // Only the exact lowercase closer closes: an
-            // opener may mark conservatively, but a
-            // case-insensitive closer would drop the depth
+        } else if directive == "%endif"
+            && line
+                .trim_ascii()
+                .strip_prefix("%endif")
+                .is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.trim_ascii_start().starts_with('#')
+                            && rest.starts_with(|c: char| c.is_ascii_whitespace())
+                })
+        {
+            // Only the exact lowercase closer closes, with
+            // nothing but a comment after it: an opener may
+            // mark conservatively, but a case-insensitive
+            // or junk-carrying closer would drop the depth
             // inside an inactive branch and expose its
             // facts as definite.
             depth = depth.saturating_sub(1);
@@ -412,6 +440,142 @@ fn spec_bcond_override(line: &str) -> Option<String> {
 enum TagSeed {
     Seed(String, Option<String>),
     MacroNumbered(&'static str),
+    /// A macro in or before a plain tag name
+    /// (`Version%{?x}:`, `%{?x}Version:`) that may spell
+    /// this normalized key's tag.
+    MacroNamed(String),
+}
+
+/// The end of one macro token at the head of `rest`
+/// (`%{...}`, `%(...)`, `%[...]`, `%?name`, `%!?name`,
+/// `%!name`, `%name`), or `None` when no token stands
+/// there. The bracket forms match their closer by depth;
+/// an unclosed token ends nowhere judgable.
+fn macro_token_end(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'%') {
+        return None;
+    }
+    match bytes.get(1) {
+        Some(b'{') => matching_braces(bytes).get(&1).map(|close| close + 1),
+        Some(b'(') | Some(b'[') => {
+            let (open, close) = if bytes[1] == b'(' {
+                (b'(', b')')
+            } else {
+                (b'[', b']')
+            };
+            let mut depth = 0usize;
+            for (at, byte) in bytes.iter().enumerate().skip(1) {
+                match *byte {
+                    byte if byte == open => depth += 1,
+                    byte if byte == close => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(at + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => {
+            let mut at = 1;
+            if bytes.get(at) == Some(&b'!') {
+                at += 1;
+            }
+            if bytes.get(at) == Some(&b'?') {
+                at += 1;
+            }
+            let name_start = at;
+            while bytes
+                .get(at)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                at += 1;
+            }
+            (at > name_start).then_some(at)
+        }
+    }
+}
+
+/// The text after a chain of macro tokens at the head of
+/// `rest`, or `None` when no token stands there.
+fn after_macro_tokens(mut rest: &str) -> Option<&str> {
+    let mut consumed = false;
+    while rest.starts_with('%') {
+        let after =
+            consume_macro_number(rest).or_else(|| macro_token_end(rest).map(|end| &rest[end..]))?;
+        if after.len() == rest.len() {
+            break;
+        }
+        consumed = true;
+        rest = after;
+    }
+    consumed.then_some(rest)
+}
+
+/// True when `rest` stands as a tag colon: ASCII
+/// whitespace then `:`, or exotic whitespace then `:`
+/// (present-refused, counted the same).
+fn tag_colon_follows(rest: &str) -> bool {
+    let after = rest.trim_ascii_start();
+    after.starts_with(':')
+        || (after.trim_start().len() != after.len() && after.trim_start().starts_with(':'))
+}
+
+/// A macro in or before a seedable tag name, as the
+/// normalized key it may duplicate, or `None` when the
+/// line carries no such shape.
+fn macro_named_tag(trimmed: &str) -> Option<TagSeed> {
+    const PLAIN: [(&str, &str); 12] = [
+        ("summary", "summary"),
+        ("license", "license"),
+        ("group", "group"),
+        ("vendor", "vendor"),
+        ("distribution", "distribution"),
+        ("packager", "packager"),
+        ("name", "name"),
+        ("version", "version"),
+        ("release", "release"),
+        ("url", "url"),
+        ("buildarch", "buildarch"),
+        ("epoch", "epoch"),
+    ];
+    for (tag, key) in PLAIN {
+        if let Some(rest) = strip_ascii_case_prefix(trimmed, tag)
+            && rest.starts_with('%')
+            && after_macro_tokens(rest).is_some_and(tag_colon_follows)
+        {
+            return Some(TagSeed::MacroNamed(key.to_string()));
+        }
+    }
+    if trimmed.starts_with('%')
+        && let Some(rest) = after_macro_tokens(trimmed)
+    {
+        for (tag, key) in PLAIN {
+            if tag_colon_rest(rest, tag).is_some() {
+                return Some(TagSeed::MacroNamed(key.to_string()));
+            }
+        }
+        for (prefix, macro_prefix) in [("source", "SOURCE"), ("patch", "PATCH")] {
+            if let Some(after) = strip_ascii_case_prefix(rest, prefix) {
+                let digits =
+                    after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                if tag_colon_follows(&after[digits..]) {
+                    let number = after[..digits].trim_start_matches('0');
+                    let number = if number.is_empty() { "0" } else { number };
+                    return Some(TagSeed::MacroNamed(format!("{macro_prefix}{number}")));
+                }
+                if after[digits..].starts_with('%')
+                    && after_macro_tokens(&after[digits..]).is_some_and(tag_colon_follows)
+                {
+                    return Some(TagSeed::MacroNumbered(macro_prefix));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The macro a preamble tag line defines, with its value:
@@ -433,6 +597,14 @@ enum TagSeed {
 /// see under the same key.
 fn spec_tag_seed(line: &str) -> Option<TagSeed> {
     let trimmed = line.trim_ascii_start();
+    // Leading exotic whitespace: the tag stands
+    // present-refused, never absent.
+    if trimmed.starts_with(|c: char| c.is_whitespace()) {
+        return match spec_tag_seed(trimmed.trim_start()) {
+            Some(TagSeed::Seed(key, _)) => Some(TagSeed::Seed(key, None)),
+            other => other,
+        };
+    }
     for (tag, macro_name) in [
         ("summary", "summary"),
         ("license", "license"),
@@ -483,15 +655,11 @@ fn spec_tag_seed(line: &str) -> Option<TagSeed> {
         // (`Source%{n}:`, `Patch1%n:`): the number is
         // unjudgeable, never invisible.
         let after = if after.starts_with('%') {
-            match consume_macro_number(after) {
-                Some(after) => {
-                    let trimmed_after = after.trim_ascii_start();
-                    if trimmed_after.starts_with(':') {
-                        return Some(TagSeed::MacroNumbered(macro_prefix));
-                    }
-                    continue;
+            match after_macro_tokens(after) {
+                Some(after) if tag_colon_follows(after) => {
+                    return Some(TagSeed::MacroNumbered(macro_prefix));
                 }
-                None => continue,
+                _ => continue,
             }
         } else {
             after
@@ -512,7 +680,7 @@ fn spec_tag_seed(line: &str) -> Option<TagSeed> {
             return Some(TagSeed::Seed(key, None));
         }
     }
-    None
+    macro_named_tag(trimmed)
 }
 
 /// The seed a preamble tag line defines, or `None` when
@@ -622,13 +790,46 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
             poisons.push(EmbeddedPoison::Macro(name));
         }
     }
-    for keyword in ["%{define:", "%{global:"] {
+    // Brace parametric directives execute wherever they
+    // stand. The define forms at the head are the collect's
+    // normal branch; the undefine and bcond forms have no
+    // head branch, so they poison at the head too.
+    for keyword in [
+        "%{define:",
+        "%{global:",
+        "%{undefine:",
+        "%{bcond_override_default:",
+        "%{bcond_without:",
+        "%{bcond_with:",
+        "%{bcond:",
+    ] {
         for (at, _) in line.match_indices(keyword) {
-            if at > head
-                && live(at)
-                && let Some((name, ..)) = spec_macro_definition_parts(&line[at..])
-            {
+            let define = matches!(keyword, "%{define:" | "%{global:");
+            if (define && at <= head) || !live(at) {
+                continue;
+            }
+            if (at - line[..at].trim_end_matches('\\').len()) % 2 == 1 {
+                continue;
+            }
+            if define {
+                if let Some((name, ..)) = spec_macro_definition_parts(&line[at..]) {
+                    poisons.push(EmbeddedPoison::Macro(name));
+                }
+                continue;
+            }
+            let rest = &line[at + keyword.len()..];
+            let name_len = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            if name_len == 0 {
+                continue;
+            }
+            let name = rest[..name_len].to_string();
+            if keyword == "%{undefine:" {
                 poisons.push(EmbeddedPoison::Macro(name));
+            } else {
+                poisons.push(EmbeddedPoison::Bcond(name));
             }
         }
     }
@@ -790,13 +991,15 @@ pub fn collect_spec_macros_and_tags(
     // no slot of the family reads definite while one stands.
     let mut macro_numbered_families: std::collections::HashSet<&'static str> =
         std::collections::HashSet::new();
-    // One budget for the whole collect: every `%global`
-    // snapshot and tag seed draws on it, so neither the
-    // expansion work nor the retained snapshot bytes scale
-    // with the preamble line count.
-    let mut budget = CollectBudget::default();
-    let mut tag_values: HashMap<String, String> = HashMap::new();
-    for (line, guarded) in lines {
+    // Plain tag keys a macro-named tag may duplicate.
+    let mut macro_named_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    fn apply_embedded_poisons(
+        line: &str,
+        defs: &mut HashMap<String, State>,
+        snapshot: &mut HashMap<String, Option<String>>,
+        seeded_tags: &mut std::collections::HashSet<String>,
+        overridden_bconds: &mut std::collections::HashSet<String>,
+    ) {
         for poison in embedded_directive_poisons(line) {
             let key = match poison {
                 EmbeddedPoison::Macro(name) => name,
@@ -808,9 +1011,31 @@ pub fn collect_spec_macros_and_tags(
             seeded_tags.remove(&key);
             if !matches!(defs.get(&key), Some(State::Ambiguous)) {
                 defs.insert(key.clone(), State::Guarded);
-                sync(&mut snapshot, &key, Some(&State::Guarded));
+                sync(snapshot, &key, Some(&State::Guarded));
             }
         }
+    }
+    // One budget for the whole collect: every `%global`
+    // snapshot and tag seed draws on it, so neither the
+    // expansion work nor the retained snapshot bytes scale
+    // with the preamble line count.
+    let mut budget = CollectBudget::default();
+    let mut tag_values: HashMap<String, String> = HashMap::new();
+    for (line, guarded) in lines {
+        // Embedded poisons apply before the head branch so
+        // its snapshots and gates read them, and again
+        // after it so a head `%undefine` or `%define` on
+        // the same line cannot erase the embedded
+        // directive's target back to a definite reading.
+        // The branches that `continue` change no poison
+        // target, so the before application stands there.
+        apply_embedded_poisons(
+            line,
+            &mut defs,
+            &mut snapshot,
+            &mut seeded_tags,
+            &mut overridden_bconds,
+        );
         if let Some(name) = spec_macro_undefinition(line) {
             seeded_tags.remove(&name);
             if !*guarded && let Some(bcond) = name.strip_prefix("with_") {
@@ -985,6 +1210,18 @@ pub fn collect_spec_macros_and_tags(
                     }
                     continue;
                 }
+                TagSeed::MacroNamed(key) => {
+                    // The macro may spell this tag: poison
+                    // the slot already seeded and refuse a
+                    // later seed definite.
+                    macro_named_keys.insert(key.clone());
+                    tag_values.remove(&key);
+                    if !matches!(defs.get(&key), Some(State::Ambiguous)) {
+                        defs.insert(key.clone(), State::Guarded);
+                        sync(&mut snapshot, &key, Some(&State::Guarded));
+                    }
+                    continue;
+                }
                 TagSeed::Seed(macro_name, token) => (macro_name, token),
             };
             // The preamble tags define their macros where
@@ -1053,7 +1290,8 @@ pub fn collect_spec_macros_and_tags(
                     Some(None) => true,
                     None => false,
                 } || numbered_family(&macro_name)
-                    .is_some_and(|family| macro_numbered_families.contains(family));
+                    .is_some_and(|family| macro_numbered_families.contains(family))
+                    || macro_named_keys.contains(&macro_name);
                 match expanded {
                     Some(value) if !guarded_conflict => {
                         tag_values.insert(macro_name.clone(), value.clone());
@@ -1070,6 +1308,13 @@ pub fn collect_spec_macros_and_tags(
                 }
             }
         }
+        apply_embedded_poisons(
+            line,
+            &mut defs,
+            &mut snapshot,
+            &mut seeded_tags,
+            &mut overridden_bconds,
+        );
     }
     (snapshot, tag_values)
 }
@@ -1757,6 +2002,7 @@ pub fn frozen_spec_tag(
             Some(TagSeed::MacroNumbered(prefix)) if numbered_family(&key) == Some(prefix) => {
                 Some((true, None))
             }
+            Some(TagSeed::MacroNamed(named)) if named == key => Some((true, None)),
             _ if !seedable => {
                 spec_tag_presence(line, &format!("{macro_name}:")).map(|value| (*guarded, value))
             }
@@ -1847,6 +2093,36 @@ mod tests {
         assert_eq!(
             frozen(
                 "%if 0\n%ENDIF\nVersion: 9\n%else\nVersion: 1\n%endif\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Ambiguous
+        );
+        // `%endif` with junk after it closes nothing; a
+        // trailing comment still closes.
+        assert_eq!(
+            frozen(
+                "%if 0\nVersion: 9\n%endif junk\nVersion: 1\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Ambiguous
+        );
+        assert_eq!(
+            frozen(
+                "%if 0\nVersion: 9\n%endif # comment\nVersion: 1\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Ambiguous
+        );
+        let lines = spec_preamble_lines("%if 0\nVersion: 9\n%endif # comment\nRelease: 1\n");
+        assert!(!lines[3].1, "release after endif comment: {lines:?}");
+        // Leading exotic whitespace before a tag is
+        // present-refused, never absent.
+        assert_eq!(
+            frozen(
+                "\u{a0}Version: 1.0\n",
                 MacroDuplicatePolicy::LastWins,
                 "version"
             ),
@@ -2189,15 +2465,43 @@ mod tests {
             );
         }
         // A macro-numbered source may be number 0: it makes
-        // the frozen slot ambiguous instead of invisible.
-        assert_eq!(
-            frozen(
-                "Source0: a.tar.gz\nSource%{n}: b.tar.gz\n",
-                MacroDuplicatePolicy::LastWins,
+        // the frozen slot ambiguous instead of invisible,
+        // in every macro spelling of the number.
+        for spec in [
+            "Source0: a.tar.gz\nSource%{n}: b.tar.gz\n",
+            "Source0: a.tar.gz\nSource%?n: b.tar.gz\n",
+            "Source0: a.tar.gz\nSource%!?n: b.tar.gz\n",
+            "Source0: a.tar.gz\nSource%!n: b.tar.gz\n",
+            "Source0: a.tar.gz\nSource%[0]: b.tar.gz\n",
+            "Patch0: a.patch\nPatch1%?n: b.patch\n",
+            "Source0: a.tar.gz\nSource%{n}\u{a0}: b.tar.gz\n",
+        ] {
+            let key = if spec.starts_with("Patch") {
+                "PATCH0"
+            } else {
                 "SOURCE0"
-            ),
-            FrozenTag::Ambiguous
-        );
+            };
+            assert_eq!(
+                frozen(spec, MacroDuplicatePolicy::LastWins, key),
+                FrozenTag::Ambiguous,
+                "{spec:?}"
+            );
+        }
+        // A macro in or before a plain tag name may spell
+        // the duplicate tag: the frozen slot is ambiguous,
+        // never the definite first value.
+        for spec in [
+            "Version: 1\nVersion%{?x}: 9\n",
+            "Version: 1\nVersion%?x: 9\n",
+            "Version: 1\n%{?x}Version: 9\n",
+            "Version%{?x}: 9\nVersion: 1\n",
+        ] {
+            assert_eq!(
+                frozen(spec, MacroDuplicatePolicy::LastWins, "version"),
+                FrozenTag::Ambiguous,
+                "{spec:?}"
+            );
+        }
     }
 
     #[test]
@@ -2424,6 +2728,26 @@ mod tests {
             ),
             FrozenTag::Value("1.0".to_string())
         );
+        // An embedded directive on a head-directive line
+        // still poisons: the head branch must not erase it.
+        for spec in [
+            "%define foo 1\n%undefine foo # %define foo 2\n",
+            "%define foo 1\n%undefine foo %{define:foo 2}\n",
+            "%define foo 1 # %define foo 2\n",
+            // Brace parametric directives execute too, at
+            // the head, commented, and embedded.
+            "%define foo 1\n%{undefine:foo}\n",
+            "%define foo 1\n# %{undefine:foo}\n",
+            "%define foo 1\nSummary: s %{undefine:foo}\n",
+        ] {
+            let lines = spec_preamble_lines(spec);
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            assert_eq!(defs.get("foo"), Some(&None), "{spec:?}");
+        }
+        let lines = spec_preamble_lines("%{bcond_without:foo}\n");
+        let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert_eq!(defs.get("with_foo"), Some(&None));
         // The continued definition itself is unresolved
         // until its full body can be modeled: storing the
         // first line alone would expand to truncated text.
