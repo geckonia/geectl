@@ -49,7 +49,7 @@ use crate::spec::{
     numbered_tag_definition, parse_macro_definition, parse_macro_definition_argument,
     parse_macro_undefinition,
 };
-use crate::support::md5_of_file;
+use crate::support::{MAX_MD5_FILE_BYTES, md5_of_file_capped};
 use crate::text::has_suffix_ci;
 use crate::version::{Evr, compare_versions, is_evr_part};
 use serde::Serialize;
@@ -1619,6 +1619,16 @@ impl PatchDiffScan {
 
     /// Feed a line to the open context hunk.
     fn feed_context(&mut self, line: &str) -> Feed {
+        if line == "\\ No newline at end of file"
+            && self
+                .context
+                .as_ref()
+                .is_some_and(|hunk| hunk.stage != ContextStage::OldRange)
+        {
+            // The marker after the old body consumes no
+            // count; the new range still follows.
+            return Feed::Consumed;
+        }
         let hunk = self.context.as_mut().expect("checked by caller");
         match hunk.stage {
             ContextStage::OldRange => match context_range(line, "*** ", " ****") {
@@ -1692,6 +1702,11 @@ impl PatchDiffScan {
 
     /// Feed a line to the open normal-diff command.
     fn feed_normal(&mut self, line: &str) -> Feed {
+        if line == "\\ No newline at end of file" {
+            // The marker after the old lines consumes no
+            // count; the separator still follows.
+            return Feed::Consumed;
+        }
         let hunk = self.normal.as_mut().expect("checked by caller");
         if hunk.old_remaining > 0 {
             if line == "<" || line.starts_with("< ") {
@@ -6197,8 +6212,7 @@ fn logical_lines(content: &str) -> Vec<String> {
             && joined.ends_in_quote();
         if joinable && (backslash_continuation || quote_continuation) {
             if backslash_continuation {
-                joined.text.pop();
-                joined.trailing_backslashes -= 1;
+                joined.pop_continuation();
                 joined.splice_space = false;
             } else {
                 joined.splice_space = true;
@@ -6251,6 +6265,13 @@ struct PendingLogical {
     /// appending; `None` while an appended segment could
     /// still complete (or break) a definition spelling.
     define: Option<bool>,
+    /// Incremental scan of a `%define-` head: the state
+    /// after `define_scan_len` trimmed bytes, and the state
+    /// before the last scanned byte (the splice pop of a
+    /// trailing backslash rolls back to it).
+    define_scan: DefineScan,
+    define_scan_prev: DefineScan,
+    define_scan_len: usize,
     trailing_backslashes: usize,
     /// The quote scan over the first `quote_fed_len` bytes
     /// of the text, when one has run and may be extended.
@@ -6266,6 +6287,9 @@ impl PendingLogical {
             content_start: None,
             token_end: None,
             define: None,
+            define_scan: DefineScan::Head,
+            define_scan_prev: DefineScan::Head,
+            define_scan_len: 0,
             trailing_backslashes: line.chars().rev().take_while(|c| *c == '\\').count(),
             quote_scan: None,
             quote_fed_len: 0,
@@ -6334,8 +6358,63 @@ impl PendingLogical {
                     .map(|(at, _)| search_from + at);
             }
         }
+        self.refresh_define_scan();
         if self.define.is_none() {
-            self.define = define_fact(self.trimmed(), self.token(), self.token_end.is_some());
+            self.define = match self.define_scan {
+                DefineScan::SettledTrue => Some(true),
+                DefineScan::SettledFalse => Some(false),
+                _ if self.trimmed().starts_with("%define-") => None,
+                _ => define_fact(self.trimmed(), self.token(), self.token_end.is_some()),
+            };
+        }
+    }
+
+    /// Extend the `%define-` head scan over the trimmed
+    /// bytes not yet scanned: each byte transitions once,
+    /// so an options token grown by thousands of
+    /// continuations costs its total length.
+    fn refresh_define_scan(&mut self) {
+        if !self.trimmed().starts_with("%define-") {
+            self.define_scan = DefineScan::Head;
+            self.define_scan_prev = DefineScan::Head;
+            self.define_scan_len = 0;
+            return;
+        }
+        if self.define_scan_len < "%define-".len() {
+            self.define_scan = DefineScan::OptionsInitial;
+            self.define_scan_prev = DefineScan::OptionsInitial;
+            self.define_scan_len = "%define-".len();
+        }
+        while let Some(c) = self.trimmed()[self.define_scan_len..].chars().next() {
+            self.define_scan_prev = self.define_scan;
+            self.define_scan = self.define_scan.step(c);
+            self.define_scan_len += c.len_utf8();
+        }
+    }
+
+    /// Pop the splice backslash. When it was the only
+    /// non-whitespace character, no token stands: the
+    /// cached head facts reset so the appended segment
+    /// reads as the fresh head it is.
+    fn pop_continuation(&mut self) {
+        if self.define_scan_len == self.trimmed().len() && self.define_scan_len > 0 {
+            if self.define_scan_prev != self.define_scan {
+                // The backslash settled the standing; the
+                // spliced segment rejudges it.
+                self.define = None;
+            }
+            self.define_scan = self.define_scan_prev;
+            self.define_scan_len -= 1;
+        }
+        self.text.pop();
+        self.trailing_backslashes -= 1;
+        if self.content_start == Some(self.text.len()) {
+            self.content_start = None;
+            self.token_end = None;
+            self.define = None;
+            self.define_scan = DefineScan::Head;
+            self.define_scan_prev = DefineScan::Head;
+            self.define_scan_len = 0;
         }
     }
 
@@ -6358,13 +6437,18 @@ impl PendingLogical {
     }
 
     fn is_define(&mut self) -> bool {
-        if self.define.is_none() {
-            self.define = define_fact(self.trimmed(), self.token(), self.token_end.is_some());
+        if let Some(define) = self.define {
+            return define;
+        }
+        if self.trimmed().starts_with("%define-") {
+            // The cached scan answers for this segment:
+            // a valid name stands, options or an unclosed
+            // parameter list do not yet.
+            return matches!(self.define_scan, DefineScan::Name | DefineScan::SettledTrue);
         }
         // An unsettled standing still answers for this
         // segment exactly as the direct reading does.
-        self.define
-            .unwrap_or_else(|| is_define_line(self.trimmed()))
+        is_define_line(self.trimmed())
     }
 
     /// Whether the joined text ends inside an open quote,
@@ -6390,6 +6474,66 @@ impl PendingLogical {
         let verdict = scan.verdict();
         self.quote_scan = if scan.invalid { None } else { Some(scan) };
         verdict
+    }
+}
+
+/// The incremental reading of a `%define-` head: glued
+/// `-e`/`-g` options, then the name, then an optional
+/// parameter list. Mirrors `parse_macro_definition` for
+/// the glued spelling without rescanning the head.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefineScan {
+    Head,
+    /// The glued dash with no option letter yet: anything
+    /// but `e`/`g` next is no definition.
+    OptionsInitial,
+    Options,
+    /// Whitespace after glued options: a name or another
+    /// `-e`/`-g` option token follows.
+    OptionsSep,
+    OptionsDash,
+    Name,
+    Params,
+    SettledTrue,
+    SettledFalse,
+}
+
+impl DefineScan {
+    fn step(self, c: char) -> Self {
+        match self {
+            DefineScan::Head => DefineScan::Head,
+            DefineScan::OptionsInitial => match c {
+                'e' | 'g' => DefineScan::Options,
+                _ => DefineScan::SettledFalse,
+            },
+            DefineScan::Options => match c {
+                'e' | 'g' => DefineScan::Options,
+                ' ' | '\t' => DefineScan::OptionsSep,
+                c if c.is_ascii_alphabetic() || c == '_' => DefineScan::Name,
+                _ => DefineScan::SettledFalse,
+            },
+            DefineScan::OptionsSep => match c {
+                ' ' | '\t' => DefineScan::OptionsSep,
+                '-' => DefineScan::OptionsDash,
+                c if c.is_ascii_alphabetic() || c == '_' => DefineScan::Name,
+                _ => DefineScan::SettledFalse,
+            },
+            DefineScan::OptionsDash => match c {
+                'e' | 'g' => DefineScan::Options,
+                _ => DefineScan::SettledFalse,
+            },
+            DefineScan::Name => match c {
+                c if c.is_ascii_alphanumeric() || c == '_' => DefineScan::Name,
+                '(' => DefineScan::Params,
+                _ => DefineScan::SettledTrue,
+            },
+            DefineScan::Params => match c {
+                ')' => DefineScan::SettledTrue,
+                _ => DefineScan::Params,
+            },
+            DefineScan::SettledTrue => DefineScan::SettledTrue,
+            DefineScan::SettledFalse => DefineScan::SettledFalse,
+        }
     }
 }
 
@@ -9659,7 +9803,10 @@ impl CommittedFiles for DirCommitted<'_> {
         if !self.names.contains(name) {
             return Ok(None);
         }
-        Ok(Some(md5_of_file(&self.dir.join(name))?))
+        Ok(Some(md5_of_file_capped(
+            &self.dir.join(name),
+            MAX_MD5_FILE_BYTES,
+        )?))
     }
 
     fn contains(&self, name: &str) -> bool {
@@ -15642,6 +15789,18 @@ mod tests {
                 && !has_rule(&rules, Severity::Error, "patch-not-applied"),
             "continued definition warns: {rules:?}"
         );
+        // A continuation whose head is only whitespace and
+        // the splice backslash leaves no token behind: the
+        // indented section on the next line still opens, so
+        // the application under it is no script application.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n   \\\n  %description\nFoo \\\n%prep\n%patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "empty continuation keeps the section: {rules:?}"
+        );
         // Preamble, prose, and list continuations never swallow
         // the next definition, section, or entry.
         for (label, spec, files) in [
@@ -16926,6 +17085,61 @@ mod tests {
     }
 
     #[test]
+    fn define_scan_matches_direct_reading() {
+        // The incremental %define- scan answers exactly as
+        // the direct typed reading, glued options, name,
+        // and parameter list included.
+        for line in [
+            "%define",
+            "%global",
+            "%define-",
+            "%define-e",
+            "%define-eee",
+            "%define-egfoo",
+            "%define-egfoo body",
+            "%define-egfoo(n:)",
+            "%define-egfoo(n:",
+            "%define-egfoo(n:) body",
+            "%define-1foo",
+            "%define- foo",
+            "%define-e foo",
+            "%define-e -g foo",
+            "%define-e -x foo",
+            "%define-e -egfoo",
+            "%define-eg foo(n:) body",
+            "%definefoo",
+            "%define foo",
+            "%global foo",
+            "echo %define-egfoo",
+            "%define-e\u{b}foo",
+        ] {
+            let mut pending = PendingLogical::fresh(line);
+            assert_eq!(
+                pending.is_define(),
+                is_define_line(line),
+                "{line:?} scan matches direct reading"
+            );
+        }
+    }
+
+    #[test]
+    fn define_scan_splice_rejudges() {
+        // The splice backslash settles nothing: the segment
+        // it joins can complete or break the spelling.
+        let mut pending = PendingLogical::fresh("%define-ee\\");
+        pending.pop_continuation();
+        let mut pending = pending.append("foo bar");
+        assert!(pending.is_define(), "spliced name defines");
+        let mut pending = PendingLogical::fresh("%define-efoo\\");
+        pending.pop_continuation();
+        let mut pending = pending.append("(n: bar");
+        assert!(
+            !pending.is_define(),
+            "spliced unclosed params define nothing"
+        );
+    }
+
+    #[test]
     fn empty_numbered_definitions_error_like_bare() {
         // Empty Patch0: is an unresolved entry and a patch
         // that never applies; empty Source0: is unresolved.
@@ -17015,6 +17229,16 @@ mod tests {
                 "echo \"start\n",
                 "word more text here\n",
                 "end\"\n",
+            ),
+            (
+                // An unterminated %define- options token
+                // grown by continuations: the cached token
+                // decides, never a rescan of the whole head
+                // per segment.
+                "define-options",
+                "%define-eeee\\\n",
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\\\n",
+                "end\n",
             ),
             (
                 // A balanced quote inside a closed macro on
@@ -18001,6 +18225,14 @@ mod byte_content_tests {
             ),
             ("normal addition", &b"0a1,2\n> a\n> b\n"[..]),
             ("normal deletion", &b"1,2d0\n< a\n< b\n"[..]),
+            (
+                "context no-newline marker",
+                &b"*** a/foo\n--- b/foo\n***************\n*** 1 ****\n! old\n\\ No newline at end of file\n--- 1 ----\n! new\n"[..],
+            ),
+            (
+                "normal no-newline marker",
+                &b"1c1\n< old\n\\ No newline at end of file\n---\n> new\n"[..],
+            ),
             (
                 "unified addition only",
                 &b"--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+new\n"[..],

@@ -2403,7 +2403,7 @@ fn git_literal(
 }
 
 #[doc(hidden)]
-pub(crate) use opensuse_source_validator::support::md5_of_file;
+pub(crate) use opensuse_source_validator::support::{md5_of_file, md5_of_file_capped};
 
 /// Hex-encode `bytes`: sha2 0.11 returns its digest as a
 /// `hybrid_array::Array`, which does not implement `LowerHex`,

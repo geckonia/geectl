@@ -3029,10 +3029,12 @@ fn is_soft_delimiter_byte(byte: u8) -> bool {
 
 use std::io::Read as _;
 
-/// The most bytes `md5_of_file` hashes (1 GiB): the largest
-/// file a caller hashes is a source download capped at the
-/// same bound, and a file past it refuses instead of
-/// streaming without bound.
+/// The most bytes the validator hashes (1 GiB) through
+/// [`md5_of_file_capped`]: a committed file past it
+/// refuses instead of streaming without bound. Callers
+/// hashing a downloaded or pristine source of any size
+/// use [`md5_of_file`], whose regular-file and
+/// size-change guards still apply.
 #[doc(hidden)]
 pub const MAX_MD5_FILE_BYTES: u64 = 1 << 30;
 
@@ -3040,16 +3042,28 @@ pub const MAX_MD5_FILE_BYTES: u64 = 1 << 30;
 /// never sits in memory whole. The open is the guarded one
 /// the snapshot loader reads through — non-blocking and
 /// without following a symlink — and the opened file must
-/// be the regular file the path names, at most
-/// [`MAX_MD5_FILE_BYTES`] long, before any byte is read: a
-/// FIFO cannot hang the hash, a device or a link to one
-/// cannot stream into it, and a file that grows or shrinks
-/// while it is read refuses instead of hashing a size the
-/// open never saw. The read itself is capped one byte past
-/// the opened size, so growth is caught by the stream, not
-/// only by the metadata.
+/// be the regular file the path names before any byte is
+/// read: a FIFO cannot hang the hash, a device or a link
+/// to one cannot stream into it, and a file that grows or
+/// shrinks while it is read refuses instead of hashing a
+/// size the open never saw. The read itself is capped one
+/// byte past the opened size, so growth is caught by the
+/// stream, not only by the metadata. No size limit: a
+/// valid source over 1 GiB hashes like any other.
 #[doc(hidden)]
 pub fn md5_of_file(path: &Path) -> Result<String, crate::error::Error> {
+    md5_of_file_inner(path, None)
+}
+
+/// [`md5_of_file`] refusing a file over `max_bytes` from
+/// its metadata, before any byte is read: the bound the
+/// validator's committed-file hash carries.
+#[doc(hidden)]
+pub fn md5_of_file_capped(path: &Path, max_bytes: u64) -> Result<String, crate::error::Error> {
+    md5_of_file_inner(path, Some(max_bytes))
+}
+
+fn md5_of_file_inner(path: &Path, max_bytes: Option<u64>) -> Result<String, crate::error::Error> {
     let invalid = |reason: &str| {
         crate::error::Error::new(
             crate::error::ErrorKind::InvalidInput,
@@ -3093,8 +3107,10 @@ pub fn md5_of_file(path: &Path) -> Result<String, crate::error::Error> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(invalid("not a regular file"));
     }
-    if meta.len() > MAX_MD5_FILE_BYTES {
-        return Err(invalid(&format!("file exceeds {MAX_MD5_FILE_BYTES} bytes")));
+    if let Some(max_bytes) = max_bytes
+        && meta.len() > max_bytes
+    {
+        return Err(invalid(&format!("file exceeds {max_bytes} bytes")));
     }
     let mut reader = std::io::BufReader::new(file).take(meta.len() + 1);
     let mut context = md5::Context::new();
@@ -3159,12 +3175,18 @@ mod md5_tests {
         assert!(md5_of_file(dir.path()).is_err(), "directory refuses");
         // Over the cap refuses from the metadata, before
         // any read: a sparse file past the cap is enough.
+        // The cap scopes to the capped caller; the plain
+        // hash carries no size limit.
         let big = dir.path().join("big");
         let file = std::fs::File::create(&big).expect("create");
         file.set_len(MAX_MD5_FILE_BYTES + 1).expect("sparse");
         drop(file);
-        let error = md5_of_file(&big).expect_err("over cap refuses");
+        let error = md5_of_file_capped(&big, MAX_MD5_FILE_BYTES).expect_err("over cap refuses");
         assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
+        let small = dir.path().join("small");
+        std::fs::write(&small, b"hello\n").expect("write");
+        assert!(md5_of_file_capped(&small, 5).is_err(), "small cap refuses");
+        assert!(md5_of_file(&small).is_ok(), "plain hash uncapped");
     }
 
     #[cfg(unix)]

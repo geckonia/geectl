@@ -109,7 +109,7 @@ use crate::validators::{
     DirCommitted, EffectivePackage, ValidationCtx, ValidatorRegistry, ValidatorReport,
     has_pending_url_downloads, partition_findings,
 };
-use crate::working_copy::md5_of_file;
+use crate::working_copy::md5_of_file_capped;
 
 /// The default build image: Tumbleweed `latest`. One image, one
 /// target — a Leap pool build stays OBS-ONLY.
@@ -12888,7 +12888,7 @@ impl<'a> LocalBuild<'a> {
                             Ok(ServiceUrlOutcome::TooLarge)
                         } else {
                             Ok(ServiceUrlOutcome::Downloaded {
-                                md5: md5_of_file(&path)?,
+                                md5: md5_of_file_capped(&path, SOURCE_URL_MAX_BYTES)?,
                                 size,
                             })
                         }
