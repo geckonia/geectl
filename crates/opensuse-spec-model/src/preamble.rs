@@ -1425,6 +1425,37 @@ pub fn collect_spec_macros_and_tags(
             sync(snapshot, key, None);
         }
     }
+    // Poison a duplicated tag's macro under every
+    // spelling in force: the version macro answers to
+    // any case, so a `%define VERSION` standing before
+    // the duplicate must not stay definite beside the
+    // poisoned canonical name.
+    fn poison_duplicated(
+        defs: &mut HashMap<String, State>,
+        snapshot: &mut HashMap<String, Option<String>>,
+        name: &str,
+    ) {
+        let mut keys: Vec<String> = defs
+            .keys()
+            .filter(|key| {
+                key.as_str() == name
+                    || (name.eq_ignore_ascii_case("version") && key.eq_ignore_ascii_case("version"))
+            })
+            .cloned()
+            .collect();
+        if !keys.iter().any(|key| key == name) {
+            keys.push(name.to_string());
+        }
+        if name.eq_ignore_ascii_case("version") && !keys.iter().any(|key| key == "version") {
+            keys.push("version".to_string());
+        }
+        for key in keys {
+            if !matches!(defs.get(&key), Some(State::Ambiguous)) {
+                defs.insert(key.clone(), State::Guarded);
+                sync(snapshot, &key, Some(&State::Guarded));
+            }
+        }
+    }
     let mut defs: HashMap<String, State> = HashMap::new();
     let mut snapshot: HashMap<String, Option<String>> = HashMap::new();
     // Tag macros already seeded unguarded: a define or
@@ -1449,6 +1480,11 @@ pub fn collect_spec_macros_and_tags(
         std::collections::HashSet::new();
     // Plain tag keys a macro-named tag may duplicate.
     let mut macro_named_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Tag macros an unguarded duplicate tag poisoned for
+    // good: rpm rejects the spec outright, so no later
+    // define, global, or undefine resolves the macro
+    // definite again.
+    let mut duplicated_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
     #[allow(clippy::too_many_arguments)]
     fn apply_embedded_poisons(
         line: &str,
@@ -1546,6 +1582,25 @@ pub fn collect_spec_macros_and_tags(
             &mut macro_numbered_families,
         );
         if let Some(name) = spec_macro_undefinition(line) {
+            if duplicated_tags.contains(&name)
+                || (name.eq_ignore_ascii_case("version") && duplicated_tags.contains("version"))
+            {
+                // Undefining a duplicated tag's macro does
+                // not un-reject the spec: the poison stands
+                // for a later define to meet.
+                poison_duplicated(&mut defs, &mut snapshot, &name);
+                apply_embedded_poisons(
+                    line,
+                    &mut defs,
+                    &mut snapshot,
+                    &mut seeded_tags,
+                    &mut overridden_bconds,
+                    &mut macro_named_keys,
+                    &mut tag_values,
+                    &mut macro_numbered_families,
+                );
+                continue;
+            }
             seeded_tags.remove(&name);
             if !*guarded && let Some(bcond) = name.strip_prefix("with_") {
                 overridden_bconds.remove(bcond);
@@ -1568,6 +1623,27 @@ pub fn collect_spec_macros_and_tags(
             // modeled: storing the first line alone would
             // expand to truncated text.
             let poison = poison || line_continues(line);
+            if duplicated_tags.contains(&name)
+                || (name.eq_ignore_ascii_case("version") && duplicated_tags.contains("version"))
+            {
+                // A define of a duplicated tag's macro
+                // cannot launder it definite: rpm rejects
+                // the spec, so the macro stays
+                // unresolvable and anything expanding it
+                // stays unresolvable with it.
+                poison_duplicated(&mut defs, &mut snapshot, &name);
+                apply_embedded_poisons(
+                    line,
+                    &mut defs,
+                    &mut snapshot,
+                    &mut seeded_tags,
+                    &mut overridden_bconds,
+                    &mut macro_named_keys,
+                    &mut tag_values,
+                    &mut macro_numbered_families,
+                );
+                continue;
+            }
             if !*guarded && let Some(bcond) = name.strip_prefix("with_") {
                 overridden_bconds.remove(bcond);
             }
@@ -1765,13 +1841,13 @@ pub fn collect_spec_macros_and_tags(
                 // A duplicated tag is rejected by rpm, so
                 // neither value is definite: poison the
                 // macro and the frozen slot instead of
-                // keeping the first reading proven.
+                // keeping the first reading proven, and
+                // record it so no later define or undefine
+                // resolves the macro definite again.
+                duplicated_tags.insert(macro_name.clone());
                 tag_values.remove(&macro_name);
                 seeded_tags.remove(&macro_name);
-                if !matches!(defs.get(&macro_name), Some(State::Ambiguous)) {
-                    defs.insert(macro_name.clone(), State::Guarded);
-                    sync(&mut snapshot, &macro_name, Some(&State::Guarded));
-                }
+                poison_duplicated(&mut defs, &mut snapshot, &macro_name);
                 continue;
             }
             let expanded = token.and_then(|token| {
@@ -2591,6 +2667,64 @@ mod tests {
         let lines = spec_preamble_lines(spec);
         let (_defs, tag_values) = collect_spec_macros_and_tags(&lines, policy);
         frozen_spec_tag(&lines, &tag_values, macro_name)
+    }
+
+    #[test]
+    fn duplicated_tag_macro_never_resolves_definite() {
+        // rpm rejects a duplicated tag outright, so a
+        // later define, global, or undefine-then-define
+        // cannot launder the macro back to a definite
+        // reading, and a macro expanding it stays
+        // unresolvable with it.
+        for (spec, key) in [
+            (
+                "Version: 1\nVersion: 2\n%define version 3.0\n%global x %{version}\n",
+                "version",
+            ),
+            ("Version: 1\nVersion: 2\n%global version 3.0\n", "version"),
+            ("Version: 1\nVersion: 2\n%define VERSION 3.0\n", "version"),
+            (
+                "Version: 1\nVersion: 2\n%undefine version\n%define version 3.0\n",
+                "version",
+            ),
+            (
+                "%define version 0.9\nVersion: 1\nVersion: 2\n%define version 3.0\n",
+                "version",
+            ),
+            (
+                "%define VERSION 0.9\nVersion: 1\nVersion: 2\n%global x %{VERSION}\n",
+                "VERSION",
+            ),
+            (
+                "Name: foo\nName: bar\n%define name baz\n%global x %{name}\n",
+                "name",
+            ),
+            (
+                "Source0: a.tar.gz\nSource0: b.tar.gz\n%define SOURCE0 c.tar.gz\n",
+                "SOURCE0",
+            ),
+        ] {
+            for policy in [
+                MacroDuplicatePolicy::LastWins,
+                MacroDuplicatePolicy::Ambiguous,
+            ] {
+                let lines = spec_preamble_lines(spec);
+                let (defs, tag_values) = collect_spec_macros_and_tags(&lines, policy);
+                assert_eq!(defs.get(key), Some(&None), "{spec} {policy:?}");
+                assert!(!tag_values.contains_key(key), "{spec} {policy:?}");
+                // The ambiguous policy preserves %{version}
+                // literal through a snapshot by design; the
+                // version reader must not snapshot it definite.
+                if spec.contains("%global x") && policy == MacroDuplicatePolicy::LastWins {
+                    assert_eq!(defs.get("x"), Some(&None), "{spec} {policy:?}");
+                }
+            }
+        }
+        // A single tag followed by a define still resolves:
+        // the define overrides the seed, as before.
+        let lines = spec_preamble_lines("Version: 1\n%define version 3.0\n");
+        let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert_eq!(defs.get("version"), Some(&Some("3.0".to_string())));
     }
 
     #[test]
