@@ -202,12 +202,14 @@ pub fn classify_line(line: &str) -> PrjconfLine<'_> {
     PrjconfLine::Other(trimmed)
 }
 
-/// Split a string into its first whitespace-separated word
-/// and the rest after it (leading whitespace trimmed).
+/// Split a string into its first rpm-whitespace-separated
+/// word and the rest after it (leading rpm whitespace
+/// trimmed). A non-ASCII space separates nothing, matching
+/// the conditional boundary in [`classify_line`].
 fn split_first_word(s: &str) -> (&str, &str) {
-    let s = s.trim_start();
-    match s.find(char::is_whitespace) {
-        Some(idx) => (&s[..idx], s[idx..].trim_start()),
+    let s = s.trim_start_matches(is_rpm_whitespace);
+    match s.find(is_rpm_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim_start_matches(is_rpm_whitespace)),
         None => (s, ""),
     }
 }
@@ -234,7 +236,9 @@ pub struct MacroDefinition<'a> {
 /// conditional will ever reference as intended — consumers
 /// dispatch on the percent word first when that matters).
 pub fn parse_macro_definition(line: &str) -> Option<MacroDefinition<'_>> {
-    let rest = line.trim_start().strip_prefix('%')?;
+    let rest = line
+        .trim_start_matches(is_rpm_whitespace)
+        .strip_prefix('%')?;
     let (word, after) = split_first_word(rest);
     let (name, value) = if word == "define" || word == "global" {
         split_first_word(after)
@@ -246,6 +250,9 @@ pub fn parse_macro_definition(line: &str) -> Option<MacroDefinition<'_>> {
     }
     let parameterised = name.contains('(');
     let name = name.split('(').next().unwrap_or(name);
+    if name.is_empty() {
+        return None;
+    }
     Some(MacroDefinition {
         name,
         value,
@@ -253,6 +260,7 @@ pub fn parse_macro_definition(line: &str) -> Option<MacroDefinition<'_>> {
     })
 }
 
+/// A macro table: defined names with their raw values, plus names
 /// whose value cannot be known (defined inside a branch the evaluator
 /// could not resolve, or parameterised). Any use of an unknown name
 /// makes the expansion unevaluatable.
@@ -341,7 +349,10 @@ impl PrjconfMacros {
     /// Evaluate one conditional directive's argument.
     /// `%ifarch` / `%ifnarch` match `arch` against the
     /// macro-expanded list; `%ifos` / `%ifnos` match
-    /// `_target_os` (`linux` unless redefined) the same way.
+    /// `_target_os` the same way: its value is expanded
+    /// before matching, an unknown `_target_os` is
+    /// unevaluatable, and only an absent one defaults to
+    /// `linux`.
     /// An empty argument is [`ConditionError::MissingArgument`]
     /// for every form that takes one — an arch-blind or
     /// expression-less branch is never silently selected.
@@ -356,14 +367,14 @@ impl PrjconfMacros {
     ) -> Result<bool, ConditionError> {
         match kind {
             ConditionalKind::If | ConditionalKind::Elif => {
-                if argument.trim().is_empty() {
+                if argument.trim_matches(is_rpm_whitespace).is_empty() {
                     return Err(ConditionError::MissingArgument);
                 }
                 self.eval_condition(argument)
                     .map_err(ConditionError::Unevaluatable)
             }
             ConditionalKind::IfArch | ConditionalKind::ElifArch | ConditionalKind::IfNArch => {
-                if argument.trim().is_empty() {
+                if argument.trim_matches(is_rpm_whitespace).is_empty() {
                     return Err(ConditionError::MissingArgument);
                 }
                 let expanded = self
@@ -377,13 +388,20 @@ impl PrjconfMacros {
                 })
             }
             ConditionalKind::IfOs | ConditionalKind::ElifOs | ConditionalKind::IfNoOs => {
-                if argument.trim().is_empty() {
+                if argument.trim_matches(is_rpm_whitespace).is_empty() {
                     return Err(ConditionError::MissingArgument);
                 }
                 let expanded = self
                     .expand(argument)
                     .map_err(ConditionError::Unevaluatable)?;
-                let os = self.get("_target_os").unwrap_or("linux");
+                let os = if self.is_unknown("_target_os") {
+                    return Err(ConditionError::Unevaluatable(Unevaluatable));
+                } else if self.get("_target_os").is_some() {
+                    self.expand("%{_target_os}")
+                        .map_err(ConditionError::Unevaluatable)?
+                } else {
+                    "linux".to_string()
+                };
                 let listed = expanded.split_whitespace().any(|o| o == os);
                 Ok(if kind == ConditionalKind::IfNoOs {
                     !listed
@@ -420,6 +438,7 @@ impl PrjconfMacros {
     }
 }
 
+/// The macro expansion failed because a referenced name is undefined,
 /// unknown, or uses a form the evaluator does not model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unevaluatable;
@@ -1148,6 +1167,15 @@ mod tests {
             classify_line("just words"),
             PrjconfLine::Other("just words")
         );
+        // A glued non-ASCII separator is not rpm whitespace:
+        // no conditional, and no `define` word either.
+        assert_eq!(
+            classify_line("%define\u{a0}flavor plain"),
+            PrjconfLine::PercentLine {
+                word: "define\u{a0}flavor",
+                argument: "plain",
+            }
+        );
     }
 
     #[test]
@@ -1186,6 +1214,18 @@ mod tests {
         );
         assert_eq!(parse_macro_definition("Prefer: foo"), None);
         assert_eq!(parse_macro_definition("%define"), None);
+        // A parameterised shape with no base name defines
+        // nothing.
+        assert_eq!(parse_macro_definition("%define (x) v"), None);
+        assert_eq!(parse_macro_definition("%(x) v"), None);
+        // Non-ASCII whitespace does not separate `define`
+        // from the name, nor indent the line: `flavor` is
+        // not defined by either line.
+        assert_eq!(
+            parse_macro_definition("%define\u{a0}flavor plain").map(|definition| definition.name),
+            Some("define\u{a0}flavor")
+        );
+        assert_eq!(parse_macro_definition("\u{a0}%define flavor plain"), None);
     }
 
     #[test]
@@ -1323,6 +1363,70 @@ mod tests {
             table.eval_conditional(ConditionalKind::Else, "", "x86_64"),
             Err(ConditionError::Unevaluatable(_))
         ));
+        // A non-ASCII space is not rpm whitespace, so it is
+        // an (unevaluatable) argument, not a missing one.
+        assert!(matches!(
+            table.eval_conditional(ConditionalKind::If, "\u{a0}", "x86_64"),
+            Err(ConditionError::Unevaluatable(_))
+        ));
+    }
+
+    #[test]
+    fn eval_conditional_target_os_unknown_and_indirect() {
+        // `_target_os` marked unknown (defined or undefined
+        // inside an uncertain segment): `%ifos` / `%ifnos`
+        // are unevaluatable, never defaulted to `linux`.
+        let mut unknown = PrjconfMacros::with_std_macros("x86_64");
+        unknown.mark_unknown("_target_os");
+        for kind in [
+            ConditionalKind::IfOs,
+            ConditionalKind::ElifOs,
+            ConditionalKind::IfNoOs,
+        ] {
+            assert!(
+                matches!(
+                    unknown.eval_conditional(kind, "linux", "x86_64"),
+                    Err(ConditionError::Unevaluatable(_))
+                ),
+                "{kind:?}"
+            );
+        }
+        // An indirect `_target_os` value is expanded before
+        // matching, not compared raw.
+        let mut indirect = PrjconfMacros::with_std_macros("x86_64");
+        indirect.define("_repository", "images");
+        indirect.define("_target_os", "%{_repository}");
+        assert_eq!(
+            indirect.eval_conditional(ConditionalKind::IfOs, "images", "x86_64"),
+            Ok(true)
+        );
+        assert_eq!(
+            indirect.eval_conditional(ConditionalKind::IfOs, "linux", "x86_64"),
+            Ok(false)
+        );
+        assert_eq!(
+            indirect.eval_conditional(ConditionalKind::IfNoOs, "images", "x86_64"),
+            Ok(false)
+        );
+        // An indirect value referencing an undefined name is
+        // unevaluatable, not a silent non-match.
+        let mut dangling = PrjconfMacros::with_std_macros("x86_64");
+        dangling.define("_target_os", "%{_repository}");
+        assert!(matches!(
+            dangling.eval_conditional(ConditionalKind::IfNoOs, "images", "x86_64"),
+            Err(ConditionError::Unevaluatable(_))
+        ));
+        // Absent `_target_os` keeps the documented `linux`
+        // default.
+        let bare = PrjconfMacros::new();
+        assert_eq!(
+            bare.eval_conditional(ConditionalKind::IfOs, "linux", "x86_64"),
+            Ok(true)
+        );
+        assert_eq!(
+            bare.eval_conditional(ConditionalKind::IfNoOs, "linux", "x86_64"),
+            Ok(false)
+        );
     }
 
     #[test]
