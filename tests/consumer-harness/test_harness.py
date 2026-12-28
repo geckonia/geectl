@@ -6,10 +6,11 @@ Run: python3 -m unittest discover -s tests/consumer-harness -p "test_*.py" -v
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -56,12 +57,23 @@ class LoopbackValidationTest(unittest.TestCase):
         self.assertEqual(
             seed.validate_scmsync_base("http://127.0.0.1:3121/"),
             "http://127.0.0.1:3121")
+        # Digit-start container names stay valid.
+        self.assertEqual(
+            seed.validate_scmsync_base("http://9stack-gitea:3000"),
+            "http://9stack-gitea:3000")
         for url in (
             "http://src.opensuse.org:3000",
             "https://geectl-consumer-gitea:3000",
             "http://geectl-consumer-gitea",
             "http://geectl-consumer-gitea:3000/path",
             "http://user@geectl-consumer-gitea:3000",
+            # Integer/hex IP spellings: resolvers read these as
+            # addresses (2130706433 and 0x7f000001 are 127.0.0.1),
+            # never as this stack's container name.
+            "http://2130706433:3000",
+            "http://0x7f000001:3000",
+            "http://0X7F000001:3000",
+            "http://134744072:3000",
         ):
             with self.assertRaises(seed.SeedError, msg=url):
                 seed.validate_scmsync_base(url)
@@ -72,8 +84,8 @@ class FetchProxyTest(unittest.TestCase):
         # The opener must carry an empty ProxyHandler even when the
         # environment names a proxy: loopback reads carry credentials
         # and decide foreign-state refusals.
-        with mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9"}):
-            with mock.patch.object(seed.urllib.request, "build_opener") as build:
+        with unittest.mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9"}):
+            with unittest.mock.patch.object(seed.urllib.request, "build_opener") as build:
                 seed.make_fetch("http://127.0.0.1:3120", "Admin", "opensuse")
         handler = build.call_args[0][0]
         self.assertIsInstance(handler, seed.urllib.request.ProxyHandler)
@@ -91,7 +103,9 @@ class FakeInstance:
     def __init__(self):
         self.state = {}
         self.calls = []
-        self.gitea_state = {}
+        self.gitea_state = {
+            "/api/v1/user": (200, json.dumps({"login": "geectl"})),
+        }
         self.gitea_calls = []
         self.git_heads = []
 
@@ -291,6 +305,27 @@ class GitSeedTest(unittest.TestCase):
         self.assertEqual(fake.calls, [])
         self.assertEqual(fake.gitea_calls, [])
 
+    def test_foreign_gitea_token_login_refuses_pre_write(self):
+        fake = FakeInstance()
+        fake.gitea_state["/api/v1/user"] = (
+            200, json.dumps({"login": "someone-else"}))
+        with tempfile.TemporaryDirectory() as workdir:
+            with self.assertRaises(seed.SeedError):
+                make_seeder(fake, **git_kwargs(fake)).seed(workdir)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(fake.gitea_calls, [])
+
+    def test_unverified_gitea_token_refuses_pre_write(self):
+        for status, body in ((401, "bad token"), (200, "not json"),
+                             (200, json.dumps(["geectl"]))):
+            fake = FakeInstance()
+            fake.gitea_state["/api/v1/user"] = (status, body)
+            with tempfile.TemporaryDirectory() as workdir:
+                with self.assertRaises(seed.SeedError, msg=body):
+                    make_seeder(fake, **git_kwargs(fake)).seed(workdir)
+            self.assertEqual(fake.calls, [])
+            self.assertEqual(fake.gitea_calls, [])
+
     def test_git_package_wired_elsewhere_refuses_pre_write(self):
         fake = FakeInstance()
         fake.state["/source/consumer-devel/consumer-pkg-git/_meta"] = (
@@ -390,6 +425,166 @@ class WorkerSeedTest(unittest.TestCase):
             with self.assertRaises(seed.SeedError):
                 make_seeder(fake, **self.worker_kwargs()).seed(workdir)
         self.assertEqual(fake.calls, [])
+
+
+class CleanEnvTest(unittest.TestCase):
+    def test_clean_env_strips_git_and_proxy_state(self):
+        polluted = {
+            "GIT_DIR": "/evil/.git",
+            "GIT_WORK_TREE": "/evil",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "url.https://example.invalid/.insteadOf",
+            "GIT_ASKPASS": "/evil/askpass",
+            "GEECTL_OBS_PASSWORD": "secret",
+            "http_proxy": "http://127.0.0.1:9",
+        }
+        with unittest.mock.patch.dict(os.environ, polluted):
+            env = seed._clean_env("/tmp/home", {"GIT_ASKPASS": "/ours"})
+        for key in polluted:
+            if key != "GIT_ASKPASS":
+                self.assertNotIn(key, env)
+        self.assertEqual(env["GIT_ASKPASS"], "/ours")
+        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(env["HOME"], "/tmp/home")
+
+
+class HarnessEnvContractTest(unittest.TestCase):
+    def test_harness_exports_validated_git_head(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "harness.sh")
+        with open(path, encoding="utf-8") as handle:
+            script = handle.read()
+        self.assertIn('["git"]["head"]', script)
+        self.assertIn("CONSUMER_HARNESS_GIT_HEAD=%q", script)
+        self.assertIn("non-hex git head", script)
+
+
+def _git(cwd, *args, env=None):
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True,
+                   capture_output=True, text=True)
+
+
+class RealGitSeedTest(unittest.TestCase):
+    """make_git_seed against a local bare repo (push_url seam)."""
+
+    FILES = {"consumer-pkg-git.spec": "Name: consumer-pkg-git\n",
+             "consumer-pkg-git.changes": "changes\n"}
+
+    def _seed_fn(self, tmp, bare):
+        token = os.path.join(tmp, "token")
+        with open(token, "w", encoding="utf-8") as handle:
+            handle.write("unused-locally\n")
+        home = os.path.join(tmp, "home")
+        os.makedirs(home, exist_ok=True)
+        return seed.make_git_seed(
+            "http://127.0.0.1:1", token, "geectl", home, push_url=bare)
+
+    def _bare(self, tmp, branch="main"):
+        bare = os.path.join(tmp, "repo.git")
+        _git(tmp, "init", "--bare", "-b", branch, bare)
+        return bare
+
+    def _foreign_commit(self, tmp, bare, branch, mutate):
+        work = os.path.join(tmp, "work")
+        _git(tmp, "clone", bare, work)
+        env = dict(os.environ, GIT_AUTHOR_NAME="x",
+                   GIT_AUTHOR_EMAIL="x@example.invalid",
+                   GIT_COMMITTER_NAME="x",
+                   GIT_COMMITTER_EMAIL="x@example.invalid",
+                   GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        _git(work, "checkout", "-B", branch, env=env)
+        mutate(work)
+        _git(work, "add", "-A", env=env)
+        _git(work, "commit", "-m", "foreign", env=env)
+        _git(work, "push", "origin", branch, env=env)
+        return work, env
+
+    def test_push_then_reuse_is_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = self._bare(tmp)
+            git_seed = self._seed_fn(tmp, bare)
+            # Inherited GIT_DIR must not redirect the seed.
+            with unittest.mock.patch.dict(
+                    os.environ, {"GIT_DIR": os.path.join(tmp, "evil")}):
+                head = git_seed(dict(self.FILES))
+                self.assertEqual(git_seed(dict(self.FILES)), head)
+            self.assertEqual(len(head), 40)
+
+    def test_foreign_branch_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = self._bare(tmp, branch="master")
+
+            def mutate(work):
+                with open(os.path.join(work, "consumer-pkg-git.spec"),
+                          "w", encoding="utf-8") as handle:
+                    handle.write("Name: foreign\n")
+            self._foreign_commit(tmp, bare, "master", mutate)
+            with self.assertRaises(seed.SeedError):
+                self._seed_fn(tmp, bare)(dict(self.FILES))
+
+    def test_extra_tracked_file_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = self._bare(tmp)
+
+            def mutate(work):
+                for name, content in self.FILES.items():
+                    with open(os.path.join(work, name), "w",
+                              encoding="utf-8") as handle:
+                        handle.write(content)
+                with open(os.path.join(work, "foreign.spec"), "w",
+                          encoding="utf-8") as handle:
+                    handle.write("Name: foreign\n")
+            self._foreign_commit(tmp, bare, "main", mutate)
+            with self.assertRaises(seed.SeedError):
+                self._seed_fn(tmp, bare)(dict(self.FILES))
+
+    def test_symlinked_fixture_file_refuses_without_following(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = self._bare(tmp)
+            sentinel = os.path.join(tmp, "sentinel")
+            with open(sentinel, "w", encoding="utf-8") as handle:
+                handle.write("untouched\n")
+
+            def mutate(work):
+                os.symlink(sentinel,
+                           os.path.join(work, "consumer-pkg-git.spec"))
+                with open(os.path.join(work, "consumer-pkg-git.changes"),
+                          "w", encoding="utf-8") as handle:
+                    handle.write("changes\n")
+            self._foreign_commit(tmp, bare, "main", mutate)
+            with self.assertRaises(seed.SeedError):
+                self._seed_fn(tmp, bare)(dict(self.FILES))
+            with open(sentinel, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "untouched\n")
+
+    def test_executable_fixture_entry_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = self._bare(tmp)
+
+            def mutate(work):
+                for name, content in self.FILES.items():
+                    path = os.path.join(work, name)
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write(content)
+                os.chmod(os.path.join(work, "consumer-pkg-git.spec"), 0o755)
+            self._foreign_commit(tmp, bare, "main", mutate)
+            with self.assertRaises(seed.SeedError):
+                self._seed_fn(tmp, bare)(dict(self.FILES))
+
+    def test_foreign_tag_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = self._bare(tmp)
+            git_seed = self._seed_fn(tmp, bare)
+            git_seed(dict(self.FILES))
+            work = os.path.join(tmp, "work")
+            _git(tmp, "clone", bare, work)
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1",
+                       GIT_CONFIG_GLOBAL=os.devnull)
+            _git(work, "tag", "v1", env=env)
+            _git(work, "push", "origin", "v1", env=env)
+            with self.assertRaises(seed.SeedError):
+                git_seed(dict(self.FILES))
 
 
 if __name__ == "__main__":

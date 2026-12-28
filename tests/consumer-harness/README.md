@@ -78,14 +78,22 @@ Seeding is fail-closed:
 
 - `seed.py` only accepts bare `http://` loopback OBS/Gitea bases
   and a scmsync base naming loopback or this stack's single-label
-  Gitea container, refusing anything else before any request, so it
-  cannot seed a live instance. State-check reads never honour
-  proxy environment variables.
+  Gitea container (integer/hex IP spellings such as `2130706433`
+  or `0x7f000001` are refused; a digit-start name such as
+  `9stack-gitea` is valid), refusing anything else before any
+  request, so it cannot seed a live instance. State-check reads
+  never honour proxy environment variables, and subprocesses run
+  with a hermetic environment (no inherited `GIT_*` or
+  system/global git config).
 - All fixture state is preflighted before the first mutation: a
   project or package whose parsed `<title>` is not exactly the
-  harness marker, a git package wired to another repo, a foreign
-  Gitea repo, repository or prjconf, or an unreadable state is
-  refused pre-write, never overwritten.
+  harness marker, a git package wired to another repo, a Gitea
+  token belonging to another login, a foreign Gitea repo,
+  repository or prjconf, or an unreadable state is refused
+  pre-write, never overwritten. The git seed refuses a repo
+  carrying foreign branches, tags, extra tracked files, or
+  non-regular (symlink/gitlink/executable) entries before writing
+  any fixture file.
 - `harness.sh up` refuses a busy port and refuses to replace its
   own Gitea container/volume found on any runtime that could hold
   them (explicit `CONTAINER`, docker, podman). `down` only tears
@@ -139,6 +147,7 @@ branching, request and scmsync legs do not need it.
 | `SCMSYNC_GITEA_URL` | backend-facing Gitea base (`http://geectl-consumer-gitea:3000`) |
 | `CONSUMER_HARNESS_SEED_PROJECTS` / `_PACKAGES` | seeded names, comma-separated |
 | `CONSUMER_HARNESS_GIT_PACKAGE` / `_GIT_REPO` | git-backed package / repo |
+| `CONSUMER_HARNESS_GIT_HEAD` | pushed git fixture HEAD the bridge synced |
 | `CONSUMER_HARNESS_WORKER` | `1` when the worker leg ran |
 | `CONSUMER_HARNESS_BUILD_REPOSITORY` | worker leg only: `consumer-devel/standard/<arch>` |
 | `CONSUMER_HARNESS_SR_ID` | the seeded open submit request |
