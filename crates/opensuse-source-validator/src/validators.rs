@@ -3241,17 +3241,18 @@ fn built_packages(view: &EffectivePackage) -> BuiltPackages {
 /// A package reference naming a package the spec does not build
 /// is stale — the server declines the submission over it, so
 /// the gate refuses it first, one error per stale name. The
-/// judged shapes are the plausible ones: an unindented package
-/// name (a leading `+` allowed), and the `package <name>`
-/// segment of an `arch`/`targetarch`/`targettype` directive.
-/// Comments and blank lines are ignored; indented lines are
-/// directives for the package above them (`requires`,
-/// `provides`, `+/path`, ...) and name no built package;
-/// `arch`/`targettype`/`targetarch`/`targetname` lines are
-/// configuration, not references. Anything else unindented —
-/// a multi-token line, a placeholder or macro name — is
-/// reported skipped with its line, never silently passed and
-/// never guessed at. A view carrying `baselibs.conf` without
+/// judged shapes are every naming form the directive grammar
+/// models — bare (a leading `+` allowed), `package <name>`,
+/// prefixed, and indented naming — and every `package <name>`
+/// segment of a configuration directive. Comments and blank
+/// lines are ignored; indented or prefixed directive, filter,
+/// and `block!` lines name no built package, and header
+/// configuration naming no package (prefixes alone, the
+/// `arch <src> <dst>` pair, a `targetname` template) is not a
+/// reference. Anything else — a multi-token line naming no
+/// plain package, a placeholder or macro name — is reported
+/// skipped with its line, never silently passed and never
+/// guessed at. A view carrying `baselibs.conf` without
 /// its bytes, non-UTF-8 content, and a built-package set that
 /// cannot be trusted complete likewise report skipped.
 pub struct BaselibsValidator;
@@ -3304,7 +3305,7 @@ fn baselibs_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
                         echo_spec_token(&token)
                     ),
                     BaselibsUnjudgedReason::MultiTokenLine => format!(
-                        "skipped: baselibs: baselibs.conf:{line_no}: a multi-token line outside the arch/targettype/targetarch/targetname directives was not judged"
+                        "skipped: baselibs: baselibs.conf:{line_no}: a multi-token line that names no plain package was not judged"
                     ),
                 });
             }
