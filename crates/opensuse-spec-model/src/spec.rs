@@ -3299,15 +3299,25 @@ pub(crate) fn consume_macro_number(mut rest: &str) -> Option<&str> {
     while rest.starts_with('%') {
         if !rest[1..].starts_with(['{', '(']) {
             // Bare macro number (`Patch%n:`): the macro name
-            // attaches to the tag like the braced form.
-            let name_len = rest[1..]
+            // attaches to the tag like the braced form. A
+            // conditional marker may stand before the name
+            // in either order (`Patch%?n:`, `Patch%!?n:`,
+            // `Patch%?!n:`), as the tag scanner reads it.
+            let name_start = if rest[1..].starts_with("!?") || rest[1..].starts_with("?!") {
+                3
+            } else if rest[1..].starts_with(['?', '!']) {
+                2
+            } else {
+                1
+            };
+            let name_len = rest[name_start..]
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
                 .count();
             if name_len == 0 {
                 return None;
             }
-            rest = &rest[1 + name_len..];
+            rest = &rest[name_start + name_len..];
             continue;
         }
         // The document span model owns where the macro
@@ -5309,6 +5319,16 @@ mod tests {
         assert_eq!(definition.value, "a.patch");
         let definition = numbered_tag_definition("Patch%{n}: a.patch", "Patch").unwrap();
         assert!(matches!(definition.number, TagNumber::Macro));
+        // Bare conditional numbers read in either marker
+        // order, as the tag scanner reads them.
+        for line in [
+            "Patch%?n: a.patch",
+            "Patch%!?n: a.patch",
+            "Patch%?!n: a.patch",
+        ] {
+            let definition = numbered_tag_definition(line, "Patch").unwrap();
+            assert!(matches!(definition.number, TagNumber::Macro), "{line}");
+        }
         assert_eq!(definition.value, "a.patch");
         let definition = numbered_tag_definition("Patch0: a.patch \\", "Patch").unwrap();
         assert_eq!(definition.value, "a.patch");
