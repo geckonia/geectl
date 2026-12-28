@@ -739,6 +739,22 @@ fn classify_send_error_in_phase(
         }
         ureq::Error::Io(io_error) => {
             let pre_send = phase_pre_send || io_error_is_pre_send(io_error.kind());
+            // A post-send `InvalidData` is the server speaking
+            // malformed HTTP (ureq-proto rejects bad transfer
+            // framing before the response reaches the caller):
+            // a deterministic server error, never a transient
+            // network failure worth retrying. Pre-send shapes
+            // keep the caller kind: a proxy or handshake speaking
+            // garbage is classified by phase above.
+            if !pre_send && io_error.kind() == std::io::ErrorKind::InvalidData {
+                return ClassifiedSendError {
+                    kind: ErrorKind::ServerError,
+                    label: "server error",
+                    message: io_error.to_string(),
+                    ambiguous: true,
+                    retry: SendRetry::Immediate,
+                };
+            }
             ClassifiedSendError {
                 kind: io_error_kind,
                 label: "network error",
@@ -756,7 +772,14 @@ fn classify_send_error_in_phase(
                 label,
                 message: other.to_string(),
                 ambiguous: !pre_send && matches!(kind, ErrorKind::Timeout | ErrorKind::ServerError),
-                retry: if ureq_error_is_deterministic_pre_send(other) {
+                // A protocol error is the server speaking
+                // malformed HTTP (bad transfer framing, invalid
+                // chunked coding): deterministic, so retrying
+                // only repeats the refusal — and masks it behind
+                // whatever the retry hits.
+                retry: if ureq_error_is_deterministic_pre_send(other)
+                    || matches!(other, ureq::Error::Protocol(_))
+                {
                     SendRetry::Immediate
                 } else {
                     SendRetry::Retry
@@ -823,6 +846,10 @@ fn is_read_timeout(e: &std::io::Error) -> bool {
 fn body_read_error(e: std::io::Error) -> GeectlError {
     let kind = if is_read_timeout(&e) {
         ErrorKind::Timeout
+    } else if e.kind() == std::io::ErrorKind::InvalidData {
+        // Malformed chunk framing or corrupt coded body: the
+        // server sent bytes that are not the representation.
+        ErrorKind::ServerError
     } else {
         ErrorKind::NetworkError
     };
@@ -859,6 +886,8 @@ fn download_io_error(phase: DownloadIoPhase, path: &Path, e: &std::io::Error) ->
         DownloadIoPhase::Read => {
             let kind = if is_read_timeout(e) {
                 ErrorKind::Timeout
+            } else if e.kind() == std::io::ErrorKind::InvalidData {
+                ErrorKind::ServerError
             } else {
                 ErrorKind::NetworkError
             };
@@ -1442,16 +1471,20 @@ pub(crate) fn source_agent(total: Duration) -> ureq::Agent {
 /// decision at the call site.
 const SOURCE_MAX_REDIRECTS: u32 = 10;
 
-/// Attach the `NO_PROXY` list to a parsed proxy. `Proxy::new`
-/// carries no list, so the proxy is rebuilt through the
-/// builder from its parsed parts — protocol, host, port,
-/// credentials, resolve target — with each comma-separated
-/// entry added verbatim: surrounding spaces are not trimmed,
-/// matching ureq's environment read.
+/// Attach the `NO_PROXY` list to a parsed proxy and force
+/// CONNECT tunnelling. `Proxy::new` carries no list, so the
+/// proxy is rebuilt through the builder from its parsed
+/// parts — protocol, host, port, credentials, resolve
+/// target — with each comma-separated entry added verbatim:
+/// surrounding spaces are not trimmed, matching ureq's
+/// environment read. Tunnelling is forced for every request:
+/// ureq 3.6.1 forwards plain HTTP through HTTP(S) proxies in
+/// absolute-form by default, which changes what the proxy
+/// sees, who resolves the target, and how proxy errors
+/// surface; geectl has always tunnelled with CONNECT, and
+/// the recording transport relies on the CONNECT response
+/// being consumed by the inner connector.
 fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> ureq::Proxy {
-    let Some(no_proxy) = no_proxy else {
-        return proxy;
-    };
     let host = if proxy.host().contains(':') && !proxy.host().starts_with('[') {
         format!("[{}]", proxy.host())
     } else {
@@ -1460,6 +1493,7 @@ fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> ureq::Proxy {
     let mut builder = ureq::Proxy::builder(proxy.protocol())
         .host(&host)
         .port(proxy.port())
+        .force_tunnel(true)
         .resolve_target(proxy.resolve_target());
     if let Some(username) = proxy.username() {
         builder = builder.username(username);
@@ -1467,8 +1501,10 @@ fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> ureq::Proxy {
     if let Some(password) = proxy.password() {
         builder = builder.password(password);
     }
-    for entry in no_proxy.split(',') {
-        builder = builder.no_proxy(entry);
+    if let Some(no_proxy) = no_proxy {
+        for entry in no_proxy.split(',') {
+            builder = builder.no_proxy(entry);
+        }
     }
     // The parts came from a parsed proxy, so the rebuild
     // parses: a failure here is a ureq invariant break, and
@@ -5495,8 +5531,18 @@ pub(crate) mod tests {
         // shape is ambiguous.
         assert_eq!(
             classify(&io(IoKind::InvalidData)),
-            (false, ErrorKind::ServerError, SendRetry::Retry, true)
+            (false, ErrorKind::ServerError, SendRetry::Immediate, true)
         );
+        // The same shape with a read's io kind is still a
+        // server error: malformed HTTP framing from the server
+        // is not a transient network failure.
+        let read_classify = classify_send_error(
+            &io(IoKind::InvalidData),
+            ErrorKind::NetworkError,
+            "https://example.com/x",
+        );
+        assert_eq!(read_classify.kind, ErrorKind::ServerError);
+        assert_eq!(read_classify.retry, SendRetry::Immediate);
         assert_eq!(
             classify(&connect_phase_error(io(IoKind::UnexpectedEof))),
             (true, ErrorKind::ServerError, SendRetry::Retry, false)
@@ -7071,8 +7117,8 @@ pub(crate) mod tests {
         let err = outcome.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
-            err.to_string().contains("HTTP/1.0"),
-            "refusal names the version: {err}"
+            err.to_string().contains("transfer-encoding"),
+            "refusal names the transfer-encoding: {err}"
         );
     }
 
@@ -7291,8 +7337,8 @@ pub(crate) mod tests {
         let err = outcome.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
-            err.to_string().contains("more than once"),
-            "refusal names the repetition: {err}"
+            err.to_string().contains("transfer-encoding"),
+            "refusal names the transfer-encoding: {err}"
         );
     }
 
@@ -7316,8 +7362,8 @@ pub(crate) mod tests {
         let err = outcome.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
-            err.to_string().contains("more than once"),
-            "refusal names the repetition: {err}"
+            err.to_string().contains("transfer-encoding"),
+            "refusal names the transfer-encoding: {err}"
         );
     }
 
@@ -7339,8 +7385,8 @@ pub(crate) mod tests {
         let err = outcome.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
-            err.to_string().contains("more than once"),
-            "refusal names the repetition: {err}"
+            err.to_string().contains("transfer-encoding"),
+            "refusal names the transfer-encoding: {err}"
         );
     }
 
@@ -7364,8 +7410,8 @@ pub(crate) mod tests {
         let err = outcome.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
-            err.to_string().contains("unsupported transfer coding"),
-            "refusal names the coding: {err}"
+            err.to_string().contains("transfer-encoding"),
+            "refusal names the transfer-encoding: {err}"
         );
     }
 
@@ -7383,8 +7429,8 @@ pub(crate) mod tests {
         let err = outcome.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
-            err.to_string().contains("unsupported transfer coding"),
-            "refusal names the coding: {err}"
+            err.to_string().contains("transfer-encoding"),
+            "refusal names the transfer-encoding: {err}"
         );
     }
 
@@ -13795,7 +13841,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(ureq::Proxy::new(&proxy_url).unwrap()),
+            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
         )
         .unwrap();
         assert_eq!(client.get("http://example.com/test").unwrap(), "proxied");
@@ -13827,7 +13873,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(ureq::Proxy::new(&proxy_url).unwrap()),
+            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
         )
         .unwrap();
         let outcome = client.get_bytes_with_headers(
@@ -13869,7 +13915,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(ureq::Proxy::new(&proxy_url).unwrap()),
+            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
         )
         .unwrap();
         let err = client
@@ -13949,6 +13995,9 @@ pub(crate) mod tests {
             let proxy = client.agent.config().proxy().expect("a proxy");
             assert_eq!(proxy.host(), "127.0.0.1");
             assert_eq!(proxy.port(), 9);
+            // Plain HTTP tunnels with CONNECT, as before ureq
+            // 3.6.1 made absolute-form forwarding the default.
+            assert!(proxy.force_tunnel());
         }
         {
             let _all = RestoreVar::set("ALL_PROXY", "http://[::1");
@@ -14008,7 +14057,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(ureq::Proxy::new(&proxy_url).unwrap()),
+            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
         )
         .unwrap();
         let target = LoopbackServer::serve("hello");
@@ -14144,7 +14193,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(ureq::Proxy::new(&proxy_url).unwrap()),
+            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
         )
         .unwrap();
         assert_eq!(client.get("http://127.0.0.1:9/test").unwrap(), "proxied");
@@ -14243,7 +14292,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(ureq::Proxy::new(&proxy_url).unwrap()),
+            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
         )
         .unwrap();
         assert_eq!(client.get("http://127.0.0.1:9/test").unwrap(), "proxied");
@@ -14265,7 +14314,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(ureq::Proxy::new(&proxy_url).unwrap()),
+            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
         )
         .unwrap();
         assert_eq!(client.get("http://example.com/test").unwrap(), "proxied");
@@ -14286,7 +14335,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(ureq::Proxy::new(&proxy_url).unwrap()),
+            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
         )
         .unwrap();
         assert_eq!(client.get("http://[::1]:9/test").unwrap(), "proxied");
