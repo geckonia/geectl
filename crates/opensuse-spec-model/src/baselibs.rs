@@ -442,10 +442,17 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
         if is_collected_name(line, deb) {
             section = BaselibsSection::Named(line.to_owned());
             section_prefixes = BaselibsPrefixes::default();
-            conf.named.push(BaselibsNamed {
+            // An identical naming is one entry whichever
+            // form spells it, bare included: a bare name
+            // and the same `package <name>` are the same
+            // naming, not two.
+            let named = BaselibsNamed {
                 name: line.to_owned(),
                 prefixes: BaselibsPrefixes::default(),
-            });
+            };
+            if named_seen.insert(named.clone()) {
+                conf.named.push(named);
+            }
             continue;
         }
         let mut tokens: Vec<&str> = line.split_whitespace().collect();
@@ -460,14 +467,21 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
             None
         };
         if let Some((source, start)) = targets_at {
-            let malformed_target = tokens[start..].iter().any(|target| {
-                target.contains('<')
-                    || target.starts_with(':')
-                    || (target.matches(':').count() > 1 && !target.contains(','))
-            });
+            // A target is `<arch>` or `<arch>:<type>`, each
+            // part a plain arch-shaped token: an empty
+            // type, a second colon, a comma (stock splits
+            // the list on whitespace only, so a comma list
+            // is one malformed token, not two targets), or
+            // a placeholder makes the whole declaration
+            // unrecognised instead of a definite target no
+            // generation can match. The source arch is
+            // judged the same way.
+            let malformed_target = tokens[start..]
+                .iter()
+                .any(|target| !is_target_token(target));
             if start == tokens.len()
                 || malformed_target
-                || source.as_deref().is_some_and(|arch| arch.contains('<'))
+                || source.as_deref().is_some_and(|arch| !is_arch_token(arch))
             {
                 conf.unrecognised.push(BaselibsUnrecognised {
                     section: section.clone(),
@@ -475,9 +489,6 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
                 });
                 continue;
             }
-            // Stock splits the target list on whitespace
-            // only; a comma stays part of the one target
-            // token.
             for target in &tokens[start..] {
                 let (target_arch, target_type) = match target.split_once(':') {
                     Some((target_arch, target_type)) => (target_arch, target_type),
@@ -497,7 +508,9 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
         // prefix stays in the line and makes it
         // unrecognised below instead of narrowing by a
         // grammar stock does not have. A substitution value
-        // (`<targettype>`) is likewise unmodelled. A line of
+        // (`<targettype>`) or a value no arch or target
+        // type can spell (a colon or comma in it) is
+        // likewise unmodelled. A line of
         // prefixes alone names and narrows nothing: it is
         // recorded unrecognised below, never dropped, so
         // the following naming cannot apply unnarrowed in
@@ -506,7 +519,7 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
         let mut unmodelled_prefix = false;
         for kind in ["arch", "targettype", "targetarch"] {
             if tokens.len() >= 2 && tokens[0] == kind {
-                if tokens[1].contains('<') {
+                if !is_arch_token(tokens[1]) {
                     unmodelled_prefix = true;
                     break;
                 }
@@ -675,6 +688,31 @@ fn strip_trailing_comment(line: &str) -> &str {
     }
 }
 
+/// Whether a token is shaped like an architecture or
+/// target type: alphanumerics, `_`, `-`, and `+`, never
+/// empty. A colon, comma, slash, or placeholder in the
+/// token is a shape no arch or type spells, so a line
+/// carrying it is unrecognised or unjudged rather than
+/// definite under a value nothing can match.
+fn is_arch_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+}
+
+/// Whether a `targets` token is `<arch>` or
+/// `<arch>:<type>` with both parts arch-shaped: exactly
+/// the declaration grammar, so an empty type, a second
+/// colon, or a comma refuses instead of recording a
+/// definite target with a type no generation carries.
+fn is_target_token(value: &str) -> bool {
+    match value.split_once(':') {
+        Some((arch, target_type)) => is_arch_token(arch) && is_arch_token(target_type),
+        None => is_arch_token(value),
+    }
+}
+
 /// The package-name charset `mkbaselibs` collects rpm
 /// names in (`get_pkgnames`): `[-+_a-zA-Z0-9]+`, no dot
 /// and no first-character restriction — the dotted charset
@@ -829,10 +867,9 @@ fn judge_reference_line(
         // as in the directive grammar; the word alone is a
         // bare naming (below). Any `package` segment it
         // carries is still judged, the target list before
-        // it accounted for.
-        if let Some(at) = tokens.iter().position(|token| *token == "package") {
-            judge_package_segments(tokens, at, line_no, lines);
-        }
+        // it accounted for. A malformed target token is
+        // unjudged, never silent header configuration.
+        judge_targets_declaration(tokens, line_no, lines);
         return;
     }
     // Prefixes as the directive grammar strips them:
@@ -845,7 +882,7 @@ fn judge_reference_line(
     let mut arch_only = false;
     for kind in ["arch", "targettype", "targetarch"] {
         if tokens.get(at) == Some(&kind)
-            && tokens.get(at + 1).is_some_and(|value| !value.contains('<'))
+            && tokens.get(at + 1).is_some_and(|value| is_arch_token(value))
         {
             arch_only = at == 0 && kind == "arch";
             at += 2;
@@ -911,11 +948,10 @@ fn judge_reference_remainder(
         // arch-prefixed, is header configuration naming
         // no package, as the directive grammar models
         // it; any `package` segment it carries is still
-        // judged. The word alone is a bare naming,
+        // judged, and a malformed target token is
+        // unjudged. The word alone is a bare naming,
         // handled above.
-        if let Some(at) = tokens.iter().position(|token| *token == "package") {
-            judge_package_segments(tokens, at, line_no, lines);
-        }
+        judge_targets_declaration(tokens, line_no, lines);
         return;
     }
     // A directive, shaping, or filter line with a value
@@ -937,6 +973,29 @@ fn judge_reference_remainder(
         return;
     }
     push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
+}
+
+/// Judge a `targets` declaration's tokens: the target
+/// list before any `package` segment is header
+/// configuration when every token is a well-formed
+/// `<arch>[:<type>]`, and unjudged when one is not, so a
+/// malformed declaration never passes silently. A
+/// `package` segment it carries is judged either way.
+fn judge_targets_declaration(
+    tokens: &[&str],
+    line_no: usize,
+    lines: &mut Vec<BaselibsReferenceLine>,
+) {
+    let at = tokens
+        .iter()
+        .position(|token| *token == "package")
+        .unwrap_or(tokens.len());
+    if at < tokens.len() {
+        judge_package_segments(tokens, at, line_no, lines);
+    }
+    if tokens[1..at].iter().any(|target| !is_target_token(target)) {
+        push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
+    }
 }
 
 /// Judge every `package <name>` segment in `tokens`; the
@@ -1096,12 +1155,18 @@ mod tests {
     }
 
     #[test]
-    fn naming_dedupes_prefixed_but_not_bare() {
-        // Stock collection parity: the bare early form
-        // pushes every time, the package/prefixed form
-        // dedupes an identical naming.
-        let conf = parse_baselibs_conf("libfoo1\nlibfoo1\npackage libbar2\npackage libbar2\n");
-        assert_eq!(named_names(&conf), ["libfoo1", "libfoo1", "libbar2"]);
+    fn naming_dedupes_identical_bare_and_package_forms() {
+        // An identical naming is one entry whichever form
+        // spells it: bare, `package <name>`, or prefixed.
+        // A different prefix narrowing is a different
+        // naming and stays.
+        let conf = parse_baselibs_conf(
+            "libfoo1\nlibfoo1\npackage libfoo1\npackage libbar2\nlibbar2\narch i586 libfoo1\narch i586 package libfoo1\n",
+        );
+        assert_eq!(named_names(&conf), ["libfoo1", "libbar2", "libfoo1"]);
+        assert_eq!(conf.named[2].prefixes.arch.as_deref(), Some("i586"));
+        let conf = parse_baselibs_deb_conf("libfoo1.2\npackage libfoo1.2\nlibfoo1.2\n");
+        assert_eq!(named_names(&conf), ["libfoo1.2"]);
     }
 
     #[test]
@@ -1149,7 +1214,7 @@ mod tests {
     #[test]
     fn target_declarations() {
         let conf = parse_baselibs_conf(
-            "targets x86_64:32bit ppc64\narch i586 targets x86_64:32bit,ppc64:32bit\ntargets\narch <arch> targets x86_64\n",
+            "targets x86_64:32bit ppc64\narch i586 targets x86_64:32bit ppc64:32bit\ntargets\narch <arch> targets x86_64\n",
         );
         assert_eq!(
             conf.targets,
@@ -1167,7 +1232,12 @@ mod tests {
                 BaselibsTarget {
                     source: Some("i586".to_string()),
                     target_arch: "x86_64".to_string(),
-                    target_type: "32bit,ppc64:32bit".to_string(),
+                    target_type: "32bit".to_string(),
+                },
+                BaselibsTarget {
+                    source: Some("i586".to_string()),
+                    target_arch: "ppc64".to_string(),
+                    target_type: "32bit".to_string(),
                 },
             ]
         );
@@ -1516,14 +1586,94 @@ mod tests {
     }
     #[test]
     fn targets_declaration_refuses_placeholder_and_malformed_targets() {
-        for line in ["targets <targetarch>", "targets :32bit", "targets i686:a:b"] {
+        // A malformed target or source arch is
+        // unrecognised, never a definite target with an
+        // empty or comma-bearing type: empty type,
+        // multi-colon with or without a comma, a comma
+        // list stock does not split, placeholder and
+        // path-shaped tokens, and a source arch carrying
+        // a colon, comma, or placeholder. One malformed
+        // token refuses the whole declaration.
+        for line in [
+            "targets <targetarch>",
+            "targets :32bit",
+            "targets i686:a:b",
+            "targets i686:",
+            "targets i686:a:b,c",
+            "targets i686:32bit,ppc64:32bit",
+            "targets i686,ppc64",
+            "targets x86_64:32bit i686:",
+            "targets /x86_64",
+            "targets x86_64/32bit",
+            "arch foo:bar targets x86_64",
+            "arch foo,bar targets x86_64",
+            "arch <arch> targets x86_64",
+            "arch i586 targets x86_64:",
+        ] {
+            for conf in [
+                parse_baselibs_conf(&format!("{line}\n")),
+                parse_baselibs_deb_conf(&format!("{line}\n")),
+            ] {
+                assert!(conf.targets.is_empty(), "{line}: {conf:?}");
+                assert_eq!(conf.unrecognised.len(), 1, "{line}: {conf:?}");
+            }
+        }
+        // The reference grammar reports a malformed
+        // declaration unjudged instead of passing it as
+        // silent header configuration, and still judges a
+        // package segment it carries.
+        assert_eq!(
+            references(
+                "targets i686:\narch foo,bar targets x86_64\ntargets x86_64:32bit\narch i586 targets x86_64:32bit\ntargets i686:a:b,c package libfoo1\n"
+            ),
+            [
+                BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
+                    line: 1,
+                    reason: BaselibsUnjudgedReason::MultiTokenLine,
+                }),
+                BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
+                    line: 2,
+                    reason: BaselibsUnjudgedReason::MultiTokenLine,
+                }),
+                reference(5, "libfoo1"),
+                BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
+                    line: 5,
+                    reason: BaselibsUnjudgedReason::MultiTokenLine,
+                }),
+            ]
+        );
+        assert_eq!(
+            references(
+                "arch i586 targets i686:
+  targets i686:a:b,c
+"
+            ),
+            [
+                BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
+                    line: 1,
+                    reason: BaselibsUnjudgedReason::MultiTokenLine,
+                }),
+                BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
+                    line: 2,
+                    reason: BaselibsUnjudgedReason::MultiTokenLine,
+                }),
+            ]
+        );
+        // A malformed prefix value narrows nothing
+        // definite either.
+        for line in [
+            "arch foo:bar package libfoo1",
+            "arch foo,bar libfoo1",
+            "targettype 32bit:extra package libfoo1",
+            "targetarch x86_64,ppc64 package libfoo1",
+        ] {
             let conf = parse_baselibs_conf(&format!("{line}\n"));
-            assert!(conf.targets.is_empty(), "{line}");
-            assert_eq!(conf.unrecognised.len(), 1, "{line}");
+            assert!(conf.named.is_empty(), "{line}: {conf:?}");
+            assert_eq!(conf.unrecognised.len(), 1, "{line}: {conf:?}");
         }
         let conf = parse_baselibs_conf(
             "libfoo1\nlibfoo1\narch x86_64 package libfoo1\narch x86_64 package libfoo1\n",
         );
-        assert_eq!(conf.named.len(), 3);
+        assert_eq!(conf.named.len(), 2);
     }
 }
