@@ -30,6 +30,22 @@
 //! inherit the context from before it; a conditional frame
 //! records the guard as written, never its truth.
 //!
+//! The literal macro grammar lives here too:
+//! [`parse_macro_construct`] reads one `%` construct's
+//! interior (name, conditional marker, argument span,
+//! plain versus brace form, directive tail) for the
+//! plausible shapes and refuses constructed or exotic
+//! interiors as [`MacroConstructKind::Unsupported`],
+//! without evaluating anything; definition and `%dnl`
+//! backslash continuations classify as
+//! [`LineKind::Continuation`] carrying their opener, so a
+//! consumer's taint or refusal policy judges typed
+//! shapes instead of re-deriving the grammar. Whether a
+//! construct expands to nothing, and what that makes of
+//! a glued `%dnl`, is expansion judgement and stays in
+//! the consumer: the literal model does not consume a
+//! continuation whose standing depends on it.
+//!
 //! The single-line readers [`parse_tag_line`] and
 //! [`parse_directive_line`] parse one line into the same
 //! [`TagLine`] / [`DirectiveLine`] types the document carries,
@@ -38,7 +54,7 @@
 //! both types, so the two paths name one model, never two.
 use crate::spec::{
     ConditionalKind, MacroClosers, ParserDirectiveKind, ScanStep, ScannerState, SectionKind,
-    TagNumber, consume_macro_number,
+    TagNumber, consume_macro_number, is_rpm_whitespace, parse_macro_definition,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -135,6 +151,422 @@ impl MacroSpan {
     pub fn text<'a>(&self, source: &'a str) -> &'a str {
         &source[self.span.clone()]
     }
+}
+
+/// The conditional marker on a macro invocation:
+/// `%?name` / `%{?name:value}` expands only when the
+/// macro is defined, `%!?name` / `%?!name` (and the
+/// brace spellings) only when it is not. The marker is
+/// recorded, never evaluated: whether the name is
+/// defined is the consumer's state, not the grammar's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MacroConditional {
+    /// `?`: expand when defined.
+    IfDefined,
+    /// `!?` or `?!`: expand when not defined.
+    IfUndefined,
+}
+
+/// How a brace invocation's argument is separated from
+/// its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MacroArgumentSeparator {
+    /// `%{name:argument}`: the argument is everything
+    /// after the colon, as written.
+    Colon,
+    /// `%{name argument}`: rpm whitespace separates, and
+    /// the argument is the remainder with that whitespace
+    /// trimmed. A definition keyword (`define`, `global`,
+    /// `undefine`, `load`) takes no whitespace form in
+    /// rpm, so that shape is
+    /// [`MacroConstructKind::Unsupported`], never an
+    /// invocation with an argument.
+    Whitespace,
+}
+
+/// The argument of a brace macro invocation, as written:
+/// never expanded, split, or judged here. Splitting it
+/// into options and positionals needs the invoked
+/// macro's definition, so that reading stays with the
+/// consumer that holds the definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MacroArgument<'a> {
+    /// The argument text as written (leading separator
+    /// whitespace trimmed for the whitespace form).
+    pub text: &'a str,
+    /// Byte range of `text` in the parsed text.
+    pub span: Range<usize>,
+    /// The separator that introduced it.
+    pub separator: MacroArgumentSeparator,
+}
+
+/// What one `%` construct is, by its literal interior.
+/// The plausible shapes are typed exact; a constructed
+/// name (`%{{name}}`), an exotic tail (`%{foo-bar}`), a
+/// whitespace-form definition keyword, or a brace span
+/// read under the exotic fallback is
+/// [`MacroConstructKind::Unsupported`] — refused as a
+/// shape, never guessed at, so a consumer judging by
+/// the interior fails closed on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MacroConstructKind<'a> {
+    /// `%%`: a literal percent.
+    Escaped,
+    /// `%(...)`: a shell construct. Its interior is
+    /// shell text, not a macro invocation, and is not
+    /// modelled beyond the span boundary.
+    Shell,
+    /// `%[...]`: an expression construct, bracket-counted
+    /// to its closer; the expression is not modelled.
+    Expression,
+    /// `%name`, optionally conditional (`%?name`,
+    /// `%!?name`): the plain invocation form. What
+    /// follows the name is the construct's
+    /// [`MacroConstruct::tail`] — the directive tail
+    /// split a line reader judges by.
+    Plain {
+        /// The macro name as written.
+        name: &'a str,
+        /// Byte range of the name in the parsed text.
+        name_span: Range<usize>,
+        /// The conditional marker, when one stands.
+        conditional: Option<MacroConditional>,
+    },
+    /// `%{name}`, `%{name:argument}`, `%{name argument}`,
+    /// and the conditional forms.
+    Brace {
+        /// The macro name as written.
+        name: &'a str,
+        /// Byte range of the name in the parsed text.
+        name_span: Range<usize>,
+        /// The conditional marker, when one stands.
+        conditional: Option<MacroConditional>,
+        /// The argument, when a separator stands.
+        argument: Option<MacroArgument<'a>>,
+    },
+    /// A brace parameter reference: `%{1}`, `%{*}`,
+    /// `%{#}`, `%{-a}`, `%{-a*}`, or a conditional option
+    /// form (`%{?-a:value}` and its negations) carrying
+    /// the value as written. Which invocation state it
+    /// expands from is the consumer's judgement.
+    Parameter {
+        /// The conditional option value as written, when
+        /// the form carries one after a colon.
+        value: Option<&'a str>,
+        /// Byte range of `value` in the parsed text.
+        value_span: Option<Range<usize>>,
+    },
+    /// A constructed or exotic interior this model does
+    /// not type: the span boundary stands, the interior
+    /// is refused.
+    Unsupported,
+    /// A `%` forming no construct (`%1`, `%-`, a trailing
+    /// `%`): literal text or a plain parameter spelling
+    /// the consumer judges in context.
+    Other,
+}
+
+/// One `%` construct in a text, interior typed by
+/// [`MacroConstructKind`]. Build one with
+/// [`parse_macro_construct`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MacroConstruct<'a> {
+    /// Byte range of the whole construct in the parsed
+    /// text, opener through closer (through the end of
+    /// the text when unterminated).
+    pub span: Range<usize>,
+    /// The text after the construct: for a plain
+    /// directive-shaped construct, the directive tail
+    /// (`%package -n foo` rests at ` -n foo`).
+    pub tail: &'a str,
+    /// Whether the construct's closer stands in the text.
+    /// Plain, escaped, and other forms are always closed.
+    pub closed: bool,
+    /// Whether `span` is the exact boundary: false when a
+    /// brace or shell span was read under the exotic
+    /// fallback (see [`MacroSpan::exact`]), so a consumer
+    /// judging by the boundary fails closed.
+    pub exact: bool,
+    /// The typed interior.
+    pub kind: MacroConstructKind<'a>,
+}
+
+impl<'a> MacroConstruct<'a> {
+    /// The invoked macro name, for the plain and brace
+    /// invocation forms.
+    pub fn name(&self) -> Option<&'a str> {
+        match &self.kind {
+            MacroConstructKind::Plain { name, .. } | MacroConstructKind::Brace { name, .. } => {
+                Some(name)
+            }
+            _ => None,
+        }
+    }
+
+    /// The conditional marker, for the invocation forms
+    /// carrying one.
+    pub fn conditional(&self) -> Option<MacroConditional> {
+        match &self.kind {
+            MacroConstructKind::Plain { conditional, .. }
+            | MacroConstructKind::Brace { conditional, .. } => *conditional,
+            _ => None,
+        }
+    }
+
+    /// The brace argument, when one stands.
+    pub fn argument(&self) -> Option<&MacroArgument<'a>> {
+        match &self.kind {
+            MacroConstructKind::Brace { argument, .. } => argument.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// The conditional marker at the start of `rest`, and the
+/// text after it: `?` is [`MacroConditional::IfDefined`],
+/// `!?` and `?!` are [`MacroConditional::IfUndefined`].
+fn conditional_marker(rest: &str) -> (Option<MacroConditional>, &str) {
+    if let Some(after) = rest.strip_prefix("!?").or_else(|| rest.strip_prefix("?!")) {
+        (Some(MacroConditional::IfUndefined), after)
+    } else if let Some(after) = rest.strip_prefix('?') {
+        (Some(MacroConditional::IfDefined), after)
+    } else {
+        (None, rest)
+    }
+}
+
+/// The maximal macro-name run at the start of `rest` and
+/// the text after it, when the run is a macro name (an
+/// ASCII letter or `_`, then ASCII letters, digits, or
+/// `_`).
+fn macro_name_run(rest: &str) -> Option<(&str, &str)> {
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, tail) = rest.split_at(end);
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        .then_some((name, tail))
+}
+
+/// Parse the `%` construct at byte offset `start` in
+/// `text`, interior typed under the
+/// [`MacroConstructKind`] contract. `None` when no `%`
+/// stands at `start` (out of bounds, not a char
+/// boundary, or another character): the caller chose the
+/// position, and a construct is never guessed from
+/// neighbouring text. A backslash-escaped `\%` at
+/// `start` still parses as the construct spelled there;
+/// whether the escape makes it literal is the caller's
+/// context, exactly as a span spelled in a comment is
+/// recorded raw by [`macro_spans`].
+pub fn parse_macro_construct(text: &str, start: usize) -> Option<MacroConstruct<'_>> {
+    if text.get(start..)?.as_bytes().first() != Some(&b'%') {
+        return None;
+    }
+    let construct = |end: usize, closed: bool, exact: bool, kind| MacroConstruct {
+        span: start..end,
+        tail: &text[end..],
+        closed,
+        exact,
+        kind,
+    };
+    let other = |end: usize| construct(end, true, true, MacroConstructKind::Other);
+    let Some(&next) = text.as_bytes().get(start + 1) else {
+        return Some(other(start + 1));
+    };
+    Some(match next {
+        b'-' => other(start + 2),
+        b'%' => construct(start + 2, true, true, MacroConstructKind::Escaped),
+        b'(' => {
+            let span = first_macro_span(&text[start..]).expect("a %( opener is a span");
+            construct(
+                start + span.span.end,
+                span.closed,
+                span.exact,
+                MacroConstructKind::Shell,
+            )
+        }
+        b'[' => {
+            // The expression form keeps plain bracket
+            // counting: the model spans only the brace and
+            // paren forms, and an expression interior is
+            // not judged here.
+            let bytes = text.as_bytes();
+            let mut depth = 0usize;
+            let mut index = start + 1;
+            while index < bytes.len() {
+                match bytes[index] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            index += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            construct(index, depth == 0, true, MacroConstructKind::Expression)
+        }
+        b'{' => {
+            let span = first_macro_span(&text[start..]).expect("a %{ opener is a span");
+            let end = start + span.span.end;
+            if !span.exact {
+                // The fallback boundary is not an exact
+                // interior: refused, unclosed, visible.
+                return Some(construct(
+                    end,
+                    false,
+                    false,
+                    MacroConstructKind::Unsupported,
+                ));
+            }
+            let inner_end = if span.closed { end - 1 } else { end };
+            let inner = &text[start + 2..inner_end];
+            // Brace parameter references are not
+            // constructed names: they expand by the
+            // invocation state.
+            if let Some(parameter) = brace_parameter(inner, start + 2, span.closed) {
+                return Some(construct(end, span.closed, true, parameter));
+            }
+            let (conditional, rest) = conditional_marker(inner);
+            let Some((name, tail)) = macro_name_run(rest) else {
+                return Some(construct(
+                    end,
+                    span.closed,
+                    true,
+                    MacroConstructKind::Unsupported,
+                ));
+            };
+            let name_at = inner_end - rest.len();
+            let argument = if tail.is_empty() {
+                None
+            } else if let Some(argument) = tail.strip_prefix(':') {
+                let at = inner_end - argument.len();
+                Some(MacroArgument {
+                    text: argument,
+                    span: at..inner_end,
+                    separator: MacroArgumentSeparator::Colon,
+                })
+            } else if tail.starts_with(is_rpm_whitespace)
+                && !matches!(name, "define" | "global" | "undefine" | "load")
+            {
+                // Only a colon separates a brace definition
+                // argument in rpm; a space form is an
+                // unknown tag, not a definition.
+                let argument = tail.trim_start_matches(is_rpm_whitespace);
+                let at = inner_end - argument.len();
+                Some(MacroArgument {
+                    text: argument,
+                    span: at..inner_end,
+                    separator: MacroArgumentSeparator::Whitespace,
+                })
+            } else {
+                return Some(construct(
+                    end,
+                    span.closed,
+                    true,
+                    MacroConstructKind::Unsupported,
+                ));
+            };
+            construct(
+                end,
+                span.closed,
+                true,
+                MacroConstructKind::Brace {
+                    name,
+                    name_span: name_at..name_at + name.len(),
+                    conditional,
+                    argument,
+                },
+            )
+        }
+        _ => {
+            let rest = &text[start + 1..];
+            let (conditional, rest) = conditional_marker(rest);
+            match macro_name_run(rest) {
+                Some((name, _)) => {
+                    let name_at = text.len() - rest.len();
+                    let end = name_at + name.len();
+                    construct(
+                        end,
+                        true,
+                        true,
+                        MacroConstructKind::Plain {
+                            name,
+                            name_span: name_at..end,
+                            conditional,
+                        },
+                    )
+                }
+                None => other(start + 1),
+            }
+        }
+    })
+}
+
+/// The parameter-reference reading of a brace interior,
+/// when it is one: `%{1}`, `%{*}`, `%{#}`, `%{-a}`,
+/// `%{-a*}`, or a conditional option form
+/// (`%{?-a:value}`, `%{!-a:value}`, and the negated
+/// spellings) whose suffix is empty, a colon value, or a
+/// literal space. Every other suffix is no parameter
+/// form here and falls through to the invocation
+/// reading, which refuses it unsupported. `inner_at` is
+/// the byte offset of `inner` in the parsed text.
+fn brace_parameter<'a>(
+    inner: &'a str,
+    inner_at: usize,
+    closed: bool,
+) -> Option<MacroConstructKind<'a>> {
+    let bare = MacroConstructKind::Parameter {
+        value: None,
+        value_span: None,
+    };
+    if matches!(inner, "*" | "#") || (inner.len() == 1 && inner.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some(bare);
+    }
+    if let Some(rest) = inner.strip_prefix('-') {
+        let mut chars = rest.chars();
+        if chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && matches!(chars.as_str(), "" | "*")
+        {
+            return Some(bare);
+        }
+    }
+    // A conditional option form needs its closer: an
+    // unclosed span is no option form, refused by the
+    // invocation reading instead of judged as one.
+    if !closed {
+        return None;
+    }
+    let rest = inner
+        .strip_prefix("!?")
+        .or_else(|| inner.strip_prefix("?!"))
+        .or_else(|| inner.strip_prefix('?'))
+        .or_else(|| inner.strip_prefix('!'))?;
+    let rest = rest.strip_prefix('-')?;
+    let option = rest.chars().next().filter(|c| c.is_ascii_alphabetic())?;
+    let suffix = &rest[option.len_utf8()..];
+    if !(suffix.is_empty() || suffix.starts_with(':') || suffix.starts_with(' ')) {
+        return None;
+    }
+    let value = suffix.strip_prefix(':');
+    Some(MacroConstructKind::Parameter {
+        value,
+        value_span: value.map(|value| {
+            let at = inner_at + inner.len() - value.len();
+            at..at + value.len()
+        }),
+    })
 }
 
 /// Every macro span in `text`, under the [`MacroSpan`]
@@ -496,6 +928,46 @@ pub struct CommentLine<'a> {
     pub text: &'a str,
 }
 
+/// What opened a backslash continuation: a macro
+/// definition, whose body chains its continuation lines,
+/// or a consuming `%dnl`, which consumes exactly one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ContinuationKind {
+    /// A plain `%define`/`%global` definition, at the
+    /// line start, in a comment, or mid-text: the
+    /// continuation lines are its body and chain while
+    /// each ends with an odd run of backslashes.
+    Definition,
+    /// A consuming `%dnl` — reached mid-text, in a
+    /// comment, or indented: exactly one continuation
+    /// line is inert text, however it ends. A column-0
+    /// `%dnl` consumes nothing, and a `%dnl` glued to a
+    /// preceding construct consumes only if that
+    /// construct expands to text, which the literal
+    /// model does not judge: it records no continuation
+    /// there and the consumer's expansion policy refuses
+    /// or consumes on its own judgement.
+    Dnl,
+}
+
+/// One backslash-continuation line's standing: the line
+/// that opened the continuation, what opened it, and
+/// whether the chain continues past this line when it
+/// ends with an odd run of backslashes (a definition
+/// body chains; a consumed `%dnl` line never does).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct LineContinuation {
+    /// The 1-based line number of the opener.
+    pub opener_line: usize,
+    /// What opened the continuation.
+    pub kind: ContinuationKind,
+    /// Whether a trailing odd backslash run on this line
+    /// continues the chain to the next line.
+    pub chains: bool,
+}
+
 /// What one line of a spec is, by shape. See the module docs
 /// for the shape-in-context rule and the `%changelog` stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,6 +995,13 @@ pub enum LineKind<'a> {
     /// expansions, and every non-blank, non-comment line
     /// after `%changelog`.
     Body,
+    /// A backslash continuation of a definition or a
+    /// consuming `%dnl`: the opener's body or inert text,
+    /// whatever its shape, mutating no section,
+    /// conditional, changelog, or comment-block state and
+    /// inheriting the opener's context snapshot. See
+    /// [`ContinuationKind`] for the opener shapes.
+    Continuation(LineContinuation),
 }
 
 /// The section a line stands in: the most recent section
@@ -827,13 +1306,14 @@ pub struct SpecLine<'a> {
     /// or after the top-level `%changelog` do not count.
     pub macro_depth: usize,
     /// Whether this line is a backslash continuation of a
-    /// `%define`/`%global`/`%dnl` root (glued-option
-    /// `%define-eg` included): it is that definition's
-    /// body text, not a top-level tag or directive,
-    /// whatever its shape, and it mutates no section,
-    /// conditional, changelog, or comment-block state.
-    /// Consumers judging lines by kind skip continued
-    /// lines exactly as they skip macro-body lines.
+    /// definition or a consuming `%dnl` (see
+    /// [`ContinuationKind`]): its [`SpecLine::kind`] is
+    /// [`LineKind::Continuation`] carrying the opener, it
+    /// is not a top-level tag or directive whatever its
+    /// shape, and it mutates no section, conditional,
+    /// changelog, or comment-block state. Consumers
+    /// judging lines by kind skip continued lines exactly
+    /// as they skip macro-body lines.
     pub continued: bool,
     /// Whether this line's context — [`SpecLine::macro_depth`],
     /// [`SpecLine::section`], [`SpecLine::conditionals`],
@@ -866,6 +1346,15 @@ impl<'a> SpecLine<'a> {
     pub fn tag(&self) -> Option<&TagLine<'a>> {
         match &self.kind {
             LineKind::Tag(tag) => Some(tag),
+            _ => None,
+        }
+    }
+
+    /// The continuation standing of this line, when it
+    /// is a definition or `%dnl` continuation line.
+    pub fn continuation(&self) -> Option<LineContinuation> {
+        match self.kind {
+            LineKind::Continuation(continuation) => Some(continuation),
             _ => None,
         }
     }
@@ -952,13 +1441,13 @@ impl<'a> SpecDocument<'a> {
     /// hazard split: the model names hazards, the consumer
     /// refuses by its own policy.
     pub fn changelog(&self) -> Option<ChangelogSection<'_>> {
-        let continued = definition_continuations(self.lines.iter().map(|line| line.text));
-        // Candidate by token, not line kind, so the
-        // continued/macro-body exclusion is judged here
-        // on the same predicate the document model uses.
+        // Candidate by token, not line kind: a continued
+        // `%changelog` spelling is definition body text
+        // and opens no section, judged on the document's
+        // own continuation standing.
         let (index, line, directive) =
             self.lines.iter().enumerate().find_map(|(index, line)| {
-                if line.macro_depth > 0 || continued[index] {
+                if line.macro_depth > 0 || line.continued {
                     return None;
                 }
                 let (token, args) = first_token(line.text)?;
@@ -1123,33 +1612,130 @@ impl ChangelogSection<'_> {
     }
 }
 
-/// Which lines are backslash continuations of a
-/// `%define`/`%global`/`%dnl` root: the root or its
-/// continuation chain ends with an odd run of backslashes
-/// at exact end of line (a backslash before trailing
-/// whitespace continues nothing, an even run is escaped).
-/// A continuation line is the root's body text, not a
-/// top-level directive, whatever its shape; a backslash
-/// ending any other line continues nothing here.
-fn definition_continuations<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<bool> {
-    let mut continued = Vec::new();
-    let mut chain_open = false;
-    for line in lines {
-        continued.push(chain_open);
-        let root = first_token(line).is_some_and(|(token, _)| {
-            matches!(
-                ParserDirectiveKind::classify(token),
-                Some(
-                    ParserDirectiveKind::Define
-                        | ParserDirectiveKind::Global
-                        | ParserDirectiveKind::Dnl
-                )
-            ) || token.starts_with("%define-")
-        });
-        let backslashes = line.len() - line.trim_end_matches('\\').len();
-        chain_open = (root || chain_open) && backslashes % 2 == 1;
+/// Whether a physical line continues on the next: an odd
+/// run of trailing backslashes at the exact end of the
+/// line. A backslash before trailing whitespace or a CR
+/// continues nothing, and an even run is escaped. The
+/// physical line carries its CR, unlike the content
+/// range a [`SpecLine`] records.
+fn line_continues(physical: &str) -> bool {
+    let backslashes = physical.len() - physical.trim_end_matches('\\').len();
+    backslashes % 2 == 1
+}
+
+/// What one line opens for the lines after it, by literal
+/// shape alone.
+enum LineOpener {
+    /// A plain definition: continuation lines chain.
+    Definition,
+    /// A consuming `%dnl`: exactly one continuation line,
+    /// and the text from `discard_at` on this line is
+    /// inert.
+    Dnl { discard_at: usize },
+    /// A column-0 `%dnl`: no continuation, but the text
+    /// from `discard_at` on this line is inert.
+    DiscardOnly { discard_at: usize },
+}
+
+/// Scan one line's top-level constructs for the first
+/// plain definition or `%dnl` that decides its
+/// continuation standing. A definition nested inside a
+/// construct argument does not reach the physical line
+/// end and opens nothing; a `%dnl` reached first discards
+/// the rest of the line, definition spellings included.
+/// Conditional (`%?define`) and backslash-escaped
+/// (`\%define`) spellings open nothing. A `%dnl` glued
+/// to a preceding construct, with no literal text before
+/// it, consumes only when that construct expands to
+/// text: expansion judgement the literal model refuses,
+/// recording no opener so the next line stands live and
+/// the consumer's policy judges the uncertainty.
+fn scan_line_opener(line: &str) -> Option<LineOpener> {
+    let trimmed = line.trim_start_matches(is_rpm_whitespace);
+    let indent = line.len() - trimmed.len();
+    let mut index = 0;
+    let mut literal = false;
+    while index < trimmed.len() {
+        let c = trimmed[index..].chars().next().expect("index in bounds");
+        if c == '\\' {
+            // An escaped character is literal text: `\%`
+            // opens no construct, `\\%define` does.
+            literal = true;
+            index += 1;
+            if index < trimmed.len() {
+                index += trimmed[index..].chars().next().expect("index").len_utf8();
+            }
+            continue;
+        }
+        if c != '%' {
+            literal = true;
+            index += c.len_utf8();
+            continue;
+        }
+        let construct = parse_macro_construct(trimmed, index)?;
+        match &construct.kind {
+            MacroConstructKind::Escaped => literal = true,
+            MacroConstructKind::Plain {
+                name,
+                conditional: None,
+                ..
+            } => match *name {
+                "define" | "global" if parse_macro_definition(&trimmed[index..]).is_some() => {
+                    return Some(LineOpener::Definition);
+                }
+                "dnl" => {
+                    if literal || indent > 0 {
+                        return Some(LineOpener::Dnl {
+                            discard_at: indent + index,
+                        });
+                    }
+                    if index == 0 {
+                        return Some(LineOpener::DiscardOnly { discard_at: indent });
+                    }
+                    return None;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        index = construct.span.end.max(index + 1);
     }
-    continued
+    None
+}
+
+/// The textual continuation standing of every line:
+/// definition chains and single `%dnl` consumptions by
+/// literal shape, before section, changelog, and
+/// macro-depth context judge whether an opener stands
+/// where it can take effect. `physical` lines carry
+/// their CR; `contents` are the same lines without it.
+fn line_continuations(physical: &[&str], contents: &[&str]) -> Vec<Option<LineContinuation>> {
+    let mut continuations = Vec::with_capacity(physical.len());
+    let mut pending: Option<LineContinuation> = None;
+    for (index, (physical, content)) in physical.iter().zip(contents).enumerate() {
+        continuations.push(pending);
+        pending = match pending {
+            Some(continuation) if continuation.chains && line_continues(physical) => {
+                Some(continuation)
+            }
+            Some(_) => None,
+            None if line_continues(physical) => match scan_line_opener(content) {
+                Some(LineOpener::Definition) => Some(LineContinuation {
+                    opener_line: index + 1,
+                    kind: ContinuationKind::Definition,
+                    chains: true,
+                }),
+                Some(LineOpener::Dnl { .. }) => Some(LineContinuation {
+                    opener_line: index + 1,
+                    kind: ContinuationKind::Dnl,
+                    chains: false,
+                }),
+                _ => None,
+            },
+            None => None,
+        };
+    }
+    continuations
 }
 
 /// Classify every line of `text` into a [`SpecDocument`].
@@ -1174,18 +1760,50 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
         raw.push(start..text.len());
     }
 
-    // A span opening in a `#`/`%dnl` comment is raw text,
-    // not a macro body covering later lines. The opening
-    // line of every span is found by sweeping lines and
-    // spans once, both sorted by offset.
-    let comment_line: Vec<bool> = raw
+    // Physical lines carry a trailing CR the content
+    // ranges strip: a backslash before that CR continues
+    // nothing, so continuation judgement reads these.
+    let physical: Vec<&str> = raw
         .iter()
         .map(|range| {
-            let line = &text[range.start..range.end];
-            line.trim_start().starts_with('#')
-                || first_token(line).is_some_and(|(token, _)| {
-                    ParserDirectiveKind::classify(token) == Some(ParserDirectiveKind::Dnl)
-                })
+            let end = if text[range.end..].starts_with("\r\n") {
+                range.end + 1
+            } else {
+                range.end
+            };
+            &text[range.start..end]
+        })
+        .collect();
+    let contents: Vec<&str> = raw
+        .iter()
+        .map(|range| &text[range.start..range.end])
+        .collect();
+    let textual_continuations = line_continuations(&physical, &contents);
+
+    // A span opening in a `#` comment, in the inert tail
+    // of a `%dnl`, or on a line a consuming `%dnl`
+    // swallows is raw text, not a macro body covering
+    // later lines. A span opening in a definition body
+    // counts: a multiline macro there covers the lines
+    // after the chain ends. The opening line of every
+    // span is found by sweeping lines and spans once,
+    // both sorted by offset.
+    let comment_line: Vec<bool> = contents
+        .iter()
+        .map(|line| line.trim_start().starts_with('#'))
+        .collect();
+    let discard_at: Vec<Option<usize>> = contents
+        .iter()
+        .map(|line| {
+            match line
+                .contains("dnl")
+                .then(|| scan_line_opener(line))
+                .flatten()
+            {
+                Some(LineOpener::Dnl { discard_at })
+                | Some(LineOpener::DiscardOnly { discard_at }) => Some(discard_at),
+                _ => None,
+            }
         })
         .collect();
     let mut counted: Vec<bool> = Vec::with_capacity(spans.len());
@@ -1194,7 +1812,17 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
         while opening_line + 1 < raw.len() && raw[opening_line + 1].start <= span.span.start {
             opening_line += 1;
         }
-        counted.push(!raw.is_empty() && !comment_line[opening_line]);
+        let dnl_swallowed = textual_continuations
+            .get(opening_line)
+            .is_some_and(|continuation| {
+                continuation.is_some_and(|c| c.kind == ContinuationKind::Dnl)
+            });
+        let in_discard_tail = discard_at.get(opening_line).is_some_and(|discard| {
+            discard.is_some_and(|at| span.span.start >= raw[opening_line].start + at)
+        });
+        counted.push(
+            !raw.is_empty() && !comment_line[opening_line] && !dnl_swallowed && !in_discard_tail,
+        );
     }
 
     // The top-level `%changelog`: the first changelog token
@@ -1203,14 +1831,13 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
     // or after the real one are changelog prose and cover
     // nothing either.
     let preliminary = covering_depths(&raw, &spans, &counted);
-    let continued = definition_continuations(raw.iter().map(|range| &text[range.start..range.end]));
     let changelog_at = raw
         .iter()
         .zip(&preliminary.0)
         .enumerate()
         .find(|(index, (range, depth))| {
             **depth == 0
-                && !continued[*index]
+                && textual_continuations[*index].is_none()
                 && first_token(&text[range.start..range.end]).is_some_and(|(token, _)| {
                     SectionKind::classify(token) == Some(SectionKind::Changelog)
                 })
@@ -1235,21 +1862,28 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
     let mut section: Option<SectionContext> = None;
     let mut conditionals = ConditionalContext::empty();
     let mut in_changelog = false;
+    let mut pending_continuation: Option<LineContinuation> = None;
     for (index, range) in raw.iter().enumerate() {
         let number = index + 1;
         let line_text = &text[range.start..range.end];
         let trimmed = line_text.trim_start();
         let indent = line_text.len() - trimmed.len();
         let macro_depth = depths[index];
+        let continuation = pending_continuation.take();
+        let in_changelog_before = in_changelog;
         // Only a top-level line mutates context: a
-        // macro-body line keeps its shape kind and leaves
-        // section, conditional, changelog, and comment-block
-        // state exactly as the body found it.
-        let top_level = macro_depth == 0 && !continued[index];
+        // macro-body line keeps its shape kind and a
+        // continuation line carries its opener's kind,
+        // and both leave section, conditional, changelog,
+        // and comment-block state exactly as they found
+        // it, inheriting the opener's snapshot.
+        let top_level = macro_depth == 0 && continuation.is_none();
 
         let mut comment_block = None;
         let mut conditional_issue = None;
-        let kind = if trimmed.is_empty() {
+        let kind = if let Some(continuation) = continuation {
+            LineKind::Continuation(continuation)
+        } else if trimmed.is_empty() {
             LineKind::Blank
         } else if trimmed.starts_with('#') {
             if top_level {
@@ -1364,6 +1998,38 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
             conditionals = conditionals.pop();
         }
 
+        // The next line's continuation standing: a
+        // definition chain carries while each line ends
+        // with an odd backslash run, a consumed `%dnl`
+        // line never chains, and a fresh opener takes
+        // effect only where it stands top-level — a
+        // definition spelled in a macro body or in
+        // changelog prose consumes nothing, and a guarded
+        // opener consumes regardless of branch truth,
+        // which the model never evaluates.
+        pending_continuation = match continuation {
+            Some(continuation) if continuation.chains && line_continues(physical[index]) => {
+                Some(continuation)
+            }
+            Some(_) => None,
+            None if macro_depth == 0 && !in_changelog_before && line_continues(physical[index]) => {
+                match scan_line_opener(line_text) {
+                    Some(LineOpener::Definition) => Some(LineContinuation {
+                        opener_line: number,
+                        kind: ContinuationKind::Definition,
+                        chains: true,
+                    }),
+                    Some(LineOpener::Dnl { .. }) => Some(LineContinuation {
+                        opener_line: number,
+                        kind: ContinuationKind::Dnl,
+                        chains: false,
+                    }),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+
         lines.push(SpecLine {
             number,
             span: range.clone(),
@@ -1374,7 +2040,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
             conditional_issue,
             comment_block,
             macro_depth,
-            continued: continued[index],
+            continued: continuation.is_some(),
             context_exact: context_exact[index],
         });
     }
@@ -2599,11 +3265,15 @@ Prose Name: not a tag read
         // A backslash-continued %changelog is definition
         // body text and opens no section; the real one
         // after it does.
-        for opener in ["%define foo \\", "%global foo \\", "%dnl \\"] {
+        for opener in ["%define foo \\", "%global foo \\"] {
             let text = format!("{opener}\n%changelog\n- entry\n");
             let doc = parse_document(&text);
             assert!(doc.changelog().is_none(), "{opener}");
         }
+        // A column-0 `%dnl` consumes no continuation: the
+        // `%changelog` after it stands.
+        let doc = parse_document("%dnl \\\n%changelog\n- entry\n");
+        assert_eq!(doc.changelog().expect("changelog").directive_line, 2);
         let doc = parse_document("%define foo \\\\ \n%changelog\n- entry\n");
         assert!(doc.changelog().is_some());
         let doc = parse_document("%define foo \\\n%changelog\nName: foo\n%changelog\n- entry\n");
@@ -2696,5 +3366,281 @@ Prose Name: not a tag read
         let section = doc.changelog().expect("changelog");
         assert_eq!(section.body_text, "- entry\r\n");
         assert!(section.is_literal(), "{:?}", section.hazards);
+    }
+    #[test]
+    fn macro_construct_interior_is_typed() {
+        // Plain, conditional plain, directive tail split.
+        let text = "%setup -q";
+        let construct = parse_macro_construct(text, 0).expect("plain");
+        assert_eq!(construct.span, 0..6);
+        assert_eq!(construct.tail, " -q");
+        assert!(construct.closed && construct.exact);
+        assert_eq!(construct.name(), Some("setup"));
+        assert_eq!(construct.conditional(), None);
+        assert_eq!(construct.argument(), None);
+        assert!(matches!(
+            construct.kind,
+            MacroConstructKind::Plain { name: "setup", .. }
+        ));
+
+        for (text, conditional) in [
+            ("%?foo bar", MacroConditional::IfDefined),
+            ("%!?foo bar", MacroConditional::IfUndefined),
+            ("%?!foo bar", MacroConditional::IfUndefined),
+        ] {
+            let construct = parse_macro_construct(text, 0).expect(text);
+            assert_eq!(construct.name(), Some("foo"), "{text}");
+            assert_eq!(construct.conditional(), Some(conditional), "{text}");
+            assert_eq!(construct.tail, " bar", "{text}");
+        }
+
+        // Brace forms: bare, colon argument, whitespace
+        // argument, conditional with value.
+        let construct = parse_macro_construct("%{version}", 0).expect("brace");
+        assert_eq!(construct.name(), Some("version"));
+        assert_eq!(construct.argument(), None);
+        let construct = parse_macro_construct("%{expand:echo hi} tail", 0).expect("colon");
+        let argument = construct.argument().expect("argument");
+        assert_eq!(argument.text, "echo hi");
+        assert_eq!(argument.separator, MacroArgumentSeparator::Colon);
+        assert_eq!(&"%{expand:echo hi} tail"[argument.span.clone()], "echo hi");
+        assert_eq!(construct.tail, " tail");
+        let construct = parse_macro_construct("%{foo  -a bar}", 0).expect("space");
+        let argument = construct.argument().expect("argument");
+        assert_eq!(argument.text, "-a bar");
+        assert_eq!(argument.separator, MacroArgumentSeparator::Whitespace);
+        let construct = parse_macro_construct("%{!?foo:fallback}", 0).expect("cond");
+        assert_eq!(construct.conditional(), Some(MacroConditional::IfUndefined));
+        assert_eq!(construct.argument().expect("arg").text, "fallback");
+        let construct = parse_macro_construct("%{define:name body}", 0).expect("define");
+        assert_eq!(construct.name(), Some("define"));
+        assert_eq!(construct.argument().expect("arg").text, "name body");
+
+        // Name span points at the name as written.
+        let text = "x %{?foo:bar}";
+        let construct = parse_macro_construct(text, 2).expect("offset");
+        assert_eq!(construct.span, 2..13);
+        let MacroConstructKind::Brace { name_span, .. } = construct.kind else {
+            panic!("brace kind");
+        };
+        assert_eq!(&text[name_span], "foo");
+
+        // Escaped, shell, expression, parameter, other.
+        assert!(matches!(
+            parse_macro_construct("%%foo", 0).expect("escaped").kind,
+            MacroConstructKind::Escaped
+        ));
+        let shell = parse_macro_construct("%(echo hi) tail", 0).expect("shell");
+        assert!(matches!(shell.kind, MacroConstructKind::Shell));
+        assert_eq!(shell.tail, " tail");
+        let expr = parse_macro_construct("%[1+2] tail", 0).expect("expr");
+        assert!(matches!(expr.kind, MacroConstructKind::Expression));
+        assert!(expr.closed);
+        for text in ["%{1}", "%{*}", "%{#}", "%{-a}", "%{-a*}"] {
+            let construct = parse_macro_construct(text, 0).expect(text);
+            assert!(
+                matches!(
+                    construct.kind,
+                    MacroConstructKind::Parameter { value: None, .. }
+                ),
+                "{text}"
+            );
+        }
+        let construct = parse_macro_construct("%{?-a:value}", 0).expect("cond option");
+        assert!(matches!(
+            construct.kind,
+            MacroConstructKind::Parameter {
+                value: Some("value"),
+                ..
+            }
+        ));
+        for text in ["%", "%1", "%-a", "% foo"] {
+            let construct = parse_macro_construct(text, 0).expect(text);
+            assert!(
+                matches!(construct.kind, MacroConstructKind::Other),
+                "{text}"
+            );
+        }
+
+        // Constructed names and exotic tails are
+        // Unsupported, never a guessed name; unclosed is
+        // visible.
+        for text in [
+            "%{{name}}",
+            "%{foo-bar}",
+            "%{define name body}",
+            "%{9lives}",
+        ] {
+            let construct = parse_macro_construct(text, 0).expect(text);
+            assert!(
+                matches!(construct.kind, MacroConstructKind::Unsupported),
+                "{text}"
+            );
+            assert_eq!(construct.name(), None, "{text}");
+        }
+        let construct = parse_macro_construct("%{foo:bar", 0).expect("unclosed");
+        assert!(!construct.closed);
+        assert_eq!(construct.name(), Some("foo"));
+
+        // Empty colon argument stands; conditional option
+        // forms carry their value; unclosed expression is
+        // visible.
+        let construct = parse_macro_construct("%{foo:}", 0).expect("empty arg");
+        assert_eq!(construct.argument().expect("arg").text, "");
+        for (text, value) in [
+            ("%{?-a}", None),
+            ("%{?-a:}", Some("")),
+            ("%{!-a:value}", Some("value")),
+            ("%{?-a value}", None),
+        ] {
+            let construct = parse_macro_construct(text, 0).expect(text);
+            assert!(
+                matches!(
+                    construct.kind,
+                    MacroConstructKind::Parameter { value: got, .. } if got == value
+                ),
+                "{text}"
+            );
+        }
+        let construct = parse_macro_construct("%[1+", 0).expect("unclosed expr");
+        assert!(!construct.closed);
+        assert_eq!(construct.span, 0..4);
+
+        // No construct where none stands.
+        assert_eq!(parse_macro_construct("foo", 0), None);
+        assert_eq!(parse_macro_construct("%foo", 4), None);
+        assert_eq!(parse_macro_construct("%foo", 99), None);
+    }
+
+    #[test]
+    fn continuation_lines_carry_typed_opener_and_state() {
+        // Definition chains; continued lines mutate no
+        // section/conditional state and carry the opener.
+        let doc =
+            parse_document("%if 1\n%define foo \\\n%endif \\\n%package sub\nName: foo\n%endif\n");
+        for number in [3, 4] {
+            let line = doc.line(number).expect("continued");
+            assert!(line.continued, "line {number}");
+            assert_eq!(
+                line.kind,
+                LineKind::Continuation(LineContinuation {
+                    opener_line: 2,
+                    kind: ContinuationKind::Definition,
+                    chains: true,
+                }),
+                "line {number}"
+            );
+            assert_eq!(line.conditional_depth(), 1, "line {number}");
+            assert!(line.section.is_none(), "line {number}");
+        }
+        assert_eq!(doc.line(5).expect("name").conditional_depth(), 1);
+        assert!(!doc.line(5).expect("name").continued);
+        assert_eq!(doc.line(6).expect("endif").conditional_depth(), 1);
+        assert!(doc.unclosed_conditionals.is_empty());
+
+        // Plain definitions in comments and mid-text chain
+        // like line-start definitions.
+        for opener in ["# %define foo \\", "foo %define bar \\", "  %global baz \\"] {
+            let text = format!("{opener}\n%changelog \\\n- entry\n%changelog\n- real\n");
+            let doc = parse_document(&text);
+            assert!(doc.line(2).expect("line").continued, "{opener}");
+            assert!(doc.line(3).expect("line").continued, "{opener}");
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                4,
+                "{opener}"
+            );
+        }
+
+        // A consuming %dnl (mid-text, comment, indented)
+        // consumes exactly one line, never chains.
+        for opener in ["foo %dnl x \\", "# foo %dnl x \\", "  %dnl x \\"] {
+            let text = format!("{opener}\n%changelog \\\n%changelog\n- entry\n");
+            let doc = parse_document(&text);
+            let line = doc.line(2).expect("consumed");
+            assert!(line.continued, "{opener}");
+            assert_eq!(
+                line.kind,
+                LineKind::Continuation(LineContinuation {
+                    opener_line: 1,
+                    kind: ContinuationKind::Dnl,
+                    chains: false,
+                }),
+                "{opener}"
+            );
+            assert!(!doc.line(3).expect("real").continued, "{opener}");
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                3,
+                "{opener}"
+            );
+        }
+
+        // A column-0 %dnl consumes nothing; a glued
+        // conditional %dnl is expansion-dependent and the
+        // literal model does not consume (fail-closed).
+        for opener in ["%dnl x \\", "%?foo%dnl x \\", "%{nil}%dnl x \\"] {
+            let text = format!("{opener}\n%changelog\n- entry\n");
+            let doc = parse_document(&text);
+            assert!(!doc.line(2).expect("line").continued, "{opener}");
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                2,
+                "{opener}"
+            );
+        }
+
+        // Conditional/escaped definition spellings and a
+        // definition in changelog prose open nothing.
+        for text in [
+            "%?define foo \\\n%changelog\n- entry\n",
+            "\\%define foo \\\n%changelog\n- entry\n",
+            "%changelog\n%define foo \\\n- entry\n",
+        ] {
+            let doc = parse_document(text);
+            assert!(!doc.line(2).expect("line").continued, "{text}");
+            assert!(doc.changelog().is_some(), "{text}");
+        }
+        let doc = parse_document("%changelog\n%define foo \\\n%files\n");
+        assert!(matches!(doc.line(3).expect("line").kind, LineKind::Body));
+        assert!(!doc.line(3).expect("line").continued);
+
+        // A span spelled in a `%dnl` tail or on a consumed
+        // `%dnl` line is inert and covers nothing; a span
+        // in a definition body counts past the chain.
+        for text in [
+            "foo %dnl %{expand:\nName: foo\n}\n",
+            "foo %dnl x \\\n%{expand:\nName: foo\n}\n",
+        ] {
+            let doc = parse_document(text);
+            let name = doc
+                .lines
+                .iter()
+                .find(|line| line.text == "Name: foo")
+                .expect("name line");
+            assert_eq!(name.macro_depth, 0, "{text}");
+            assert!(name.tag().is_some(), "{text}");
+        }
+        let doc = parse_document("%define x \\\n%{expand:\nName: foo\n}\nVersion: 1\n");
+        assert!(doc.line(2).expect("body").continued);
+        assert_eq!(doc.line(3).expect("covered").macro_depth, 1);
+        assert!(!doc.line(3).expect("covered").continued);
+        assert_eq!(doc.line(5).expect("version").macro_depth, 0);
+
+        // A definition spelled inside a macro body
+        // consumes nothing beyond the body standing.
+        let doc = parse_document("%{expand:\n%define x \\\n%changelog\n}\n%changelog\n- e\n");
+        assert_eq!(doc.line(3).expect("body").macro_depth, 1);
+        assert!(!doc.line(3).expect("body").continued);
+        assert_eq!(doc.changelog().expect("changelog").directive_line, 5);
+
+        // Backslash-CR continues nothing; even runs and
+        // trailing whitespace continue nothing.
+        for opener in ["%define foo \\\\\r", "%define foo \\\\", "%define foo \\ "] {
+            let text = format!("{opener}\n%changelog\n- entry\n");
+            let doc = parse_document(&text);
+            assert!(!doc.line(2).expect("line").continued, "{opener:?}");
+            assert_eq!(doc.changelog().expect("changelog").directive_line, 2);
+        }
     }
 }
