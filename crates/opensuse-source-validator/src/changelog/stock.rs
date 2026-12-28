@@ -186,7 +186,7 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
         };
     }
     let day_token = heading_field!();
-    let Ok(day) = day_token.parse::<u8>() else {
+    let Some(day) = parse_unsigned::<u8>(day_token) else {
         return Some(Err(StockHeadingError::BadDay(day_token.to_owned())));
     };
     // Optional `HH:MM:SS TZ` between the day and the year. The
@@ -210,11 +210,7 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
         // Only an unsigned digit token reads as the year: a
         // signed numeric token is a malformed zone and refuses
         // as unknown below, naming it.
-        if zone.bytes().all(|byte| byte.is_ascii_digit())
-            && zone
-                .parse::<i32>()
-                .is_ok_and(|year| (1900..=9999).contains(&year))
-        {
+        if parse_unsigned::<i32>(zone).is_some_and(|year| (1900..=9999).contains(&year)) {
             return Some(Err(StockHeadingError::MissingZone));
         }
         let Some((offset, render)) = stock_zone_offset_seconds(zone) else {
@@ -224,7 +220,7 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
         render_offset = render;
         next = heading_field!();
     }
-    let Ok(year) = next.parse::<i32>() else {
+    let Some(year) = parse_unsigned::<i32>(next) else {
         return Some(Err(StockHeadingError::BadYear(next.to_owned())));
     };
     if !(1900..=9999).contains(&year) {
@@ -267,6 +263,19 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
     }))
 }
 
+/// An unsigned decimal field. Rust's integer parse accepts a
+/// leading `+`, which is not a stock spelling for any heading
+/// field, so a signed token refuses instead of reading as the
+/// number.
+fn parse_unsigned<T>(token: &str) -> Option<T>
+where
+    T: std::str::FromStr,
+{
+    (!token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| token.parse().ok())
+        .flatten()
+}
+
 /// `HH:MM:SS` as seconds of day; a leap second folds to the
 /// minute's end, as stock's date parser reads it. Each field is
 /// exactly two digits.
@@ -279,7 +288,7 @@ fn parse_time(token: &str) -> Option<i64> {
     };
     let field = |value: &str, max: u8| -> Option<i64> {
         (value.len() == 2)
-            .then(|| value.parse::<u8>().ok())
+            .then(|| parse_unsigned::<u8>(value))
             .flatten()
             .filter(|number| *number <= max)
             .map(i64::from)
@@ -430,6 +439,29 @@ mod tests {
         assert_eq!(
             refusal("Mon Dec x 2025 - a@example.com"),
             StockHeadingError::BadDay("x".to_owned())
+        );
+        // Signed numeric fields are not stock spellings: the
+        // day, year, and time fields refuse naming the token,
+        // like the signed zone above.
+        assert_eq!(
+            refusal("Mon Dec +1 2025 - a@example.com"),
+            StockHeadingError::BadDay("+1".to_owned())
+        );
+        assert_eq!(
+            refusal("Mon Dec 1 +2025 - a@example.com"),
+            StockHeadingError::BadYear("+2025".to_owned())
+        );
+        assert_eq!(
+            refusal("Mon Dec 1 12:00:00 UTC +2025 - a@example.com"),
+            StockHeadingError::BadYear("+2025".to_owned())
+        );
+        assert_eq!(
+            refusal("Mon Dec 1 +1:00:00 UTC 2025 - a@example.com"),
+            StockHeadingError::BadTime("+1:00:00".to_owned())
+        );
+        assert_eq!(
+            refusal("Mon Dec 1 12:+0:00 UTC 2025 - a@example.com"),
+            StockHeadingError::BadTime("12:+0:00".to_owned())
         );
         assert_eq!(
             refusal("Mon Dec  1 25:00:00 UTC 2025 - a@example.com"),

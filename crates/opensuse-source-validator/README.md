@@ -26,7 +26,8 @@ A grammar-only consumer — the stock `.changes` heading
 grammar (`changelog::stock`), the `.changes` parser, the
 spec-model re-exports — depends on the crate with
 `default-features = false` and links none of that tree:
-only the spec model and `time` remain.
+the only direct dependencies left are the spec model and
+`time`.
 
 ## Example
 
