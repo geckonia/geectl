@@ -2039,6 +2039,21 @@ pub(crate) struct QuoteState {
     /// past this point is the inert fallback, exotic
     /// composition beyond the judged bound.
     budget_exhausted: bool,
+    /// A quote judgement depended on the text past the
+    /// quote in a way appending more text could reverse:
+    /// no closing quote stood in the fed text, the span
+    /// ended under neither reading or only under the
+    /// plain one, a carried shell context decided, or
+    /// the simulation budget ran out. A scan carrying
+    /// one is exact for the text fed so far but must not
+    /// be extended over an appended segment; the caller
+    /// rescans the joined line whole. A quote whose
+    /// segment carries a macro opener (plain), carries
+    /// nothing reactive, leaves the closer stack as it
+    /// found it, or ends its span under the inert
+    /// reading settles where it stands, however the line
+    /// grows.
+    unsettled: bool,
 }
 
 impl QuoteState {
@@ -2146,10 +2161,12 @@ impl QuoteState {
         if matches!(c, '\'' | '"') {
             if !closers.is_empty() {
                 if self.no_close == Some(c) {
+                    self.unsettled = true;
                     return false;
                 }
                 let Some(close_at) = quote_closes_at(c, rest) else {
                     self.no_close = Some(c);
+                    self.unsettled = true;
                     return false;
                 };
                 if !self.quote_is_inert(c, rest, close_at, closers, body) {
@@ -2212,7 +2229,6 @@ impl QuoteState {
             }
             i += 1;
         }
-        self.ensure_sim_budget(rest);
         // A segment carrying nothing the simulation reacts
         // to (no delimiter, escape, or opener) leaves the
         // closer stack exactly as it found it under the
@@ -2229,6 +2245,7 @@ impl QuoteState {
         if !reactive {
             return true;
         }
+        self.ensure_sim_budget(rest);
         // A segment whose plain reading leaves the closer
         // stack exactly as it found it (`'{print}'`)
         // judges the same under both readings: the plain
@@ -2240,6 +2257,7 @@ impl QuoteState {
         // is charged depth plus segment length against the
         // budget; exhaustion judges inert, exotic.
         if !self.charge_sim_budget(closers.clone_cost() + segment.len()) {
+            self.unsettled = true;
             return true;
         }
         if simulate_span(closers, segment, body, false, None)
@@ -2255,11 +2273,17 @@ impl QuoteState {
         let Some(inert_after) =
             self.simulate_budgeted(closers, &rest[close_at + quote.len_utf8()..], body, true)
         else {
+            self.unsettled = true;
             return true;
         };
         if inert_after.is_empty() {
             return true;
         }
+        // Past here the judgement reads the suffix to its
+        // end: appended text can end the span under one
+        // reading, reopen it under the other, or restore
+        // the shell level, so the scan must not extend.
+        self.unsettled = true;
         if closers.in_shell_context()
             && closers.shell_context_carried()
             && inert_after.shell_level() < closers.shell_level()
@@ -2330,6 +2354,19 @@ impl QuoteState {
         }
         self.sim_budget = Some(budget - cost);
         true
+    }
+
+    /// Grow the simulation budget for text appended to
+    /// the line after the budget was set, by the same
+    /// multiple of the appended length the budget was
+    /// set with: a scan extended segment by segment
+    /// then carries the budget a whole-line scan of the
+    /// joined text carries, and settled quotes charge
+    /// it identically under either reading.
+    pub(crate) fn grow_sim_budget(&mut self, appended_len: usize) {
+        if let Some(budget) = &mut self.sim_budget {
+            *budget = budget.saturating_add(appended_len.saturating_mul(8));
+        }
     }
 }
 
@@ -2536,6 +2573,12 @@ pub struct ScannerState {
     /// plain-quote segment): the caller reports the line
     /// unjudgeable instead of judging it exactly.
     exotic_construct: bool,
+    /// Frame counts of the `%{expand:` frames still
+    /// open, innermost last: a literal-percent definition
+    /// construct standing inside one is rescanned when
+    /// the expansion lands, one standing after its
+    /// closing brace is literal text.
+    expand_frames: Vec<usize>,
     /// A nested macro's expanded quote toggled the plain
     /// segment off: expanded text after it is shell text,
     /// and a comment spelled inside a later macro is
@@ -2619,6 +2662,7 @@ impl ScannerState {
             ansi_pending: false,
             quoted_command_depths: Vec::new(),
             exotic_construct: false,
+            expand_frames: Vec::new(),
             segment_toggled_off: false,
             prev_char: None,
             escaped_delimiter: false,
@@ -2715,6 +2759,39 @@ impl ScannerState {
         self.exotic_construct
     }
 
+    /// Whether the scan stands inside a `%{expand:`
+    /// frame still open.
+    #[doc(hidden)]
+    pub fn in_expand(&self) -> bool {
+        !self.expand_frames.is_empty()
+    }
+
+    /// Whether a quote judgement so far could reverse
+    /// if more text were appended (see `QuoteState`):
+    /// the scan is exact for the text fed, but must not
+    /// be extended over an appended segment.
+    #[doc(hidden)]
+    pub fn quote_unsettled(&self) -> bool {
+        self.quote.unsettled
+    }
+
+    /// Grow the quote-simulation budget for a segment
+    /// about to be appended to the scanned line.
+    #[doc(hidden)]
+    pub fn grow_quote_sim_budget(&mut self, appended_len: usize) {
+        self.quote.grow_sim_budget(appended_len);
+    }
+
+    /// Open a macro frame for a `%{`/`%(` opener whose
+    /// following text is `rest`, recording an
+    /// `%{expand:` frame while it stands open.
+    fn open_macro_tracked(&mut self, open: char, rest: &str) {
+        self.closers.open_macro(open);
+        if rest.starts_with("{expand:") {
+            self.expand_frames.push(self.closers.frame_count());
+        }
+    }
+
     /// Open a macro frame for an opener the caller has
     /// already consumed (the conditional scan's `%{?`).
     #[doc(hidden)]
@@ -2738,6 +2815,18 @@ impl ScannerState {
     #[doc(hidden)]
     pub fn step(&mut self, c: char, rest: &str, next: Option<char>) -> ScanStep {
         let step = self.step_inner(c, rest, next);
+        // An expand frame whose closer popped it (or a
+        // truncation past it) stands open no longer. The
+        // depths stand strictly increasing, so popping
+        // the tail is the whole update.
+        let frames = self.closers.frame_count();
+        while self
+            .expand_frames
+            .last()
+            .is_some_and(|&depth| depth > frames)
+        {
+            self.expand_frames.pop();
+        }
         if self.quote.budget_exhausted {
             // Quote judgement past the simulation budget
             // is the inert fallback: exotic composition,
@@ -2811,7 +2900,7 @@ impl ScannerState {
                     return ScanStep::EscapedPercent;
                 }
                 if c == '%' && matches!(next, Some('{' | '(')) {
-                    self.closers.open_macro(next.expect("checked opener"));
+                    self.open_macro_tracked(next.expect("checked opener"), rest);
                     self.plain_nested += 1;
                     return ScanStep::MacroOpen;
                 }
@@ -2914,7 +3003,7 @@ impl ScannerState {
                 // frame closes.
                 self.segment_quote = self.quote.plain_quote();
                 self.quote.feed_plain(c);
-                self.closers.open_macro(next.expect("checked opener"));
+                self.open_macro_tracked(next.expect("checked opener"), rest);
                 self.plain_nested = 1;
                 return ScanStep::PlainMacroOpen;
             }
@@ -3063,7 +3152,7 @@ impl ScannerState {
             return ScanStep::EscapedPercent;
         }
         if c == '%' && matches!(next, Some('{' | '(')) {
-            self.closers.open_macro(next.expect("checked opener"));
+            self.open_macro_tracked(next.expect("checked opener"), rest);
             // The expanded content stands where the macro stood:
             // word-start state carries into it.
             return ScanStep::MacroOpen;
@@ -3801,11 +3890,16 @@ pub fn obscpio_probe_matcher(
 
 /// The file side of the source-files cross-check, indexed
 /// for entry matching: a literal pattern reads the exact
-/// map, a wildcard pattern reads only the files sharing
-/// its literal prefix or suffix, and a pattern with neither
-/// scans with its longest literal segment as the filter.
-/// Matching indices cache by pattern, so repeated entries
-/// match once. Doc-hidden seam, not stable API.
+/// map, and a wildcard pattern verifies only the smallest
+/// candidate set its literal text names — the files
+/// sharing its literal prefix, the files sharing its
+/// literal suffix, or the files carrying the rarest
+/// n-gram of one of its literal segments, so a segment
+/// pattern (`*mid{i}*.tar.gz`, no literal prefix and a
+/// suffix every file shares) reads its segment instead of
+/// verifying every file per entry. Matching indices cache
+/// by pattern, so repeated entries match once. Doc-hidden
+/// seam, not stable API.
 #[doc(hidden)]
 pub struct SourceFileIndex<'a> {
     files: &'a [String],
@@ -3815,7 +3909,22 @@ pub struct SourceFileIndex<'a> {
     /// Reversed names with their file index, sorted, for
     /// suffix ranges.
     reversed: Vec<(String, usize)>,
+    /// Byte n-grams (length one to three, packed by
+    /// `ngram_key`) to the files carrying them, each file
+    /// once per n-gram: every file a pattern matches
+    /// contains each of its literal segments whole, and
+    /// so carries every n-gram of those segments.
+    ngrams: HashMap<u32, Vec<usize>>,
     cache: RefCell<HashMap<String, Rc<Vec<usize>>>>,
+}
+
+/// Pack a one-to-three-byte n-gram into one map key.
+fn ngram_key(ngram: &[u8]) -> u32 {
+    let mut key = (ngram.len() as u32) << 24;
+    for (at, byte) in ngram.iter().enumerate() {
+        key |= u32::from(*byte) << (16 - 8 * at);
+    }
+    key
 }
 
 impl<'a> SourceFileIndex<'a> {
@@ -3832,11 +3941,27 @@ impl<'a> SourceFileIndex<'a> {
             .map(|(index, file)| (file.chars().rev().collect(), index))
             .collect();
         reversed.sort();
+        let mut ngrams: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (index, file) in files.iter().enumerate() {
+            let bytes = file.as_bytes();
+            for len in 1..=3usize.min(bytes.len()) {
+                for window in bytes.windows(len) {
+                    let posting = ngrams.entry(ngram_key(window)).or_default();
+                    // Indices land in file order, so a
+                    // repeated n-gram in one name stands
+                    // once: its last entry is this file.
+                    if posting.last() != Some(&index) {
+                        posting.push(index);
+                    }
+                }
+            }
+        }
         SourceFileIndex {
             files,
             exact,
             sorted,
             reversed,
+            ngrams,
             cache: RefCell::new(HashMap::new()),
         }
     }
@@ -3892,36 +4017,71 @@ impl<'a> SourceFileIndex<'a> {
             });
             start..end
         });
-        // The smaller candidate range verifies; a pattern
-        // with no literal end scans with its longest
-        // literal segment as the filter.
-        let candidates: Vec<usize> = match (prefix_range, suffix_range) {
-            (Some(prefix), Some(suffix)) if suffix.len() < prefix.len() => self.reversed[suffix]
-                .iter()
-                .map(|&(_, index)| index)
-                .collect(),
-            (Some(prefix), _) => self.sorted[prefix].to_vec(),
-            (None, Some(suffix)) => self.reversed[suffix]
-                .iter()
-                .map(|&(_, index)| index)
-                .collect(),
-            (None, None) => {
-                let segment = pattern_longest_literal_segment(pattern);
-                return self
-                    .files
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, file)| {
-                        (segment.is_empty() || file.contains(segment.as_str()))
-                            && glob_match(pattern, file)
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
+        // The smallest candidate set verifies: a prefix
+        // or suffix range, or the rarest n-gram posting of
+        // a literal segment. A segment no file carries
+        // whole names no file at all.
+        let segments = pattern_literal_segments(pattern);
+        let mut posting: Option<&[usize]> = None;
+        for segment in &segments {
+            let bytes = segment.as_bytes();
+            let len = 3usize.min(bytes.len());
+            for window in bytes.windows(len) {
+                let Some(carriers) = self.ngrams.get(&ngram_key(window)) else {
+                    return Vec::new();
+                };
+                if posting.is_none_or(|best| carriers.len() < best.len()) {
+                    posting = Some(carriers);
+                }
             }
+        }
+        enum Candidates<'b> {
+            Prefix(std::ops::Range<usize>),
+            Suffix(std::ops::Range<usize>),
+            Posting(&'b [usize]),
+            All,
+        }
+        let mut candidates = Candidates::All;
+        let mut candidate_len = self.files.len();
+        if let Some(range) = prefix_range
+            && range.len() < candidate_len
+        {
+            candidate_len = range.len();
+            candidates = Candidates::Prefix(range);
+        }
+        if let Some(range) = suffix_range
+            && range.len() < candidate_len
+        {
+            candidate_len = range.len();
+            candidates = Candidates::Suffix(range);
+        }
+        if let Some(carriers) = posting
+            && carriers.len() < candidate_len
+        {
+            candidates = Candidates::Posting(carriers);
+        }
+        let candidates: Vec<usize> = match candidates {
+            Candidates::Prefix(range) => self.sorted[range].to_vec(),
+            Candidates::Suffix(range) => self.reversed[range]
+                .iter()
+                .map(|&(_, index)| index)
+                .collect(),
+            Candidates::Posting(carriers) => carriers.to_vec(),
+            Candidates::All => (0..self.files.len()).collect(),
         };
+        // The longest literal segment filters before the
+        // glob verifies, unless a literal end already
+        // guarantees it.
+        let segment = segments
+            .iter()
+            .max_by_key(|segment| segment.len())
+            .filter(|segment| *segment != &prefix && *segment != &suffix);
         candidates
             .into_iter()
-            .filter(|&index| glob_match(pattern, &self.files[index]))
+            .filter(|&index| {
+                segment.is_none_or(|segment| self.files[index].contains(segment.as_str()))
+                    && glob_match(pattern, &self.files[index])
+            })
             .collect()
     }
 }
@@ -3976,22 +4136,15 @@ fn pattern_literal_suffix(pattern: &str) -> String {
     pattern_literal(&pattern[suffix_start..]).unwrap_or_default()
 }
 
-/// The longest literal run inside a pattern, escapes
-/// resolved: every file it matches contains this text. A
-/// class interior is no literal run — a file matching
-/// `*[abc]*` contains one of the letters, never the
-/// class text — and an unterminated `[` is literal.
-fn pattern_longest_literal_segment(pattern: &str) -> String {
+/// The literal runs inside a pattern, escapes resolved:
+/// every file it matches contains each run whole. A class
+/// interior is no literal run — a file matching `*[abc]*`
+/// contains one of the letters, never the class text — and
+/// an unterminated `[` is literal.
+fn pattern_literal_segments(pattern: &str) -> Vec<String> {
     let chars: Vec<char> = pattern.chars().collect();
-    let mut longest = String::new();
+    let mut segments = Vec::new();
     let mut current = String::new();
-    let flush = |current: &mut String, longest: &mut String| {
-        if current.len() > longest.len() {
-            *longest = std::mem::take(current);
-        } else {
-            current.clear();
-        }
-    };
     let mut at = 0;
     while at < chars.len() {
         match chars[at] {
@@ -4000,12 +4153,16 @@ fn pattern_longest_literal_segment(pattern: &str) -> String {
                 at += 2;
             }
             '*' | '?' => {
-                flush(&mut current, &mut longest);
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
                 at += 1;
             }
             '[' => match class_end(&chars, at) {
                 Some(end) => {
-                    flush(&mut current, &mut longest);
+                    if !current.is_empty() {
+                        segments.push(std::mem::take(&mut current));
+                    }
                     at = end;
                 }
                 None => {
@@ -4019,8 +4176,10 @@ fn pattern_longest_literal_segment(pattern: &str) -> String {
             }
         }
     }
-    flush(&mut current, &mut longest);
-    longest
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
 }
 
 /// The tarball suffixes a source directory may carry: a plain
@@ -5048,6 +5207,9 @@ mod tests {
             "ab.txt",
             "a",
             "xbx",
+            "xmid1y.tar.gz",
+            "xmid2y.tar.gz",
+            "x\u{fc}\u{f1}y.tar.gz",
         ]
         .iter()
         .map(|name| name.to_string())
@@ -5067,6 +5229,13 @@ mod tests {
             "a[!1].txt",
             "*[abc]*",
             "?[a-c]?",
+            "%{other}mid1%{other}.tar.gz",
+            "%{other}mid%{other}.tar.gz",
+            "%{other}zz%{other}.tar.gz",
+            "%{other}q%{other}",
+            "x%{other}y.tar.gz",
+            "%{other}\u{fc}\u{f1}%{other}.tar.gz",
+            "%{other}mid\\*%{other}",
             "https://example.com/foo-1.0.tar.gz?download=1",
             "missing.tar.gz",
         ] {
