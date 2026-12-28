@@ -2998,15 +2998,16 @@ impl<'a> PullRequestClient<'a> {
 
     /// Validate a Gitea pull request's git trees with the
     /// source-vs-base validator registry: the head tree against
-    /// the base tree, four of five validators fully (copyright,
-    /// changelog, source-files, version-downgrade when the target
-    /// is known); source-urls runs scan-only, with no downloader
-    /// on a tree — its downloads report skipped, never silently
-    /// passed. An OBS ref is refused. The OBS arm is optional:
-    /// with it, the target project resolves (for the target kind
-    /// and the scmsync subdir); without it, or when no OBS
-    /// package syncs, the run degrades to precommit semantics —
-    /// the version-downgrade guard stays quiet. An ambiguous
+    /// the base tree (copyright, changelog, source-files, and
+    /// the full-EVR version-downgrade guard against the base
+    /// tree, on every target kind); source-urls runs scan-only,
+    /// with no downloader on a tree — its downloads report
+    /// skipped, never silently passed. An OBS ref is refused.
+    /// The OBS arm is optional: with it, the target project
+    /// resolves (for the target kind and the scmsync subdir);
+    /// without it, or when no OBS package syncs, the run
+    /// degrades to precommit semantics — the downgrade guard
+    /// still judges head against base tree. An ambiguous
     /// lookup degrades the same way when every match shares one
     /// package path: the target stays unresolved and the run
     /// reports it as a skip, so the target-independent rules
@@ -11216,68 +11217,73 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             Some("openSUSE:Factory")
         );
         assert_eq!(validation.target_package.as_deref(), Some("foo"));
-        // The target kind is wired: the version-downgrade guard no
-        // longer reports "no submission target known".
+        // The comparison ran against the base tree: the
+        // version-downgrade guard records no skip.
         assert!(
             !validation
                 .report
                 .skipped
                 .iter()
-                .any(|line| line.contains("no submission target known")),
+                .any(|line| line.starts_with("skipped: version-downgrade:")),
             "skipped: {:?}",
             validation.report.skipped
         );
     }
 
     #[test]
-    fn validate_gitea_refuses_a_downgrade_when_the_target_is_known() {
-        let http = with_obs_target_project(
-            tree_validation_http(
-                &tree_json(&package_tree_entries_19(), false),
-                &[
-                    (
-                        "foo.spec",
-                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                        TREE_SPEC_PLAIN_19,
-                    ),
-                    (
-                        "foo.changes",
-                        "cccccccccccccccccccccccccccccccccccccccc",
-                        TREE_CHANGES_DOWNGRADE,
-                    ),
-                ],
-                &tree_json(&package_tree_entries(), false),
-                &[
-                    (
-                        "foo.spec",
-                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                        TREE_SPEC_PLAIN,
-                    ),
-                    (
-                        "foo.changes",
-                        "cccccccccccccccccccccccccccccccccccccccc",
-                        TREE_CHANGES_ONE,
-                    ),
-                ],
-            ),
-            None,
-            "openSUSE:Leap:16.0",
-        );
-        let obs = obs_client(&http);
-        let gitea = gitea_client(&http);
-        let validation = act_client(Some(&obs), Some(&gitea))
-            .validate_gitea(&gitea_ref())
-            .unwrap();
-        assert_eq!(validation.verdict, GiteaTreeVerdict::Fail);
-        assert!(
-            validation
-                .report
-                .findings
-                .iter()
-                .any(|finding| finding.rule == "version-downgrade"),
-            "findings: {:?}",
-            validation.report.findings
-        );
+    fn validate_gitea_refuses_a_downgrade_on_every_target_kind() {
+        // A release target and Factory alike: the head tree
+        // downgrades the base tree, and the full-EVR guard
+        // refuses it on every target kind.
+        for project in ["openSUSE:Leap:16.0", "openSUSE:Factory"] {
+            let http = with_obs_target_project(
+                tree_validation_http(
+                    &tree_json(&package_tree_entries_19(), false),
+                    &[
+                        (
+                            "foo.spec",
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            TREE_SPEC_PLAIN_19,
+                        ),
+                        (
+                            "foo.changes",
+                            "cccccccccccccccccccccccccccccccccccccccc",
+                            TREE_CHANGES_DOWNGRADE,
+                        ),
+                    ],
+                    &tree_json(&package_tree_entries(), false),
+                    &[
+                        (
+                            "foo.spec",
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            TREE_SPEC_PLAIN,
+                        ),
+                        (
+                            "foo.changes",
+                            "cccccccccccccccccccccccccccccccccccccccc",
+                            TREE_CHANGES_ONE,
+                        ),
+                    ],
+                ),
+                None,
+                project,
+            );
+            let obs = obs_client(&http);
+            let gitea = gitea_client(&http);
+            let validation = act_client(Some(&obs), Some(&gitea))
+                .validate_gitea(&gitea_ref())
+                .unwrap();
+            assert_eq!(validation.verdict, GiteaTreeVerdict::Fail, "{project}");
+            assert!(
+                validation
+                    .report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule == "version-downgrade"),
+                "{project}: findings: {:?}",
+                validation.report.findings
+            );
+        }
     }
 
     #[test]

@@ -8802,7 +8802,6 @@ mod tests {
                 validator_skipped: vec![
                 "skipped: upstream-releases: no upstream release list supplied".to_string(),
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
         );
@@ -8902,15 +8901,14 @@ mod tests {
             "copyright-holder-removed"
         );
         // The registry could not run the upstream-release
-        // and entry-author rules in this canned setup, and the
-        // downgrade rule never runs on a Tumbleweed target: the
-        // skips ride the result beside the findings.
+        // and entry-author rules in this canned setup: the
+        // skips ride the result beside the findings. The
+        // downgrade comparison ran (a tie) and records no skip.
         assert_eq!(
             result.validator_skipped,
             vec![
                 "skipped: upstream-releases: no upstream release list supplied".to_string(),
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ]
         );
         assert_eq!(result.actions.len(), 1);
@@ -9012,7 +9010,10 @@ mod tests {
         assert_eq!(new_id.as_deref(), Some("1400001"));
         assert_eq!(validator_findings.len(), 1);
         assert_eq!(validator_findings[0].rule, "copyright-holder-removed");
-        assert_eq!(validator_skipped.len(), 3);
+        // Upstream-release and entry-author skips only: the
+        // downgrade comparison ran against Factory and records
+        // no skip.
+        assert_eq!(validator_skipped.len(), 2);
         let ForwardActionResult::Incident {
             source,
             target,
@@ -9045,7 +9046,7 @@ mod tests {
             result.validator_findings[0].rule,
             "copyright-holder-removed"
         );
-        assert_eq!(result.validator_skipped.len(), 3);
+        assert_eq!(result.validator_skipped.len(), 2);
         assert_eq!(http.post_calls().len(), 2);
     }
 
@@ -9211,7 +9212,6 @@ mod tests {
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
         );
@@ -9282,7 +9282,6 @@ mod tests {
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
         );
@@ -9483,7 +9482,6 @@ mod tests {
                 validator_skipped: vec![
                 "skipped: upstream-releases: no upstream release list supplied".to_string(),
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }]
         );
@@ -9577,7 +9575,6 @@ mod tests {
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }]
         );
@@ -9680,7 +9677,6 @@ mod tests {
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }]
         );
@@ -9760,7 +9756,6 @@ mod tests {
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }]
         );
@@ -10156,7 +10151,6 @@ mod tests {
                     validator_skipped: vec![
                 "skipped: upstream-releases: no upstream release list supplied".to_string(),
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
                 },
                 ForwardActionResult::Skipped {
@@ -10267,7 +10261,6 @@ mod tests {
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }]
         );
@@ -10460,7 +10453,6 @@ mod tests {
                 validator_skipped: vec![
                 "skipped: upstream-releases: no upstream release list supplied".to_string(),
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
         );
@@ -10561,7 +10553,6 @@ mod tests {
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
         );
@@ -10774,7 +10765,6 @@ mod tests {
                 validator_skipped: vec![
                 "skipped: upstream-releases: no upstream release list supplied".to_string(),
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
         );
@@ -10877,7 +10867,7 @@ mod tests {
                 "skipped: entry-claims-match-diff: no .changes file with a spec in both snapshots — no diff to check claims against".to_string(),
                 "skipped: upstream-releases: no .changes file with a readable Version in both snapshots — no range to check".to_string(),
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+                "skipped: version-downgrade: no shared spec between the new and base sets — the specs were renamed, so no version comparison ran".to_string(),
             ],
             }
         );

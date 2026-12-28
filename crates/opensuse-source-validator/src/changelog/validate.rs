@@ -823,10 +823,11 @@ pub struct ValidateOptions<'a> {
     /// author check. `None` means no identity resolved — the rule
     /// is skipped with a reason, never passed silently.
     pub expected_author: Option<&'a str>,
-    /// A downgrade is allowed on this target (Tumbleweed): the
-    /// upstream-releases OLDER finding is skipped with a reason
-    /// instead of refusing. Default false — a release target, or
-    /// an unknown one, refuses a downgrade as before.
+    /// A downgrade is allowed by a recorded caller decision (an
+    /// intentional downgrade): the upstream-releases OLDER
+    /// finding is skipped with a reason instead of refusing.
+    /// Default false — no target kind allows a downgrade by
+    /// itself, Factory included.
     pub downgrade_allowed: bool,
     /// The current time as Unix seconds, for future-entry-date:
     /// an entry header dated after it refuses. Injected, never
@@ -835,12 +836,13 @@ pub struct ValidateOptions<'a> {
     /// [`system_now`]. `None` (the default) skips the rule with
     /// a reason, never passes it silently.
     pub now: Option<i64>,
-    /// The version validator owns the downgrade verdict on this
-    /// target (a known release target): the upstream-releases OLDER
-    /// finding is skipped with a reason instead of refusing, so
-    /// one downgrade is never refused twice. Default false — the
-    /// standalone leaf keeps refusing OLDER unless the caller
-    /// defers it.
+    /// The version validator owns the downgrade verdict: the
+    /// upstream-releases OLDER finding is skipped with a reason
+    /// instead of refusing, so one downgrade is never refused
+    /// twice and an epoch bump covering a version drop is not
+    /// refused here. Default false — the standalone leaf keeps
+    /// refusing OLDER unless the caller defers it; the registry
+    /// defers whenever a base exists.
     pub downgrade_deferred: bool,
     /// Ignored: the entry-needs-detail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
@@ -5392,10 +5394,11 @@ fn check_release_range(
         // The one finding for the pair — the repeats drop on this
         // path, as the new entries describe the older version, not
         // a second copy of it — and it needs no entries at all, so
-        // a separator-less `.changes` still reports it. On a target
-        // that allows downgrades the finding is skipped with a
-        // reason instead: the version validator is the one place a
-        // downgrade refuses, and it stays quiet there.
+        // a separator-less `.changes` still reports it. Where a
+        // recorded decision allows the downgrade, or the version
+        // validator owns the verdict, the finding is skipped with
+        // a reason instead: the version validator is the one
+        // place a downgrade refuses, judging the full EVR.
         if downgrade_allowed {
             report.skipped.push(Skipped {
                 rule: Rule::UpstreamReleases,
@@ -13899,9 +13902,9 @@ mod tests {
 
     #[test]
     fn upstream_releases_older_skipped_when_a_downgrade_is_allowed() {
-        // The same downgrade, on a target that allows it: no
-        // finding, and the rule is skipped with a reason naming
-        // the downgrade — never passed silently.
+        // The same downgrade under a recorded caller decision
+        // allowing it: no finding, and the rule is skipped with
+        // a reason naming the downgrade — never passed silently.
         let local = snapshot(&[
             ("foo.spec", &spec_with("1.1")),
             (
@@ -13940,11 +13943,11 @@ mod tests {
 
     #[test]
     fn upstream_releases_older_skipped_when_the_downgrade_defers_to_the_version_validator() {
-        // The same downgrade, on a known release target where the
-        // version validator refuses it: no finding, and the rule is
-        // skipped with a reason naming the version validator —
-        // never passed silently, and never a second refusal of
-        // the same downgrade.
+        // The same downgrade where the version validator owns
+        // the refusal: no finding, and the rule is skipped with
+        // a reason naming the version validator — never passed
+        // silently, and never a second refusal of the same
+        // downgrade.
         let local = snapshot(&[
             ("foo.spec", &spec_with("1.1")),
             (

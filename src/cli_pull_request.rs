@@ -152,7 +152,8 @@ pub enum PullRequestCommand {
     /// patches-applied, spec-shape, and forbidden-files-paths
     /// run fully; byte-content, baselibs, and rust-service
     /// judge the head bytes the tree view carries;
-    /// version-downgrade runs when the target is known;
+    /// version-downgrade judges the full EVR against the base
+    /// tree on every target kind;
     /// source-urls runs scan-only, with no downloader on a tree
     /// (the `http:` URL warning still fires). A read, always
     /// live. An OBS handle is refused: the
@@ -4809,7 +4810,7 @@ mod tests {
                     "copyright-holder-removed",
                     "foo.spec: base copyright holder \"# Copyright (c) 2024 Jane\" has no line in the new spec".to_string(),
                 )],
-                vec!["skipped: version-downgrade: no submission target known — the downgrade rule runs at filing".to_string()],
+                vec!["skipped: version-downgrade: no base to compare against".to_string()],
             ),
         };
         let payload = validate_payload(&reference, &validation).unwrap();
@@ -4829,7 +4830,7 @@ mod tests {
         assert_eq!(payload["findings"][0]["rule"], "copyright-holder-removed");
         assert_eq!(
             payload["skipped"][0],
-            "skipped: version-downgrade: no submission target known — the downgrade rule runs at filing"
+            "skipped: version-downgrade: no base to compare against"
         );
         let text = validate_text(&reference, &validation).unwrap();
         assert!(

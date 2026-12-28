@@ -42,8 +42,10 @@ before submission. Findings print one per line as
                  (copyright-holder, version-downgrade, changelog)
   --entries N    newest N .changes entries to lint
   --force        downgrade error findings to warnings
-  --target KIND  submission target kind for the version-downgrade
-                 guard: tumbleweed or release (default: none)
+  --target KIND  submission target kind: tumbleweed or release
+                 (default: none). Accepted for compatibility;
+                 the version-downgrade guard judges the full EVR
+                 against --base on every target kind
   -h, --help     this text
   -V, --version  print version
 

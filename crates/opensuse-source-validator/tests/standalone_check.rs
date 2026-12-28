@@ -78,6 +78,37 @@ fn clean_package_passes_and_reports_skipped() {
 }
 
 #[test]
+fn downgrade_against_base_refuses_on_every_target_kind() {
+    // The full-EVR guard judges against --base whatever target
+    // kind is named, Tumbleweed included, and with none named.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("foo");
+    package(&dir, GOOD_SPEC);
+    let base = tmp.path().join("base");
+    package(
+        &base,
+        &GOOD_SPEC.replace("Version:        1.0", "Version:        2.0"),
+    );
+    for target in [Some("tumbleweed"), Some("release"), None] {
+        let mut args: Vec<&OsStr> = vec![OsStr::new("--base"), base.as_os_str()];
+        if let Some(kind) = target {
+            args.push(OsStr::new("--target"));
+            args.push(OsStr::new(kind));
+        }
+        args.push(dir.as_os_str());
+        let out = run_os(&args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{target:?}: {stdout}");
+        assert!(
+            stdout.contains(
+                "error: version-downgrade: foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target — a downgrade"
+            ),
+            "{target:?}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn forbidden_files_path_fails() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path().join("foo");
