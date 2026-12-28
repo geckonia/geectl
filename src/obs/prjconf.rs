@@ -77,6 +77,13 @@
 //! unevaluatable, never guessed.
 //! A trailing `\` joins a line with the next before parsing, the
 //! way obs-build joins `%define` values and multi-line conditions.
+//!
+//! The literal grammar — line kinds, conditional recognition,
+//! macro definitions, bounded macro expansion and `%if`
+//! condition evaluation — is `opensuse_spec_model::prjconf` (re-exported by the validator crate),
+//! shared with buildcrab. What stays here is OBS policy:
+//! findings, solver state, dead-branch proofs, clean/set/inject
+//! and owner lookup.
 
 use super::DryRun;
 use super::ObsClient;
@@ -87,6 +94,13 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
 use crate::url::build_url;
+use opensuse_source_validator::prjconf::ConditionalKind;
+use opensuse_source_validator::prjconf::PrjconfLine;
+use opensuse_source_validator::prjconf::PrjconfMacros;
+use opensuse_source_validator::prjconf::classify_line;
+use opensuse_source_validator::prjconf::find_brace_close;
+use opensuse_source_validator::prjconf::logical_lines;
+use opensuse_source_validator::prjconf::parse_macro_definition;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -369,88 +383,6 @@ impl PrjconfInjectResult {
     }
 }
 
-/// A macro table: defined names with their raw values, plus names
-/// whose value cannot be known (defined inside a branch the evaluator
-/// could not resolve, or parameterised). Any use of an unknown name
-/// makes the expansion unevaluatable.
-#[derive(Debug, Clone, Default)]
-struct MacroTable {
-    defs: HashMap<String, String>,
-    unknown: HashSet<String>,
-    /// Macro references expanded so far in this evaluation. A table
-    /// is created per evaluation, so the budget is per evaluation:
-    /// it bounds the total expansion work even when every expansion
-    /// is empty and the length cap never trips.
-    steps: std::cell::Cell<u64>,
-    /// Bytes of expanded output produced so far in this evaluation.
-    /// The length cap bounds one `expand_macros` result, but a line
-    /// fanning one large value out thousands of times stores a fresh
-    /// copy per reference, so the per-call cap never trips while
-    /// memory grows without bound; this budget bounds the total.
-    expanded_bytes: std::cell::Cell<usize>,
-}
-
-impl MacroTable {
-    /// Charge one step of expansion work; the budget is exhausted
-    /// past `MAX_EVAL_STEPS`, and the expansion is unevaluatable.
-    fn tick(&self) -> Result<(), Unevaluatable> {
-        let steps = self.steps.get() + 1;
-        self.steps.set(steps);
-        if steps > MAX_EVAL_STEPS {
-            return Err(Unevaluatable);
-        }
-        Ok(())
-    }
-
-    /// Charge `bytes` of expanded output to this evaluation; past
-    /// `MAX_EVAL_EXPANDED_BYTES` the expansion is unevaluatable.
-    fn charge(&self, bytes: usize) -> Result<(), Unevaluatable> {
-        let total = self.expanded_bytes.get().saturating_add(bytes);
-        self.expanded_bytes.set(total);
-        if total > MAX_EVAL_EXPANDED_BYTES {
-            return Err(Unevaluatable);
-        }
-        Ok(())
-    }
-}
-
-/// The macro expansion failed because a referenced name is undefined,
-/// unknown, or uses a form the evaluator does not model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Unevaluatable;
-
-// The largest expansion `expand_macros` returns: macro values
-// multiply at every level, so the depth cap alone does not bound
-// memory. Anything larger is unevaluatable, never guessed.
-const MAX_EXPANDED_LEN: usize = 1 << 20;
-
-// The most macro references one evaluation expands: the length cap
-// does not bound work when macros expand to `""` (an empty
-// expansion fans out without growing anything), so the call budget
-// does. A real config expands orders of magnitude fewer references;
-// a fan-out like `%a16` over twenty empty `%a0` references each
-// trips it. Past the budget the expansion is unevaluatable.
-const MAX_EVAL_STEPS: u64 = 1_000_000;
-
-// The most bytes of expanded output one evaluation produces in
-// total: the length cap bounds one `expand_macros` result, but a
-// line fanning one large value out thousands of times stores a
-// fresh copy per reference, so the per-call cap never trips while
-// memory grows without bound (a 1 MiB value referenced 2000 times
-// on one 6 KB line stores ~4 GB). A real config expands orders of
-// magnitude less; past the budget the expansion is unevaluatable.
-const MAX_EVAL_EXPANDED_BYTES: usize = 8 << 20;
-
-// The deepest `%if` expression nesting (`(` or `!`): each level
-// recurses, so an unbounded expression aborts the process on stack
-// overflow instead of returning a mapped error. Past the depth the
-// condition is unevaluatable.
-const MAX_EXPR_DEPTH: usize = 64;
-
-// The most tokens one `%if` expression holds: bounds the parser's
-// work linearly in the expanded text.
-const MAX_EXPR_TOKENS: usize = 4096;
-
 // The most repositories `validate_project_config_full` evaluates:
 // one buildconfig fetch per repository, so an unbounded project
 // spins unboundedly. The largest real project,
@@ -479,467 +411,6 @@ impl OwnerLookupBudget {
         OwnerLookupBudget {
             remaining: MAX_PRJCONF_OWNER_LOOKUPS,
             reported: false,
-        }
-    }
-}
-
-/// Expand RPM macros in `text`. Supports `%%`, `%name`, `%{name}`,
-/// `%{?name}`, `%{?name:expr}`, `%{!?name:expr}` and
-/// `%{name:-default}`. Anything else with a `%` is unevaluatable.
-fn expand_macros(text: &str, macros: &MacroTable, depth: usize) -> Result<String, Unevaluatable> {
-    if depth > 16 {
-        return Err(Unevaluatable);
-    }
-    if text.len() > MAX_EXPANDED_LEN {
-        return Err(Unevaluatable);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pct) = rest.find('%') {
-        if out.len() > MAX_EXPANDED_LEN {
-            return Err(Unevaluatable);
-        }
-        macros.charge(pct)?;
-        out.push_str(&rest[..pct]);
-        rest = &rest[pct..];
-        if let Some(tail) = rest.strip_prefix("%%") {
-            macros.charge(1)?;
-            out.push('%');
-            rest = tail;
-            continue;
-        }
-        if let Some(tail) = rest.strip_prefix("%{") {
-            let Some(close) = find_brace_close(tail) else {
-                return Err(Unevaluatable);
-            };
-            let inner = &tail[..close];
-            let after = &tail[close + 1..];
-            macros.tick()?;
-            let expanded = expand_braced(inner, macros, depth)?;
-            macros.charge(expanded.len())?;
-            out.push_str(&expanded);
-            rest = after;
-            continue;
-        }
-        let name: String = rest[1..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if name.is_empty() {
-            return Err(Unevaluatable);
-        }
-        if macros.unknown.contains(&name) || !macros.defs.contains_key(&name) {
-            return Err(Unevaluatable);
-        }
-        macros.tick()?;
-        let expanded = expand_macros(&macros.defs[&name], macros, depth + 1)?;
-        macros.charge(expanded.len())?;
-        out.push_str(&expanded);
-        rest = &rest[1 + name.len()..];
-    }
-    macros.charge(rest.len())?;
-    out.push_str(rest);
-    if out.len() > MAX_EXPANDED_LEN {
-        return Err(Unevaluatable);
-    }
-    Ok(out)
-}
-
-/// The index of the `}` closing the `%{` whose body starts at `tail`,
-/// counting nested braces.
-fn find_brace_close(tail: &str) -> Option<usize> {
-    let mut depth = 0;
-    for (i, c) in tail.char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                if depth == 0 {
-                    return Some(i);
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Expand one `%{...}` body.
-fn expand_braced(inner: &str, macros: &MacroTable, depth: usize) -> Result<String, Unevaluatable> {
-    if let Some(body) = inner.strip_prefix('?') {
-        let (name, expr) = split_colon_expr(body);
-        if macros.unknown.contains(&name) {
-            return Err(Unevaluatable);
-        }
-        if macros.defs.contains_key(&name) {
-            return match expr {
-                Some(expr) => expand_macros(expr, macros, depth + 1),
-                None => expand_macros(&macros.defs[&name], macros, depth + 1),
-            };
-        }
-        return Ok(String::new());
-    }
-    if let Some(body) = inner.strip_prefix("!?") {
-        let (name, expr) = split_colon_expr(body);
-        if macros.unknown.contains(&name) {
-            return Err(Unevaluatable);
-        }
-        if !macros.defs.contains_key(&name) {
-            return match expr {
-                Some(expr) => expand_macros(expr, macros, depth + 1),
-                None => Err(Unevaluatable),
-            };
-        }
-        return Ok(String::new());
-    }
-    let name_len = inner
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .map(char::len_utf8)
-        .sum::<usize>();
-    let name = &inner[..name_len];
-    let rest = &inner[name_len..];
-    if let Some(default) = rest.strip_prefix(":-") {
-        if macros.unknown.contains(name) {
-            return Err(Unevaluatable);
-        }
-        if let Some(value) = macros.defs.get(name)
-            && !value.is_empty()
-        {
-            return expand_macros(value, macros, depth + 1);
-        }
-        return expand_macros(default, macros, depth + 1);
-    }
-    if !rest.is_empty() {
-        return Err(Unevaluatable);
-    }
-    if macros.unknown.contains(name) || !macros.defs.contains_key(name) {
-        return Err(Unevaluatable);
-    }
-    expand_macros(&macros.defs[name], macros, depth + 1)
-}
-
-/// Split a `%{?name...}` / `%{!?name...}` body into the name and the
-/// optional `:expr` after it.
-fn split_colon_expr(body: &str) -> (String, Option<&str>) {
-    let name: String = body
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    let rest = &body[name.len()..];
-    match rest.strip_prefix(':') {
-        Some(expr) => (name, Some(expr)),
-        None => (name, None),
-    }
-}
-
-/// A value in a `%if` expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ExprValue {
-    Int(i64),
-    Str(String),
-}
-
-impl ExprValue {
-    /// `Build::Rpm::expr_boolify`: a number is true when non-zero;
-    /// a string is true when non-empty — including `"0"`, which the
-    /// server treats as true. Only an unquoted `0` (an `Int`) is
-    /// false.
-    fn truthy(&self) -> bool {
-        match self {
-            ExprValue::Int(n) => *n != 0,
-            ExprValue::Str(s) => !s.is_empty(),
-        }
-    }
-}
-
-/// Evaluate a `%if` condition after macro expansion. Numbers compare
-/// numerically; strings compare by equality only (a relational
-/// comparison of non-numeric strings is unevaluatable).
-fn eval_condition(expr: &str, macros: &MacroTable) -> Result<bool, Unevaluatable> {
-    let expanded = expand_macros(expr, macros, 0)?;
-    let tokens = tokenize_expr(&expanded)?;
-    let mut parser = ExprParser {
-        tokens: &tokens,
-        pos: 0,
-    };
-    let value = parser.parse_or(0)?;
-    if parser.pos != tokens.len() {
-        return Err(Unevaluatable);
-    }
-    Ok(value.truthy())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ExprToken {
-    Int(i64),
-    Str(String),
-    Op(&'static str),
-    LParen,
-    RParen,
-}
-
-/// Tokenize an expanded `%if` expression. A `%` left over after
-/// expansion is unevaluatable. So is non-canonical input the server's
-/// `expr` rejects: a `-` before a non-digit, and a bare word starting
-/// with a digit that is not a plain integer (`15.6`). Anything the
-/// tokenizer cannot model is unevaluatable, never guessed.
-fn tokenize_expr(expr: &str) -> Result<Vec<ExprToken>, Unevaluatable> {
-    let mut tokens = Vec::new();
-    let chars: Vec<char> = expr.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if tokens.len() > MAX_EXPR_TOKENS {
-            return Err(Unevaluatable);
-        }
-        let c = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if c == '(' {
-            tokens.push(ExprToken::LParen);
-            i += 1;
-            continue;
-        }
-        if c == ')' {
-            tokens.push(ExprToken::RParen);
-            i += 1;
-            continue;
-        }
-        if c == '\'' || c == '"' {
-            let quote = c;
-            let mut s = String::new();
-            i += 1;
-            while i < chars.len() && chars[i] != quote {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    i += 1;
-                    s.push(chars[i]);
-                } else {
-                    s.push(chars[i]);
-                }
-                i += 1;
-            }
-            if i >= chars.len() {
-                return Err(Unevaluatable);
-            }
-            i += 1;
-            tokens.push(ExprToken::Str(s));
-            continue;
-        }
-        if c == '%' {
-            return Err(Unevaluatable);
-        }
-        if c == '&' || c == '|' {
-            let op = if c == '&' { "&&" } else { "||" };
-            if i + 1 >= chars.len() || chars[i + 1] != c {
-                return Err(Unevaluatable);
-            }
-            tokens.push(ExprToken::Op(op));
-            i += 2;
-            continue;
-        }
-        if c == '=' || c == '!' || c == '<' || c == '>' {
-            if i + 1 < chars.len() && chars[i + 1] == '=' {
-                let op = match c {
-                    '=' => "==",
-                    '!' => "!=",
-                    '<' => "<=",
-                    '>' => ">=",
-                    _ => unreachable!(),
-                };
-                tokens.push(ExprToken::Op(op));
-                i += 2;
-            } else if c == '<' || c == '>' {
-                tokens.push(ExprToken::Op(if c == '<' { "<" } else { ">" }));
-                i += 1;
-            } else if c == '!' {
-                tokens.push(ExprToken::Op("!"));
-                i += 1;
-            } else {
-                return Err(Unevaluatable);
-            }
-            continue;
-        }
-        if c == '-' && (i + 1 >= chars.len() || !chars[i + 1].is_ascii_digit()) {
-            // A `-` before a non-digit is neither an operator here
-            // nor a number: the server's `expr` rejects it.
-            return Err(Unevaluatable);
-        }
-        if c.is_ascii_digit() || c == '-' {
-            let start = i;
-            if chars[i] == '-' {
-                i += 1;
-            }
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            let num: String = chars[start..i].iter().collect();
-            // A number followed immediately by a word character is
-            // not a number (e.g. `15.6`): the server's `expr`
-            // rejects the bare word, so it is unevaluatable.
-            if i < chars.len()
-                && (chars[i] == '.' || chars[i].is_ascii_alphanumeric() || chars[i] == '_')
-            {
-                return Err(Unevaluatable);
-            }
-            let n: i64 = num.parse().map_err(|_| Unevaluatable)?;
-            tokens.push(ExprToken::Int(n));
-            continue;
-        }
-        let mut word = String::new();
-        while i < chars.len()
-            && !chars[i].is_whitespace()
-            && !matches!(
-                chars[i],
-                '(' | ')' | '&' | '|' | '=' | '!' | '<' | '>' | '\'' | '"'
-            )
-        {
-            word.push(chars[i]);
-            i += 1;
-        }
-        if word.is_empty() {
-            return Err(Unevaluatable);
-        }
-        match word.parse::<i64>() {
-            Ok(n) => tokens.push(ExprToken::Int(n)),
-            Err(_) => tokens.push(ExprToken::Str(word)),
-        }
-    }
-    Ok(tokens)
-}
-
-struct ExprParser<'a> {
-    tokens: &'a [ExprToken],
-    pos: usize,
-}
-
-impl ExprParser<'_> {
-    fn peek(&self) -> Option<&ExprToken> {
-        self.tokens.get(self.pos)
-    }
-
-    fn eat_op(&mut self, op: &'static str) -> bool {
-        if self.peek() == Some(&ExprToken::Op(op)) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn parse_or(&mut self, depth: usize) -> Result<ExprValue, Unevaluatable> {
-        let mut left = self.parse_and(depth)?;
-        while self.eat_op("||") {
-            let right = self.parse_and(depth)?;
-            left = ExprValue::Int(i64::from(left.truthy() || right.truthy()));
-        }
-        Ok(left)
-    }
-
-    fn parse_and(&mut self, depth: usize) -> Result<ExprValue, Unevaluatable> {
-        let mut left = self.parse_equality(depth)?;
-        while self.eat_op("&&") {
-            let right = self.parse_equality(depth)?;
-            left = ExprValue::Int(i64::from(left.truthy() && right.truthy()));
-        }
-        Ok(left)
-    }
-
-    fn parse_equality(&mut self, depth: usize) -> Result<ExprValue, Unevaluatable> {
-        let mut left = self.parse_relational(depth)?;
-        loop {
-            if self.eat_op("==") {
-                let right = self.parse_relational(depth)?;
-                left = ExprValue::Int(i64::from(values_equal(&left, &right)));
-            } else if self.eat_op("!=") {
-                let right = self.parse_relational(depth)?;
-                left = ExprValue::Int(i64::from(!values_equal(&left, &right)));
-            } else {
-                break;
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_relational(&mut self, depth: usize) -> Result<ExprValue, Unevaluatable> {
-        let mut left = self.parse_unary(depth)?;
-        loop {
-            let op = if self.eat_op("<=") {
-                "<="
-            } else if self.eat_op(">=") {
-                ">="
-            } else if self.eat_op("<") {
-                "<"
-            } else if self.eat_op(">") {
-                ">"
-            } else {
-                break;
-            };
-            let right = self.parse_unary(depth)?;
-            let (ExprValue::Int(a), ExprValue::Int(b)) = (&left, &right) else {
-                return Err(Unevaluatable);
-            };
-            let result = match op {
-                "<=" => a <= b,
-                ">=" => a >= b,
-                "<" => a < b,
-                ">" => a > b,
-                _ => unreachable!(),
-            };
-            left = ExprValue::Int(i64::from(result));
-        }
-        Ok(left)
-    }
-
-    fn parse_unary(&mut self, depth: usize) -> Result<ExprValue, Unevaluatable> {
-        if self.eat_op("!") {
-            if depth >= MAX_EXPR_DEPTH {
-                return Err(Unevaluatable);
-            }
-            let value = self.parse_unary(depth + 1)?;
-            return Ok(ExprValue::Int(i64::from(!value.truthy())));
-        }
-        self.parse_primary(depth)
-    }
-
-    fn parse_primary(&mut self, depth: usize) -> Result<ExprValue, Unevaluatable> {
-        match self.peek() {
-            Some(ExprToken::LParen) => {
-                if depth >= MAX_EXPR_DEPTH {
-                    return Err(Unevaluatable);
-                }
-                self.pos += 1;
-                let value = self.parse_or(depth + 1)?;
-                if self.peek() != Some(&ExprToken::RParen) {
-                    return Err(Unevaluatable);
-                }
-                self.pos += 1;
-                Ok(value)
-            }
-            Some(ExprToken::Int(n)) => {
-                let n = *n;
-                self.pos += 1;
-                Ok(ExprValue::Int(n))
-            }
-            Some(ExprToken::Str(s)) => {
-                let s = s.clone();
-                self.pos += 1;
-                Ok(ExprValue::Str(s))
-            }
-            _ => Err(Unevaluatable),
-        }
-    }
-}
-
-/// Equality in `%if`: numeric when both sides are numbers, string
-/// equality otherwise.
-fn values_equal(a: &ExprValue, b: &ExprValue) -> bool {
-    match (a, b) {
-        (ExprValue::Int(x), ExprValue::Int(y)) => x == y,
-        (ExprValue::Str(x), ExprValue::Str(y)) => x == y,
-        (ExprValue::Int(x), ExprValue::Str(y)) | (ExprValue::Str(y), ExprValue::Int(x)) => {
-            y.parse::<i64>().is_ok_and(|n| n == *x)
         }
     }
 }
@@ -1272,105 +743,6 @@ impl IfFrame {
     }
 }
 
-/// One logical line of a buildconfig: physical lines joined by a
-/// trailing `\`, with the first and last physical line numbers.
-/// Findings use the first line; a segment's content starts after
-/// the last line of its marker.
-struct LogicalLine {
-    first: usize,
-    last: usize,
-    text: String,
-}
-
-/// Join the physical lines of `text` into logical lines: a line
-/// ending in `\` continues on the next line, the backslash dropped.
-/// obs-build (`Build::Rpm`, `parse`) joins `%define` values and
-/// multi-line `%{?x:` conditions this way; without the join a
-/// continuation line holding `Prefer: x` would parse as a live
-/// directive inside the macro body.
-fn logical_lines(text: &str) -> Vec<LogicalLine> {
-    let mut out: Vec<LogicalLine> = Vec::new();
-    let mut current: Option<LogicalLine> = None;
-    for (idx, physical) in text.lines().enumerate() {
-        let lineno = idx + 1;
-        let (part, continues) = match physical.strip_suffix('\\') {
-            Some(rest) => (rest, true),
-            None => (physical, false),
-        };
-        match &mut current {
-            Some(line) => {
-                line.text.push_str(part);
-                line.last = lineno;
-            }
-            None => {
-                current = Some(LogicalLine {
-                    first: lineno,
-                    last: lineno,
-                    text: part.to_string(),
-                });
-            }
-        }
-        if !continues {
-            // `current` is always open here: the match above either
-            // extended the open line or opened a new one.
-            if let Some(line) = current.take() {
-                out.push(line);
-            }
-        }
-    }
-    if let Some(line) = current {
-        out.push(line);
-    }
-    out
-}
-
-/// The standard macros `Build::read_config` seeds before parsing
-/// (obs-build `Build.pm`, `$std_macros`), plus `_target_cpu` (the
-/// repository architecture) and `_target_os` (`linux`). Without them,
-/// `%ifarch %{ix86}` and `%if %{_target_cpu} == ...` — common idioms —
-/// go unevaluatable and whole segments go uncertain.
-fn std_macros(arch: &str) -> MacroTable {
-    let mut table = MacroTable::default();
-    for (name, value) in [
-        ("nil", ""),
-        ("ix86", "i386 i486 i586 i686 pentium3 pentium4 athlon geode"),
-        ("x86_64", "x86_64 x86_64_v2 x86_64_v3 x86_64_v4 amd64 em64t"),
-        (
-            "arm32",
-            "armv3l armv4b armv4l armv4tl armv5tl armv5tel armv5tejl armv6l armv6hl armv7l armv7hl armv7hnl armv8l armv8hl armv8hnl armv8hcnl",
-        ),
-        ("arm", "%{arm32}"),
-        (
-            "arml",
-            "armv3l armv4l armv5l armv5tel armv6l armv6hl armv7l armv7hl armv7hnl",
-        ),
-        ("armb", "armv4b armv5b armv5teb"),
-        ("arm64", "aarch64"),
-        ("mips32", "mips mipsel mipsr6 mipsr6el"),
-        ("mips64", "mips64 mips64el mips64r6 mips64r6el"),
-        ("mipseb", "mips mipsr6 mips64 mips64r6"),
-        ("mipsel", "mipsel mipsr6el mips64el mips64r6el"),
-        ("mips", "%{mips32} %{mips64}"),
-        ("loongarch64", "loongarch64"),
-        ("sparc", "sparc sparcv8 sparcv9 sparcv9v sparc64 sparc64v"),
-        ("alpha", "alpha alphaev56 alphaev6 alphaev67"),
-        ("power64", "ppc64 ppc64p7 ppc64le"),
-        ("riscv32", "riscv32"),
-        ("riscv64", "riscv64"),
-        ("riscv128", "riscv128"),
-        ("riscv", "%{riscv32} %{riscv64} %{riscv128}"),
-    ] {
-        table.defs.insert(name.to_string(), value.to_string());
-    }
-    table
-        .defs
-        .insert("_target_cpu".to_string(), arch.to_string());
-    table
-        .defs
-        .insert("_target_os".to_string(), "linux".to_string());
-    table
-}
-
 /// Evaluate one buildconfig for one architecture.
 ///
 /// `line_map` maps buildconfig lines in the own section to lines in
@@ -1384,7 +756,7 @@ fn evaluate_buildconfig(
     own_project: &str,
     line_map: &HashMap<usize, usize>,
 ) -> EvalOutcome {
-    let mut macros = std_macros(arch);
+    let mut macros = PrjconfMacros::with_std_macros(arch);
     let mut state = SolverState::new();
     let mut frames: Vec<IfFrame> = Vec::new();
     let mut in_macros_section = false;
@@ -1454,7 +826,7 @@ fn evaluate_buildconfig(
             continue;
         }
         if in_macros_section {
-            if trimmed.eq_ignore_ascii_case(":macros") {
+            if matches!(classify_line(trimmed), PrjconfLine::MacrosEnd) {
                 in_macros_section = false;
                 macros_buffer.clear();
             } else {
@@ -1462,54 +834,47 @@ fn evaluate_buildconfig(
             }
             continue;
         }
-        if trimmed.eq_ignore_ascii_case("macros:") {
+        if matches!(classify_line(trimmed), PrjconfLine::MacrosStart) {
             in_macros_section = true;
             macros_buffer.clear();
             seen_content = true;
             continue;
         }
 
-        // Conditional directives are processed even inside inactive
-        // segments, so nesting stays balanced. The words match
-        // exactly, lowercase: the server's `Build::Rpm::parse` is
-        // case-sensitive, so `%IF` / `%Endif` are not conditionals
-        // here either.
-        if let Some(after_pct) = trimmed.strip_prefix('%') {
-            let word = after_pct.split_whitespace().next().unwrap_or("");
-            match word {
-                "elifnarch" | "elifnos" => {
-                    // Not conditionals (`Build::Rpm::parse` handles
-                    // only `%elif` / `%elifarch` / `%elifos`): the
-                    // server ignores the line, so this does too.
-                    continue;
-                }
-                "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifos"
-                | "else" | "endif" => {
-                    handle_conditional(
-                        trimmed,
-                        word,
-                        lineno,
-                        last_lineno,
-                        own_line,
-                        &section_project,
-                        section_base,
-                        section_ordinal,
-                        arch,
-                        &macros,
-                        &mut frames,
-                        &mut groups,
-                        &mut findings,
-                        &mut skipped,
-                        repository,
-                    );
-                    // A `%` line is not content for the
-                    // `FromScratch:` rule: `read_config` never sees
-                    // it (the `%if` lines are consumed by
-                    // `Build::Rpm::parse`).
-                    continue;
-                }
-                _ => {}
+        // Conditional directives are processed even inside
+        // inactive segments, so nesting stays balanced. The
+        // literal recognition is the shared grammar's:
+        // exact-case lowercase, and `%elifnarch` / `%elifnos`
+        // are not conditionals (`Build::Rpm::parse` handles
+        // only `%elif` / `%elifarch` / `%elifos`) — the
+        // server ignores those lines, so this does too.
+        match classify_line(trimmed) {
+            PrjconfLine::IgnoredConditional { .. } => continue,
+            PrjconfLine::Conditional { kind, argument } => {
+                handle_conditional(
+                    kind,
+                    argument,
+                    lineno,
+                    last_lineno,
+                    own_line,
+                    &section_project,
+                    section_base,
+                    section_ordinal,
+                    arch,
+                    &macros,
+                    &mut frames,
+                    &mut groups,
+                    &mut findings,
+                    &mut skipped,
+                    repository,
+                );
+                // A `%` line is not content for the
+                // `FromScratch:` rule: `read_config` never
+                // sees it (the `%if` lines are consumed by
+                // `Build::Rpm::parse`).
+                continue;
             }
+            _ => {}
         }
 
         let (active, uncertain) = position(&frames);
@@ -1685,39 +1050,29 @@ fn split_first_word(s: &str) -> (&str, &str) {
     }
 }
 
-/// Parse a macro definition line (`%define name value`, `%global
-/// name value`, or `%name value`) and apply it to the table. A
-/// definition in an active segment defines the macro; in an
-/// uncertain segment the name's value becomes unknowable. Returns
-/// the defined name, when the line is a definition.
-fn apply_macro_def_line(line: &str, macros: &mut MacroTable, active: bool) -> Option<String> {
-    let trimmed = line.trim_start();
-    let rest = trimmed.strip_prefix('%')?;
-    let (word, after) = split_first_word(rest);
-    let (name, value) = if word == "define" || word == "global" {
-        let (name, value) = split_first_word(after);
-        (name.to_string(), value.to_string())
-    } else {
-        (word.to_string(), after.to_string())
-    };
-    if name.is_empty() {
-        return None;
-    }
-    if name.contains('(') {
-        // A parameterised macro: its value depends on the call site,
-        // so any use is unevaluatable.
-        let base = name.split('(').next().unwrap_or(&name).to_string();
-        macros.unknown.insert(base.clone());
-        return Some(base);
+/// Parse a macro definition line (`%define name value`,
+/// `%global name value`, or `%name value`) and apply it to
+/// the table. The literal shape is
+/// `opensuse_source_validator::prjconf::parse_macro_definition`;
+/// the policy is here: a definition in an active segment
+/// defines the macro, in an uncertain segment the name's
+/// value becomes unknowable, and a parameterised definition
+/// is always unknowable. Returns the defined name, when the
+/// line is a definition.
+fn apply_macro_def_line(line: &str, macros: &mut PrjconfMacros, active: bool) -> Option<String> {
+    let definition = parse_macro_definition(line)?;
+    if definition.parameterised {
+        // A parameterised macro: its value depends on the
+        // call site, so any use is unevaluatable.
+        macros.mark_unknown(definition.name);
+        return Some(definition.name.to_string());
     }
     if active {
-        macros.defs.insert(name.clone(), value);
-        macros.unknown.remove(&name);
+        macros.define(definition.name, definition.value);
     } else {
-        macros.defs.remove(&name);
-        macros.unknown.insert(name.clone());
+        macros.mark_unknown(definition.name);
     }
-    Some(name)
+    Some(definition.name.to_string())
 }
 
 /// Handle one `%if` / `%ifarch` / `%ifnarch` / `%ifos` / `%ifnos` /
@@ -1730,8 +1085,8 @@ fn apply_macro_def_line(line: &str, macros: &mut MacroTable, active: bool) -> Op
 /// outcome is unknown.
 #[allow(clippy::too_many_arguments)]
 fn handle_conditional(
-    trimmed: &str,
-    word: &str,
+    kind: ConditionalKind,
+    argument: &str,
     lineno: usize,
     last_lineno: usize,
     own_line: Option<usize>,
@@ -1739,24 +1094,28 @@ fn handle_conditional(
     section_base: usize,
     section_ordinal: usize,
     arch: &str,
-    macros: &MacroTable,
+    macros: &PrjconfMacros,
     frames: &mut Vec<IfFrame>,
     groups: &mut Vec<GroupEffect>,
     findings: &mut Vec<PrjconfFinding>,
     skipped: &mut Vec<PrjconfSkipped>,
     repository: &str,
 ) {
+    let word = kind.name();
     let parent_active = frames.last().map(|f| f.active).unwrap_or(true);
     let parent_uncertain = frames.iter().any(|f| f.uncertain);
-    match word {
-        "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" => {
+    match kind {
+        ConditionalKind::If
+        | ConditionalKind::IfArch
+        | ConditionalKind::IfNArch
+        | ConditionalKind::IfOs
+        | ConditionalKind::IfNoOs => {
             let (active, uncertain) = if parent_uncertain {
                 (false, true)
             } else if !parent_active {
                 (false, false)
             } else {
-                let (_, expr) = split_first_word(&trimmed[1..]);
-                match eval_if_directive(word, expr, arch, macros) {
+                match macros.eval_conditional(kind, argument, arch) {
                     Ok(result) => (result, false),
                     Err(_) => {
                         skipped.push(PrjconfSkipped {
@@ -1789,7 +1148,7 @@ fn handle_conditional(
                 current_first: true,
             });
         }
-        "elif" | "elifarch" | "elifos" => {
+        ConditionalKind::Elif | ConditionalKind::ElifArch | ConditionalKind::ElifOs => {
             let Some(frame) = frames.last_mut() else {
                 findings.push(PrjconfFinding {
                     kind: PrjconfFindingKind::ParseError,
@@ -1820,13 +1179,7 @@ fn handle_conditional(
             } else if frame.taken {
                 (false, false)
             } else {
-                let (_, expr) = split_first_word(&trimmed[1..]);
-                let eval_word = match word {
-                    "elifarch" => "ifarch",
-                    "elifos" => "ifos",
-                    _ => "if",
-                };
-                match eval_if_directive(eval_word, expr, arch, macros) {
+                match macros.eval_conditional(kind, argument, arch) {
                     Ok(result) => (result, false),
                     Err(_) => {
                         skipped.push(PrjconfSkipped {
@@ -1846,7 +1199,7 @@ fn handle_conditional(
             frame.active = active;
             frame.uncertain = uncertain;
         }
-        "else" => {
+        ConditionalKind::Else => {
             let Some(frame) = frames.last_mut() else {
                 findings.push(PrjconfFinding {
                     kind: PrjconfFindingKind::ParseError,
@@ -1878,7 +1231,7 @@ fn handle_conditional(
             frame.active = active;
             frame.uncertain = uncertain;
         }
-        "endif" => {
+        ConditionalKind::Endif => {
             let Some(frame) = frames.pop() else {
                 findings.push(PrjconfFinding {
                     kind: PrjconfFindingKind::ParseError,
@@ -1907,39 +1260,6 @@ fn handle_conditional(
                 segments: frame.segments,
             });
         }
-        _ => unreachable!(),
-    }
-}
-
-/// Evaluate the condition of a `%if` / `%ifarch` / `%ifnarch` /
-/// `%ifos` / `%ifnos` directive. `%ifarch` / `%ifnarch` match the
-/// architecture against the (macro-expanded) list after the
-/// keyword; `%ifos` / `%ifnos` match `_target_os` (`linux` unless
-/// the config redefines it) the same way.
-fn eval_if_directive(
-    word: &str,
-    expr: &str,
-    arch: &str,
-    macros: &MacroTable,
-) -> Result<bool, Unevaluatable> {
-    match word {
-        "if" => eval_condition(expr, macros),
-        "ifarch" | "ifnarch" => {
-            let expanded = expand_macros(expr, macros, 0)?;
-            let listed = expanded.split_whitespace().any(|a| a == arch);
-            Ok(if word == "ifarch" { listed } else { !listed })
-        }
-        "ifos" | "ifnos" => {
-            let expanded = expand_macros(expr, macros, 0)?;
-            let os = macros
-                .defs
-                .get("_target_os")
-                .map(String::as_str)
-                .unwrap_or("linux");
-            let listed = expanded.split_whitespace().any(|o| o == os);
-            Ok(if word == "ifos" { listed } else { !listed })
-        }
-        _ => Err(Unevaluatable),
     }
 }
 
@@ -1957,7 +1277,7 @@ fn process_line(
     active: bool,
     uncertain: bool,
     in_conditional: bool,
-    macros: &mut MacroTable,
+    macros: &mut PrjconfMacros,
     state: &mut SolverState,
     plan: &mut EvalPlan,
     findings: &mut Vec<PrjconfFinding>,
@@ -1979,11 +1299,9 @@ fn process_line(
                 let (_, after) = split_first_word(rest);
                 let (name, _) = split_first_word(after);
                 if active && !name.is_empty() {
-                    macros.defs.remove(name);
-                    macros.unknown.remove(name);
+                    macros.forget(name);
                 } else if uncertain && !name.is_empty() {
-                    macros.defs.remove(name);
-                    macros.unknown.insert(name.to_string());
+                    macros.mark_unknown(name);
                 }
                 return;
             }
@@ -1995,7 +1313,7 @@ fn process_line(
                     if depth >= 4 {
                         return;
                     }
-                    match expand_macros(trimmed, macros, 0) {
+                    match macros.expand(trimmed) {
                         Ok(expanded) => {
                             let expanded = expanded.trim();
                             if expanded.is_empty() || expanded == trimmed {
@@ -2121,7 +1439,7 @@ fn process_line(
             let mut value = String::new();
             let mut unexpandable = false;
             for raw in raw_tokens {
-                match expand_macros(raw, macros, 0) {
+                match macros.expand(raw) {
                     Ok(expanded) => {
                         if !value.is_empty() {
                             value.push(' ');
@@ -2135,19 +1453,15 @@ fn process_line(
                 }
             }
             if unexpandable {
-                macros.defs.remove("_target_cpu");
-                macros.unknown.insert("_target_cpu".to_string());
+                macros.mark_unknown("_target_cpu");
             } else {
                 let cpu = value.split('-').next().unwrap_or("").to_string();
                 if cpu.is_empty() {
-                    macros.defs.remove("_target_cpu");
-                    macros.unknown.insert("_target_cpu".to_string());
+                    macros.mark_unknown("_target_cpu");
                 } else if active {
-                    macros.defs.insert("_target_cpu".to_string(), cpu);
-                    macros.unknown.remove("_target_cpu");
+                    macros.define("_target_cpu", &cpu);
                 } else if uncertain {
-                    macros.defs.remove("_target_cpu");
-                    macros.unknown.insert("_target_cpu".to_string());
+                    macros.mark_unknown("_target_cpu");
                 }
             }
         }
@@ -2191,7 +1505,7 @@ fn process_list_directive(
     section_project: &str,
     repository: &str,
     active: bool,
-    macros: &MacroTable,
+    macros: &PrjconfMacros,
     state: &mut SolverState,
     plan: &mut EvalPlan,
     findings: &mut Vec<PrjconfFinding>,
@@ -2199,7 +1513,7 @@ fn process_list_directive(
 ) {
     let mut tokens: Vec<String> = Vec::new();
     for raw in raw_tokens {
-        match expand_macros(raw, macros, 0) {
+        match macros.expand(raw) {
             Ok(expanded) => tokens.extend(expanded.split_whitespace().map(str::to_string)),
             Err(_) => {
                 skipped.push(PrjconfSkipped {
@@ -2319,7 +1633,7 @@ fn process_substitute(
     repository: &str,
     active: bool,
     in_conditional: bool,
-    macros: &MacroTable,
+    macros: &PrjconfMacros,
     state: &mut SolverState,
     plan: &mut EvalPlan,
     findings: &mut Vec<PrjconfFinding>,
@@ -2327,7 +1641,7 @@ fn process_substitute(
 ) {
     let mut tokens: Vec<String> = Vec::new();
     for raw in raw_tokens {
-        match expand_macros(raw, macros, 0) {
+        match macros.expand(raw) {
             Ok(expanded) => tokens.extend(expanded.split_whitespace().map(str::to_string)),
             Err(_) => {
                 skipped.push(PrjconfSkipped {
@@ -2545,7 +1859,7 @@ fn map_buildconfig_to_own(
     let mut in_macros = false;
     for (idx, line) in bc_lines.iter().enumerate() {
         let trimmed = line.trim();
-        if trimmed.eq_ignore_ascii_case("macros:") {
+        if matches!(classify_line(trimmed), PrjconfLine::MacrosStart) {
             in_macros = true;
             continue;
         }
@@ -2592,7 +1906,7 @@ fn map_buildconfig_to_own(
     for (off, line) in bc_lines[start..end].iter().enumerate() {
         let trimmed = line.trim();
         if in_macros {
-            if trimmed.eq_ignore_ascii_case(":macros") {
+            if matches!(classify_line(trimmed), PrjconfLine::MacrosEnd) {
                 in_macros = false;
             }
         } else if trimmed.eq_ignore_ascii_case("macros:") {
@@ -2924,12 +2238,12 @@ fn candidate_lines(config: &str) -> Vec<(usize, String)> {
     for logical in logical_lines(config) {
         let trimmed = logical.text.trim();
         if in_macros_section {
-            if trimmed.eq_ignore_ascii_case(":macros") {
+            if matches!(classify_line(trimmed), PrjconfLine::MacrosEnd) {
                 in_macros_section = false;
             }
             continue;
         }
-        if trimmed.eq_ignore_ascii_case("macros:") {
+        if matches!(classify_line(trimmed), PrjconfLine::MacrosStart) {
             in_macros_section = true;
             continue;
         }
@@ -2977,8 +2291,8 @@ fn target_definition_value(line: &str) -> Option<&str> {
 /// never reaches this table: `candidate_unsupported_findings`
 /// refuses it first, so a definition here is the macro's one
 /// unconditional value.
-fn candidate_macro_table(lines: &[(usize, String)]) -> MacroTable {
-    let mut table = std_macros("x86_64");
+fn candidate_macro_table(lines: &[(usize, String)]) -> PrjconfMacros {
+    let mut table = PrjconfMacros::with_std_macros("x86_64");
     for name in [
         "_repository",
         "_target_cpu",
@@ -2986,11 +2300,9 @@ fn candidate_macro_table(lines: &[(usize, String)]) -> MacroTable {
         "_project",
         "_is_in_project",
     ] {
-        table.defs.insert(name.to_string(), name.to_string());
+        table.define(name, name);
     }
-    table
-        .defs
-        .insert("_is_this_project".to_string(), "1".to_string());
+    table.define("_is_this_project", "1");
     for (_, line) in lines {
         if let Some((name, value)) = distmacro_definition(line) {
             let def_line = format!("%define {name} {value}");
@@ -3021,10 +2333,9 @@ fn candidate_macro_table(lines: &[(usize, String)]) -> MacroTable {
 /// Expand a candidate conditional against `candidate_macro_table`,
 /// falling back to the raw text when a referenced macro is
 /// undefined: the literal names in it still count.
-fn expand_candidate_expr(expr: &str, table: &MacroTable) -> String {
-    table.steps.set(0);
-    table.expanded_bytes.set(0);
-    expand_macros(expr, table, 0).unwrap_or_else(|_| expr.to_string())
+fn expand_candidate_expr(expr: &str, table: &PrjconfMacros) -> String {
+    table.reset_budgets();
+    table.expand(expr).unwrap_or_else(|_| expr.to_string())
 }
 
 /// The architecture/repository combinations a candidate is
@@ -5072,60 +4383,6 @@ mod tests {
     use crate::error::ErrorKind;
     use crate::obs::test_support::{FakeHttp, basic_credentials};
 
-    fn macros(pairs: &[(&str, &str)]) -> MacroTable {
-        let mut table = MacroTable::default();
-        for (name, value) in pairs {
-            table.defs.insert((*name).to_string(), (*value).to_string());
-        }
-        table
-    }
-
-    #[test]
-    fn expand_macros_handles_the_common_forms() {
-        let table = macros(&[("foo", "bar"), ("empty", "")]);
-        assert_eq!(expand_macros("%{foo}", &table, 0).unwrap(), "bar");
-        assert_eq!(expand_macros("%foo", &table, 0).unwrap(), "bar");
-        assert_eq!(expand_macros("a%{foo}b", &table, 0).unwrap(), "abarb");
-        assert_eq!(expand_macros("%{?foo}", &table, 0).unwrap(), "bar");
-        assert_eq!(expand_macros("%{?missing}", &table, 0).unwrap(), "");
-        assert_eq!(expand_macros("%{?missing:yes}", &table, 0).unwrap(), "");
-        assert_eq!(expand_macros("%{?foo:yes}", &table, 0).unwrap(), "yes");
-        assert_eq!(expand_macros("%{!?missing:yes}", &table, 0).unwrap(), "yes");
-        assert_eq!(expand_macros("%{!?foo:yes}", &table, 0).unwrap(), "");
-        assert_eq!(expand_macros("%{foo:-def}", &table, 0).unwrap(), "bar");
-        assert_eq!(expand_macros("%{missing:-def}", &table, 0).unwrap(), "def");
-        assert_eq!(expand_macros("%{empty:-def}", &table, 0).unwrap(), "def");
-        assert_eq!(expand_macros("100%%", &table, 0).unwrap(), "100%");
-        assert!(expand_macros("%{missing}", &table, 0).is_err());
-        assert!(expand_macros("%missing", &table, 0).is_err());
-        assert!(expand_macros("%{foo:+x}", &table, 0).is_err());
-    }
-
-    #[test]
-    fn expand_macros_caps_expanded_length() {
-        // One macro value may not expand past 1 MiB: two 600 KiB
-        // values side by side are unevaluatable, one alone is not.
-        let big = "x".repeat(600_000);
-        let table = macros(&[("big", &big), ("two", "%{big}%{big}")]);
-        assert_eq!(expand_macros("%{big}", &table, 0).unwrap().len(), 600_000);
-        assert!(expand_macros("%{two}", &table, 0).is_err());
-    }
-    #[test]
-    fn expand_macros_caps_expanded_bytes_per_evaluation() {
-        // One 1 MiB value expanded once per call on one table: each call
-        // is under the per-call length cap, so only the per-evaluation
-        // byte budget can refuse the fifth call. One reference charges
-        // 2 MiB (the recursive expansion plus the push of its result),
-        // so four calls land exactly on the 8 MiB budget.
-        let big = "x".repeat(1 << 20);
-        let table = macros(&[("big", &big)]);
-        assert_eq!(expand_macros("%{big}", &table, 0).unwrap().len(), 1 << 20);
-        for _ in 0..3 {
-            assert_eq!(expand_macros("%{big}", &table, 0).unwrap().len(), 1 << 20);
-        }
-        assert!(expand_macros("%{big}", &table, 0).is_err());
-    }
-
     #[test]
     fn continued_marker_does_not_lend_its_continuation_to_the_next_segment() {
         // `%elif 0 == \` plus its continuation line is one logical
@@ -5150,7 +4407,6 @@ mod tests {
         assert_eq!(spans, vec![(0, 0)]);
         let (effective, _) = logical_effective(text, &lines, 0, 0);
         assert_eq!(effective, "Prefer: foo ");
-        assert_eq!(logical_lines(text)[0].text, "Prefer: foo ");
     }
 
     #[test]
@@ -5184,29 +4440,6 @@ mod tests {
             &HashMap::new(),
         );
         assert!(outcome.plan.dead_branch_ids.is_empty());
-    }
-
-    #[test]
-    fn eval_condition_handles_comparisons_and_logic() {
-        let table = macros(&[("arch", "x86_64")]);
-        assert!(eval_condition("1", &table).unwrap());
-        assert!(!eval_condition("0", &table).unwrap());
-        assert!(eval_condition("1 == 1", &table).unwrap());
-        assert!(!eval_condition("1 == 2", &table).unwrap());
-        assert!(eval_condition("1 != 2", &table).unwrap());
-        assert!(eval_condition("5 > 3", &table).unwrap());
-        assert!(eval_condition("3 <= 3", &table).unwrap());
-        assert!(!eval_condition("1 && 0", &table).unwrap());
-        assert!(eval_condition("1 || 0", &table).unwrap());
-        assert!(eval_condition("!0", &table).unwrap());
-        assert!(eval_condition("%{arch} == \"x86_64\"", &table).unwrap());
-        assert!(!eval_condition("%{arch} == \"aarch64\"", &table).unwrap());
-        assert!(eval_condition("(%{arch} == \"x86_64\") && 1", &table).unwrap());
-        // A relational comparison of non-numeric strings is
-        // unevaluatable, never guessed.
-        assert!(eval_condition("\"a\" > \"b\"", &table).is_err());
-        assert!(eval_condition("15.6 > 15", &table).is_err());
-        assert!(eval_condition("%{missing} == 1", &table).is_err());
     }
 
     /// Evaluate an own config as if it were the whole buildconfig of
