@@ -91,8 +91,8 @@ use crate::error::{Error, ErrorKind};
 use crate::spec::{
     MacroClosers, ParserDirectiveKind, ScanStep, ScannerState, SectionKind, ShellKind, TagNumber,
     colon_value, extract_spec_version, is_conditional_directive, is_parser_directive,
-    numbered_tag_definition, parse_macro_definition, parse_macro_definition_argument,
-    parse_macro_undefinition,
+    macro_definition_may_set_name, numbered_tag_definition, parse_macro_definition,
+    parse_macro_definition_argument, parse_macro_undefinition,
 };
 use crate::support::{MAX_MD5_FILE_BYTES, md5_of_file_capped};
 use crate::text::has_suffix_ci;
@@ -8488,7 +8488,7 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
     // construct, so the option spellings collect as rpm
     // reads them; `%global` with options (rpm errors, but
     // the name must not hide) retries through `%define`.
-    for (text, truncated) in &logical {
+    'logical: for (text, truncated) in &logical {
         // Where an `%{expand:` frame stands open, by byte
         // position: a literal-percent definition inside
         // one is rescanned, one after its closing brace
@@ -8499,6 +8499,20 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
         // below without rescanning the run per percent.
         let mut percent_run = 0usize;
         let mut previous_at: Option<usize> = None;
+        // Overlapping definition spellings each scan the
+        // remaining suffix -- a parametric list to its
+        // distant `)`, an unclosed brace argument to the
+        // line end, a body copied per spelling -- so the
+        // scan work is budgeted against the line length:
+        // past the budget the scan is unjudgeable instead
+        // of the quadratic scan running or the unscanned
+        // definitions, known name or not, reading as
+        // absent. Each spelling charges the bytes it
+        // actually read or copied, so one spelling past
+        // the budget is bounded by its own charge and
+        // the total stays linear.
+        let budget = text.len().saturating_mul(8).saturating_add(1024);
+        let mut scanned = 0usize;
         for (at, _) in text.match_indices('%') {
             percent_run = if previous_at == Some(at.wrapping_sub(1)) && at > 0 {
                 percent_run + 1
@@ -8528,42 +8542,56 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
                 }
                 continue;
             }
-            if let Some((argument, global)) = [("%{define:", false), ("%{global:", true)]
+            let mut charge = 0usize;
+            if let Some((prefix, global)) = [("%{define:", false), ("%{global:", true)]
                 .iter()
-                .find_map(|(prefix, global)| {
-                    rest.strip_prefix(prefix)
-                        .and_then(brace_argument)
-                        .map(|argument| (argument, *global))
-                })
+                .find(|(prefix, _)| rest.starts_with(prefix))
             {
-                if let Some(definition) = parse_macro_definition_argument(argument, global)
-                    .or_else(|| parse_macro_definition_argument(argument, false))
-                {
-                    definitions.record_definition(
-                        definition.name,
-                        definition_value(definition.body, definition.options, *truncated),
-                    );
+                match brace_argument(&rest[prefix.len()..]) {
+                    Some(argument) => {
+                        // The argument scan, the definition
+                        // parse over it (the `%global`
+                        // retry included), and the value
+                        // copy when one is recorded.
+                        charge = prefix.len() + argument.len() + 1 + 2 * argument.len();
+                        if let Some(definition) = parse_macro_definition_argument(argument, *global)
+                            .or_else(|| parse_macro_definition_argument(argument, false))
+                        {
+                            if definition.options.is_none() && !truncated {
+                                charge += definition.body.len();
+                            }
+                            definitions.record_definition(
+                                definition.name,
+                                definition_value(definition.body, definition.options, *truncated),
+                            );
+                        }
+                    }
+                    // The argument scan read the whole
+                    // remaining suffix for its closer.
+                    None => charge = rest.len(),
                 }
-                continue;
-            }
-            if let Some(argument) = rest.strip_prefix("%{undefine:").and_then(brace_argument) {
-                if let Some(name) = argument
-                    .trim()
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .next()
-                    .filter(|name| !name.is_empty())
-                {
+            } else if let Some(after_prefix) = rest.strip_prefix("%{undefine:") {
+                match brace_argument(after_prefix) {
+                    Some(argument) => {
+                        charge = "%{undefine:".len() + 2 * argument.len() + 1;
+                        if let Some(name) = argument
+                            .trim()
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            .filter(|name| !name.is_empty())
+                        {
+                            definitions.record_undefinition(name);
+                        }
+                    }
+                    None => charge = rest.len(),
+                }
+            } else if rest.starts_with("%undefine") {
+                let truncated_rest = truncate_at_unmatched_brace(rest);
+                charge = truncated_rest.len() + 1;
+                if let Some(name) = parse_macro_undefinition(truncated_rest) {
                     definitions.record_undefinition(name);
                 }
-                continue;
-            }
-            if rest.starts_with("%undefine") {
-                if let Some(name) = parse_macro_undefinition(truncate_at_unmatched_brace(rest)) {
-                    definitions.record_undefinition(name);
-                }
-                continue;
-            }
-            if rest.starts_with("%define") || rest.starts_with("%global") {
+            } else if rest.starts_with("%define") || rest.starts_with("%global") {
                 // The retry owns its text, so the definition
                 // borrows from whichever string parsed.
                 let retried;
@@ -8577,16 +8605,61 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
                         None => None,
                     },
                 };
-                if let Some(definition) = definition {
-                    // The body runs to the end of the line or
-                    // the closing brace of an enclosing
-                    // conditional, whichever comes first.
-                    let body = truncate_at_unmatched_brace(definition.body);
-                    definitions.record_definition(
-                        definition.name,
-                        definition_value(body, definition.options, *truncated),
-                    );
+                match definition {
+                    Some(definition) => {
+                        // The body runs to the end of the line or
+                        // the closing brace of an enclosing
+                        // conditional, whichever comes first.
+                        let body = truncate_at_unmatched_brace(definition.body);
+                        // The head and parametric scan to the
+                        // body, the truncation scan over it,
+                        // and the value copy when one is
+                        // recorded.
+                        charge = rest.len() - definition.body.len() + body.len() + 1;
+                        if definition.options.is_none() && !truncated {
+                            charge += body.len();
+                        }
+                        definitions.record_definition(
+                            definition.name,
+                            definition_value(body, definition.options, *truncated),
+                        );
+                    }
+                    None => {
+                        charge = if macro_definition_may_set_name(rest).is_some() {
+                            // A valid head whose parse failed
+                            // scanned the whole remaining
+                            // suffix for its parametric
+                            // closer, the retry copying and
+                            // rescanning it.
+                            if rest.starts_with("%global") {
+                                2 * rest.len()
+                            } else {
+                                rest.len()
+                            }
+                        } else {
+                            // A cheap failed head read only
+                            // its keyword and first words;
+                            // the `%global` retry still
+                            // copied the whole suffix.
+                            let mut words = rest.split_ascii_whitespace();
+                            let head = words.next().map_or(0, str::len)
+                                + words.next().map_or(0, str::len)
+                                + 2;
+                            if rest.starts_with("%global") {
+                                rest.len() + head
+                            } else {
+                                head
+                            }
+                        };
+                    }
                 }
+            }
+            scanned = scanned.saturating_add(charge);
+            if scanned > budget {
+                scan.add_unjudgeable(
+                    "embedded definitions on one line exceed the scan work budget",
+                );
+                break 'logical;
             }
         }
     }
@@ -17927,6 +18000,46 @@ mod tests {
                 "over-budget expansion (braced={braced}) reports skipped: {skipped:?}"
             );
         }
+    }
+
+    #[test]
+    fn repeated_embedded_definitions_scan_is_work_bounded() {
+        // Repeated parametric definitions with a distant
+        // closing paren, and repeated unclosed brace
+        // definitions, each rescanning the remaining
+        // suffix per opener is quadratic: the scan work is
+        // budgeted and past the budget the files scan is
+        // unjudgeable instead of reading the unscanned
+        // definitions as absent.
+        for spelling in ["%define foo( ", "%{define:foo( "] {
+            let spec = format!(
+                "# {})\n{FILES_SPEC_HEAD}%files\n%{{_bindir}}/foo\n",
+                spelling.repeat(32_000)
+            );
+            let started = std::time::Instant::now();
+            let scan = scan_forbidden_files(&spec);
+            assert!(!scan.unjudgeable.is_empty(), "{spelling}");
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "embedded definition scan {spelling} took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
+        }
+        // Plausible embedded definitions stay judged,
+        // and cheap failed spellings charge only the
+        // head they read, never the whole suffix.
+        let spec = format!(
+            "%define a /usr/share/a %define b /usr/share/b\n{FILES_SPEC_HEAD}%files\n%{{_bindir}}/foo\n"
+        );
+        assert!(scan_forbidden_files(&spec).unjudgeable.is_empty());
+        let spec = format!(
+            "# {}\n{FILES_SPEC_HEAD}%files\n%{{_bindir}}/foo\n",
+            "%define 1 ".repeat(2_000)
+        );
+        assert!(scan_forbidden_files(&spec).unjudgeable.is_empty());
     }
 
     #[test]

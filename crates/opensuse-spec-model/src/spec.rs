@@ -1463,10 +1463,26 @@ pub struct MacroDefinition<'a> {
     pub options: Option<&'a str>,
 }
 
-fn definition_from_argument<'a>(
-    argument: &'a str,
-    global_keyword: bool,
-) -> Option<MacroDefinition<'a>> {
+/// The head of one definition argument: the defined name
+/// and the text after it, judged without reading the
+/// parametric option list or the body. A caller scanning
+/// many overlapping definition spellings on one line reads
+/// each head once; reading the option list per spelling
+/// instead rescans the suffix to its distant `)` per
+/// opener, quadratic on repeated parametric spellings.
+struct DefinitionHead<'a> {
+    name: &'a str,
+    /// The text after the name: a parametric option list
+    /// and body, or a separator and body.
+    tail: &'a str,
+    /// The byte offset of the parametric `(` in the
+    /// argument, when the tail opens one.
+    parametric_at: Option<usize>,
+    expand: bool,
+    option_global: bool,
+}
+
+fn definition_head<'a>(argument: &'a str, global_keyword: bool) -> Option<DefinitionHead<'a>> {
     let (rest, expand, option_global) = if global_keyword {
         (trim_separator_start(argument), false, false)
     } else {
@@ -1480,14 +1496,29 @@ fn definition_from_argument<'a>(
     if !is_macro_name(name) {
         return None;
     }
-    let (body, options) = if let Some(params) = tail.strip_prefix('(') {
+    let parametric_at = tail.starts_with('(').then(|| argument.len() - tail.len());
+    Some(DefinitionHead {
+        name,
+        tail,
+        parametric_at,
+        expand,
+        option_global,
+    })
+}
+
+fn definition_from_argument<'a>(
+    argument: &'a str,
+    global_keyword: bool,
+) -> Option<MacroDefinition<'a>> {
+    let head = definition_head(argument, global_keyword)?;
+    let (body, options) = if let Some(params) = head.tail.strip_prefix('(') {
         let close = params.find(')')?;
         (
             trim_separator_start(&params[close + 1..]),
             Some(&params[..close]),
         )
     } else {
-        (trim_separator_start(tail), None)
+        (trim_separator_start(head.tail), None)
     };
     Some(MacroDefinition {
         kind: if global_keyword {
@@ -1495,12 +1526,72 @@ fn definition_from_argument<'a>(
         } else {
             ParserDirectiveKind::Define
         },
-        name,
+        name: head.name,
         body,
-        global: global_keyword || option_global,
-        expand_at_definition: global_keyword || expand || option_global,
+        global: global_keyword || head.option_global,
+        expand_at_definition: global_keyword || head.expand || head.option_global,
         options,
     })
+}
+
+/// The head of a plain definition line: the argument
+/// after the keyword and whether the keyword is
+/// `%global`, under the same keyword boundary
+/// [`parse_macro_definition`] judges.
+fn definition_line_argument(line: &str) -> Option<(&str, bool)> {
+    let trimmed = line.trim_start();
+    [("%global", true), ("%define", false)]
+        .iter()
+        .find_map(|(keyword, global)| {
+            trimmed
+                .strip_prefix(keyword)
+                .filter(|rest| {
+                    rest.starts_with(is_separator_whitespace) || (!global && rest.starts_with('-'))
+                })
+                .map(|rest| (rest, *global))
+        })
+}
+
+/// The name a plain definition line defines, judged
+/// exactly as [`parse_macro_definition`] judges it --
+/// a parametric spelling counts only when its option
+/// list closes -- without scanning for that closer:
+/// `last_close_paren` is the byte offset of the last
+/// `)` in `line`, which the caller computes once for
+/// the line, so a closing paren exists after the
+/// parametric `(` exactly when the last one stands
+/// after it.
+pub(crate) fn macro_definition_name(line: &str, last_close_paren: Option<usize>) -> Option<&str> {
+    let (argument, global_keyword) = definition_line_argument(line)?;
+    let head = definition_head(argument, global_keyword)?;
+    if let Some(parametric_at) = head.parametric_at {
+        let parametric_at = line.len() - argument.len() + parametric_at;
+        if last_close_paren.is_none_or(|close| close <= parametric_at) {
+            return None;
+        }
+    }
+    Some(head.name)
+}
+
+/// The name a plain definition spelling may set: the
+/// head alone, with no judgement of the parametric
+/// option list or body after it, so an unclosed
+/// parametric spelling still names its target. A
+/// poison reader scanning embedded spellings takes
+/// this superset instead of rescanning the suffix
+/// per opener for a closer it does not need.
+pub fn macro_definition_may_set_name(line: &str) -> Option<&str> {
+    let (argument, global_keyword) = definition_line_argument(line)?;
+    definition_head(argument, global_keyword).map(|head| head.name)
+}
+
+/// The name a brace definition argument may set, the
+/// argument form of [`macro_definition_may_set_name`].
+pub fn macro_definition_argument_may_set_name(
+    argument: &str,
+    global_keyword: bool,
+) -> Option<&str> {
+    definition_head(argument, global_keyword).map(|head| head.name)
 }
 
 /// Parse a plain `%define`/`%global` line, exact-case like
@@ -1511,19 +1602,7 @@ fn definition_from_argument<'a>(
 /// separator after the keyword stays space/tab only, and
 /// any other leading text is no definition.
 pub fn parse_macro_definition(line: &str) -> Option<MacroDefinition<'_>> {
-    let trimmed = line.trim_start();
-    let (global_keyword, rest) =
-        [("%global", true), ("%define", false)]
-            .iter()
-            .find_map(|(keyword, global)| {
-                trimmed
-                    .strip_prefix(keyword)
-                    .filter(|rest| {
-                        rest.starts_with(is_separator_whitespace)
-                            || (!global && rest.starts_with('-'))
-                    })
-                    .map(|rest| (*global, rest))
-            })?;
+    let (rest, global_keyword) = definition_line_argument(line)?;
     definition_from_argument(rest, global_keyword)
 }
 
@@ -3297,42 +3376,61 @@ pub fn numbered_tag_definition<'a>(line: &'a str, tag: &str) -> Option<NumberedT
 /// macro's own `}`, not the brace group's).
 pub(crate) fn consume_macro_number(mut rest: &str) -> Option<&str> {
     while rest.starts_with('%') {
-        if !rest[1..].starts_with(['{', '(']) {
-            // Bare macro number (`Patch%n:`): the macro name
-            // attaches to the tag like the braced form. A
-            // conditional marker may stand before the name
-            // in either order (`Patch%?n:`, `Patch%!?n:`,
-            // `Patch%?!n:`), as the tag scanner reads it.
-            let name_start = if rest[1..].starts_with("!?") || rest[1..].starts_with("?!") {
-                3
-            } else if rest[1..].starts_with(['?', '!']) {
-                2
-            } else {
-                1
-            };
-            let name_len = rest[name_start..]
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .count();
-            if name_len == 0 {
-                return None;
-            }
-            rest = &rest[name_start + name_len..];
-            continue;
-        }
-        // The document span model owns where the macro
-        // number ends, first span only: rescanning the
-        // remaining suffix per adjacent macro is
-        // quadratic, and a straddling quoted closer ends
-        // the span where the model ends it. An inexact span
-        // ends nowhere judgable: the shape is refused like
-        // an unclosed one, never numbered by the fallback
-        // end.
-        let span = crate::document::first_macro_span(rest)
-            .filter(|span| span.span.start == 0 && span.closed && span.exact)?;
-        rest = &rest[span.span.end..];
+        rest = consume_one_macro_number(rest).ok()?;
     }
     Some(rest)
+}
+
+/// Consume one macro expansion at the head of `rest`,
+/// the single-token form of [`consume_macro_number`]:
+/// the text after it, or the bytes the failed token
+/// scan read. A caller consuming a chain token by
+/// token beside forms this reader does not consume
+/// (`%[..]`) reads each token once; retrying the
+/// whole-chain reader per token instead rescans the
+/// chain quadratically when a later token fails it.
+pub(crate) fn consume_one_macro_number(rest: &str) -> Result<&str, usize> {
+    if !rest.starts_with('%') {
+        return Err(0);
+    }
+    if !rest[1..].starts_with(['{', '(']) {
+        // Bare macro number (`Patch%n:`): the macro name
+        // attaches to the tag like the braced form. A
+        // conditional marker may stand before the name
+        // in either order (`Patch%?n:`, `Patch%!?n:`,
+        // `Patch%?!n:`), as the tag scanner reads it.
+        let name_start = if rest[1..].starts_with("!?") || rest[1..].starts_with("?!") {
+            3
+        } else if rest[1..].starts_with(['?', '!']) {
+            2
+        } else {
+            1
+        };
+        let name_len = rest[name_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if name_len == 0 {
+            return Err(name_start);
+        }
+        return Ok(&rest[name_start + name_len..]);
+    }
+    // The document span model owns where the macro
+    // number ends, first span only: rescanning the
+    // remaining suffix per adjacent macro is
+    // quadratic, and a straddling quoted closer ends
+    // the span where the model ends it. An inexact span
+    // ends nowhere judgable: the shape is refused like
+    // an unclosed one, never numbered by the fallback
+    // end.
+    let span = crate::document::first_macro_span(rest);
+    // The span scan read to its closer, or to the end
+    // of the text when it never closed.
+    let scanned = span.as_ref().map_or(rest.len(), |span| span.span.end);
+    match span.filter(|span| span.span.start == 0 && span.closed && span.exact) {
+        Some(span) => Ok(&rest[span.span.end..]),
+        None => Err(scanned),
+    }
 }
 
 /// `Requires:` / `BuildRequires:`, with an optional
@@ -4743,6 +4841,39 @@ mod tests {
         assert_eq!(param.options, Some("n:"));
         assert_eq!(param.body, "hello %{-n*}");
         assert_eq!(parse_macro_definition("%define greet(n: hello"), None);
+
+        // The name readers judge the same head without
+        // scanning the parametric list: the exact reader
+        // counts a parametric spelling only when a closer
+        // stands after its `(`, decided by the line's last
+        // `)`, and the may-set reader names the target of
+        // an unclosed spelling too.
+        for line in [
+            "%define flavor vanilla",
+            "%define -eg flavor vanilla",
+            "%global flavor vanilla",
+            "%define greet(n:) hello",
+            "%define greet( hello )",
+            "  %define greet(n: hello",
+            "%define 9lives x",
+            "%definefoo bar",
+            "%DEFINE flavor vanilla",
+        ] {
+            assert_eq!(
+                macro_definition_name(line, line.rfind(')')),
+                parse_macro_definition(line).map(|def| def.name),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            macro_definition_may_set_name("%define greet(n: hello"),
+            Some("greet")
+        );
+        assert_eq!(
+            macro_definition_argument_may_set_name("greet(n: hello", false),
+            Some("greet")
+        );
+        assert_eq!(macro_definition_may_set_name("%define 9lives x"), None);
 
         // Exact-case and exact keyword; malformed separator
         // (form feed) is no definition; bad names neither.

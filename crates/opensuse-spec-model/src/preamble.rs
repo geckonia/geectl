@@ -25,7 +25,8 @@ use std::collections::HashMap;
 
 use crate::document::scan_line_openers;
 use crate::spec::{
-    SectionKind, consume_macro_number, parse_macro_definition, parse_macro_definition_argument,
+    SectionKind, consume_one_macro_number, macro_definition_argument_may_set_name,
+    macro_definition_may_set_name, parse_macro_definition, parse_macro_definition_argument,
     parse_macro_undefinition,
 };
 
@@ -450,17 +451,22 @@ enum TagSeed {
 
 /// The end of one macro token at the head of `rest`
 /// (`%{...}`, `%(...)`, `%[...]`, `%?name`, `%!?name`,
-/// `%?!name`, `%!name`, `%name`), or `None` when no token
-/// stands there. The bracket forms match their closer by
-/// depth, scanning only the token itself; an unclosed
-/// token ends nowhere judgable.
-fn macro_token_end(rest: &str) -> Option<usize> {
+/// `%?!name`, `%!name`, `%name`), or the bytes the
+/// failed token scan read when no token stands there.
+/// The bracket forms match their closer by depth,
+/// scanning only the token itself; an unclosed token
+/// ends nowhere judgable and its closer search read
+/// the whole remaining suffix, while a failed bare
+/// token read only its marker.
+fn macro_token_end(rest: &str) -> Result<usize, usize> {
     let bytes = rest.as_bytes();
     if bytes.first() != Some(&b'%') {
-        return None;
+        return Err(0);
     }
     match bytes.get(1) {
-        Some(b'{') => scan_brace_close(bytes, 2, 1).map(|close| close + 1),
+        Some(b'{') => scan_brace_close(bytes, 2, 1)
+            .map(|close| close + 1)
+            .ok_or(rest.len()),
         Some(b'(') | Some(b'[') => {
             let (open, close) = if bytes[1] == b'(' {
                 (b'(', b')')
@@ -474,13 +480,13 @@ fn macro_token_end(rest: &str) -> Option<usize> {
                     byte if byte == close => {
                         depth -= 1;
                         if depth == 0 {
-                            return Some(at + 1);
+                            return Ok(at + 1);
                         }
                     }
                     _ => {}
                 }
             }
-            None
+            Err(rest.len())
         }
         _ => {
             // The negated conditional marker reads in
@@ -499,25 +505,53 @@ fn macro_token_end(rest: &str) -> Option<usize> {
             {
                 at += 1;
             }
-            (at > name_start).then_some(at)
+            if at > name_start { Ok(at) } else { Err(at) }
         }
     }
 }
 
-/// The text after a chain of macro tokens at the head of
-/// `rest`, or `None` when no token stands there.
-fn after_macro_tokens(mut rest: &str) -> Option<&str> {
+/// The text after a chain of macro tokens at the head
+/// of `rest`, or `None` when no token stands there,
+/// with the bytes the scan read. Each token is read
+/// once, by the macro-number reader where it consumes
+/// the token and by the token reader for the forms it
+/// refuses (`%[..]`, an inexact span's brace end):
+/// retrying a whole-chain consumer per token instead
+/// rescans the chain quadratically when a later token
+/// fails it, and the scan charge a budgeting caller
+/// reads is the work actually done, a cheap failed
+/// token charging its marker alone.
+fn after_macro_tokens(mut rest: &str) -> (Option<&str>, usize) {
     let mut consumed = false;
+    let mut scanned = 0usize;
     while rest.starts_with('%') {
-        let after =
-            consume_macro_number(rest).or_else(|| macro_token_end(rest).map(|end| &rest[end..]))?;
+        let after = match consume_one_macro_number(rest) {
+            Ok(after) => {
+                scanned = scanned.saturating_add(rest.len() - after.len());
+                after
+            }
+            Err(number_scan) => match macro_token_end(rest) {
+                Ok(end) => {
+                    scanned = scanned.saturating_add(number_scan).saturating_add(end);
+                    &rest[end..]
+                }
+                Err(token_scan) => {
+                    return (
+                        None,
+                        scanned
+                            .saturating_add(number_scan)
+                            .saturating_add(token_scan),
+                    );
+                }
+            },
+        };
         if after.len() == rest.len() {
             break;
         }
         consumed = true;
         rest = after;
     }
-    consumed.then_some(rest)
+    (consumed.then_some(rest), scanned)
 }
 
 /// True when `rest` stands as a tag colon: ASCII
@@ -536,32 +570,39 @@ fn tag_colon_follows(rest: &str) -> bool {
 /// with at least one macro among them. The second value
 /// is the bytes the scan read, so a caller scanning many
 /// overlapping spellings on one line can budget the work
-/// instead of rescanning the suffix per spelling; a
-/// failed macro token charges the whole remaining
-/// suffix, which its closer search may have read.
+/// instead of rescanning the suffix per spelling: a
+/// failed macro token charges the bytes its own scan
+/// read, the whole remaining suffix only when its
+/// closer search read it.
 fn macro_split_tag_literal(trimmed: &str) -> (Option<String>, usize) {
     let start_len = trimmed.len();
     let mut literal = String::new();
     let mut saw_macro = false;
+    // Scan work past the bytes consumed: a token read by
+    // both the span reader and the token reader charges
+    // both reads, not the token length alone.
+    let mut extra_scan = 0usize;
     let mut rest = trimmed;
     loop {
         if rest.starts_with(':') {
-            let scanned = start_len - rest.len();
+            let scanned = start_len - rest.len() + extra_scan;
             return (
                 (saw_macro && !literal.is_empty()).then_some(literal),
                 scanned,
             );
         }
         if rest.starts_with('%') {
-            let Some(after) = after_macro_tokens(rest) else {
-                return (None, start_len);
+            let (after, scan) = after_macro_tokens(rest);
+            let Some(after) = after else {
+                return (None, start_len - rest.len() + extra_scan + scan);
             };
+            extra_scan += scan - (rest.len() - after.len());
             rest = after;
             saw_macro = true;
             continue;
         }
         let Some(ch) = rest.chars().next() else {
-            return (None, start_len);
+            return (None, start_len + extra_scan);
         };
         if ch.is_ascii_alphanumeric() {
             literal.push(ch);
@@ -569,7 +610,7 @@ fn macro_split_tag_literal(trimmed: &str) -> (Option<String>, usize) {
         } else if ch.is_whitespace() {
             let trimmed = rest.trim_start();
             if tag_colon_follows(rest) {
-                let scanned = start_len - trimmed.len();
+                let scanned = start_len - trimmed.len() + extra_scan;
                 return (
                     (saw_macro && !literal.is_empty()).then_some(literal),
                     scanned,
@@ -586,10 +627,10 @@ fn macro_split_tag_literal(trimmed: &str) -> (Option<String>, usize) {
             {
                 rest = trimmed;
             } else {
-                return (None, start_len - trimmed.len());
+                return (None, start_len - trimmed.len() + extra_scan);
             }
         } else {
-            return (None, start_len - rest.len() + ch.len_utf8());
+            return (None, start_len - rest.len() + extra_scan + ch.len_utf8());
         }
     }
 }
@@ -619,7 +660,7 @@ fn macro_named_tag(trimmed: &str) -> Option<TagSeed> {
     for tag in PLAIN_TAG_KEYS {
         if let Some(rest) = strip_ascii_case_prefix(trimmed, tag)
             && rest.starts_with('%')
-            && after_macro_tokens(rest).is_some_and(tag_colon_follows)
+            && after_macro_tokens(rest).0.is_some_and(tag_colon_follows)
         {
             return Some(TagSeed::MacroNamed(tag.to_string()));
         }
@@ -638,7 +679,7 @@ fn macro_named_tag(trimmed: &str) -> Option<TagSeed> {
         }
     }
     if trimmed.starts_with('%')
-        && let Some(rest) = after_macro_tokens(trimmed)
+        && let (Some(rest), _) = after_macro_tokens(trimmed)
     {
         for tag in PLAIN_TAG_KEYS {
             if tag_colon_rest(rest, tag).is_some() {
@@ -655,7 +696,9 @@ fn macro_named_tag(trimmed: &str) -> Option<TagSeed> {
                     return Some(TagSeed::MacroNamed(format!("{macro_prefix}{number}")));
                 }
                 if after[digits..].starts_with('%')
-                    && after_macro_tokens(&after[digits..]).is_some_and(tag_colon_follows)
+                    && after_macro_tokens(&after[digits..])
+                        .0
+                        .is_some_and(tag_colon_follows)
                 {
                     return Some(TagSeed::MacroNumbered(macro_prefix));
                 }
@@ -742,7 +785,7 @@ fn spec_tag_seed(line: &str) -> Option<TagSeed> {
         // (`Source%{n}:`, `Patch1%n:`): the number is
         // unjudgeable, never invisible.
         let after = if after.starts_with('%') {
-            match after_macro_tokens(after) {
+            match after_macro_tokens(after).0 {
                 Some(after) if tag_colon_follows(after) => {
                     return Some(TagSeed::MacroNumbered(macro_prefix));
                 }
@@ -890,8 +933,11 @@ fn emitted_tags(line: &str) -> Vec<EmittedTag> {
     // past the budget the line poisons every slot
     // ([`EmittedTag::All`]) instead of the quadratic
     // scan running or the unscanned spellings reading
-    // absent. One scan past the budget is at most the
-    // line itself, so the total stays linear.
+    // absent. Each scan charges the bytes it actually
+    // read -- a failed token its marker alone, an
+    // unclosed token the suffix its closer search read
+    // -- so one scan past the budget is bounded by its
+    // own charge and the total stays linear.
     let budget = scan_work_budget(line);
     let mut scanned = 0usize;
     while at < bytes.len() {
@@ -985,28 +1031,28 @@ fn emitted_tag_keys(line: &str) -> (Vec<String>, Vec<&'static str>) {
 enum EmbeddedPoison {
     Macro(String),
     Bcond(String),
-    /// The failed-parse scan budget ran out: an embedded
-    /// directive may have set anything, so every target
-    /// poisons instead of the unscanned spellings
-    /// reading as absent.
-    All,
 }
 
 /// The name an embedded definition may set, or `None`
 /// when the spelling is no definition. The poison needs
-/// the name alone, so the body is never read: reading it
-/// per embedded spelling rescans the remaining suffix
-/// per opener on a line of repeated definitions.
+/// the name alone, so neither the parametric option
+/// list nor the body is ever read: reading either per
+/// embedded spelling rescans the remaining suffix per
+/// opener on a line of repeated definitions, to a
+/// distant closing paren or the line end. An unclosed
+/// parametric spelling still names its target, so the
+/// poison is a superset of the exact definition
+/// reading and no spelling is abandoned unscanned.
 fn embedded_definition_name(line: &str) -> Option<String> {
-    if let Some(definition) = parse_macro_definition(line) {
-        return Some(definition.name.to_string());
+    if let Some(name) = macro_definition_may_set_name(line) {
+        return Some(name.to_string());
     }
     let trimmed = line.trim_ascii_start();
     let (argument, global) = match trimmed.strip_prefix("%{define:") {
         Some(rest) => (rest, false),
         None => (trimmed.strip_prefix("%{global:")?, true),
     };
-    parse_macro_definition_argument(argument, global).map(|definition| definition.name.to_string())
+    macro_definition_argument_may_set_name(argument, global).map(str::to_string)
 }
 
 /// The directives spelled anywhere but the line head --
@@ -1030,15 +1076,13 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
         .map(|opener| opener.at);
     let live = |at: usize| cutoff.is_none_or(|cutoff| at < cutoff);
     let mut poisons = Vec::new();
-    // A definition spelling that fails to parse may
-    // have scanned the whole remaining suffix for its
-    // closer (an unclosed parametric list), so failed
-    // parses charge that suffix against a budget
-    // linear in the line; past it every target poisons
-    // ([`EmbeddedPoison::All`]) instead of the
-    // quadratic scan running.
-    let budget = scan_work_budget(line);
-    let mut failed_scan = 0usize;
+    // Every spelling is judged by its head alone --
+    // keyword, options, name -- so the scan is linear
+    // in the line however many directives it carries,
+    // and no budget ever abandons the later spellings
+    // unscanned: a target spelled after a long chain
+    // of parametric definitions poisons exactly as one
+    // spelled alone does, known key or not.
     for opener in &openers {
         if opener.definition
             && opener.at > head
@@ -1067,15 +1111,8 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
                 continue;
             }
             if define {
-                match embedded_definition_name(&line[at..]) {
-                    Some(name) => poisons.push(EmbeddedPoison::Macro(name)),
-                    None => {
-                        failed_scan = failed_scan.saturating_add(line.len() - at);
-                        if failed_scan > budget {
-                            poisons.push(EmbeddedPoison::All);
-                            return poisons;
-                        }
-                    }
+                if let Some(name) = embedded_definition_name(&line[at..]) {
+                    poisons.push(EmbeddedPoison::Macro(name));
                 }
                 continue;
             }
@@ -1130,15 +1167,8 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
                     poisons.push(EmbeddedPoison::Macro(name));
                 }
             } else if matches!(keyword, "%define" | "%global") {
-                match embedded_definition_name(&line[at..]) {
-                    Some(name) => poisons.push(EmbeddedPoison::Macro(name)),
-                    None => {
-                        failed_scan = failed_scan.saturating_add(line.len() - at);
-                        if failed_scan > budget {
-                            poisons.push(EmbeddedPoison::All);
-                            return poisons;
-                        }
-                    }
+                if let Some(name) = embedded_definition_name(&line[at..]) {
+                    poisons.push(EmbeddedPoison::Macro(name));
                 }
             } else {
                 poisons.push(EmbeddedPoison::Bcond(name));
@@ -1315,21 +1345,6 @@ pub fn collect_spec_macros_and_tags(
         }
         for poison in embedded_directive_poisons(line) {
             let key = match poison {
-                EmbeddedPoison::All => {
-                    macro_numbered_families.extend(["SOURCE", "PATCH"]);
-                    macro_named_keys.extend(PLAIN_TAG_KEYS.map(str::to_string));
-                    let keys: Vec<String> = defs.keys().chain(tag_values.keys()).cloned().collect();
-                    for key in keys {
-                        macro_named_keys.insert(key.clone());
-                        tag_values.remove(&key);
-                        seeded_tags.remove(&key);
-                        if !matches!(defs.get(&key), Some(State::Ambiguous)) {
-                            defs.insert(key.clone(), State::Guarded);
-                            sync(snapshot, &key, Some(&State::Guarded));
-                        }
-                    }
-                    continue;
-                }
                 EmbeddedPoison::Macro(name) => name,
                 EmbeddedPoison::Bcond(name) => {
                     overridden_bconds.insert(name.clone());
@@ -3273,26 +3288,29 @@ mod tests {
             FrozenTag::Value("a.tar.gz".to_string())
         );
         // Repeated embedded brace definitions poison their
-        // target without rescanning the suffix per opener,
-        // and repeated unclosed parametric spellings --
-        // each failing parse scanning for its closer --
-        // poison every target past the failed-parse
-        // budget instead of scanning quadratically.
-        for (spec, key) in [
+        // target without rescanning the suffix per opener.
+        // The unclosed-brace spelling also exhausts the
+        // emitted-tag scan budget -- each body boundary
+        // rescans the unclosed suffix -- so every slot
+        // poisons there; the unclosed parametric spelling
+        // charges only its head, so the definite tag
+        // before it still reads.
+        for (spec, version) in [
             (
                 format!("Version: 1\n{}\n", "%{define:foo x ".repeat(2_000)),
-                "foo",
+                None,
             ),
             (
                 format!("Version: 1\n{}\n", "%{define:foo( ".repeat(2_000)),
-                "version",
+                Some("1".to_string()),
             ),
         ] {
             let lines = spec_preamble_lines(&spec);
             let started = std::time::Instant::now();
             let (defs, _tags) =
                 collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
-            assert_eq!(defs.get(key), Some(&None), "{key}");
+            assert_eq!(defs.get("foo"), Some(&None));
+            assert_eq!(defs.get("version"), Some(&version));
             #[cfg(not(debug_assertions))]
             assert!(
                 started.elapsed() < std::time::Duration::from_millis(100),
@@ -3301,6 +3319,158 @@ mod tests {
             );
             #[cfg(debug_assertions)]
             let _ = started;
+        }
+    }
+
+    #[test]
+    fn macro_token_chains_are_linear() {
+        // A macro-token chain ending in a form only the
+        // token reader consumes (`%[..]`), or in a failed
+        // token (`%!:`), reads each token once: retrying a
+        // whole-chain consumer per token rescans the chain
+        // quadratically. The same chain at a tag head and
+        // inside a conditional emission alike.
+        for tail in ["%[0]:}", "%!:}"] {
+            let spec = format!("Version: 1\n%{{?x:{}{tail}\n", "%a".repeat(32_000));
+            let started = std::time::Instant::now();
+            assert_eq!(
+                frozen(&spec, MacroDuplicatePolicy::LastWins, "version"),
+                FrozenTag::Value("1".to_string()),
+                "{tail}"
+            );
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "emitted token chain {tail} took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
+        }
+        for (tail, expected) in [
+            ("%[0]: 9", FrozenTag::Ambiguous),
+            ("%!: 9", FrozenTag::Value("1".to_string())),
+        ] {
+            let spec = format!("Version: 1\nVersion{}{tail}\n", "%a".repeat(32_000));
+            let started = std::time::Instant::now();
+            assert_eq!(
+                frozen(&spec, MacroDuplicatePolicy::LastWins, "version"),
+                expected,
+                "{tail}"
+            );
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "head token chain {tail} took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
+        }
+        // A quoted closer inside a braced token ends
+        // nothing early: the chain reads the span whole,
+        // then the expression token, then the tag colon.
+        assert_eq!(
+            frozen(
+                "Version: 1\nVersion%{?x:\"}\"}%[0]: 9\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Ambiguous
+        );
+    }
+
+    #[test]
+    fn embedded_parametric_definitions_are_linear() {
+        // Embedded parametric definitions whose closing
+        // paren stands at the line end poison their name
+        // without rescanning the suffix per opener, brace
+        // and plain spellings alike; the definite tag on
+        // the line before still reads.
+        for spelling in ["%{define:foo( ", "%define foo( "] {
+            let spec = format!("Version: 1\n# {})", spelling.repeat(32_000));
+            let lines = spec_preamble_lines(&spec);
+            let started = std::time::Instant::now();
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            assert_eq!(defs.get("foo"), Some(&None), "{spelling}");
+            assert_eq!(
+                defs.get("version"),
+                Some(&Some("1".to_string())),
+                "{spelling}"
+            );
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "embedded parametric {spelling} took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
+        }
+        // The document opener reading stays exact: a
+        // parametric definition whose list closes opens
+        // its continuation, one whose list never closes
+        // opens nothing.
+        assert_eq!(
+            frozen(
+                "# %define foo( bar) \\\nVersion: 9\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Ambiguous
+        );
+        assert_eq!(
+            frozen(
+                "# %define foo( bar \\\nVersion: 9\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Value("9".to_string())
+        );
+    }
+
+    #[test]
+    fn embedded_directives_after_parametric_chain_poison_unknown_targets() {
+        // A directive spelled after a long parametric
+        // chain is still scanned: its unknown target
+        // poisons instead of reading definite-absent in a
+        // later snapshot expansion or bcond gate.
+        let chain = "%{define:foo( ".repeat(2_000);
+        let spec = format!("# {chain} %{{define:with_x 9}}\n%global foo 1%{{?with_x}}\n");
+        let lines = spec_preamble_lines(&spec);
+        let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert_eq!(defs.get("with_x"), Some(&None));
+        assert_eq!(defs.get("foo"), Some(&None));
+        assert_eq!(expand_spec_macros("1%{?with_x}", &defs, false), None);
+        let spec = format!("# {chain} %{{define:_without_x 1}}\n%bcond_without x\n");
+        let lines = spec_preamble_lines(&spec);
+        let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert_eq!(defs.get("with_x"), Some(&None));
+    }
+
+    #[test]
+    fn cheap_failed_spellings_do_not_over_poison() {
+        // Cheap failed spellings charge only the bytes
+        // they read: repeated invalid-name definitions and
+        // failed macro tokens poison nothing definite.
+        for spec in [
+            format!("Version: 1\n# {}\n", "%{define:1} ".repeat(2_000)),
+            format!("Version: 1\n%{{?x:{}}}\n", "%!:".repeat(2_000)),
+        ] {
+            let lines = spec_preamble_lines(&spec);
+            let (defs, tag_values) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            assert_eq!(
+                defs.get("version"),
+                Some(&Some("1".to_string())),
+                "{spec:.60}"
+            );
+            assert_eq!(
+                frozen_spec_tag(&lines, &tag_values, "version"),
+                FrozenTag::Value("1".to_string()),
+                "{spec:.60}"
+            );
         }
     }
 
