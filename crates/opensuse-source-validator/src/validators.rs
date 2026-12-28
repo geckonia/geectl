@@ -34,8 +34,8 @@
 
 use crate::changelog::files::needs_no_source_line;
 use crate::changelog::spec::{
-    TARBALL_SUFFIXES, expand_source_value, has_unresolved_macro, parse_spec, resolves_via_obscpio,
-    source_value_matches_expanded,
+    SourceFileIndex, TARBALL_SUFFIXES, expand_source_value, has_unresolved_macro,
+    obscpio_probe_matcher, parse_spec, source_value_matcher,
 };
 use crate::changelog::validate::{
     ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, ValidateOptions, ValidationReport,
@@ -1017,6 +1017,64 @@ fn sanitize_source_value(value: &str) -> String {
     }
 }
 
+/// Mark which entries resolve and which files are named,
+/// in one indexed pass over the entries: each entry
+/// derives its matcher once and reads the files it names
+/// from the index, instead of judging every entry against
+/// every file in both directions. An entry naming the
+/// tarball a buildtime service generates resolves through
+/// a committed `.obscpio` when the package carries a
+/// `_service` file. Returns `(resolved, named)` aligned
+/// with `entries` and `files`. One marking for the
+/// registry validator and the `check source-files` leaf,
+/// so the two cannot drift. Doc-hidden seam.
+#[doc(hidden)]
+pub fn source_entry_matches(
+    entries: &[SourceEntry],
+    files: &[String],
+    has_service_file: bool,
+) -> (Vec<bool>, Vec<bool>) {
+    let index = SourceFileIndex::new(files);
+    let obscpio_names: Vec<String> = files
+        .iter()
+        .filter(|file| file.ends_with(".obscpio"))
+        .cloned()
+        .collect();
+    let obscpio_index = SourceFileIndex::new(&obscpio_names);
+    let mut resolved = vec![false; entries.len()];
+    let mut named = vec![false; files.len()];
+    let mut unnamed = files.len();
+    for (at, entry) in entries.iter().enumerate() {
+        let matcher = source_value_matcher(
+            &entry.value,
+            entry.name.as_deref(),
+            entry.version.as_deref(),
+        );
+        for &file_at in index.matching(&matcher).iter() {
+            if !named[file_at] {
+                named[file_at] = true;
+                unnamed -= 1;
+            }
+            resolved[at] = true;
+            if unnamed == 0 {
+                break;
+            }
+        }
+        if !resolved[at]
+            && has_service_file
+            && let Some(probe) = obscpio_probe_matcher(
+                &entry.value,
+                entry.name.as_deref(),
+                entry.version.as_deref(),
+            )
+            && obscpio_index.any_match(&probe)
+        {
+            resolved[at] = true;
+        }
+    }
+    (resolved, named)
+}
+
 impl SourceValidator for SourceFilesValidator {
     fn name(&self) -> &'static str {
         "source-files"
@@ -1053,22 +1111,15 @@ impl SourceValidator for SourceFilesValidator {
         // generates from a committed `.obscpio` resolves against
         // that archive instead — but only when the view carries a
         // `_service` file: without a service definition no tarball
-        // is generated, so a bare archive never resolves.
-        for entry in &entries {
-            let resolves = file_names.iter().any(|file| {
-                source_value_matches_expanded(
-                    &entry.value,
-                    file,
-                    entry.name.as_deref(),
-                    entry.version.as_deref(),
-                )
-            }) || (new_files.has_service_file()
-                && resolves_via_obscpio(
-                    &entry.value,
-                    entry.name.as_deref(),
-                    entry.version.as_deref(),
-                    &file_names,
-                ));
+        // is generated, so a bare archive never resolves. Every
+        // file in the new set is referenced by an entry, with the
+        // same pinning: a file carrying another version than the
+        // spec names is unreferenced, and its Source: is missing —
+        // the two findings describe one drift from both sides.
+        // Both directions mark in one indexed pass.
+        let (resolved, named) =
+            source_entry_matches(&entries, &file_names, new_files.has_service_file());
+        for (entry, resolves) in entries.iter().zip(&resolved) {
             if !resolves {
                 // A URL-shaped Source: value is sanitized like the
                 // source-urls findings: a credentialed download URL
@@ -1087,24 +1138,12 @@ impl SourceValidator for SourceFilesValidator {
                 ));
             }
         }
-        // Every file in the new set is referenced by an entry, with
-        // the same pinning: a file carrying another version than the
-        // spec names is unreferenced, and its Source: is missing —
-        // the two findings describe one drift from both sides.
-        for file in &file_names {
+        for (file, named) in file_names.iter().zip(&named) {
             if needs_no_source_line(file) || invalid_filename(file) {
                 // An invalid name already refused above; the
                 // unreferenced voice would only repeat it.
                 continue;
             }
-            let named = entries.iter().any(|entry| {
-                source_value_matches_expanded(
-                    &entry.value,
-                    file,
-                    entry.name.as_deref(),
-                    entry.version.as_deref(),
-                )
-            });
             if !named {
                 findings.push(Finding::error(
                     "source-file-unreferenced",
@@ -11622,6 +11661,33 @@ mod tests {
         let new = EffectivePackage::new(vec![("stray.txt".to_string(), String::new())]);
         let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
         assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn source_files_cross_check_scales() {
+        // Thousands of entries against thousands of files,
+        // literal and macro-pinned alike: the indexed
+        // marking pass stays near-linear. The bound is
+        // generous for a debug build on a shared machine;
+        // judging every entry against every file took
+        // orders of magnitude longer at this size.
+        let mut spec = String::from("Name: foo\nVersion: 1.0\n");
+        let mut files = Vec::new();
+        for i in 0..5000 {
+            spec.push_str(&format!("Source{i}: file{i}-%{{version}}.tar.gz\n"));
+            files.push((format!("file{i}-1.0.tar.gz"), String::new()));
+        }
+        spec.push_str("%description\nFoo.\n");
+        files.push(("foo.spec".to_string(), spec));
+        let view = EffectivePackage::new(files);
+        let start = std::time::Instant::now();
+        let findings = SourceFilesValidator.validate(&view, None, ValidationCtx::default());
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "source-files cross-check took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

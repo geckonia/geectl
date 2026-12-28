@@ -278,7 +278,7 @@ pub mod validators {
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::validators::{
         SourceEntry, UrlSourceReport, UrlSourceStatus, check_url_sources, invalid_filename,
-        signed_payload_names,
+        signed_payload_names, source_entry_matches,
     };
 
     /// The byte-file read limit for one remote validator view:
