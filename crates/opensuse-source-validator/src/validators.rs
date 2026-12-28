@@ -4359,38 +4359,107 @@ fn arithmetic_patch_construct(line: &str) -> bool {
 /// Whether a line ends inside an open single/double quote, so
 /// the next physical line is still quoted text. Macro
 /// expansions and a comment tail carry no quote state.
+#[cfg(test)]
 fn ends_in_quote(line: &str) -> bool {
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    // The shared scanner-state model, as in the
-    // macro-body scan: a balanced quote inside the macro
-    // span opens no continuation, a straddling or
-    // unclosed one is plain macro text, and a comment
-    // tail carries no quote state.
-    let mut scanner = ScannerState::span();
-    let mut i = 0;
-    while i < chars.len() {
-        let (at, c) = chars[i];
-        match scanner.step(
-            c,
-            &line[at + c.len_utf8()..],
-            chars.get(i + 1).map(|(_, next)| *next),
-        ) {
-            ScanStep::Comment => break,
-            ScanStep::MacroOpen
-            | ScanStep::PlainMacroOpen
-            | ScanStep::ShellOpen(_)
-            | ScanStep::EscapedPercent => i += 1,
-            _ => {}
+    let mut scan = QuoteScan::default();
+    scan.feed(line);
+    scan.verdict()
+}
+
+/// The incremental quote scan behind `ends_in_quote`: the
+/// shared scanner-state model fed one segment at a time, so
+/// a logical line joined from thousands of continuations
+/// scans each segment once instead of rescanning the whole
+/// joined line per segment. A balanced quote inside a macro
+/// span opens no continuation, a straddling or unclosed one
+/// is plain macro text, and a comment tail carries no quote
+/// state. The one judgement that reads past its segment is
+/// a quote opening inside a macro span, whose inert/plain
+/// reading depends on the rest of the line; feeding such a
+/// quote marks the scan invalid for reuse across segments
+/// and the caller rescans the joined line whole, exactly as
+/// before, for that exotic shape.
+#[derive(Default)]
+struct QuoteScan {
+    scanner: Option<ScannerState>,
+    /// A comment started: the tail carries no quote state
+    /// and later segments feed nothing.
+    comment: bool,
+    /// The next character is consumed with an opener.
+    skip_next: bool,
+    /// A quote opened inside a macro span: the state is
+    /// exact for the text fed so far, but appending more
+    /// text could have judged that quote differently, so
+    /// the scan must not be extended.
+    invalid: bool,
+    /// The last character fed, for the boundary judgement
+    /// when a segment appends.
+    last_fed: Option<char>,
+}
+
+impl QuoteScan {
+    fn feed(&mut self, text: &str) {
+        if self.comment || self.invalid {
+            return;
         }
-        i += 1;
+        let scanner = self.scanner.get_or_insert_with(ScannerState::span);
+        for (at, c) in text.char_indices() {
+            if self.skip_next {
+                self.skip_next = false;
+                self.last_fed = Some(c);
+                continue;
+            }
+            if matches!(c, '\'' | '"') && scanner.in_macro() {
+                // Exact for the text fed in this call; the
+                // scan only must not be extended later.
+                self.invalid = true;
+            }
+            let rest = &text[at + c.len_utf8()..];
+            let step = scanner.step(c, rest, rest.chars().next());
+            self.last_fed = Some(c);
+            match step {
+                ScanStep::Comment => {
+                    self.comment = true;
+                    return;
+                }
+                ScanStep::MacroOpen
+                | ScanStep::PlainMacroOpen
+                | ScanStep::ShellOpen(_)
+                | ScanStep::EscapedPercent => self.skip_next = true,
+                _ => {}
+            }
+        }
     }
-    // An exotic construct on the line (quote simulation
-    // past its budget judging pairs inert, or kin) leaves
-    // the quote state itself uncertain: the next line
-    // joins, so the joined line reports unjudgeable
-    // instead of the next line judging exactly as a fresh
-    // command the exact reading would still quote.
-    scanner.quote_open() || scanner.exotic_construct()
+
+    /// Whether appending `delta` could judge the boundary
+    /// differently than the whole-line scan: an opener
+    /// split across the splice (`%` then `{`, `$` then
+    /// `'`, `<` then `(`) was fed without its second
+    /// character.
+    fn boundary_invalid(&self, delta: &str) -> bool {
+        let Some(first) = delta.chars().next() else {
+            return false;
+        };
+        match self.last_fed {
+            Some('%') => matches!(first, '{' | '(' | '%'),
+            Some('$') => matches!(first, '\'' | '{' | '('),
+            Some('<' | '>' | '?' | '*' | '+' | '@' | '!') => first == '(',
+            _ => false,
+        }
+    }
+
+    fn verdict(&self) -> bool {
+        // An exotic construct on the line (quote simulation
+        // past its budget judging pairs inert, or kin)
+        // leaves the quote state itself uncertain: the next
+        // line joins, so the joined line reports
+        // unjudgeable instead of the next line judging
+        // exactly as a fresh command the exact reading
+        // would still quote.
+        self.scanner
+            .as_ref()
+            .is_some_and(|scanner| scanner.quote_open() || scanner.exotic_construct())
+    }
 }
 
 /// The tokens of one shell command from its command position:
@@ -5991,11 +6060,15 @@ fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
 /// shell-exact: backslash-newline vanishes with no inserted
 /// space (a mid-token `%pat\` + `ch0` applies), and
 /// backslash-space is an escaped space, not a continuation.
+///
+/// The joined line accumulates in place and its head facts
+/// (first token, definition standing, trailing backslashes,
+/// quote state) update from each appended segment alone, so
+/// a line joined from thousands of continuations costs its
+/// total length, not the square of it.
 fn logical_lines(content: &str) -> Vec<String> {
     let mut lines = Vec::new();
-    // The pending head and whether it splices with no space
-    // (backslash) or one space (open quote).
-    let mut pending: Option<(String, bool)> = None;
+    let mut pending: Option<PendingLogical> = None;
     let mut section = PatchSection::Preamble;
     // Closers of a macro definition body still open: lines
     // inside are macro body, joined like script lines.
@@ -6003,75 +6076,264 @@ fn logical_lines(content: &str) -> Vec<String> {
     let mut heredoc: Option<String> = None;
     let mut stopped = false;
     for line in content.lines() {
-        let joined = match pending.take() {
-            Some((mut head, true)) => {
-                head.push_str(line);
-                head
-            }
-            Some((mut head, false)) => {
-                head.push(' ');
-                head.push_str(line.trim());
-                head
-            }
-            None => line.to_string(),
+        let mut joined = match pending.take() {
+            Some(head) => head.append(line),
+            None => PendingLogical::fresh(line),
         };
         if stopped {
-            lines.push(joined);
+            lines.push(joined.text);
             continue;
         }
         if let Some(delimiter) = &heredoc {
-            if joined.trim() == delimiter {
+            if joined.text.trim() == delimiter {
                 heredoc = None;
             }
-            lines.push(joined);
+            lines.push(joined.text);
             continue;
         }
-        let trimmed = joined.trim_start();
-        let token = first_token(trimmed);
+        let token = joined.token();
+        let token_section = patch_section(token);
+        let token_changelog = is_changelog_token(token);
         let in_macro_body = !macro_stack.is_empty();
-        let is_define = is_define_line(trimmed);
-        let joinable = patch_section(token).is_none()
-            && !is_changelog_token(token)
+        let is_define = joined.is_define();
+        let joinable = token_section.is_none()
+            && !token_changelog
             && (in_macro_body || section == PatchSection::Script || is_define);
-        let trailing_backslashes = joined.chars().rev().take_while(|c| *c == '\\').count();
-        let backslash_continuation = trailing_backslashes % 2 == 1;
-        let quote_continuation = (in_macro_body || section == PatchSection::Script || is_define)
-            && !trimmed.starts_with('#')
-            && ends_in_quote(&joined);
+        let backslash_continuation = joined.trailing_backslashes % 2 == 1;
+        // A backslash continuation joins whatever the quote
+        // state, so the quote scan runs only when it decides.
+        let quote_continuation = joinable
+            && !backslash_continuation
+            && !joined.starts_with_hash()
+            && joined.ends_in_quote();
         if joinable && (backslash_continuation || quote_continuation) {
             if backslash_continuation {
-                pending = Some((joined[..joined.len() - 1].to_string(), true));
+                joined.text.pop();
+                joined.trailing_backslashes -= 1;
+                joined.splice_space = false;
             } else {
-                pending = Some((joined, false));
+                joined.splice_space = true;
             }
+            pending = Some(joined);
             continue;
         }
         // A section or %changelog token inside a macro
         // body is body text: it moves no section state and
         // stops no scan.
-        if !in_macro_body && is_changelog_token(token) {
+        if !in_macro_body && token_changelog {
             stopped = true;
-        } else if !in_macro_body && let Some(next) = patch_section(token) {
+        } else if !in_macro_body && let Some(next) = token_section {
             section = next;
         }
         if section == PatchSection::Script && !in_macro_body && !is_define {
-            heredoc = heredoc_body_state(heredoc_delimiter(&joined));
+            heredoc = heredoc_body_state(heredoc_delimiter(&joined.text));
         }
         if in_macro_body || is_define {
             // An exotic body line joins the next line
-            // through `ends_in_quote` above and its stack
+            // through the quote scan above and its stack
             // is the fallback reading; the patch scan
             // records the unjudgeable verdict on the joined
             // line, so no separate signal is kept here.
-            let _ = macro_stack_update(&mut macro_stack, &joined);
+            let _ = macro_stack_update(&mut macro_stack, &joined.text);
         }
-        lines.push(joined);
+        lines.push(joined.text);
     }
-    if let Some((head, _)) = pending {
-        lines.push(head);
+    if let Some(head) = pending {
+        lines.push(head.text);
     }
     lines
 }
+
+/// One logical line being joined: the accumulated text and
+/// the head facts the join judgement reads, each updated
+/// from the appended segment alone.
+struct PendingLogical {
+    text: String,
+    /// The next segment splices with one space (open
+    /// quote) rather than none (backslash).
+    splice_space: bool,
+    /// Byte index of the first non-whitespace character,
+    /// or `None` while the text is all whitespace.
+    content_start: Option<usize>,
+    /// Byte index where the first token ends, or `None`
+    /// while it runs to the end of the text.
+    token_end: Option<usize>,
+    /// The definition standing when it cannot change by
+    /// appending; `None` while an appended segment could
+    /// still complete (or break) a definition spelling.
+    define: Option<bool>,
+    trailing_backslashes: usize,
+    /// The quote scan over the first `quote_fed_len` bytes
+    /// of the text, when one has run and may be extended.
+    quote_scan: Option<QuoteScan>,
+    quote_fed_len: usize,
+}
+
+impl PendingLogical {
+    fn fresh(line: &str) -> Self {
+        let mut pending = PendingLogical {
+            text: line.to_string(),
+            splice_space: false,
+            content_start: None,
+            token_end: None,
+            define: None,
+            trailing_backslashes: line.chars().rev().take_while(|c| *c == '\\').count(),
+            quote_scan: None,
+            quote_fed_len: 0,
+        };
+        pending.refresh_head_facts(0);
+        pending
+    }
+
+    /// Append the next physical line under the splice the
+    /// pending head carries.
+    fn append(mut self, line: &str) -> Self {
+        let head_len = self.text.len();
+        let appended_start;
+        if self.splice_space {
+            self.text.push(' ');
+            appended_start = self.text.len();
+            self.text.push_str(line.trim());
+        } else {
+            appended_start = head_len;
+            self.text.push_str(line);
+        }
+        // The trailing backslash run: the appended segment
+        // alone decides it, unless the segment is nothing
+        // but backslashes under a backslash splice, where
+        // the head run continues into it.
+        let appended = &self.text[appended_start..];
+        let appended_run = appended.chars().rev().take_while(|c| *c == '\\').count();
+        self.trailing_backslashes = if appended.is_empty() && !self.splice_space {
+            self.trailing_backslashes
+        } else if !self.splice_space && appended_run == appended.len() && !appended.is_empty() {
+            self.trailing_backslashes + appended_run
+        } else {
+            appended_run
+        };
+        self.refresh_head_facts(appended_start);
+        self
+    }
+
+    /// Update the head facts from the text at and after
+    /// `appended_start`: the content start and token end
+    /// settle once and never move, and the definition
+    /// standing recomputes only while it is unsettled.
+    fn refresh_head_facts(&mut self, appended_start: usize) {
+        if self.content_start.is_none() {
+            self.content_start = self.text[appended_start..]
+                .char_indices()
+                .find(|(_, c)| !c.is_whitespace())
+                .map(|(at, _)| appended_start + at);
+        }
+        if self.token_end.is_none()
+            && let Some(start) = self.content_start
+        {
+            if self.splice_space && appended_start > start + 1 {
+                // The inserted splice space terminates the
+                // token the head carried.
+                self.token_end = Some(appended_start - 1);
+            } else {
+                // The token search resumes where the
+                // appended segment starts: everything
+                // before it is the unterminated token
+                // itself.
+                let search_from = start.max(appended_start);
+                self.token_end = self.text[search_from..]
+                    .char_indices()
+                    .find(|(_, c)| c.is_whitespace())
+                    .map(|(at, _)| search_from + at);
+            }
+        }
+        if self.define.is_none() {
+            self.define = define_fact(self.trimmed(), self.token(), self.token_end.is_some());
+        }
+    }
+
+    fn trimmed(&self) -> &str {
+        match self.content_start {
+            Some(start) => &self.text[start..],
+            None => "",
+        }
+    }
+
+    fn token(&self) -> &str {
+        match self.content_start {
+            Some(start) => &self.text[start..self.token_end.unwrap_or(self.text.len())],
+            None => "",
+        }
+    }
+
+    fn starts_with_hash(&self) -> bool {
+        self.trimmed().starts_with('#')
+    }
+
+    fn is_define(&mut self) -> bool {
+        if self.define.is_none() {
+            self.define = define_fact(self.trimmed(), self.token(), self.token_end.is_some());
+        }
+        // An unsettled standing still answers for this
+        // segment exactly as the direct reading does.
+        self.define
+            .unwrap_or_else(|| is_define_line(self.trimmed()))
+    }
+
+    /// Whether the joined text ends inside an open quote,
+    /// extending the carried scan over the appended
+    /// segment alone when it may be extended.
+    fn ends_in_quote(&mut self) -> bool {
+        if let Some(scan) = &self.quote_scan {
+            let delta = &self.text[self.quote_fed_len..];
+            if !scan.invalid && (scan.comment || !scan.boundary_invalid(delta)) {
+                let mut scan = self.quote_scan.take().expect("checked above");
+                scan.feed(delta);
+                self.quote_fed_len = self.text.len();
+                let verdict = scan.verdict();
+                if !scan.invalid {
+                    self.quote_scan = Some(scan);
+                }
+                return verdict;
+            }
+        }
+        let mut scan = QuoteScan::default();
+        scan.feed(&self.text);
+        self.quote_fed_len = self.text.len();
+        let verdict = scan.verdict();
+        self.quote_scan = if scan.invalid { None } else { Some(scan) };
+        verdict
+    }
+}
+
+/// The definition standing of a trimmed logical line when
+/// appending a segment cannot change it: `Some` settled,
+/// `None` while the spelling could still complete or break
+/// (an unterminated keyword token, a `%define-` options
+/// spelling with no name yet).
+fn define_fact(trimmed: &str, token: &str, token_terminated: bool) -> Option<bool> {
+    if !token_terminated {
+        // The token is the whole trimmed line: an exact
+        // keyword could still grow into a different token,
+        // a keyword prefix could still complete, and an
+        // options spelling still owes its name. Judging
+        // from the token alone keeps a single token grown
+        // by thousands of continuations off the square of
+        // its length.
+        let could_complete = "%define".starts_with(token)
+            || "%global".starts_with(token)
+            || token.starts_with("%define-");
+        return (!could_complete).then_some(false);
+    }
+    if is_define_line(trimmed) {
+        // A terminated keyword token stands whatever
+        // follows.
+        return Some(true);
+    }
+    // A terminated token that is no keyword can never
+    // become one by appending, except the options spelling
+    // still owing its name.
+    (!token.starts_with("%define-")).then_some(false)
+}
+
 /// Scan one spec's patch definitions and applications. The scan
 /// stops at `%changelog`: the prose after it carries no tags.
 /// A `%define`/`%global` or `%include` is a parser directive in
@@ -6099,6 +6361,10 @@ fn scan_patches(content: &str) -> PatchScan {
     // A function definition whose body brace opens on the
     // next line (`apply_fix()` then `{`).
     let mut pending_function = false;
+    // The highest patch number defined so far, tracked as
+    // definitions land: a patch list numbers its entries
+    // after it without rescanning every definition.
+    let mut highest_def: Option<u32> = None;
     for line in logical_lines(content) {
         let trimmed = line.trim_start();
         // A %changelog spelled inside a macro body or a
@@ -6199,28 +6465,29 @@ fn scan_patches(content: &str) -> PatchScan {
                     // the highest representable number the entry
                     // cannot be numbered and the spec reports
                     // skipped instead of wrapping onto Patch0.
-                    match scan.defs.iter().map(|def| def.number).max() {
-                        None => scan.defs.push(PatchDef {
-                            number: 0,
-                            value: first_token(trimmed).to_string(),
-                            from_list: true,
-                        }),
-                        Some(highest) => match highest.checked_add(1) {
-                            Some(number) => scan.defs.push(PatchDef {
+                    let number = match highest_def {
+                        None => Some(0),
+                        Some(highest) => highest.checked_add(1),
+                    };
+                    match number {
+                        Some(number) => {
+                            highest_def = Some(number);
+                            scan.defs.push(PatchDef {
                                 number,
                                 value: first_token(trimmed).to_string(),
                                 from_list: true,
-                            }),
-                            None => {
-                                scan.add_unjudgeable("a patch number out of range");
-                            }
-                        },
+                            });
+                        }
+                        None => {
+                            scan.add_unjudgeable("a patch number out of range");
+                        }
                     }
                 }
             }
             PatchSection::SourceList | PatchSection::Prose => {}
             PatchSection::Preamble => match patch_definition(trimmed) {
                 Some(PatchDefinition::Defined(number, value)) => {
+                    highest_def = Some(highest_def.map_or(number, |highest| highest.max(number)));
                     scan.defs.push(PatchDef {
                         number,
                         value,
@@ -16301,6 +16568,58 @@ mod tests {
             !has_rule(&rules, Severity::Error, "patch-not-applied"),
             "backslash-space swallows nothing: {rules:?}"
         );
+    }
+
+    #[test]
+    fn logical_lines_continuations_scale() {
+        // Thousands of backslash continuations and
+        // thousands of open-quote continuations: the joined
+        // line accumulates in place and each segment scans
+        // once, so the patch scan stays near-linear. The
+        // bound is generous for a debug build on a shared
+        // machine; rescanning the joined line per segment
+        // took orders of magnitude longer at this size.
+        for (label, opening, segment, closing) in [
+            (
+                "backslash",
+                "echo start \\\n",
+                "word more text here \\\n",
+                "end\n",
+            ),
+            (
+                "quote",
+                "echo \"start\n",
+                "word more text here\n",
+                "end\"\n",
+            ),
+        ] {
+            let mut spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%description\nFoo.\n%prep\n%setup -q\n{opening}"
+            );
+            for _ in 0..8000 {
+                spec.push_str(segment);
+            }
+            spec.push_str(closing);
+            spec.push_str("%patch0 -p1\n");
+            let view = EffectivePackage::new(vec![
+                ("foo.spec".to_string(), spec),
+                ("foo-1.0.tar.gz".to_string(), String::new()),
+                ("fix.patch".to_string(), String::new()),
+            ]);
+            let start = std::time::Instant::now();
+            let findings = PatchesAppliedValidator.validate(&view, None, ValidationCtx::default());
+            assert!(
+                !findings
+                    .iter()
+                    .any(|finding| finding.rule == "patch-not-applied"),
+                "{label} continuations keep the application: {findings:?}"
+            );
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "{label} continuations took {:?}",
+                start.elapsed()
+            );
+        }
     }
 
     #[test]
