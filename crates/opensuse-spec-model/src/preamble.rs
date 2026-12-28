@@ -358,7 +358,7 @@ pub fn spec_preamble_lines(spec_text: &str) -> Vec<(&str, bool)> {
             .trim_ascii()
             .strip_prefix("%endif")
             .is_some_and(|rest| {
-                rest.is_empty()
+                rest.trim_ascii().is_empty()
                     || rest.starts_with('#')
                     || rest.starts_with(|c: char| c.is_ascii_whitespace())
                         && rest.trim_ascii_start().starts_with('#')
@@ -546,7 +546,7 @@ fn macro_split_tag_literal(trimmed: &str) -> Option<String> {
         if ch.is_ascii_alphanumeric() {
             literal.push(ch);
             rest = &rest[ch.len_utf8()..];
-        } else if ch.is_ascii_whitespace() && tag_colon_follows(rest) {
+        } else if ch.is_whitespace() && tag_colon_follows(rest) {
             return (saw_macro && !literal.is_empty()).then_some(literal);
         } else {
             return None;
@@ -801,6 +801,77 @@ const MAX_COLLECT_MACRO_EXPANSIONS: usize = MAX_MACRO_EXPANSIONS;
 /// snapshots fit, a preamble of them does not.
 const MAX_COLLECT_RETAINED_BYTES: usize = 4 * MAX_EXPANDED_SPEC_VALUE_BYTES;
 
+/// The tag literals a brace construct on `line` may emit
+/// (`%{?x:Version: 9}`, `%{expand:Source0: b}`): a tag
+/// spelling standing inside a `%{...}` body at a body
+/// boundary. Conditional tag emission is a spec idiom, so
+/// the emitted tag counts as an occurrence of its slot
+/// instead of leaving the first tag definite.
+fn emitted_tag_literals(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut literals = Vec::new();
+    let mut depth = 0usize;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' && bytes.get(at + 1) == Some(&b'{') {
+            depth += 1;
+            at += 2;
+            continue;
+        }
+        if bytes[at] == b'}' {
+            depth = depth.saturating_sub(1);
+            at += 1;
+            continue;
+        }
+        if depth > 0
+            && bytes[at].is_ascii_alphabetic()
+            && (at == 0 || matches!(bytes[at - 1], b':' | b'{' | b' ' | b'\t'))
+        {
+            let rest = &line[at..];
+            let name_len = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric())
+                .count();
+            if tag_colon_follows(&rest[name_len..]) {
+                literals.push(rest[..name_len].to_string());
+            }
+            at += name_len.max(1);
+            continue;
+        }
+        at += 1;
+    }
+    literals
+}
+
+/// The normalized seed keys `line` may emit from a brace
+/// construct, for the collect's slot poisoning.
+fn emitted_tag_keys(line: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for literal in emitted_tag_literals(line) {
+        let key = frozen_tag_key(&literal);
+        if numbered_family(&key).is_some()
+            || matches!(
+                key.as_str(),
+                "summary"
+                    | "license"
+                    | "group"
+                    | "vendor"
+                    | "distribution"
+                    | "packager"
+                    | "name"
+                    | "version"
+                    | "release"
+                    | "url"
+                    | "buildarch"
+                    | "epoch"
+            )
+        {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
 /// One embedded directive's poison target: a macro an
 /// embedded definition or undefinition may have set, or a
 /// bcond name whose `with_<name>` it may have flipped.
@@ -891,14 +962,17 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
         "%bcond_without",
         "%bcond_with",
         "%undefine",
+        "%define",
+        "%global",
         "%bcond",
     ] {
         for (at, _) in line.match_indices(keyword) {
             if at <= head || !live(at) {
                 continue;
             }
-            // Escaped or glued spellings are literal text or
-            // a longer macro invocation, never the directive.
+            // A glued spelling is a longer macro invocation,
+            // never the directive; an escaped spelling
+            // still executes in comments and tag values.
             let before = &line[..at];
             if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
                 continue;
@@ -908,6 +982,10 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
             };
             if keyword == "%undefine" {
                 if let Some(name) = spec_macro_undefinition(&line[at..]) {
+                    poisons.push(EmbeddedPoison::Macro(name));
+                }
+            } else if matches!(keyword, "%define" | "%global") {
+                if let Some((name, ..)) = spec_macro_definition_parts(&line[at..]) {
                     poisons.push(EmbeddedPoison::Macro(name));
                 }
             } else {
@@ -1050,7 +1128,18 @@ pub fn collect_spec_macros_and_tags(
         snapshot: &mut HashMap<String, Option<String>>,
         seeded_tags: &mut std::collections::HashSet<String>,
         overridden_bconds: &mut std::collections::HashSet<String>,
+        macro_named_keys: &mut std::collections::HashSet<String>,
+        tag_values: &mut HashMap<String, String>,
     ) {
+        for key in emitted_tag_keys(line) {
+            macro_named_keys.insert(key.clone());
+            tag_values.remove(&key);
+            seeded_tags.remove(&key);
+            if !matches!(defs.get(&key), Some(State::Ambiguous)) {
+                defs.insert(key.clone(), State::Guarded);
+                sync(snapshot, &key, Some(&State::Guarded));
+            }
+        }
         for poison in embedded_directive_poisons(line) {
             let key = match poison {
                 EmbeddedPoison::Macro(name) => name,
@@ -1086,6 +1175,8 @@ pub fn collect_spec_macros_and_tags(
             &mut snapshot,
             &mut seeded_tags,
             &mut overridden_bconds,
+            &mut macro_named_keys,
+            &mut tag_values,
         );
         if let Some(name) = spec_macro_undefinition(line) {
             seeded_tags.remove(&name);
@@ -1365,6 +1456,8 @@ pub fn collect_spec_macros_and_tags(
             &mut snapshot,
             &mut seeded_tags,
             &mut overridden_bconds,
+            &mut macro_named_keys,
+            &mut tag_values,
         );
     }
     (snapshot, tag_values)
@@ -2046,16 +2139,20 @@ pub fn frozen_spec_tag(
                 | "buildarch"
                 | "epoch"
         );
-    let mut occurrences = lines
-        .iter()
-        .filter_map(|(line, guarded)| match spec_tag_seed(line) {
+    let mut occurrences = lines.iter().filter_map(|(line, guarded)| {
+        if emitted_tag_literals(line).iter().any(|literal| {
+            frozen_tag_key(literal) == key || literal.eq_ignore_ascii_case(macro_name)
+        }) {
+            return Some((true, None));
+        }
+        match spec_tag_seed(line) {
             Some(TagSeed::Seed(seed_key, value)) if seed_key == key => Some((*guarded, value)),
             Some(TagSeed::MacroNumbered(prefix)) if numbered_family(&key) == Some(prefix) => {
                 Some((true, None))
             }
             Some(TagSeed::MacroNamed(named)) if named == key => Some((true, None)),
             _ if !seedable => {
-                if macro_split_tag_literal(line.trim_ascii_start())
+                if macro_split_tag_literal(line.trim_start())
                     .is_some_and(|literal| literal.eq_ignore_ascii_case(macro_name))
                 {
                     Some((true, None))
@@ -2065,7 +2162,8 @@ pub fn frozen_spec_tag(
                 }
             }
             _ => None,
-        });
+        }
+    });
     // Exactly one unguarded, non-empty occurrence reads as a
     // value; no occurrence is absent, and a guarded,
     // present-but-empty, or duplicated tag is ambiguous.
@@ -2176,6 +2274,26 @@ mod tests {
         );
         let lines = spec_preamble_lines("%if 0\nVersion: 9\n%endif # comment\nRelease: 1\n");
         assert!(!lines[3].1, "release after endif comment: {lines:?}");
+        // Conditional and expand emission of a tag inside
+        // a brace construct counts as an occurrence.
+        for (spec, key) in [
+            ("Version: 1\n%define x 1\n%{?x:Version: 9}\n", "version"),
+            ("Version: 1\n%{expand:Version: 9}\n", "version"),
+            ("Source0: a.tar.gz\n%{?x:Source0: b.tar.gz}\n", "SOURCE0"),
+            (
+                "BuildRequires: a\n%{?x:BuildRequires: b}\n",
+                "buildrequires",
+            ),
+            ("Version: 1\nVer%{?x}sion\u{a0}: 9\n", "version"),
+        ] {
+            assert_eq!(
+                frozen(spec, MacroDuplicatePolicy::LastWins, key),
+                FrozenTag::Ambiguous,
+                "{spec:?}"
+            );
+        }
+        let lines = spec_preamble_lines("%if 0\nVersion: 9\n%endif \nRelease: 1\n");
+        assert!(!lines[3].1, "release after endif trailing ws: {lines:?}");
         // A macro-named second occurrence counts against
         // a generic frozen tag too, not only seedable ones.
         assert_eq!(
@@ -2830,6 +2948,8 @@ mod tests {
             ("%define foo 1\n# \\%undefine foo\n", "foo"),
             ("%{bcond_without: foo}\n", "with_foo"),
             ("%{bcond_without:\tfoo}\n", "with_foo"),
+            ("%define foo 1\n# \\%define foo 2\n", "foo"),
+            ("%define foo 1\n# \\%global foo 2\n", "foo"),
         ] {
             let lines = spec_preamble_lines(spec);
             let (defs, _tags) =
