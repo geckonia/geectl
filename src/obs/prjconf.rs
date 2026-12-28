@@ -101,6 +101,7 @@ use opensuse_source_validator::prjconf::classify_line;
 use opensuse_source_validator::prjconf::find_brace_close;
 use opensuse_source_validator::prjconf::logical_lines;
 use opensuse_source_validator::prjconf::parse_macro_definition;
+use opensuse_source_validator::spec::is_rpm_whitespace;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -1043,9 +1044,12 @@ fn finish_groups(
 /// Split a string into its first whitespace-separated word and the
 /// rest after it (leading whitespace trimmed).
 fn split_first_word(s: &str) -> (&str, &str) {
-    let s = s.trim_start();
-    match s.find(char::is_whitespace) {
-        Some(idx) => (&s[..idx], s[idx..].trim_start()),
+    // Rpm whitespace, as the grammar splits: a non-ASCII
+    // space glues the word instead of separating a
+    // directive from its argument.
+    let s = s.trim_start_matches(is_rpm_whitespace);
+    match s.find(is_rpm_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim_start_matches(is_rpm_whitespace)),
         None => (s, ""),
     }
 }
@@ -4407,6 +4411,26 @@ mod tests {
         assert_eq!(spans, vec![(0, 0)]);
         let (effective, _) = logical_effective(text, &lines, 0, 0);
         assert_eq!(effective, "Prefer: foo ");
+    }
+
+    #[test]
+    fn split_first_word_uses_rpm_whitespace() {
+        // The consumer dispatch splits on the grammar's rpm
+        // whitespace: a non-ASCII space glues the word, so
+        // `%undef\u{a0}_target_os` is no undef dispatch and
+        // `%define\u{a0}flavor` defines nothing here either.
+        assert_eq!(
+            split_first_word("%undef\u{a0}_target_os"),
+            ("%undef\u{a0}_target_os", "")
+        );
+        assert_eq!(
+            split_first_word("  %define flavor plain"),
+            ("%define", "flavor plain")
+        );
+        assert_eq!(
+            split_first_word("\u{b}%undef _target_os"),
+            ("%undef", "_target_os")
+        );
     }
 
     #[test]

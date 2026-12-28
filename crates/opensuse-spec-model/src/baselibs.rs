@@ -35,7 +35,8 @@
 //!   references.
 //! - Header configuration naming no package — prefixes
 //!   alone, the `arch <src> <dst>` pair for a known target
-//!   architecture, a `targetname` template — is silent in
+//!   architecture, a `targetname` template, a `targets`
+//!   declaration — is silent in
 //!   the reference grammar, where nothing can be stale.
 //!   The directive grammar records prefixes alone as
 //!   unrecognised (they narrow nothing, so the following
@@ -752,7 +753,7 @@ pub enum BaselibsReferenceLine {
 /// configuration directive. Header configuration naming
 /// no package — prefixes alone, the `arch <src> <dst>`
 /// pair for a known target architecture, a `targetname`
-/// template, an `arch` target declaration — and indented
+/// template, a `targets` declaration — and indented
 /// or prefixed directive, filter, and `block!` lines are
 /// silent: nothing they name can be stale. Comments and
 /// blank lines are ignored. Anything else — a multi-token
@@ -805,9 +806,23 @@ fn judge_reference_line(
         if tokens.len() == 1 {
             push_bare_reference(lines, line_no, first);
         } else if tokens.contains(&"package") {
-            judge_package_segments(tokens, 1, line_no, lines);
+            // The template token is accounted for; only a
+            // genuinely extra token before `package` is
+            // unjudged.
+            judge_package_segments(tokens, 2, line_no, lines);
         } else if tokens.len() > 2 {
             push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
+        }
+        return;
+    }
+    if first == "targets" && tokens.len() > 1 {
+        // A `targets` declaration is header configuration,
+        // as in the directive grammar; the word alone is a
+        // bare naming (below). Any `package` segment it
+        // carries is still judged, the target list before
+        // it accounted for.
+        if let Some(at) = tokens.iter().position(|token| *token == "package") {
+            judge_package_segments(tokens, at, line_no, lines);
         }
         return;
     }
@@ -888,10 +903,18 @@ fn judge_reference_remainder(
     // reported unjudged, as before; indented or prefixed
     // it belongs to the package above it and is silent.
     // An `arch` target declaration is configuration.
+    if prefixed && first == "targets" {
+        // A prefixed `targets` declaration is header
+        // configuration; any `package` segment it carries
+        // is still judged.
+        if let Some(at) = tokens.iter().position(|token| *token == "package") {
+            judge_package_segments(tokens, at, line_no, lines);
+        }
+        return;
+    }
     if BaselibsDirectiveKind::from_word(first).is_some()
         || BaselibsShapingKind::from_word(first).is_some()
         || first.starts_with(['+', '-', '"'])
-        || (prefixed && first == "targets")
     {
         if !prefixed && !indented {
             push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
@@ -1003,7 +1026,9 @@ fn is_known_arch(value: &str) -> bool {
             | "i686"
             | "aarch64"
             | "armv6l"
+            | "armv6hl"
             | "armv7l"
+            | "armv7hl"
             | "ppc"
             | "ppc64"
             | "ppc64le"
@@ -1276,6 +1301,34 @@ mod tests {
                 reference(10, "libfoo1"),
                 reference(10, "libbaz3"),
                 reference(11, "lib.dotted"),
+            ]
+        );
+    }
+
+    #[test]
+    fn references_targetname_and_targets_configuration() {
+        // A `targetname` template and a `targets`
+        // declaration are header configuration: silent, with
+        // any `package` segment still judged and only a
+        // genuinely extra token before `package` unjudged.
+        // A bare `targets` word alone is a naming.
+        fn unjudged(line: usize) -> BaselibsReferenceLine {
+            BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
+                line,
+                reason: BaselibsUnjudgedReason::MultiTokenLine,
+            })
+        }
+        assert_eq!(
+            references(
+                "targetname <name>-<targettype> package libfoo1\ntargetname <name>-<targettype> extra package libfoo2\ntargets x86_64:32bit ppc64\n  targets x86_64\narch i586 targets x86_64 package libfoo3\ntargets x86_64 package libfoo4\ntargets\narch aarch64 armv7hl\narch aarch64 armv6hl\n"
+            ),
+            [
+                reference(1, "libfoo1"),
+                reference(2, "libfoo2"),
+                unjudged(2),
+                reference(5, "libfoo3"),
+                reference(6, "libfoo4"),
+                reference(7, "targets"),
             ]
         );
     }
