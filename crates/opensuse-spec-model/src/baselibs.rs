@@ -650,16 +650,17 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
 
 /// The line without a trailing comment: a `#` after
 /// whitespace, outside a quoted value. A `#` inside
-/// quotes is directive value, and a comment after a
-/// quoted value stays part of the line for the consumer
-/// refusal layer to judge, never silently truncated.
+/// single or double quotes is directive value, and a
+/// comment after a quoted value stays part of the line
+/// for the consumer refusal layer to judge, never
+/// silently truncated.
 fn strip_trailing_comment(line: &str) -> &str {
     let at = [" #", "\t#"]
         .into_iter()
         .filter_map(|marker| line.find(marker))
         .min();
     match at {
-        Some(at) if !line[..at].contains('"') => line[..at].trim_end(),
+        Some(at) if !line[..at].contains(['"', '\'']) => line[..at].trim_end(),
         _ => line,
     }
 }
@@ -1343,10 +1344,11 @@ mod tests {
         // instead of refusing; a `#` inside a quoted
         // directive value is value, not comment.
         let conf = parse_baselibs_conf(
-            "\u{feff}libfoo1\nlibbar2 # note\narch i586 libbaz3 # note\npost \"echo # hi\"\n",
+            "\u{feff}libfoo1\nlibbar2 # note\narch i586 libbaz3 # note\npost \"echo # hi\"\npost 'echo # hi'\n",
         );
         assert_eq!(named_names(&conf), ["libfoo1", "libbar2", "libbaz3"]);
         assert_eq!(conf.directives[0].value, "\"echo # hi\"");
+        assert_eq!(conf.directives[1].value, "'echo # hi'");
         assert!(conf.unrecognised.is_empty(), "{conf:?}");
         let conf = parse_baselibs_deb_conf("\u{feff}libfoo1.2 # note\n");
         assert_eq!(named_names(&conf), ["libfoo1.2"]);
