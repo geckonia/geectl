@@ -54,7 +54,7 @@
 //! both types, so the two paths name one model, never two.
 use crate::spec::{
     ConditionalKind, MacroClosers, ParserDirectiveKind, ScanStep, ScannerState, SectionKind,
-    TagNumber, consume_macro_number, is_rpm_whitespace, parse_macro_definition,
+    TagNumber, consume_macro_number, is_rpm_whitespace, macro_definition_name,
 };
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -1713,6 +1713,12 @@ enum LineOpenerKind {
 pub(crate) fn scan_line_openers(line: &str) -> Vec<LineOpener> {
     let trimmed = line.trim_start_matches(is_rpm_whitespace);
     let indent = line.len() - trimmed.len();
+    // The last `)` on the line, computed once: a
+    // parametric definition candidate counts exactly
+    // when a closing paren stands after its `(`, which
+    // the last one decides without rescanning the
+    // suffix to a distant closer per candidate.
+    let last_close_paren = trimmed.rfind(')');
     let mut openers = Vec::new();
     let mut index = 0;
     while index < trimmed.len() {
@@ -1740,7 +1746,13 @@ pub(crate) fn scan_line_openers(line: &str) -> Vec<LineOpener> {
         } = &construct.kind
         {
             match *name {
-                "define" | "global" if parse_macro_definition(&trimmed[index..]).is_some() => {
+                "define" | "global"
+                    if macro_definition_name(
+                        &trimmed[index..],
+                        last_close_paren.and_then(|close| close.checked_sub(index)),
+                    )
+                    .is_some() =>
+                {
                     openers.push(LineOpener {
                         at: indent + index,
                         definition: true,
