@@ -765,6 +765,24 @@ class RealGitSeedTest(unittest.TestCase):
             with self.assertRaises(seed.SeedError):
                 self._seed_fn(tmp, bare)(dict(self.FILES))
 
+    def test_trailing_space_and_subtree_entries_refuse(self):
+        for extra in ("consumer-pkg-git.spec ", "sub/foreign.spec"):
+            with tempfile.TemporaryDirectory() as tmp:
+                bare = self._bare(tmp)
+
+                def mutate(work, extra=extra):
+                    for name, content in self.FILES.items():
+                        with open(os.path.join(work, name), "w",
+                                  encoding="utf-8") as handle:
+                            handle.write(content)
+                    path = os.path.join(work, extra)
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write("Name: foreign\n")
+                self._foreign_commit(tmp, bare, "main", mutate)
+                with self.assertRaises(seed.SeedError, msg=extra):
+                    self._seed_fn(tmp, bare)(dict(self.FILES))
+
     def test_foreign_tag_refuses(self):
         with tempfile.TemporaryDirectory() as tmp:
             bare = self._bare(tmp)

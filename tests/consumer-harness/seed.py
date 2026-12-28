@@ -931,7 +931,7 @@ def make_git_seed(gitea_base, token_file, gitea_user, home, push_url=None):
                 "-c", "push.gpgsign=false", "-c", "credential.helper=",
                 "-c", "http.followRedirects=false"]
 
-        def git(*args, cwd=None):
+        def git(*args, cwd=None, raw=False):
             try:
                 proc = subprocess.run(
                     ["git", *pins, *args], cwd=cwd, env=env,
@@ -947,7 +947,7 @@ def make_git_seed(gitea_base, token_file, gitea_user, home, push_url=None):
                 raise SeedError(
                     f"git {' '.join(args[:1])} failed ({proc.returncode}): "
                     f"{proc.stderr.strip()[-500:]}")
-            return proc.stdout.strip()
+            return proc.stdout if raw else proc.stdout.strip()
 
         url = push_url
         if url is None:
@@ -980,8 +980,8 @@ def make_git_seed(gitea_base, token_file, gitea_user, home, push_url=None):
                 "refusing foreign state")
         if remote:
             entries = {}
-            for entry in git("ls-tree", "-r", "-z", "HEAD",
-                             cwd=clone_dir).split("\0"):
+            for entry in git("ls-tree", "-r", "-t", "-z", "HEAD",
+                             cwd=clone_dir, raw=True).split("\0"):
                 if not entry:
                     continue
                 meta, _, name = entry.partition("\t")
