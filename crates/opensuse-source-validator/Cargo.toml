@@ -28,31 +28,55 @@ include = [
 name = "opensuse_source_validator"
 path = "src/lib.rs"
 
+[features]
+# The validation registry and everything only it needs: the
+# registry/check/support modules, the changelog rules and
+# upstream-release types, both standalone binaries, and the
+# signature/archive/XML dependency tree behind them. On by
+# default, so existing consumers compile unchanged. A
+# grammar-only consumer (the stock `.changes` heading grammar
+# in `changelog::stock`, the `.changes` parser, the spec-model
+# re-exports) sets `default-features = false` and links none
+# of that tree.
+default = ["registry"]
+registry = [
+    "dep:md5",
+    "dep:serde",
+    "dep:tempfile",
+    "dep:percent-encoding",
+    "dep:quick-xml",
+    "dep:zip",
+    "dep:pgp",
+    "dep:minisign-verify",
+    "dep:libc",
+    "dep:winapi-util",
+]
+
 [dependencies]
 # The spec model, versioned in lockstep; the path is the
 # workspace form, stripped from the published manifest.
 opensuse-spec-model = { version = "0.5.7", path = "../opensuse-spec-model" }
-md5 = "0.8"
-serde = { version = "1", features = ["derive"] }
-tempfile = "3"
-percent-encoding = "2.3"
+md5 = { version = "0.8", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+tempfile = { version = "3", optional = true }
+percent-encoding = { version = "2.3", optional = true }
 time = { version = "0.3.55", default-features = false }
 # XML tokenizing for the rust-service check's `_service` read:
 # the same dedicated library (and version) geectl's own
 # `_service` parser uses, never a hand-rolled scan.
-quick-xml = "0.43"
+quick-xml = { version = "0.43", optional = true }
 # Zip central-directory reading for the byte-content checks:
 # metadata only, so default features (decompression, AES) stay
 # off; encryption is judged from entry flags, never extracted.
-zip = { version = "9.10", default-features = false }
+zip = { version = "9.10", default-features = false, optional = true }
 # Signature verification for the byte-content check: rPGP is a
 # maintained pure-Rust OpenPGP implementation (MIT OR Apache-2.0),
 # so verification needs no system gpg/gpgme and no network or
 # keyserver; default features stay off (no bzip2 payload path).
 # minisign-verify is the zero-dependency verifier from the
 # minisign author for `.minisig` files.
-pgp = { version = "0.23", default-features = false }
-minisign-verify = "0.3"
+pgp = { version = "0.23", default-features = false, optional = true }
+minisign-verify = { version = "0.3", optional = true }
 
 [dev-dependencies]
 # Changelog tests decode legacy fixtures through the spec-model
@@ -68,20 +92,22 @@ pedantic = { level = "allow", priority = -1 }
 
 
 [target."cfg(unix)".dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
 
 [target."cfg(windows)".dependencies]
 # Stable Windows file identity (volume serial, file index, link
 # count) from GetFileInformationByHandle: std exposes those only
 # behind the unstable windows_by_handle feature, and the crate
 # forbids unsafe, so the safe wrapper is the route.
-winapi-util = "0.1"
+winapi-util = { version = "0.1", optional = true }
 
 [[bin]]
 name = "opensuse-source-check"
 path = "src/bin/opensuse-source-check.rs"
+required-features = ["registry"]
 
 
 [[bin]]
 name = "source_validator"
 path = "src/bin/source_validator.rs"
+required-features = ["registry"]

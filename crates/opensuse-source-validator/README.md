@@ -14,6 +14,20 @@ the caller behind the `UrlDownloader` / `CommittedFiles` seams.
 Versioned in lockstep with geectl, which re-exports this crate as
 `geectl::validators` / `geectl::changelog`.
 
+## Features
+
+The `registry` feature is on by default: the validator
+registry, the changelog rules and upstream-release types,
+both standalone binaries, and the signature/archive/XML
+dependency tree behind them. Existing consumers compile
+unchanged.
+
+A grammar-only consumer — the stock `.changes` heading
+grammar (`changelog::stock`), the `.changes` parser, the
+spec-model re-exports — depends on the crate with
+`default-features = false` and links none of that tree:
+only the spec model and `time` remain.
+
 ## Example
 
 Run the built-in registry over an in-memory file set. Content

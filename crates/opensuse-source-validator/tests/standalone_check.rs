@@ -1,6 +1,7 @@
 //! The standalone packager-facing check binary: exit status and
 //! findings over a local package directory, no network, no auth.
 
+#![cfg(feature = "registry")]
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
