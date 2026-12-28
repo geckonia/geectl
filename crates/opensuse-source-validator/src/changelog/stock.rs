@@ -207,9 +207,13 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
         let Some(zone) = next_token(line, &mut pos) else {
             return Some(Err(StockHeadingError::MissingZone));
         };
-        if zone
-            .parse::<i32>()
-            .is_ok_and(|year| (1900..=9999).contains(&year))
+        // Only an unsigned digit token reads as the year: a
+        // signed numeric token is a malformed zone and refuses
+        // as unknown below, naming it.
+        if zone.bytes().all(|byte| byte.is_ascii_digit())
+            && zone
+                .parse::<i32>()
+                .is_ok_and(|year| (1900..=9999).contains(&year))
         {
             return Some(Err(StockHeadingError::MissingZone));
         }
@@ -449,6 +453,16 @@ mod tests {
             refusal("Mon Dec  1 12:00:00 WEST 2025 - a@example.com"),
             StockHeadingError::UnknownZone("WEST".to_owned())
         );
+        // A signed numeric token is a malformed zone, not a
+        // year-shaped missing zone, even when its digits parse
+        // as a year in range.
+        for zone in ["+05300", "+2025", "-2025"] {
+            assert_eq!(
+                refusal(&format!("Mon Dec  1 12:00:00 {zone} 2025 - a@example.com")),
+                StockHeadingError::UnknownZone(zone.to_owned()),
+                "{zone}"
+            );
+        }
         assert_eq!(
             refusal("Mon Dec  1 year - a@example.com"),
             StockHeadingError::BadYear("year".to_owned())
