@@ -2519,6 +2519,22 @@ _arguments "${_arguments_options[@]}" : \
 ':project -- The project to poll:_default' \
 && ret=0
 ;;
+(project-health)
+_arguments "${_arguments_options[@]}" : \
+'*--repository=[Only these repositories (repeatable)]:REPOSITORY:_default' \
+'*--arch=[Only these architectures (repeatable)]:ARCH:_default' \
+'--limit=[Page size (1..=500, default 100)\: rows are in (package, repository, arch) order and age inputs are read for the page only]:LIMIT:_default' \
+'--offset=[Rows to skip before the page; walk \`next_offset\` in the payload until it is null]:OFFSET:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project to read:_default' \
+&& ret=0
+;;
 (verdict)
 _arguments "${_arguments_options[@]}" : \
 '(--repos --arches --all)--repo=[Judge only this repository, unscoped (no link-origin comparison). Cannot combine with \`--repos\`, \`--arches\`, or \`--all\`\: one repository judges that repository on every architecture, and a widening regex would silently not apply to it]:REPO:_default' \
@@ -2890,6 +2906,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (wait-for-results)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(project-health)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5762,6 +5782,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(project-health)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (verdict)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -6632,6 +6656,7 @@ _geectl__subcmd__build_commands() {
     local commands; commands=(
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
+'project-health:Read the project health aging report\: the broken and unresolvable package cells of a project, each with its age inputs (latest completed job, latest source revision). Read-only; rebuild triggers and aging thresholds are the caller'\''s policy. Any unread input fails the whole read' \
 'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources, or every judged cell pre-existing, and no red that is this change'\''s failure; with \`--require-all\` every judged cell must be green from the current sources, or a judged pre-existing, before the verdict is GREEN. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
 'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`. A credential failure stops the read and exits non-zero' \
 'build-log:Read the build log for a package' \
@@ -6723,6 +6748,7 @@ _geectl__subcmd__build__subcmd__help_commands() {
     local commands; commands=(
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
+'project-health:Read the project health aging report\: the broken and unresolvable package cells of a project, each with its age inputs (latest completed job, latest source revision). Read-only; rebuild triggers and aging thresholds are the caller'\''s policy. Any unread input fails the whole read' \
 'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources, or every judged cell pre-existing, and no red that is this change'\''s failure; with \`--require-all\` every judged cell must be green from the current sources, or a judged pre-existing, before the verdict is GREEN. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
 'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`. A credential failure stops the read and exits non-zero' \
 'build-log:Read the build log for a package' \
@@ -6834,6 +6860,11 @@ _geectl__subcmd__build__subcmd__help__subcmd__list-repositories_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build help list-repositories commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__project-health_commands] )) ||
+_geectl__subcmd__build__subcmd__help__subcmd__project-health_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build help project-health commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__rebuild-package_commands] )) ||
 _geectl__subcmd__build__subcmd__help__subcmd__rebuild-package_commands() {
     local commands; commands=()
@@ -6893,6 +6924,11 @@ _geectl__subcmd__build__subcmd__list-binaries_commands() {
 _geectl__subcmd__build__subcmd__list-repositories_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build list-repositories commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__build__subcmd__project-health_commands] )) ||
+_geectl__subcmd__build__subcmd__project-health_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build project-health commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__build__subcmd__rebuild-package_commands] )) ||
 _geectl__subcmd__build__subcmd__rebuild-package_commands() {
@@ -7581,6 +7617,7 @@ _geectl__subcmd__help__subcmd__build_commands() {
     local commands; commands=(
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
+'project-health:Read the project health aging report\: the broken and unresolvable package cells of a project, each with its age inputs (latest completed job, latest source revision). Read-only; rebuild triggers and aging thresholds are the caller'\''s policy. Any unread input fails the whole read' \
 'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources, or every judged cell pre-existing, and no red that is this change'\''s failure; with \`--require-all\` every judged cell must be green from the current sources, or a judged pre-existing, before the verdict is GREEN. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
 'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`. A credential failure stops the read and exits non-zero' \
 'build-log:Read the build log for a package' \
@@ -7685,6 +7722,11 @@ _geectl__subcmd__help__subcmd__build__subcmd__list-binaries_commands() {
 _geectl__subcmd__help__subcmd__build__subcmd__list-repositories_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help build list-repositories commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__project-health_commands] )) ||
+_geectl__subcmd__help__subcmd__build__subcmd__project-health_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help build project-health commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__rebuild-package_commands] )) ||
 _geectl__subcmd__help__subcmd__build__subcmd__rebuild-package_commands() {

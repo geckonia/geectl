@@ -9344,6 +9344,7 @@ fn build_help_lists_all_subcommands() {
     let names = [
         "results",
         "wait-for-results",
+        "project-health",
         "verdict",
         "display",
         "build-log",

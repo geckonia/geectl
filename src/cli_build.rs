@@ -60,9 +60,9 @@ use crate::obs::build::wipe_binaries_scope_suffix;
 use crate::obs::{
     BinaryFile, BuildDisplay, BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary,
     BuildLogVerdict, BuildResults, DryRun, ExtDependency, FileInfo, InstanceBuildResults,
-    JobHistoryEntry, JobStatus, ObsClient, PackageDeps, ProvidedBy, Repository, ResultsQuery,
-    VerdictOutcome, VerdictScope, WipeBinariesOptions, WipeCode, parse_build_log_url,
-    results_across_instances, summarize_build_log,
+    JobHistoryEntry, JobStatus, ObsClient, PackageDeps, ProjectHealth, ProjectHealthQuery,
+    ProvidedBy, Repository, ResultsQuery, VerdictOutcome, VerdictScope, WipeBinariesOptions,
+    WipeCode, parse_build_log_url, results_across_instances, summarize_build_log,
 };
 use crate::obs_name::valid_obs_name;
 use crate::output::CommandOutput;
@@ -112,6 +112,30 @@ pub enum BuildCommand {
         /// with a timeout past it.
         #[arg(long)]
         deadline_secs: u64,
+    },
+    /// Read the project health aging report: the broken and
+    /// unresolvable package cells of a project, each with its age
+    /// inputs (latest completed job, latest source revision).
+    /// Read-only; rebuild triggers and aging thresholds are the
+    /// caller's policy. Any unread input fails the whole read.
+    ProjectHealth {
+        /// The project to read.
+        project: String,
+        /// Only these repositories (repeatable).
+        #[arg(long)]
+        repository: Vec<String>,
+        /// Only these architectures (repeatable).
+        #[arg(long)]
+        arch: Vec<String>,
+        /// Page size (1..=500, default 100): rows are in
+        /// (package, repository, arch) order and age inputs are
+        /// read for the page only.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Rows to skip before the page; walk `next_offset` in the
+        /// payload until it is null.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Judge one package's build verdict over the judged scope:
     /// the plain build and each multibuild flavour on Tumbleweed
@@ -972,6 +996,28 @@ pub fn run_build(
             Ok(CommandOutput::new(
                 results_payload(&results),
                 with_header(&header, render_results_text(&results)?),
+            ))
+        }
+        BuildCommand::ProjectHealth {
+            project,
+            repository,
+            arch,
+            limit,
+            offset,
+        } => {
+            let health = client.project_health(
+                &project,
+                &ProjectHealthQuery {
+                    repositories: repository,
+                    arches: arch,
+                    limit,
+                    offset,
+                    now_unix: None,
+                },
+            )?;
+            Ok(CommandOutput::new(
+                project_health_payload(&health),
+                with_header(&header, render_project_health_text(&health)?),
             ))
         }
         BuildCommand::WaitForResults {
@@ -2088,7 +2134,8 @@ fn coordinates_header(command: &BuildCommand) -> String {
                 ));
             }
         }
-        BuildCommand::ListRepositories { project } => {
+        BuildCommand::ListRepositories { project }
+        | BuildCommand::ProjectHealth { project, .. } => {
             coords.push(format!("project: {project}"));
         }
     }
@@ -2472,6 +2519,101 @@ fn opt_line(label: &str, value: &Option<String>) -> Option<String> {
 /// One `label: value` line for a present numeric option.
 fn opt_num_line(label: &str, value: &Option<u64>) -> Option<String> {
     value.map(|v| format!("{label}: {v}"))
+}
+
+/// The project health page as JSON: paging facts plus one object
+/// per broken/unresolvable row with its age inputs (null when
+/// unknown, never zero).
+pub(crate) fn project_health_payload(health: &ProjectHealth) -> Value {
+    json!({
+        "project": health.project,
+        "state": health.state,
+        "total": health.total,
+        "offset": health.offset,
+        "limit": health.limit,
+        "next_offset": health.next_offset,
+        "now_unix": health.now_unix,
+        "rows": health.rows.iter().map(|row| json!({
+            "package": row.package,
+            "repository": row.repository,
+            "arch": row.arch,
+            "code": row.code,
+            "details": row.details,
+            "cell_code": row.cell_code,
+            "cell_dirty": row.cell_dirty,
+            "last_job_code": row.last_job_code,
+            "last_job_endtime": row.last_job_endtime,
+            "last_job_age_secs": row.last_job_age_secs,
+            "source_rev": row.source_rev,
+            "source_time": row.source_time,
+            "source_age_secs": row.source_age_secs,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The project health page as text: one row per
+/// broken/unresolvable cell with its ages in seconds (`-` when
+/// unknown), then the paging summary. Detail text rides the code
+/// cell like the results render; a dirty cell is marked on it.
+pub(crate) fn render_project_health_text(health: &ProjectHealth) -> Result<String, GeectlError> {
+    if health.rows.is_empty() {
+        // Only a true total 0 reads healthy: an empty page past
+        // the end still has rows behind it.
+        if health.total == 0 {
+            return Ok(format!(
+                "no broken or unresolvable packages ({} total)",
+                health.total
+            ));
+        }
+        return Ok(format!(
+            "0 of {} broken/unresolvable rows (offset {})",
+            health.total, health.offset
+        ));
+    }
+    let age = |value: Option<u64>| {
+        value
+            .map(|secs| secs.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    };
+    let rows: Vec<[String; 6]> = health
+        .rows
+        .iter()
+        .map(|row| {
+            let dirty = if row.cell_dirty { " (dirty)" } else { "" };
+            [
+                row.repository.clone(),
+                row.arch.clone(),
+                row.package.clone(),
+                format!("{}{dirty}", code_with_details(&row.code, &row.details)),
+                age(row.last_job_age_secs),
+                age(row.source_age_secs),
+            ]
+        })
+        .collect();
+    let mut text = render_table_array(
+        [
+            "REPOSITORY",
+            "ARCH",
+            "PACKAGE",
+            "CODE",
+            "JOB-AGE-S",
+            "SOURCE-AGE-S",
+        ],
+        &rows,
+    )?;
+    text.push_str(&format!(
+        "\n{} of {} broken/unresolvable rows (offset {})",
+        health.rows.len(),
+        health.total,
+        health.offset
+    ));
+    if let Some(next) = health.next_offset {
+        text.push_str(&format!("\nnext_offset: {next}"));
+    }
+    if let Some(state) = &health.state {
+        text.push_str(&format!("\nstate: {}", flatten_one_line(state)));
+    }
+    Ok(text)
 }
 
 /// The results matrix as JSON: the state hash plus one object per
@@ -5442,6 +5584,75 @@ mod tests {
         assert_eq!(
             render_build_history_text(&entries).expect("table renders"),
             "REV SRCMD5   VERSREL BCNT TIME       DURATION\n1   deadbeef 1.0-1   2    1700000000 120"
+        );
+    }
+
+    #[test]
+    fn project_health_payload_and_text_carry_unknown_ages() {
+        use crate::obs::ProjectHealthRow;
+        let health = ProjectHealth {
+            project: "home:test".to_string(),
+            state: Some("abc".to_string()),
+            total: 3,
+            offset: 0,
+            limit: 1,
+            next_offset: Some(1),
+            now_unix: 1_700_100_000,
+            rows: vec![ProjectHealthRow {
+                package: "zeta".to_string(),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
+                code: "unresolvable".to_string(),
+                details: Some("nothing provides libnope".to_string()),
+                cell_code: "published".to_string(),
+                cell_dirty: true,
+                last_job_code: None,
+                last_job_endtime: None,
+                last_job_age_secs: None,
+                source_rev: Some(7),
+                source_time: Some(1_700_050_000),
+                source_age_secs: Some(50_000),
+            }],
+        };
+        let payload = project_health_payload(&health);
+        assert_eq!(payload["total"], json!(3));
+        assert_eq!(payload["next_offset"], json!(1));
+        assert_eq!(payload["rows"][0]["last_job_age_secs"], Value::Null);
+        assert_eq!(payload["rows"][0]["source_age_secs"], json!(50_000));
+        let text = render_project_health_text(&health).expect("table renders");
+        assert!(
+            text.contains("unresolvable (nothing provides libnope) (dirty)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 of 3 broken/unresolvable rows (offset 0)"),
+            "{text}"
+        );
+        assert!(text.contains("next_offset: 1"), "{text}");
+    }
+
+    #[test]
+    fn project_health_empty_page_text_does_not_claim_healthy() {
+        // An empty page past the end (offset > total) still has
+        // broken/unresolvable rows behind it: the text must not
+        // say there are none. Only a true total 0 reads healthy.
+        let page = |total: usize, offset: usize| ProjectHealth {
+            project: "home:test".to_string(),
+            state: None,
+            total,
+            offset,
+            limit: 100,
+            next_offset: None,
+            now_unix: 1_700_100_000,
+            rows: vec![],
+        };
+        assert_eq!(
+            render_project_health_text(&page(3, 5)).expect("renders"),
+            "0 of 3 broken/unresolvable rows (offset 5)"
+        );
+        assert_eq!(
+            render_project_health_text(&page(0, 0)).expect("renders"),
+            "no broken or unresolvable packages (0 total)"
         );
     }
 
