@@ -1503,10 +1503,21 @@ pub fn collect_spec_macros_and_tags(
                     format!("with_{name}")
                 }
             };
-            seeded_tags.remove(&key);
-            if !matches!(defs.get(&key), Some(State::Ambiguous)) {
-                defs.insert(key.clone(), State::Guarded);
-                sync(snapshot, &key, Some(&State::Guarded));
+            // The version macro answers to its canonical
+            // lowercase name whichever case spelled it, as
+            // the head forms read it.
+            let keys: &[String] = if key.eq_ignore_ascii_case("version") && key != "version" {
+                &[key.clone(), "version".to_string()]
+            } else {
+                std::slice::from_ref(&key)
+            };
+            for key in keys {
+                seeded_tags.remove(key);
+                tag_values.remove(key);
+                if !matches!(defs.get(key), Some(State::Ambiguous)) {
+                    defs.insert(key.clone(), State::Guarded);
+                    sync(snapshot, key, Some(&State::Guarded));
+                }
             }
         }
     }
@@ -1713,6 +1724,7 @@ pub fn collect_spec_macros_and_tags(
                     }
                     let poisoned: Vec<String> = defs
                         .keys()
+                        .chain(tag_values.keys())
                         .filter(|key| numbered_family(key) == Some(prefix))
                         .cloned()
                         .collect();
@@ -3940,9 +3952,26 @@ mod tests {
         assert_eq!(defs.get("version"), Some(&None));
         assert!(!tag_values.contains_key("version"));
         assert_ne!(
-            tag_values.get("source0").map(String::as_str),
+            tag_values.get("SOURCE0").map(String::as_str),
             Some("foo-1.0.tgz")
         );
         assert_eq!(defs.get("x"), Some(&None));
+    }
+    #[test]
+    fn macro_numbered_and_embedded_version_case_poison() {
+        let lines = spec_preamble_lines("Source0: a.tgz\n%undefine SOURCE0\nSource%{n}: b.tgz\n");
+        let (_defs, tag_values) =
+            collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert!(!tag_values.contains_key("SOURCE0"));
+        for spec in [
+            "Version: 1.0\n%{expand:%undefine Version}\n%global x %{version}\n",
+            "Version: 1.0\n%{expand:%define VERSION 9}\n%global x %{version}\n",
+        ] {
+            let lines = spec_preamble_lines(spec);
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            assert_eq!(defs.get("version"), Some(&None), "{spec}");
+            assert_eq!(defs.get("x"), Some(&None), "{spec}");
+        }
     }
 }

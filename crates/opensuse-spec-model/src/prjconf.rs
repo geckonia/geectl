@@ -660,6 +660,9 @@ fn expand_braced(
     let name = &inner[..name_len];
     let rest = &inner[name_len..];
     if let Some(default) = rest.strip_prefix(":-") {
+        if name.is_empty() {
+            return Err(Unevaluatable);
+        }
         if macros.unknown.contains(name) {
             return Err(Unevaluatable);
         }
@@ -1480,5 +1483,6 @@ mod tests {
         assert_eq!(table.expand("%{!?missing}"), Ok(String::new()));
         assert_eq!(table.expand("%{?!missing}"), Ok(String::new()));
         assert_eq!(table.expand("%{!?foo}"), Ok(String::new()));
+        assert_eq!(table.expand("%{:-def}"), Err(Unevaluatable));
     }
 }
