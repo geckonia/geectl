@@ -22,9 +22,9 @@
 //! (`Name:`/`Version:` shape and the deprecated `rust-packaging`
 //! build requirement), the forbidden `%files` paths check
 //! (`/usr/man`, `/usr/info`, and `/usr/bin/X11` entries), the
-//! version-downgrade guard (a filed EVR
-//! older than the target's refuses on a release target
-//! and passes on Tumbleweed), and the source-URL check. The
+//! version-downgrade guard (a filed EVR older than the
+//! target's refuses on every target kind, Factory included),
+//! and the source-URL check. The
 //! source-URL check downloads every URL `Source:` in the new file
 //! set and compares it with the committed file, and warns on
 //! `http:` URLs from the pure scan whether or not a download runs.
@@ -73,7 +73,7 @@
 //! assert_eq!(findings[0].severity, Severity::Error);
 //! assert_eq!(findings[0].rule, "source-entry-unresolved");
 //! assert!(findings[0].render().contains("source-entry-unresolved"));
-//! // No submission target is known, so that rule reports skipped.
+//! // No base to compare against, so that rule reports skipped.
 //! assert!(skipped.iter().any(|line| line.contains("version-downgrade")));
 //! ```
 
@@ -189,9 +189,11 @@ impl Finding {
 }
 
 /// What a submission targets: the rolling release or a versioned
-/// release. A version downgrade is an error on a release target
-/// and fine on Tumbleweed — a downgrade there is a normal part of
-/// the rolling flow, not a mistake to refuse.
+/// release. The kind no longer gates the version-downgrade
+/// guard — a filed EVR older than the target's refuses on every
+/// kind, Factory included — but call sites still name it: it is
+/// part of the run context a consumer reads, and removing it
+/// would break every constructor for no judgement gain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     /// The rolling release: `openSUSE:Factory` and its
@@ -252,14 +254,14 @@ pub trait CommittedFiles {
 /// returns complete findings; a caller that does not (the
 /// precommit gate, the SR filing check) passes none and the
 /// lookup rules report themselves skipped, never passed silently.
-/// The downgrade handling composes with the context's target
-/// kind: either one allowing or deferring a downgrade skips the
-/// upstream-releases OLDER finding, so inconsistent inputs
-/// resolve permissively — options refusing a downgrade on a
-/// Tumbleweed target still allow it, and options refusing one on
-/// a known release target still defer it to the version
-/// validator. A caller that wants the changelog itself to refuse
-/// a downgrade names no target kind. Shared references only,
+/// The downgrade handling composes with the base's presence:
+/// with a base to compare against, the upstream-releases OLDER
+/// finding always defers to the version validator, which judges
+/// the full EVR on every target kind — an epoch bump covering a
+/// version drop passes there, and a downgrade refuses once, not
+/// twice. A caller-allowed downgrade (a recorded intentional
+/// downgrade) skips the OLDER finding the same way. Shared
+/// references only,
 /// like the rest of the context; `Debug` reports presence and
 /// counts, never the identity itself.
 #[derive(Clone, Copy)]
@@ -290,9 +292,10 @@ impl fmt::Debug for ChangelogInputs<'_> {
 /// sets: the target the submission goes to, when the call site
 /// knows it, and the fetch inputs the source-URL validator needs.
 /// The filing check names its target project; the precommit gate
-/// names none — it cannot know where the submission will go, so
-/// the target-relative rules that need it report themselves
-/// skipped there instead of judging a target they cannot see.
+/// names none. No rule gates on the kind any more — the
+/// version-downgrade guard judges the full EVR against the base
+/// on every kind, named or not — but the field stays part of the
+/// context call sites construct.
 /// The fetch inputs are `None` unless the call site passes them —
 /// a caller without them gets the validator's skipped outcome,
 /// never a download it did not ask for. The context stays `Copy`
@@ -349,9 +352,8 @@ pub trait SourceValidator: Send + Sync {
 
     /// Validate the new files against the base files, in the run
     /// context: the target the submission goes to, when the call
-    /// site knows it. A validator that needs the target — the
-    /// version-downgrade guard — reads it from the context; the
-    /// others ignore it.
+    /// site knows it, and the fetch and changelog inputs beside
+    /// it. A validator reads only the inputs it judges through.
     fn validate(
         &self,
         new_files: &EffectivePackage,
@@ -827,13 +829,14 @@ impl ChangelogValidator {
     /// the registry findings, the report keeps
     /// `files-referenced-in-spec`: a caller running this validator
     /// alone (no source-files validator beside it) still gets the
-    /// file-reference verdict. One caveat to the completeness: on
-    /// a known release target the downgrade verdict defers to the
-    /// version validator (see [`ChangelogInputs`]), so a caller
-    /// running this report alone on such a target reads the
-    /// downgrade as a recorded skip, not a finding — the skipped
-    /// rules are part of the verdict, and a caller that reads
-    /// only `findings` must name no target kind.
+    /// file-reference verdict. One caveat to the completeness:
+    /// with a base to compare against, the downgrade verdict
+    /// defers to the version validator (see [`ChangelogInputs`]),
+    /// so a caller running this report alone reads the downgrade
+    /// as a recorded skip, not a finding — the skipped rules are
+    /// part of the verdict, and a caller that reads only
+    /// `findings` must judge the downgrade through
+    /// [`judge_evr_downgrade`] or the registry beside it.
     pub fn report(
         &self,
         new_files: &EffectivePackage,
@@ -844,18 +847,16 @@ impl ChangelogValidator {
     }
 
     /// The scoped changelog report for the file sets: the whole
-    /// changelog validation, scoped to the submission. The target
-    /// kind rides in from the call: on Tumbleweed the upstream-releases
-    /// OLDER finding is skipped because a downgrade is allowed, and
-    /// on a known release target it is skipped because the version
-    /// validator refuses the downgrade there — the one place a
-    /// downgrade refuses. With no target kind named (the precommit
-    /// gate) the OLDER finding stands: there the changelog is the
-    /// only voice. A call site's own downgrade handling in its
-    /// changelog inputs stands beside the target kind's: either
-    /// one allowing or deferring the downgrade skips the OLDER
-    /// finding, so a caller that already judged the downgrade is
-    /// never refused it a second time here. `validate` reads its
+    /// changelog validation, scoped to the submission. With a
+    /// base to compare against, the upstream-releases OLDER
+    /// finding defers to the version validator on every target
+    /// kind — the one place a downgrade refuses, judging the
+    /// full EVR, so an epoch bump covering a version drop is
+    /// not refused here either. A call site's own downgrade
+    /// handling in its changelog inputs stands beside that: a
+    /// caller-allowed downgrade skips the OLDER finding, so a
+    /// caller that already judged the downgrade is never
+    /// refused it a second time here. `validate` reads its
     /// findings and `skipped` its skipped rules, so the validation
     /// runs once per call — pure in-memory work over the
     /// snapshots, no server reads.
@@ -866,16 +867,15 @@ impl ChangelogValidator {
     ) -> ValidationReport {
         let local = PackageSnapshot::from_pairs(new_files.files());
         let target = base_files.map(|base| PackageSnapshot::from_pairs(base.files()));
-        let downgrade_allowed = ctx.target_kind == Some(TargetKind::Tumbleweed);
-        // A known release target defers the OLDER finding to
-        // the version validator: it is the one place a
-        // downgrade refuses there, so the changelog records a
-        // skip with a reason instead of a second refusal of
-        // the same downgrade. An unknown target keeps the
-        // OLDER finding — the gate runs with no target kind,
-        // and there the changelog is the only voice.
-        let downgrade_deferred =
-            ctx.target_kind.is_some() && ctx.target_kind != Some(TargetKind::Tumbleweed);
+        // With a base, the OLDER finding defers to the version
+        // validator on every target kind: it is the one place a
+        // downgrade refuses, judging the full EVR, so the
+        // changelog records a skip with a reason instead of a
+        // second, version-only refusal of the same downgrade —
+        // and an epoch bump covering a version drop, newer by
+        // EVR, is not refused here. Only a caller's own recorded
+        // allowance allows a downgrade past the changelog.
+        let downgrade_deferred = base_files.is_some();
         let default_expected = ExpectedRefs::default();
         let (options, expected) = match ctx.changelog {
             Some(inputs) => {
@@ -891,7 +891,7 @@ impl ChangelogValidator {
                     // future-date rule never skips in the gate or
                     // at filing.
                     now: inputs.options.now.or_else(|| Some(system_now())),
-                    downgrade_allowed: inputs.options.downgrade_allowed || downgrade_allowed,
+                    downgrade_allowed: inputs.options.downgrade_allowed,
                     downgrade_deferred: inputs.options.downgrade_deferred || downgrade_deferred,
                     tarball_present: inputs.options.tarball_present,
                     news_lookup_failed: inputs.options.news_lookup_failed,
@@ -902,7 +902,7 @@ impl ChangelogValidator {
                 ValidateOptions {
                     entries: ctx.changelog_entries.unwrap_or(1),
                     now: Some(system_now()),
-                    downgrade_allowed,
+                    downgrade_allowed: false,
                     downgrade_deferred,
                     ..ValidateOptions::default()
                 },
@@ -7031,25 +7031,315 @@ impl SourceValidator for PatchesAppliedValidator {
     }
 }
 
+/// Why one deciding tag's reading is ambiguous: the tag is
+/// guarded (`%if`-family) or duplicated in a preamble the
+/// readers take it from, or it (or its absence) is read in
+/// unreliable context — a broken conditional structure or an
+/// inexact span stands before where it (or its absence) is
+/// read, so the context it stands in cannot be trusted even
+/// when the tag itself is single and unguarded, or absent.
+/// The diagnostic names the actual cause: a lone `Version:` after a stray `%else` is neither
+/// guarded nor duplicated, and saying so sends the packager
+/// hunting a guard that is not there.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TagAmbiguity {
+    guarded_or_duplicated: bool,
+    unreliable_context: bool,
+}
+
+impl TagAmbiguity {
+    fn is_ambiguous(self) -> bool {
+        self.guarded_or_duplicated || self.unreliable_context
+    }
+
+    /// The cause as a diagnostic clause, after "the filed
+    /// Version: tag".
+    fn reason(self) -> &'static str {
+        match (self.guarded_or_duplicated, self.unreliable_context) {
+            (true, true) => "is guarded or duplicated, in unreliable context",
+            (true, false) => "is guarded or duplicated",
+            (false, true) => "is read, or its absence is read, in unreliable context",
+            (false, false) => "is ambiguous",
+        }
+    }
+}
+
+/// The deciding tags of one spec whose reading is ambiguous:
+/// a guarded (`%if`-family) or duplicated `Name:` / `Version:` /
+/// `Epoch:` / `Release:` in a preamble the readers take
+/// it from, or one read (or absent) in unreliable
+/// context. The tag readers take the first occurrence, so a guarded first tag
+/// standing over the branch that actually builds — or a
+/// duplicate the reader silently drops — would judge an EVR
+/// the spec does not carry: a guarded `Version: 9.9` over an
+/// `%else` `Version: 1.0` read as newer than a 2.0 base and
+/// the downgrade passed. Ambiguous deciding input refuses
+/// fail-closed, like a macro `Version:`; the branch is never
+/// picked here.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DecidingTagAmbiguity {
+    name: TagAmbiguity,
+    version: TagAmbiguity,
+    epoch: TagAmbiguity,
+    release: TagAmbiguity,
+}
+
+fn deciding_tag_ambiguity(content: &str) -> DecidingTagAmbiguity {
+    // (occurrences, guarded) per deciding tag in the initial
+    // preamble, and again in later (`%package`) preambles.
+    // The identity readers take the first occurrence in any
+    // preamble, so a deciding tag absent from the initial
+    // preamble is read from a later one: a guarded or
+    // duplicated spelling there is the same ambiguity,
+    // section-shifted. A tag the initial preamble names is
+    // read there; later spellings never reach the reader
+    // and do not ambiguate it.
+    let mut initial = [(0usize, false); 4];
+    let mut later = [(0usize, false); 4];
+    let mut in_initial = true;
+    let mut tainted = [false; 4];
+    for line in parse_document(content).lines {
+        if line.section.is_some() {
+            in_initial = false;
+        }
+        if !line.context_exact {
+            // The context from here is the fallback reading,
+            // and the identity readers stop here too, in any
+            // preamble: a deciding tag not yet read may
+            // stand past this line — an Epoch: after an
+            // inexact span in a package preamble reads as
+            // absent, epoch 0 — so absent slots taint and
+            // only the exact prefix counted above stands.
+            for slot in 0..4 {
+                tainted[slot] |= initial[slot].0 == 0 && later[slot].0 == 0;
+            }
+            break;
+        }
+        if line.macro_depth > 0 || line.continued {
+            // A macro body moves neither identity reader: a
+            // `%changelog` spelled inside one stops neither
+            // them nor this scan, so deciding tags after the
+            // body still count.
+            continue;
+        }
+        if matches!(
+            line.kind,
+            LineKind::Section(ref section) if section.kind == SectionKind::Changelog
+        ) {
+            break;
+        }
+        if line.conditional_issue.is_some() {
+            // The conditional context from here is unreliable:
+            // a deciding tag whose first occurrence (initial
+            // or later preamble) stands after the issue, or
+            // is absent, is not trusted; one already read
+            // stands exact.
+            for slot in 0..4 {
+                tainted[slot] |= initial[slot].0 == 0 && later[slot].0 == 0;
+            }
+        }
+        if !in_initial && !line.in_preamble() {
+            continue;
+        }
+        let Some(tag) = line.tag() else {
+            continue;
+        };
+        if tag.qualifier.is_some() || !matches!(tag.number, TagNumber::Bare) {
+            continue;
+        }
+        let slot = if tag.name.eq_ignore_ascii_case("name") {
+            0
+        } else if tag.name.eq_ignore_ascii_case("version") {
+            1
+        } else if tag.name.eq_ignore_ascii_case("epoch") {
+            2
+        } else if tag.name.eq_ignore_ascii_case("release") {
+            3
+        } else {
+            continue;
+        };
+        let counts = if in_initial { &mut initial } else { &mut later };
+        counts[slot].0 += 1;
+        counts[slot].1 |= line.conditional_depth() > 0;
+    }
+    let ambiguous = |slot: usize| TagAmbiguity {
+        guarded_or_duplicated: initial[slot].0 > 1
+            || initial[slot].1
+            || (initial[slot].0 == 0 && (later[slot].0 > 1 || later[slot].1)),
+        unreliable_context: tainted[slot],
+    };
+    DecidingTagAmbiguity {
+        name: ambiguous(0),
+        version: ambiguous(1),
+        epoch: ambiguous(2),
+        release: ambiguous(3),
+    }
+}
+
+/// One file set's spec identities with their deciding-tag
+/// ambiguity, aligned by index. An ambiguous `Name:` —
+/// guarded, duplicated, or read (or absent) in unreliable
+/// context — reads as no identity at all, so counterpart
+/// matching and the genuinely-new / simply-removed judgement
+/// treat it as unreadable, never as the first tag's name.
+fn specs_and_ambiguity(
+    package: &EffectivePackage,
+) -> (Vec<SpecIdentity>, Vec<DecidingTagAmbiguity>) {
+    let mut specs = package.specs();
+    let ambiguity: Vec<DecidingTagAmbiguity> = package
+        .files()
+        .iter()
+        .filter(|(name, _)| has_suffix_ci(name, ".spec"))
+        .map(|(_, content)| deciding_tag_ambiguity(content))
+        .collect();
+    debug_assert_eq!(specs.len(), ambiguity.len());
+    for (spec, ambiguous) in specs.iter_mut().zip(&ambiguity) {
+        if ambiguous.name.is_ambiguous() {
+            spec.name = None;
+        }
+    }
+    (specs, ambiguity)
+}
+
+/// A spec's `Name:` as an identity the downgrade guard can
+/// match on: a plain package name, nothing else. An absent,
+/// empty, macro-carrying, multi-token, guarded, or duplicated
+/// `Name:` is an identity the guard cannot establish — never
+/// a name that simply matches nothing, and never a literal
+/// two specs happen to share (`%{name}` on both sides proves
+/// no identity).
+fn spec_identity_name(spec: &SpecIdentity) -> Option<&str> {
+    spec.name.as_deref().filter(|name| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+    })
+}
+
+/// The base counterpart of one submitted spec, resolved the one
+/// way every consumer resolves it: by file name first
+/// (case-insensitive), then by the spec's own `Name:` tag. A
+/// file match whose `Name:` matches a different base spec is
+/// ambiguous identity, and two counterparts either way is
+/// ambiguous — which base EVR the submission replaces is never
+/// guessed, and no first match judges beside the ambiguity.
+enum Counterpart {
+    /// Exactly one base spec, by index.
+    One(usize),
+    /// No base spec matches.
+    None,
+    /// Several base specs are named, or file and `Name:` name
+    /// different ones: the indices both identities named, and
+    /// why the comparison is ambiguous.
+    Ambiguous(Vec<usize>, String),
+}
+
+impl Counterpart {
+    /// The base indices this resolution names, whichever way it
+    /// resolved.
+    fn indices(&self) -> &[usize] {
+        match self {
+            Counterpart::One(index) => std::slice::from_ref(index),
+            Counterpart::None => &[],
+            Counterpart::Ambiguous(indices, _) => indices,
+        }
+    }
+}
+
+fn counterpart(new_spec: &SpecIdentity, base_specs: &[SpecIdentity]) -> Counterpart {
+    let by_file: Vec<usize> = base_specs
+        .iter()
+        .enumerate()
+        .filter(|(_, base)| base.file.eq_ignore_ascii_case(&new_spec.file))
+        .map(|(index, _)| index)
+        .collect();
+    let by_name: Vec<usize> = match spec_identity_name(new_spec) {
+        Some(name) => base_specs
+            .iter()
+            .enumerate()
+            .filter(|(_, base)| spec_identity_name(base) == Some(name))
+            .map(|(index, _)| index)
+            .collect(),
+        None => Vec::new(),
+    };
+    let counterparts = if by_file.is_empty() {
+        by_name
+    } else if by_name.is_empty() || by_name == by_file {
+        by_file
+    } else {
+        return Counterpart::Ambiguous(
+            by_file.into_iter().chain(by_name).collect(),
+            "its file name and its Name: tag match different base specs, so the EVR comparison is ambiguous"
+                .to_string(),
+        );
+    };
+    match counterparts.as_slice() {
+        [] => Counterpart::None,
+        [index] => Counterpart::One(*index),
+        many => Counterpart::Ambiguous(
+            many.to_vec(),
+            format!(
+                "{} base specs match it, so the EVR comparison is ambiguous",
+                many.len()
+            ),
+        ),
+    }
+}
+
+/// Every submitted spec's counterpart, resolved before any
+/// judgement. Claim ambiguity is not resolved here: a base
+/// spec claimed by two submitted specs is ambiguous for
+/// both claimants only once the caller checks
+/// [`base_claim_counts`] — every caller must, so neither
+/// claimant judges against it.
+fn counterparts_for(new_specs: &[SpecIdentity], base_specs: &[SpecIdentity]) -> Vec<Counterpart> {
+    new_specs
+        .iter()
+        .map(|new_spec| counterpart(new_spec, base_specs))
+        .collect()
+}
+
+/// How many submitted specs claim each base spec, counting
+/// every index a resolution names: a base claimed more than
+/// once has no single submitted counterpart, so a one-to-one
+/// claim on it beside another claimant — a retained `foo.spec`
+/// renamed to `Name: bar` beside an added `renamed.spec`
+/// carrying `Name: foo`, both naming the base
+/// `foo.spec`/`Name: foo` — is ambiguous identity for every
+/// claimant, never two judgements against the same base EVR.
+fn base_claim_counts(counterparts: &[Counterpart], base_len: usize) -> Vec<usize> {
+    let mut claims = vec![0usize; base_len];
+    for counterpart in counterparts {
+        // One submitted spec naming a base twice (file and
+        // Name: both) is one claim, not two.
+        let mut named: Vec<usize> = Vec::new();
+        for index in counterpart.indices() {
+            if !named.contains(index) {
+                named.push(*index);
+                claims[*index] += 1;
+            }
+        }
+    }
+    claims
+}
+
 /// The base spec the version-downgrade guard compares a new spec
-/// against: the same file name first, then the same `Name:` tag.
-/// One match rule for the guard and for the spec-shape check's
-/// duplicate suppression, so the two cannot disagree about which
-/// specs the guard judges.
+/// against, when exactly one counterpart resolves: the same
+/// file name first, then the same `Name:` tag. One match rule
+/// for the guard and for the spec-shape check's duplicate
+/// suppression, so the two cannot disagree about which specs
+/// the guard judges. An ambiguous resolution matches nothing
+/// here — the guard refuses it as ambiguous, and the shape
+/// check keeps its own voice beside that refusal.
 fn matched_base_spec<'a>(
     new_spec: &SpecIdentity,
     base_specs: &'a [SpecIdentity],
 ) -> Option<&'a SpecIdentity> {
-    base_specs
-        .iter()
-        .find(|base| base.file.eq_ignore_ascii_case(&new_spec.file))
-        .or_else(|| {
-            new_spec.name.as_ref().and_then(|name| {
-                base_specs
-                    .iter()
-                    .find(|base| base.name.as_deref() == Some(name.as_str()))
-            })
-        })
+    match counterpart(new_spec, base_specs) {
+        Counterpart::One(index) => Some(&base_specs[index]),
+        Counterpart::None | Counterpart::Ambiguous(..) => None,
+    }
 }
 
 /// The version-downgrade guard's decision for one matched pair:
@@ -7072,24 +7362,49 @@ enum DowngradeVerdict {
         filed_epoch: u64,
         current_epoch: u64,
     },
-    /// An epoch+version tie with a missing or empty `Release:`
-    /// on either side.
+    /// An epoch+version tie with a `Release:` missing on one
+    /// side only, or present-but-empty on either side. The same
+    /// absence on both sides ties equal: neither spec names a
+    /// release the other drops.
     ReleaseMissing,
+    /// A deciding tag (`Version:` / `Epoch:`, or `Release:` on
+    /// an epoch+version tie) whose reading is ambiguous on
+    /// one side — guarded or duplicated, or read (or
+    /// absent) in unreliable context: which spelling
+    /// stands, if any, is not guessed, so no ordering
+    /// exists. The reason names the actual cause for the
+    /// diagnostic.
+    AmbiguousTag {
+        side: &'static str,
+        tag: &'static str,
+        reason: &'static str,
+    },
     /// An epoch+version tie whose differing release spellings
-    /// claim no ordering: differing macro skeletons, a macro
-    /// spelling against a concrete release, or a malformed
-    /// spelling. Unjudgeable refuses, like a macro `Version:`.
+    /// claim no ordering: differing macro/counter skeletons,
+    /// a macro spelling against a concrete or counter
+    /// release, a concrete release a counter may or may not
+    /// reach, or a malformed spelling. Unjudgeable refuses,
+    /// like a macro `Version:`.
     ReleaseUnjudgeable,
-    /// No downgrade: newer, or a tie whose releases order
-    /// equal or newer (identical spellings, the same macro
-    /// skeleton with literal segments not older, or the
-    /// build-counter placeholder).
+    /// Newer by EVR: epoch or version above the base, or a
+    /// release bump on an epoch+version tie. The parsed epochs
+    /// ride along for the EVR spelling, like the downgrade.
+    Newer {
+        filed_epoch: u64,
+        current_epoch: u64,
+    },
+    /// No downgrade and not newer: a tie whose releases order
+    /// equal (identical spellings, the same macro/counter
+    /// skeleton with literal segments tying, the
+    /// build-counter placeholder, or a counter-bearing
+    /// release whose zero lower bound reaches the concrete
+    /// release it replaces).
     Ok,
 }
 
 impl DowngradeVerdict {
     fn is_error(&self) -> bool {
-        !matches!(self, DowngradeVerdict::Ok)
+        !matches!(self, DowngradeVerdict::Ok | DowngradeVerdict::Newer { .. })
     }
 }
 
@@ -7106,32 +7421,82 @@ fn parse_epoch(epoch: Option<&str>) -> Option<u64> {
     }
 }
 
-/// Split a release spelling into literal and macro segments.
-/// Only the shallow macro shapes a release carries are
-/// segments: `%{name}` / `%{?name}` and bare `%name`, a name
-/// starting with a letter. Anything else — an unclosed or
-/// empty `%{}`, a parametric or nested macro (`%{lua:...}`,
-/// `%{expand:...}`), `%%`, `%1`, a lone `%` — is malformed,
-/// as is a literal segment carrying characters no EVR
-/// component carries or a release starting with a separator.
+/// Split a release spelling into literal, macro, and OBS
+/// build-counter segments. Only the shallow shapes a release
+/// carries are segments: `%{name}` / `%{?name}` and bare
+/// `%name`, a name starting with a letter, and the OBS
+/// counters `<CI_CNT>` / `<B_CNT>` the build substitutes
+/// with a non-negative integer (the PTF release
+/// `<CI_CNT>.<base-build>.PTF.<bug>.<seq>` carries one).
+/// Anything else — an unclosed or empty `%{}`, a parametric
+/// or nested macro (`%{lua:...}`, `%{expand:...}`), `%%`,
+/// `%1`, a lone `%`, an unknown `<...>` placeholder — is
+/// malformed, as is a literal segment carrying characters
+/// no EVR component carries or a release starting with a
+/// separator. Literal text splits into dotted components
+/// (`.4`, `.PTF`, `.123` in the PTF tail), so an identical
+/// alphabetic component ties and the numeric components
+/// around it decide; a differing alphabetic component
+/// still claims no ordering in the caller.
 fn release_segments(release: &str) -> Option<Vec<Result<String, String>>> {
     if !release
         .chars()
         .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '%')
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '%' || c == '<')
+        || release.contains("..")
+        || release.ends_with('.')
     {
         return None;
     }
     let mut segments = Vec::new();
     let mut literal = String::new();
+    // Flush literal text as dotted components, each keeping
+    // its leading separator: `.4.PTF.123.0` is `.4`, `.PTF`,
+    // `.123`, `.0`, and a separator-boundary component
+    // (`.9` against `1`) keeps the shape that refuses it. A
+    // separator right before a macro/counter segment
+    // (`150400.` in `150400.<CI_CNT>.1`) stays with the
+    // component it follows.
+    let flush_literal = |segments: &mut Vec<Result<String, String>>, literal: &mut String| {
+        let mut component = String::new();
+        for c in literal.drain(..) {
+            if c == '.' && !component.is_empty() {
+                segments.push(Ok(std::mem::take(&mut component)));
+            }
+            component.push(c);
+        }
+        if component == "."
+            && let Some(Ok(previous)) = segments.last_mut()
+        {
+            previous.push('.');
+            return;
+        }
+        if !component.is_empty() {
+            segments.push(Ok(component));
+        }
+    };
     let mut chars = release.chars().peekable();
     while let Some(c) = chars.next() {
-        if c != '%' {
+        if c != '%' && c != '<' {
             literal.push(c);
             continue;
         }
-        if !literal.is_empty() {
-            segments.push(Ok(std::mem::take(&mut literal)));
+        flush_literal(&mut segments, &mut literal);
+        if c == '<' {
+            let mut name = String::new();
+            let mut closed = false;
+            for c in chars.by_ref() {
+                if c == '>' {
+                    closed = true;
+                    break;
+                }
+                name.push(c);
+            }
+            if !closed || !matches!(name.as_str(), "CI_CNT" | "B_CNT") {
+                return None;
+            }
+            segments.push(Err(format!("<{name}>")));
+            continue;
         }
         let mac = match chars.peek() {
             Some('{') => {
@@ -7169,11 +7534,12 @@ fn release_segments(release: &str) -> Option<Vec<Result<String, String>>> {
         };
         segments.push(Err(mac));
     }
-    if !literal.is_empty() {
-        segments.push(Ok(literal));
-    }
-    // Literal segments are EVR text: alphanumerics and the
+    flush_literal(&mut segments, &mut literal);
+    // Literal components are EVR text: alphanumerics and the
     // separators RPM carries, never `-`/`:`/whitespace/`%`.
+    // A lone `.` component is the separator between two
+    // macro/counter segments and ties identical; doubled
+    // and trailing separators already refused above.
     let literal_ok = segments.iter().all(|segment| match segment {
         Ok(text) => text
             .chars()
@@ -7183,13 +7549,14 @@ fn release_segments(release: &str) -> Option<Vec<Result<String, String>>> {
     literal_ok.then_some(segments)
 }
 
-/// The shape of a literal segment with each digit run folded
-/// to one `#`: `1.10` and `2.0` share `#.#`, `.9` and `1` do
-/// not. Two differing literal segments order soundly only
-/// where both are dotted numerics of one shape — the numeric
-/// difference is decided inside the literals, and the same
-/// macro expansion on both sides cannot flip it. A differing
-/// alphabetic or separator-boundary segment (`1a` against
+/// The shape of a literal component with each digit run
+/// folded to one `#`: `10` and `2` share `#`, `.9` and `1`
+/// do not. Two differing literal components order soundly
+/// only where both are dotted numerics of one shape — the
+/// numeric difference is decided inside the literals, and
+/// the same macro/counter expansion on both sides cannot
+/// flip it. A differing alphabetic or
+/// separator-boundary segment (`1a` against
 /// `1`, `.9` against `1`) is decided at the segment boundary,
 /// where the expansion continues the segment, so it claims
 /// no ordering.
@@ -7216,18 +7583,52 @@ fn numeric_shape(text: &str) -> Option<String> {
     Some(shape)
 }
 
+/// The zero lower bound of a counter-bearing release whose
+/// counters are whole dotted components and whose other
+/// components are concrete EVR text: `<CI_CNT>.4.PTF.123.0`
+/// bounds at `0.4.PTF.123.0`, because the build substitutes
+/// each counter with a non-negative integer. A macro beside
+/// a counter, a counter merged into a literal component, or
+/// an empty component bounds nothing here — the expansion
+/// could continue the component either way.
+fn counter_lower_bound(release: &str) -> Option<String> {
+    let mut counters = 0;
+    let bound: Vec<&str> = release
+        .split('.')
+        .map(|component| match component {
+            "<CI_CNT>" | "<B_CNT>" => {
+                counters += 1;
+                Some("0")
+            }
+            component if is_evr_part(component) => Some(component),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (counters > 0).then(|| bound.join("."))
+}
+
 /// Order two differing release spellings on an epoch+version
 /// tie. Concrete spellings compare as EVR parts. Spellings
-/// sharing one macro skeleton — the same macro segments in
-/// the same places, the standard `0%{?dist}` shape — compare
-/// their differing literal segments where [`numeric_shape`]
-/// allows, so `0%{?dist}` against `1%{?dist}` is the
-/// downgrade it spells; identical literal segments tie. The
-/// OBS build-counter placeholder ties against any well-formed
-/// release: the counter only ever rises. Anything else —
-/// differing macro skeletons, macro against concrete,
-/// boundary-decided literals, malformed — claims no ordering
-/// and refuses in the caller, never passes silently.
+/// sharing one macro/counter skeleton — the same macro and
+/// counter segments in the same places, the standard
+/// `0%{?dist}` shape and the PTF
+/// `<CI_CNT>.<base-build>.PTF.<bug>.<seq>` shape alike —
+/// compare their differing literal segments where
+/// [`numeric_shape`] allows, so `0%{?dist}` against
+/// `1%{?dist}` and a PTF sequence drop are the downgrades
+/// they spell; identical literal segments tie. The exact OBS
+/// build-counter placeholder ties against any well-formed
+/// release: the counter only ever rises. A counter-bearing
+/// release against a concrete one orders only where its
+/// zero lower bound ([`counter_lower_bound`]) already
+/// decides it — the PTF shape over the standard
+/// `Release: 0` is newer, and that `0` filed back over a
+/// PTF release is a proven downgrade — while a concrete
+/// release the counter may or may not reach claims no
+/// ordering. Anything else — differing skeletons, macro
+/// against concrete or counter, boundary-decided literals,
+/// malformed — claims no ordering and refuses in the
+/// caller, never passes silently.
 fn release_ordering(filed: &str, current: &str) -> Option<Ordering> {
     if filed == "<CI_CNT>.<B_CNT>" || current == "<CI_CNT>.<B_CNT>" {
         let other = if filed == "<CI_CNT>.<B_CNT>" {
@@ -7235,13 +7636,44 @@ fn release_ordering(filed: &str, current: &str) -> Option<Ordering> {
         } else {
             filed
         };
+        // A counter-bearing other side ties only in the
+        // CI_CNT-led shapes the rising check-in counter
+        // argues for (the PTF form); a B_CNT-led or
+        // counter-suffixed shape has no such argument
+        // against the placeholder and claims no ordering.
+        let counter_bearing = other.contains("<CI_CNT>") || other.contains("<B_CNT>");
         let well_formed = is_evr_part(other)
-            || release_segments(other)
-                .is_some_and(|segments| segments.iter().any(|segment| segment.is_err()));
+            || ((!counter_bearing || other.starts_with("<CI_CNT>"))
+                && release_segments(other)
+                    .is_some_and(|segments| segments.iter().any(|segment| segment.is_err())));
         return well_formed.then_some(Ordering::Equal);
     }
     if is_evr_part(filed) && is_evr_part(current) {
         return Some(compare_versions(filed, current));
+    }
+    // One counter-bearing side against a concrete side: the
+    // zero lower bound decides only in the direction it
+    // proves. A filed bound at or above the concrete
+    // release cannot downgrade it; a current bound above
+    // the filed concrete release proves the downgrade. A
+    // bound below or merely reaching the other side from
+    // the current side proves nothing — the counter may
+    // still pass it — so those claim no ordering.
+    match (counter_lower_bound(filed), counter_lower_bound(current)) {
+        (Some(bound), None) if is_evr_part(current) => {
+            return match compare_versions(&bound, current) {
+                Ordering::Greater => Some(Ordering::Greater),
+                Ordering::Equal => Some(Ordering::Equal),
+                Ordering::Less => None,
+            };
+        }
+        (None, Some(bound)) if is_evr_part(filed) => {
+            return match compare_versions(&bound, filed) {
+                Ordering::Greater => Some(Ordering::Less),
+                Ordering::Equal | Ordering::Less => None,
+            };
+        }
+        _ => {}
     }
     let filed_segments = release_segments(filed)?;
     let current_segments = release_segments(current)?;
@@ -7294,7 +7726,34 @@ fn release_ordering(filed: &str, current: &str) -> Option<Ordering> {
 /// version decide first; on a tie the release decides where
 /// [`release_ordering`] orders the spellings, and a differing
 /// spelling it cannot order refuses unjudgeable.
-fn downgrade_verdict(new_spec: &SpecIdentity, base: &SpecIdentity) -> DowngradeVerdict {
+fn downgrade_verdict(
+    new_spec: &SpecIdentity,
+    base: &SpecIdentity,
+    new_ambiguous: DecidingTagAmbiguity,
+    base_ambiguous: DecidingTagAmbiguity,
+) -> DowngradeVerdict {
+    // An ambiguous deciding tag refuses before any reading
+    // of it: the first occurrence the tag readers take may
+    // be the branch that does not build, a tag read in
+    // unreliable context may not stand where it reads, and
+    // an absent one may stand past the issue. The
+    // release is checked on the tie below, where it decides; an
+    // epoch+version decision stands whatever the release
+    // spelling's shape.
+    for (ambiguous, side, tag) in [
+        (new_ambiguous.version, "filed", "Version"),
+        (new_ambiguous.epoch, "filed", "Epoch"),
+        (base_ambiguous.version, "target", "Version"),
+        (base_ambiguous.epoch, "target", "Epoch"),
+    ] {
+        if ambiguous.is_ambiguous() {
+            return DowngradeVerdict::AmbiguousTag {
+                side,
+                tag,
+                reason: ambiguous.reason(),
+            };
+        }
+    }
     let Some(filed) = new_spec.version.as_deref() else {
         return DowngradeVerdict::FiledVersionMissing;
     };
@@ -7321,10 +7780,30 @@ fn downgrade_verdict(new_spec: &SpecIdentity, base: &SpecIdentity) -> DowngradeV
             filed_epoch,
             current_epoch,
         },
-        Ordering::Greater => DowngradeVerdict::Ok,
+        Ordering::Greater => DowngradeVerdict::Newer {
+            filed_epoch,
+            current_epoch,
+        },
         Ordering::Equal => {
+            if new_ambiguous.release.is_ambiguous() {
+                return DowngradeVerdict::AmbiguousTag {
+                    side: "filed",
+                    tag: "Release",
+                    reason: new_ambiguous.release.reason(),
+                };
+            }
+            if base_ambiguous.release.is_ambiguous() {
+                return DowngradeVerdict::AmbiguousTag {
+                    side: "target",
+                    tag: "Release",
+                    reason: base_ambiguous.release.reason(),
+                };
+            }
             let filed_release = new_spec.release.as_deref();
             let current_release = base.release.as_deref();
+            if filed_release.is_none() && current_release.is_none() {
+                return DowngradeVerdict::Ok;
+            }
             if matches!(filed_release, None | Some(""))
                 || matches!(current_release, None | Some(""))
             {
@@ -7342,7 +7821,11 @@ fn downgrade_verdict(new_spec: &SpecIdentity, base: &SpecIdentity) -> DowngradeV
                     filed_epoch,
                     current_epoch,
                 },
-                Some(_) => DowngradeVerdict::Ok,
+                Some(Ordering::Greater) => DowngradeVerdict::Newer {
+                    filed_epoch,
+                    current_epoch,
+                },
+                Some(Ordering::Equal) => DowngradeVerdict::Ok,
                 None => DowngradeVerdict::ReleaseUnjudgeable,
             }
         }
@@ -7376,8 +7859,9 @@ fn build_requires_token_names(token: &str, name: &str) -> bool {
 /// `get_version_number.sh` it requires, a macro `Version:`
 /// warning, and the deprecated `rust-packaging` build
 /// requirement. Where the version-downgrade guard already errors
-/// on a missing or macro version (release target, matched base),
-/// this check stays quiet on that spec: one refusal, one voice.
+/// on a missing or macro version (a uniquely matched base, on
+/// every target kind), this check stays quiet on that spec: one
+/// refusal, one voice.
 pub struct SpecShapeValidator;
 
 impl SourceValidator for SpecShapeValidator {
@@ -7389,15 +7873,32 @@ impl SourceValidator for SpecShapeValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx<'_>,
+        _ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
         let mut findings = Vec::new();
-        let base_specs = base_files.map(|base| base.specs()).unwrap_or_default();
-        let downgrade_judges = |identity: &SpecIdentity| {
-            ctx.target_kind == Some(TargetKind::Release)
-                && base_files.is_some()
-                && matched_base_spec(identity, &base_specs).is_some()
+        let (base_specs, base_ambiguity) = base_files.map(specs_and_ambiguity).unwrap_or_default();
+        // The specs the downgrade guard judges, resolved the
+        // guard's own way: a uniquely matched, singly claimed
+        // counterpart, on every target kind. An ambiguous or
+        // double-claimed spec is refused as ambiguous there, and
+        // this check keeps its own voice beside that refusal.
+        let (new_specs, new_ambiguity) = specs_and_ambiguity(new_files);
+        let counterparts = counterparts_for(&new_specs, &base_specs);
+        let claims = base_claim_counts(&counterparts, base_specs.len());
+        let judged: Vec<&SpecIdentity> = if base_files.is_some() {
+            new_specs
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| match &counterparts[*index] {
+                    Counterpart::One(base_index) => claims[*base_index] == 1,
+                    Counterpart::None | Counterpart::Ambiguous(..) => false,
+                })
+                .map(|(_, spec)| spec)
+                .collect()
+        } else {
+            Vec::new()
         };
+        let downgrade_judges = |identity: &SpecIdentity| judged.contains(&identity);
         // The downgrade guard errors on a filed EVR older than
         // the matched base (and on an unreadable version, epoch,
         // or release): where it does, the AUTO/dash shape errors
@@ -7408,13 +7909,27 @@ impl SourceValidator for SpecShapeValidator {
         // decision, shared, so suppression cannot drift from it.
         let downgrade_errors = |identity: &SpecIdentity| {
             downgrade_judges(identity)
-                && matched_base_spec(identity, &base_specs)
-                    .is_some_and(|base| downgrade_verdict(identity, base).is_error())
+                && matched_base_spec(identity, &base_specs).is_some_and(|base| {
+                    let new_index = new_specs.iter().position(|spec| spec == identity);
+                    let base_index = base_specs.iter().position(|spec| std::ptr::eq(spec, base));
+                    downgrade_verdict(
+                        identity,
+                        base,
+                        new_index.map_or_default(|index| new_ambiguity[index]),
+                        base_index.map_or_default(|index| base_ambiguity[index]),
+                    )
+                    .is_error()
+                })
         };
+        let mut spec_index = 0usize;
         for (name, content) in new_files.files() {
             if !has_suffix_ci(name, ".spec") {
                 continue;
             }
+            let ambiguous_name = new_ambiguity
+                .get(spec_index)
+                .is_some_and(|ambiguity| ambiguity.name.is_ambiguous());
+            spec_index += 1;
             let parsed = parse_spec(content);
             if parsed.name.is_none() {
                 findings.push(Finding::error(
@@ -7424,7 +7939,15 @@ impl SourceValidator for SpecShapeValidator {
             }
             let identity = SpecIdentity {
                 file: name.clone(),
-                name: parsed.name.clone(),
+                // The guard's identity clears a guarded or
+                // duplicated Name:; this loop's identity is
+                // the same one, so suppression matching sees
+                // the judged spec.
+                name: if ambiguous_name {
+                    None
+                } else {
+                    parsed.name.clone()
+                },
                 version: parsed.version.clone(),
                 epoch: parsed.epoch.clone(),
                 release: parsed.release.clone(),
@@ -9467,55 +9990,347 @@ fn is_boilerplate_word(word: &str, extra: &[&str]) -> bool {
     (8..=9).contains(&len) && word.starts_with('n') && word.ends_with("rnberg")
 }
 
+/// One proven EVR downgrade: the submitted spec and the exact
+/// filed/target EVR pair the comparison judged, spelled the way
+/// the finding renders them. A consumer applying its own
+/// intentional-downgrade policy matches its recorded decision
+/// against this pair — the policy stays in the consumer, the
+/// judgement is the validator's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvrDowngrade {
+    /// The submitted spec file.
+    pub file: String,
+    /// The filed EVR in full: the exact spelling an override
+    /// policy matches. The finding renders it bounded.
+    pub filed_evr: String,
+    /// The target EVR in full, like the filed EVR.
+    pub target_evr: String,
+}
+
+/// One full-EVR downgrade judgement over a submitted file set
+/// against a base: proven downgrades, comparisons that could
+/// not be judged (each named — ambiguous identity, an unreadable
+/// deciding input, an identity that cannot be established beside
+/// a match), the matched specs newer than the base, and the
+/// recorded skip when no comparison ran. Empty downgrades, empty
+/// unjudgeable, and no skip is the only pass; the newer list is
+/// how a consumer tells "files are older in the target" from a
+/// tie without re-deriving the comparison.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EvrDowngradeJudgement {
+    /// Proven downgrades, each with its exact EVR pair.
+    pub downgrades: Vec<EvrDowngrade>,
+    /// Comparisons that could not be judged, each named.
+    pub unjudgeable: Vec<String>,
+    /// Matched specs whose filed EVR is newer than the base,
+    /// each named with both EVRs, rendered bounded.
+    pub newer: Vec<String>,
+    /// The recorded skip when no comparison ran: no base, a
+    /// spec-less side, or disjoint spec sets. A skip is never a
+    /// silent pass — it rides the registry's skipped lines.
+    pub skipped: Option<String>,
+}
+
+/// The EVR spelling one spec's identity carries, with the
+/// parsed epoch: an explicit epoch spells even at zero, an
+/// absent or empty release spells nothing. Terminal controls
+/// are stripped, so a spelling a finding renders (bounded at
+/// the diagnostic) and a pair a consumer matches are the
+/// same string.
+fn evr_spelling(spec: &SpecIdentity, epoch: u64) -> String {
+    let evr = Evr {
+        epoch: spec.epoch.as_ref().map(|_| epoch),
+        version: spec.version.clone().unwrap_or_default(),
+        release: spec.release.clone().filter(|release| !release.is_empty()),
+    };
+    crate::support::strip_terminal_controls(&evr.to_string())
+}
+
+/// Judge the submitted specs against the base specs by full EVR
+/// (`Epoch:`/`Version:`/`Release:`, RPM ordering), on every
+/// target kind — Factory included, and with no target kind named
+/// when a base exists: a filed EVR older than the target's is a
+/// downgrade wherever it files, and an intentional one is the
+/// consumer's recorded policy over [`EvrDowngrade`], never a
+/// silent pass here.
+///
+/// Semantics: every submitted spec is matched against its base
+/// counterpart by file name first, then by the spec's own
+/// `Name:` tag, so a renamed spec still compares; a file match
+/// whose `Name:` matches a different base spec is ambiguous
+/// identity, never the file match alone, and two submitted
+/// specs claiming the same base spec is ambiguous the same way:
+/// no claimant judges. An unmatched submitted spec is genuinely
+/// new only when its own identity reads and every base identity
+/// reads — otherwise it can be a renamed base spec carrying a
+/// downgrade beside a matched spec, and reads unjudgeable. The
+/// mirror holds for a disappearing base spec. An ambiguous
+/// deciding tag (`Version:` / `Epoch:` for the ordering,
+/// `Release:` on an epoch+version tie) — guarded,
+/// duplicated, or read (or absent) in unreliable context
+/// after a broken conditional or an inexact span — is
+/// unjudgeable the same way, with the actual cause named:
+/// the first occurrence may be the branch that does not
+/// build, so no ordering is guessed from it. An ambiguous
+/// `Name:` is no identity for matching or the genuinely-new /
+/// simply-removed judgement, but a spec matched to its
+/// base by file name still judges its EVR: the file
+/// establishes the counterpart, and the name spelling
+/// decides nothing in the ordering. When no submitted
+/// spec matches any base spec at all, the comparison never ran
+/// and records a skip — a rename must never hide a downgrade
+/// behind a silent pass. A malformed or missing deciding input
+/// (epoch, version, or the release on an epoch+version tie) is
+/// unjudgeable, never a pass. No base at all is a first
+/// submission, and a spec-less base is a first spec over an
+/// existing package: both record a skip. Epoch and version
+/// decide first — an epoch drop is a downgrade even when the
+/// version rises, and an epoch bump covers a version drop. On
+/// an epoch+version tie the release decides: identical literal
+/// spellings tie (the standard `0%{?dist}` on both sides),
+/// spellings sharing one macro/counter skeleton compare
+/// their dotted-numeric literal components (so `1%{?dist}` to
+/// `0%{?dist}` and a PTF `<CI_CNT>.<base-build>.PTF.<bug>.<seq>`
+/// sequence drop are the downgrades they spell, and the bump
+/// back is newer), the OBS build-counter placeholder ties, a
+/// counter-bearing release orders against a concrete one
+/// where its zero lower bound already decides it (the PTF
+/// shape over `Release: 0` is newer; that `0` filed back is a
+/// proven downgrade), the same
+/// absent `Release:` on both sides ties equal, and a
+/// present-but-empty `Release:`, or one absent on one side
+/// only, refuses — against a concrete release, no release
+/// named is as unreadable as an empty one. A
+/// differing release spelling with no such ordering — differing
+/// macro/counter skeletons, macro against concrete or counter,
+/// a concrete release a counter may or may not reach,
+/// malformed — refuses
+/// unjudgeable, like a macro `Version:`: macro expansion is not
+/// guessed here.
+pub fn judge_evr_downgrade(
+    new_files: &EffectivePackage,
+    base_files: Option<&EffectivePackage>,
+) -> EvrDowngradeJudgement {
+    let Some(base_files) = base_files else {
+        return EvrDowngradeJudgement {
+            skipped: Some("skipped: version-downgrade: no base to compare against".to_string()),
+            ..EvrDowngradeJudgement::default()
+        };
+    };
+    let (new_specs, new_ambiguity) = specs_and_ambiguity(new_files);
+    let (base_specs, base_ambiguity) = specs_and_ambiguity(base_files);
+    let mut judgement = EvrDowngradeJudgement::default();
+    if new_specs.is_empty() {
+        judgement.skipped = Some(
+            "skipped: version-downgrade: the submitted set carries no .spec file, so no EVR comparison ran"
+                .to_string(),
+        );
+        return judgement;
+    }
+    if base_specs.is_empty() {
+        judgement.skipped = Some(
+            "skipped: version-downgrade: the base set carries no .spec file, so no version comparison ran"
+                .to_string(),
+        );
+        return judgement;
+    }
+    let counterparts = counterparts_for(&new_specs, &base_specs);
+    let claims = base_claim_counts(&counterparts, base_specs.len());
+    let mut matched_any = false;
+    let mut matched_base = vec![false; base_specs.len()];
+    let mut unmatched_new: Vec<usize> = Vec::new();
+    for (new_index, new_spec) in new_specs.iter().enumerate() {
+        let (matched, matched_index) = match &counterparts[new_index] {
+            Counterpart::None => {
+                unmatched_new.push(new_index);
+                continue;
+            }
+            Counterpart::One(index) if claims[*index] > 1 => {
+                matched_base[*index] = true;
+                matched_any = true;
+                judgement.unjudgeable.push(format!(
+                    "{}: another submitted spec also matches base spec {}, so the EVR comparison is ambiguous",
+                    new_spec.file, base_specs[*index].file
+                ));
+                continue;
+            }
+            Counterpart::One(index) => {
+                matched_base[*index] = true;
+                (&base_specs[*index], *index)
+            }
+            Counterpart::Ambiguous(indices, reason) => {
+                for index in indices {
+                    matched_base[*index] = true;
+                }
+                matched_any = true;
+                judgement
+                    .unjudgeable
+                    .push(format!("{}: {reason}", new_spec.file));
+                continue;
+            }
+        };
+        matched_any = true;
+        // The shared verdict decides; this renders its
+        // diagnostic. The spec-shape check suppresses its
+        // duplicate voice from the same verdict.
+        match downgrade_verdict(
+            new_spec,
+            matched,
+            new_ambiguity[new_index],
+            base_ambiguity[matched_index],
+        ) {
+            DowngradeVerdict::Ok => {}
+            DowngradeVerdict::Newer {
+                filed_epoch,
+                current_epoch,
+            } => judgement.newer.push(format!(
+                "{}: filed EVR {} is newer than {} in the target",
+                new_spec.file,
+                echo_spec_token(&evr_spelling(new_spec, filed_epoch)),
+                echo_spec_token(&evr_spelling(matched, current_epoch))
+            )),
+            DowngradeVerdict::Downgrade {
+                filed_epoch,
+                current_epoch,
+            } => judgement.downgrades.push(EvrDowngrade {
+                file: new_spec.file.clone(),
+                filed_evr: evr_spelling(new_spec, filed_epoch),
+                target_evr: evr_spelling(matched, current_epoch),
+            }),
+            DowngradeVerdict::AmbiguousTag { side, tag, reason } => {
+                judgement.unjudgeable.push(format!(
+                    "{}: cannot compare versions: the {side} {tag}: tag {reason}, so no ordering exists",
+                    new_spec.file
+                ))
+            }
+            DowngradeVerdict::FiledVersionMissing => judgement.unjudgeable.push(format!(
+                "{}: cannot read the Version of the new spec (it carries no Version:)",
+                new_spec.file
+            )),
+            DowngradeVerdict::FiledVersionMacro => judgement.unjudgeable.push(format!(
+                "{}: cannot compare versions: the filed Version {:?} contains a macro, so no ordering exists",
+                new_spec.file,
+                echo_spec_token(new_spec.version.as_deref().unwrap_or_default())
+            )),
+            DowngradeVerdict::BaseVersionMissing => judgement.unjudgeable.push(format!(
+                "{}: cannot read the Version of the base spec (it carries no Version:)",
+                new_spec.file
+            )),
+            DowngradeVerdict::BaseVersionMacro => judgement.unjudgeable.push(format!(
+                "{}: cannot compare versions: the target Version {:?} contains a macro, so no ordering exists",
+                new_spec.file,
+                echo_spec_token(matched.version.as_deref().unwrap_or_default())
+            )),
+            DowngradeVerdict::FiledEpochInvalid => judgement.unjudgeable.push(format!(
+                "{}: cannot compare versions: the filed Epoch {:?} is not a plain integer, so no ordering exists",
+                new_spec.file,
+                echo_spec_token(new_spec.epoch.as_deref().unwrap_or_default())
+            )),
+            DowngradeVerdict::BaseEpochInvalid => judgement.unjudgeable.push(format!(
+                "{}: cannot compare versions: the target Epoch {:?} is not a plain integer, so no ordering exists",
+                new_spec.file,
+                echo_spec_token(matched.epoch.as_deref().unwrap_or_default())
+            )),
+            DowngradeVerdict::ReleaseUnjudgeable => judgement.unjudgeable.push(format!(
+                "{}: cannot compare versions: the filed Release {:?} and the target Release {:?} claim no ordering, so no downgrade verdict exists",
+                new_spec.file,
+                echo_spec_token(new_spec.release.as_deref().unwrap_or_default()),
+                echo_spec_token(matched.release.as_deref().unwrap_or_default())
+            )),
+            DowngradeVerdict::ReleaseMissing => {
+                let filed_release = new_spec.release.as_deref();
+                let (side, reason) = if matches!(filed_release, None | Some("")) {
+                    (
+                        "new",
+                        if filed_release.is_none() {
+                            "the spec carries no Release: tag"
+                        } else {
+                            "the Release: tag carries no value"
+                        },
+                    )
+                } else {
+                    (
+                        "base",
+                        if matched.release.is_none() {
+                            "the spec carries no Release: tag"
+                        } else {
+                            "the Release: tag carries no value"
+                        },
+                    )
+                };
+                judgement.unjudgeable.push(format!(
+                    "{}: cannot read the Release of the {side} spec ({reason})",
+                    new_spec.file
+                ));
+            }
+        }
+    }
+    if !matched_any {
+        judgement.skipped = Some(
+            "skipped: version-downgrade: no shared spec between the new and base sets — the specs were renamed, so no version comparison ran"
+                .to_string(),
+        );
+        return judgement;
+    }
+    // An unmatched submitted spec beside a matched one is
+    // genuinely new only when its identity reads and every base
+    // identity reads: with an unreadable identity on either
+    // side it can be a renamed base spec, and a rename must
+    // never hide a downgrade beside the match.
+    let mut unmatched_unknown = false;
+    for index in unmatched_new {
+        if spec_identity_name(&new_specs[index]).is_none()
+            || base_specs
+                .iter()
+                .any(|base| spec_identity_name(base).is_none())
+        {
+            unmatched_unknown = true;
+            judgement.unjudgeable.push(format!(
+                "{}: no base spec matches it and a spec identity cannot be read, so it cannot be established as a genuinely new spec",
+                new_specs[index].file
+            ));
+        }
+    }
+    // The mirror: a disappearing base spec is simply removed
+    // only when its identity and every submitted identity read,
+    // so an unreadable identity cannot hide which package went
+    // away beside a matched spec. When an unmatched submitted
+    // spec already reported the same identity gap, it is not
+    // reported twice.
+    for (index, base_spec) in base_specs.iter().enumerate() {
+        if unmatched_unknown {
+            break;
+        }
+        if !matched_base[index]
+            && (spec_identity_name(base_spec).is_none()
+                || new_specs
+                    .iter()
+                    .any(|spec| spec_identity_name(spec).is_none()))
+        {
+            judgement.unjudgeable.push(format!(
+                "{}: no submitted spec matches it and a spec identity cannot be read, so it cannot be established as simply removed",
+                base_spec.file
+            ));
+        }
+    }
+    judgement
+}
+
 /// Refuse a version downgrade at file time — the filed EVR
 /// (`Epoch:`/`Version:`/`Release:`) against the target's
-/// current EVR, compared with RPM EVR semantics ([`Evr`], the
-/// one ordering), not string comparison. The fourth validator
-/// on the registry, and the one that closes the dry-run gap:
-/// the old filing guard ran live-only, so a dry-run plan
-/// printed "would file" for a downgrade the live filing
-/// refused; the registry runs identically in dry-run and live.
-///
-/// Target-aware, by Tom's call: a downgrade is an error on a
-/// release target and fine on Tumbleweed. The target kind arrives
-/// in the run context — the filing check names its target project,
-/// the precommit gate names none, so the rule reports itself
-/// skipped there instead of judging a target it cannot see. On
-/// Tumbleweed the rule does not run at all — not even the
-/// missing-version and macro checks, which exist only to make the
-/// comparison possible.
-///
-/// Semantics: a spec that exists but carries no readable
-/// `Version:` — empty, missing, or a macro in the version —
-/// refuses fail-closed with
-/// the side named; a present `Epoch:` that is not a plain
-/// integer refuses the same way (an absent epoch is 0, an epoch
-/// drop is a downgrade even when the version rises, and an
-/// epoch bump covers a version drop). Epoch and version decide
-/// first. On an epoch+version tie the release decides:
-/// identical literal spellings tie (the standard `0%{?dist}`
-/// on both sides), spellings sharing one macro skeleton
-/// compare their dotted-numeric literal segments (so
-/// `1%{?dist}` to `0%{?dist}` is
-/// the downgrade it spells, and the bump back passes), the
-/// OBS build-counter placeholder ties, and a present-but-empty
-/// or absent `Release:` refuses — no release named is as
-/// unreadable as an empty one, on either side. A differing
-/// release spelling with no such ordering — differing macro
-/// skeletons, macro against concrete, malformed — refuses
-/// unjudgeable, like a macro `Version:`: macro expansion is
-/// not guessed here, and an unorderable spelling never passes
-/// silently. A spec absent on
-/// either side means no version to compare, so the rule skips
-/// that spec. A first submission has no base, so the rule is
-/// skipped and reported. Every spec the new and base sets
-/// share is compared: by file name first, then by the spec's
-/// own `Name:` tag, so a renamed spec still compares against
-/// the base spec carrying the same name. A new spec with no
-/// base counterpart is new or renamed, never a downgrade — but
-/// when the sets share nothing at all the rule says so loudly in
-/// `skipped` instead of passing silently: a rename must never
-/// hide a downgrade.
+/// current EVR, compared with RPM EVR semantics, not string
+/// comparison, on every target kind: Factory/Tumbleweed, a
+/// release target, and a run with no target kind named when a
+/// base exists. The registry runs identically in dry-run and
+/// live, so a dry-run plan never prints "would file" for a
+/// downgrade the live filing refuses. The judgement itself is
+/// [`judge_evr_downgrade`]; this validator renders its proven
+/// downgrades and unjudgeable comparisons as error findings and
+/// its recorded skip through `skipped`. An intentional
+/// downgrade has no silent path here: it refuses, and a
+/// consumer with a recorded decision applies that policy over
+/// the judgement's exact EVR pairs (or the registry's force
+/// bypass), never by the guard looking away.
 pub struct VersionDowngradeValidator;
 
 impl SourceValidator for VersionDowngradeValidator {
@@ -9527,117 +10342,30 @@ impl SourceValidator for VersionDowngradeValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx<'_>,
+        _ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
-        // No target named, or no base: the rule cannot judge, so
-        // it stays quiet — see `skipped`, which reports it.
-        let Some(target_kind) = ctx.target_kind else {
-            return Vec::new();
-        };
-        if target_kind == TargetKind::Tumbleweed {
-            return Vec::new();
-        }
-        let Some(base_files) = base_files else {
-            return Vec::new();
-        };
-        let mut findings = Vec::new();
-        let new_specs = new_files.specs();
-        let base_specs = base_files.specs();
-        for new_spec in &new_specs {
-            // The base counterpart by file name first, then by the
-            // spec's own `Name:` tag: a renamed spec still compares
-            // against the base spec carrying the same name. No
-            // counterpart means the spec is new or renamed — the
-            // disjoint case is reported by `skipped`, not refused
-            // here: a rename is legitimate, and refusing it would
-            // make renamed specs unfilable.
-            let Some(matched) = matched_base_spec(new_spec, &base_specs) else {
-                continue;
-            };
-            // The shared verdict decides; this renders its
-            // diagnostic. The spec-shape check suppresses its
-            // duplicate voice from the same verdict.
-            let message = match downgrade_verdict(new_spec, matched) {
-                DowngradeVerdict::Ok => continue,
-                DowngradeVerdict::FiledVersionMissing => format!(
-                    "{}: cannot read the Version of the new spec (it carries no Version:)",
-                    new_spec.file
-                ),
-                DowngradeVerdict::FiledVersionMacro => format!(
-                    "{}: cannot compare versions: the filed Version {:?} contains a macro, so no ordering exists",
-                    new_spec.file,
-                    echo_spec_token(new_spec.version.as_deref().unwrap_or_default())
-                ),
-                DowngradeVerdict::BaseVersionMissing => format!(
-                    "{}: cannot read the Version of the base spec (it carries no Version:)",
-                    new_spec.file
-                ),
-                DowngradeVerdict::BaseVersionMacro => format!(
-                    "{}: cannot compare versions: the target Version {:?} contains a macro, so no ordering exists",
-                    new_spec.file,
-                    echo_spec_token(matched.version.as_deref().unwrap_or_default())
-                ),
-                DowngradeVerdict::FiledEpochInvalid => format!(
-                    "{}: cannot compare versions: the filed Epoch {:?} is not a plain integer, so no ordering exists",
-                    new_spec.file,
-                    echo_spec_token(new_spec.epoch.as_deref().unwrap_or_default())
-                ),
-                DowngradeVerdict::BaseEpochInvalid => format!(
-                    "{}: cannot compare versions: the target Epoch {:?} is not a plain integer, so no ordering exists",
-                    new_spec.file,
-                    echo_spec_token(matched.epoch.as_deref().unwrap_or_default())
-                ),
-                DowngradeVerdict::Downgrade {
-                    filed_epoch,
-                    current_epoch,
-                } => {
-                    let evr_of = |spec: &SpecIdentity, epoch: u64| Evr {
-                        epoch: spec.epoch.as_ref().map(|_| epoch),
-                        version: spec.version.clone().unwrap_or_default(),
-                        release: spec.release.clone().filter(|release| !release.is_empty()),
-                    };
+        let judgement = judge_evr_downgrade(new_files, base_files);
+        let mut findings: Vec<Finding> = judgement
+            .downgrades
+            .iter()
+            .map(|downgrade| {
+                Finding::error(
+                    "version-downgrade",
                     format!(
                         "{}: filed EVR {} is older than {} in the target — a downgrade",
-                        new_spec.file,
-                        echo_spec_token(&evr_of(new_spec, filed_epoch).to_string()),
-                        echo_spec_token(&evr_of(matched, current_epoch).to_string())
-                    )
-                }
-                DowngradeVerdict::ReleaseUnjudgeable => format!(
-                    "{}: cannot compare versions: the filed Release {:?} and the target Release {:?} claim no ordering, so no downgrade verdict exists",
-                    new_spec.file,
-                    echo_spec_token(new_spec.release.as_deref().unwrap_or_default()),
-                    echo_spec_token(matched.release.as_deref().unwrap_or_default())
-                ),
-                DowngradeVerdict::ReleaseMissing => {
-                    let filed_release = new_spec.release.as_deref();
-                    let (side, reason) = if matches!(filed_release, None | Some("")) {
-                        (
-                            "new",
-                            if filed_release.is_none() {
-                                "the spec carries no Release: tag"
-                            } else {
-                                "the Release: tag carries no value"
-                            },
-                        )
-                    } else {
-                        (
-                            "base",
-                            if matched.release.is_none() {
-                                "the spec carries no Release: tag"
-                            } else {
-                                "the Release: tag carries no value"
-                            },
-                        )
-                    };
-                    format!(
-                        "{}: cannot read the Release of the {side} spec ({reason})",
-                        new_spec.file
-                    )
-                }
-            };
-            findings.push(Finding::error("version-downgrade", message));
-        }
+                        downgrade.file,
+                        echo_spec_token(&downgrade.filed_evr),
+                        echo_spec_token(&downgrade.target_evr)
+                    ),
+                )
+            })
+            .collect();
+        findings.extend(
+            judgement
+                .unjudgeable
+                .into_iter()
+                .map(|message| Finding::error("version-downgrade", message)),
+        );
         findings
     }
 
@@ -9645,63 +10373,13 @@ impl SourceValidator for VersionDowngradeValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx<'_>,
+        _ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
-        if ctx.target_kind.is_none() {
-            return vec![
-                "skipped: version-downgrade: no submission target kind known — the downgrade was not judged"
-                    .to_string(),
-            ];
-        }
-        if ctx.target_kind == Some(TargetKind::Tumbleweed) {
-            // The rule never runs on Tumbleweed — not even the
-            // missing-version and macro checks — so it reports
-            // that, never a no-base skip for a comparison that
-            // would not run with a base either.
-            return vec![
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there"
-                    .to_string(),
-            ];
-        }
-        let Some(base_files) = base_files else {
-            return vec!["skipped: version-downgrade: no base to compare against".to_string()];
-        };
-        let new_specs = new_files.specs();
-        if new_specs.is_empty() {
-            return Vec::new();
-        }
-        let base_specs = base_files.specs();
-        if base_specs.is_empty() {
-            return vec![
-                "skipped: version-downgrade: the base set carries no .spec file, so no version comparison ran"
-                    .to_string(),
-            ];
-        }
-        if !specs_share_any(&new_specs, &base_specs) {
-            return vec![
-                "skipped: version-downgrade: no shared spec between the new and base sets — the specs were renamed, so no version comparison ran"
-                    .to_string(),
-            ];
-        }
-        Vec::new()
+        judge_evr_downgrade(new_files, base_files)
+            .skipped
+            .into_iter()
+            .collect()
     }
-}
-
-/// Whether the new and base spec sets share any spec: the same
-/// file name, or the same `Name:` tag — the same match the
-/// downgrade comparison uses, so the loud disjoint skip fires
-/// exactly when no comparison ran.
-fn specs_share_any(new_specs: &[SpecIdentity], base_specs: &[SpecIdentity]) -> bool {
-    new_specs.iter().any(|new_spec| {
-        base_specs
-            .iter()
-            .any(|base| base.file.eq_ignore_ascii_case(&new_spec.file))
-            || new_spec.name.as_ref().is_some_and(|name| {
-                base_specs
-                    .iter()
-                    .any(|base| base.name.as_deref() == Some(name.as_str()))
-            })
-    })
 }
 
 /// One URL `Source:` and its check outcome.
@@ -11146,7 +11824,7 @@ mod tests {
             spec.push_str(line);
             spec.push('\n');
         }
-        spec.push_str("Name: foo\nVersion: 1.0\n");
+        spec.push_str("Name: foo\nVersion: 1.0\nRelease: 1\n");
         ("foo.spec".to_string(), spec)
     }
 
@@ -11209,8 +11887,7 @@ mod tests {
     const CHANGES_NEW: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
     /// The base `.changes` file: the two older entries, no new one.
     const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
-    const CHANGELOG_SPEC: &str =
-        "Name: foo\nVersion: 1.0\nLicense: GPL-3.0-only\nSource0: foo-1.0.tar.gz\n%changelog\n";
+    const CHANGELOG_SPEC: &str = "Name: foo\nVersion: 1.0\nRelease: 1\nLicense: GPL-3.0-only\nSource0: foo-1.0.tar.gz\n%changelog\n";
 
     /// The new and base file sets for a clean changelog submission.
     fn changelog_pair() -> (EffectivePackage, EffectivePackage) {
@@ -11749,19 +12426,28 @@ mod tests {
             "the allowed downgrade records its skip: {:?}",
             report.skipped
         );
+        // With a base, the downgrade verdict defers to the
+        // version validator even through report() alone, on
+        // every target kind and with none named: no finding,
+        // the deferral recorded as a skip. A caller reading
+        // only findings must judge the downgrade beside it.
         let report = ChangelogValidator.report(&downgraded, Some(&base), ValidationCtx::default());
         assert!(
             report
                 .findings
                 .iter()
-                .any(|finding| finding.rule == Rule::UpstreamReleases),
+                .all(|finding| finding.rule != Rule::UpstreamReleases),
             "findings: {:?}",
             report.findings
         );
-        // A known release target defers the downgrade verdict to
-        // the version validator even through report() alone: no
-        // finding, the deferral recorded as a skip. A caller
-        // reading only findings must name no target kind.
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|skip| skip.rule == Rule::UpstreamReleases),
+            "skipped: {:?}",
+            report.skipped
+        );
         let report = ChangelogValidator.report(
             &downgraded,
             Some(&base),
@@ -12929,6 +13615,173 @@ mod tests {
             )
             .is_empty()
         );
+        // The PTF release shape the PTF flow generates
+        // (`<CI_CNT>.<base-build>.PTF.<bug>.<seq>`) judges
+        // against the source release it replaces: the counter
+        // expands to a non-negative integer, so even its
+        // zero lower bound beats the standard `Release: 0`,
+        // and filing that `0` back over a PTF release is the
+        // proven downgrade it spells. The exact placeholder
+        // ties it in either direction, like any well-formed
+        // release.
+        assert!(
+            findings(
+                &spec(None, "2.0", Some("<CI_CNT>.4.PTF.123.0")),
+                &spec(None, "2.0", Some("0")),
+            )
+            .is_empty(),
+            "PTF release over Release: 0 is newer"
+        );
+        let found = findings(
+            &spec(None, "2.0", Some("0")),
+            &spec(None, "2.0", Some("<CI_CNT>.4.PTF.123.0")),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].message.contains("is older than"),
+            "{}",
+            found[0].message
+        );
+        for (filed, current) in [
+            ("<CI_CNT>.4.PTF.123.0", "<CI_CNT>.<B_CNT>"),
+            ("<CI_CNT>.<B_CNT>", "<CI_CNT>.4.PTF.123.0"),
+        ] {
+            assert!(
+                findings(
+                    &spec(None, "2.0", Some(filed)),
+                    &spec(None, "2.0", Some(current)),
+                )
+                .is_empty(),
+                "{filed} vs {current} ties the placeholder"
+            );
+        }
+        // Same counter skeleton: the literal segments decide,
+        // so a sequence, base-build, or bug drop is the
+        // downgrade it spells and the bump back passes.
+        for (filed, current) in [
+            ("<CI_CNT>.4.PTF.123.0", "<CI_CNT>.4.PTF.123.1"),
+            ("<CI_CNT>.3.PTF.123.0", "<CI_CNT>.4.PTF.123.0"),
+            ("<CI_CNT>.4.PTF.111.0", "<CI_CNT>.4.PTF.222.0"),
+            ("150400.<CI_CNT>.1", "150400.<CI_CNT>.2"),
+        ] {
+            let found = findings(
+                &spec(None, "2.0", Some(filed)),
+                &spec(None, "2.0", Some(current)),
+            );
+            assert_eq!(found.len(), 1, "{filed} vs {current}: {found:?}");
+            assert!(
+                found[0].message.contains("is older than"),
+                "{}",
+                found[0].message
+            );
+            assert!(
+                findings(
+                    &spec(None, "2.0", Some(current)),
+                    &spec(None, "2.0", Some(filed)),
+                )
+                .is_empty(),
+                "{current} vs {filed} is a bump"
+            );
+        }
+        // A counter beside a macro on one skeleton orders
+        // its literal components the same way.
+        assert_eq!(
+            findings(
+                &spec(None, "2.0", Some("<CI_CNT>.1%{?dist}")),
+                &spec(None, "2.0", Some("<CI_CNT>.2%{?dist}")),
+            )
+            .len(),
+            1,
+            "counter+macro literal drop is a downgrade"
+        );
+        // Counter shapes whose zero lower bound already
+        // reaches the concrete side cannot downgrade it;
+        // a concrete side the counter may or may not reach
+        // claims no ordering and refuses, either direction.
+        for (filed, current) in [
+            ("<CI_CNT>", "0"),
+            ("<B_CNT>.1", "0"),
+            ("150400.<CI_CNT>.<B_CNT>", "150400.0.0"),
+            ("<CI_CNT>.4.PTF.123.0", "0.4"),
+        ] {
+            assert!(
+                findings(
+                    &spec(None, "2.0", Some(filed)),
+                    &spec(None, "2.0", Some(current)),
+                )
+                .is_empty(),
+                "{filed} vs {current} cannot downgrade"
+            );
+        }
+        for (filed, current) in [
+            ("<CI_CNT>.4.PTF.123.0", "999"),
+            ("999", "<CI_CNT>.4.PTF.123.0"),
+            ("150400.<CI_CNT>.<B_CNT>", "150400.3.1"),
+            ("0.4.PTF.123.0", "<CI_CNT>.4.PTF.123.0"),
+            // A counter beside a macro, a macro against a
+            // counter shape, and malformed counter spellings
+            // claim no ordering.
+            ("<CI_CNT>%{?dist}.1", "0"),
+            ("<CI_CNT>.4.PTF.123.0", "0%{?dist}"),
+            ("0%{?dist}", "<CI_CNT>.4.PTF.123.0"),
+            ("<CI_CNT", "0"),
+            ("<FOO>.1", "0"),
+            ("<CI_CNT>.4.PTF..0", "0"),
+            ("<CI_CNT>.4.PTF.123.0", "<B_CNT>.4.PTF.123.0"),
+            ("<CI_CNT>.4.PTF.123.0", "<CI_CNT>.4.XYZ.123.0"),
+            ("<CI_CNT>.<B_CNT>", "<CI_CNT>.4.PTF..0"),
+            ("<CI_CNT>.4.PTF.123.0", "1-2"),
+            ("<CI_CNT>-4", "1"),
+            ("<CI_CNT>.<B_CNT>", "<B_CNT>.999"),
+            ("<B_CNT>", "<CI_CNT>.<B_CNT>"),
+            ("150400.<CI_CNT>.<B_CNT>", "<CI_CNT>.<B_CNT>"),
+        ] {
+            let found = findings(
+                &spec(None, "2.0", Some(filed)),
+                &spec(None, "2.0", Some(current)),
+            );
+            assert_eq!(found.len(), 1, "{filed} vs {current}: {found:?}");
+            assert!(
+                found[0].message.contains("claim no ordering"),
+                "{}",
+                found[0].message
+            );
+        }
+        // A separator component between macros ties
+        // identical, so the literal after it decides.
+        assert_eq!(
+            findings(
+                &spec(None, "2.0", Some("1%{?dist}.%{?extra}1")),
+                &spec(None, "2.0", Some("1%{?dist}.%{?extra}2")),
+            )
+            .len(),
+            1,
+            "dot-between-macros literal drop is a downgrade"
+        );
+        // The PTF judgement holds on every target kind.
+        for ctx in [release_ctx(), tumbleweed_ctx(), ValidationCtx::default()] {
+            assert!(
+                VersionDowngradeValidator
+                    .validate(
+                        &spec(None, "2.0", Some("<CI_CNT>.4.PTF.123.0")),
+                        Some(&spec(None, "2.0", Some("0"))),
+                        ctx,
+                    )
+                    .is_empty(),
+                "PTF release passes on {ctx:?}"
+            );
+            assert_eq!(
+                VersionDowngradeValidator
+                    .validate(
+                        &spec(None, "2.0", Some("<CI_CNT>.4.PTF.123.0")),
+                        Some(&spec(None, "2.0", Some("<CI_CNT>.4.PTF.123.1"))),
+                        ctx,
+                    )
+                    .len(),
+                1,
+                "PTF sequence drop refuses on {ctx:?}"
+            );
+        }
         // A malformed epoch refuses on either side: empty, a
         // macro, non-numeric, overflowing.
         for epoch in ["", "%{epoch}", "one", "18446744073709551616"] {
@@ -12961,9 +13814,15 @@ mod tests {
             "{}",
             found[0].message
         );
-        // An absent Release refuses on a tie like an empty one,
-        // either side, both sides included: no release named is
-        // as unreadable as an empty one against a concrete 5.
+        // An absent Release refuses on a tie against a concrete
+        // one, either side: no release named is as unreadable
+        // as an empty one there. The same absence on both sides
+        // ties equal — neither spec names a release the other
+        // drops.
+        assert!(
+            findings(&spec(None, "2.0", None), &spec(None, "2.0", None)).is_empty(),
+            "absent on both sides ties"
+        );
         for (new, base, side) in [
             (spec(None, "2.0", None), spec(None, "2.0", Some("5")), "new"),
             (
@@ -12971,7 +13830,6 @@ mod tests {
                 spec(None, "2.0", None),
                 "base",
             ),
-            (spec(None, "2.0", None), spec(None, "2.0", None), "new"),
         ] {
             let found = findings(&new, &base);
             assert_eq!(found.len(), 1, "{found:?}");
@@ -13018,23 +13876,186 @@ mod tests {
     }
 
     #[test]
-    fn version_downgrade_allows_a_downgrade_on_tumbleweed() {
-        let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
-        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
+    fn version_downgrade_diagnostic_bounds_rendered_evrs() {
+        // Rendered EVRs are bounded like every other spec token
+        // a finding echoes; the typed pair keeps the full
+        // spelling for exact override matching.
+        let raw = |text: String| EffectivePackage::new(vec![("foo.spec".to_string(), text)]);
+        let long_release = "1".to_string() + &"a".repeat(200);
+        let new = raw(format!(
+            "Name: foo\nVersion: 1.0\nRelease: {long_release}\n"
+        ));
+        let base = raw(format!(
+            "Name: foo\nVersion: 2.0\nRelease: {long_release}\n"
+        ));
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert_eq!(judgement.downgrades.len(), 1, "{judgement:?}");
+        assert!(judgement.downgrades[0].filed_evr.contains(&long_release));
+        assert!(judgement.downgrades[0].target_evr.contains(&long_release));
+        let found = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            !found[0].message.contains(&"a".repeat(65)),
+            "finding renders an unbounded EVR: {}",
+            found[0].message
+        );
+        // The newer rendering bounds the same way.
+        let new = raw(format!(
+            "Name: foo\nVersion: 3.0\nRelease: {long_release}\n"
+        ));
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert_eq!(judgement.newer.len(), 1, "{judgement:?}");
+        assert!(
+            !judgement.newer[0].contains(&"a".repeat(65)),
+            "newer renders an unbounded EVR: {}",
+            judgement.newer[0]
+        );
+    }
+
+    #[test]
+    fn version_downgrade_refuses_on_every_target_kind() {
+        // Factory/Tumbleweed, a release target, and no target
+        // kind named at all: with a base to compare against the
+        // full EVR judges on every kind — a version drop, an
+        // epoch drop under a newer version, and a release drop
+        // on a tie all refuse, and none reports a skip.
+        let spec = |epoch: Option<&str>, version: &str, release: &str| {
+            let mut text = "Name: foo\n".to_string();
+            if let Some(epoch) = epoch {
+                text.push_str(&format!("Epoch: {epoch}\n"));
+            }
+            text.push_str(&format!("Version: {version}\nRelease: {release}\n"));
+            EffectivePackage::new(vec![("foo.spec".to_string(), text)])
+        };
+        for ctx in [tumbleweed_ctx(), release_ctx(), ValidationCtx::default()] {
+            for (new, base) in [
+                (spec(None, "1.0", "1"), spec(None, "2.0", "1")),
+                (spec(None, "3.0", "1"), spec(Some("1"), "2.0", "1")),
+                (spec(None, "2.0", "1"), spec(None, "2.0", "2")),
+            ] {
+                let findings = VersionDowngradeValidator.validate(&new, Some(&base), ctx);
+                assert_eq!(findings.len(), 1, "{ctx:?}: {findings:?}");
+                assert_eq!(findings[0].rule, "version-downgrade");
+                assert!(
+                    VersionDowngradeValidator
+                        .skipped(&new, Some(&base), ctx)
+                        .is_empty(),
+                    "{ctx:?}: the comparison ran, so no skip"
+                );
+            }
+            // An epoch bump covering a version drop is newer by
+            // EVR and passes on every kind.
+            assert!(
+                VersionDowngradeValidator
+                    .validate(
+                        &spec(Some("1"), "1.0", "1"),
+                        Some(&spec(None, "2.0", "1")),
+                        ctx
+                    )
+                    .is_empty(),
+                "{ctx:?}: epoch bump passes"
+            );
+        }
+    }
+
+    #[test]
+    fn version_downgrade_refuses_ambiguous_spec_identity() {
+        // File name and Name: matching different base specs is
+        // ambiguous identity: no first-match judgement, on any
+        // target kind.
+        let new = EffectivePackage::new(vec![named_spec("foo.spec", "bar", "1.0")]);
+        let base = EffectivePackage::new(vec![
+            named_spec("foo.spec", "foo", "2.0"),
+            named_spec("bar.spec", "bar", "2.0"),
+        ]);
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), tumbleweed_ctx());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].message.contains("ambiguous"),
+            "{}",
+            findings[0].message
+        );
+        // Two submitted specs claiming one base spec: ambiguous
+        // for both claimants, neither judges against it.
+        let new = EffectivePackage::new(vec![
+            named_spec("foo.spec", "bar", "3.0"),
+            named_spec("renamed.spec", "foo", "3.0"),
+        ]);
+        let base = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "2.0")]);
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("ambiguous")),
+            "{findings:?}"
+        );
+        // Several base specs matching one submitted spec by
+        // Name: is ambiguous the same way.
+        let new = EffectivePackage::new(vec![named_spec("renamed.spec", "foo", "1.0")]);
+        let base = EffectivePackage::new(vec![
+            named_spec("foo.spec", "foo", "2.0"),
+            named_spec("other.spec", "foo", "2.0"),
+        ]);
+        let findings =
+            VersionDowngradeValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].message.contains("ambiguous"),
+            "{}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn version_downgrade_refuses_unreadable_identity_beside_a_match() {
+        // An unmatched submitted spec beside a matched one is
+        // genuinely new only when every identity reads: a
+        // macro Name: cannot establish it as new.
+        let new = EffectivePackage::new(vec![
+            named_spec("foo.spec", "foo", "2.0"),
+            named_spec("extra.spec", "%{name}", "1.0"),
+        ]);
+        let base = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "2.0")]);
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), tumbleweed_ctx());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].message.starts_with("extra.spec:"),
+            "{}",
+            findings[0].message
+        );
+        // The mirror: a disappearing base spec whose identity
+        // cannot be read is not established as simply removed.
+        let new = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "2.0")]);
+        let base = EffectivePackage::new(vec![
+            named_spec("foo.spec", "foo", "2.0"),
+            named_spec("extra.spec", "%{name}", "1.0"),
+        ]);
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].message.starts_with("extra.spec:"),
+            "{}",
+            findings[0].message
+        );
+        // A genuinely new spec with readable identities beside
+        // a match, and a cleanly removed one, pass.
+        let new = EffectivePackage::new(vec![
+            named_spec("foo.spec", "foo", "2.0"),
+            named_spec("extra.spec", "extra", "1.0"),
+        ]);
+        let clean_base = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "2.0")]);
         assert!(
             VersionDowngradeValidator
-                .validate(&new, Some(&base), tumbleweed_ctx())
-                .is_empty()
+                .validate(&new, Some(&clean_base), release_ctx())
+                .is_empty(),
+            "readable new spec beside a match is new"
         );
-        // The rule never runs on Tumbleweed, so the skip names
-        // that — never a no-base skip for a comparison that would
-        // not run with a base either.
-        assert_eq!(
-            VersionDowngradeValidator.skipped(&new, Some(&base), tumbleweed_ctx()),
-            vec![
-                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there"
-                    .to_string()
-            ]
+        assert!(
+            VersionDowngradeValidator
+                .validate(&clean_base, Some(&new), release_ctx())
+                .is_empty(),
+            "readable removed spec beside a match is removed"
         );
     }
 
@@ -13107,52 +14128,352 @@ mod tests {
     }
 
     #[test]
-    fn version_downgrade_skips_without_a_base_or_a_target() {
+    fn version_downgrade_refuses_guarded_or_duplicated_deciding_tags() {
+        // The tag readers take the first occurrence, so a
+        // guarded first tag over the branch that builds — or a
+        // duplicate — must refuse unjudgeable, never judge the
+        // first spelling: each of these read as newer than (or
+        // tied with) the base and passed before.
+        let base = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "2.0")]);
+        for (label, text) in [
+            (
+                "guarded version",
+                "Name: foo\n%if 0\nVersion: 9.9\n%else\nVersion: 1.0\n%endif\nRelease: 1\n",
+            ),
+            (
+                "duplicated version",
+                "Name: foo\nVersion: 9.9\nVersion: 1.0\nRelease: 1\n",
+            ),
+            (
+                "guarded epoch",
+                "Name: foo\n%if 0\nEpoch: 5\n%endif\nVersion: 1.0\nRelease: 1\n",
+            ),
+            (
+                "duplicated epoch",
+                "Name: foo\nEpoch: 5\nEpoch: 0\nVersion: 1.0\nRelease: 1\n",
+            ),
+            (
+                "guarded release on a tie",
+                "Name: foo\nVersion: 2.0\n%if 0\nRelease: 9\n%else\nRelease: 0\n%endif\n",
+            ),
+            (
+                "duplicated release on a tie",
+                "Name: foo\nVersion: 2.0\nRelease: 9\nRelease: 0\n",
+            ),
+            // A deciding tag absent from the initial preamble
+            // is read from a later preamble, so a guarded or
+            // duplicated spelling there is the same ambiguity.
+            (
+                "guarded version in a package preamble",
+                "Name: foo\nRelease: 1\n%description\nFoo.\n%package sub\n%if 0\nVersion: 9.9\n%else\nVersion: 1.0\n%endif\n",
+            ),
+            (
+                "version after a conditional issue",
+                "Name: foo\n%else\nVersion: 9.9\nRelease: 1\n",
+            ),
+            (
+                "version in a package preamble after a conditional issue in a section",
+                "Name: foo\nRelease: 1\n%description\n%else\nFoo.\n%package sub\nVersion: 9.9\n",
+            ),
+            (
+                "duplicated version in a package preamble",
+                "Name: foo\nRelease: 1\n%description\nFoo.\n%package sub\nVersion: 9.9\nVersion: 1.0\n",
+            ),
+            // A `%changelog` inside a macro body moves
+            // neither reader nor the ambiguity scan:
+            // deciding tags after the body still count.
+            (
+                "guarded version after macro-body changelog",
+                "%define body %{expand:\n%changelog\n}\nName: foo\n%if 0\nVersion: 9.9\n%else\nVersion: 1.0\n%endif\nRelease: 1\n",
+            ),
+            (
+                "duplicated version after macro-body changelog",
+                "%define body %{expand:\n%changelog\n}\nName: foo\nVersion: 9.9\nVersion: 1.0\nRelease: 1\n",
+            ),
+        ] {
+            let new = EffectivePackage::new(vec![("foo.spec".to_string(), text.to_string())]);
+            let judgement = judge_evr_downgrade(&new, Some(&base));
+            assert!(judgement.downgrades.is_empty(), "{label}: {judgement:?}");
+            assert!(judgement.newer.is_empty(), "{label}: {judgement:?}");
+            assert_eq!(judgement.unjudgeable.len(), 1, "{label}: {judgement:?}");
+            if label.contains("conditional issue") {
+                // Neither guarded nor duplicated: the broken
+                // conditional is the cause, and the diagnostic
+                // names it instead of a guard that is not there.
+                assert!(
+                    judgement.unjudgeable[0].contains("unreliable context"),
+                    "{label}: {judgement:?}"
+                );
+                assert!(
+                    !judgement.unjudgeable[0].contains("guarded or duplicated"),
+                    "{label}: {judgement:?}"
+                );
+            } else {
+                assert!(
+                    judgement.unjudgeable[0].contains("guarded or duplicated"),
+                    "{label}: {judgement:?}"
+                );
+            }
+        }
+        // The mirror: a guarded deciding tag on the base side
+        // is unjudgeable the same way.
+        let new = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "3.0")]);
+        let guarded_base = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\n%if 1\nVersion: 2.0\n%endif\nRelease: 1\n".to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&new, Some(&guarded_base));
+        assert_eq!(judgement.unjudgeable.len(), 1, "{judgement:?}");
+        assert!(judgement.newer.is_empty(), "{judgement:?}");
+        // A guarded release does not block an epoch+version
+        // decision: the release shape is irrelevant there.
+        let new = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 3.0\n%if 0\nRelease: 9\n%else\nRelease: 0\n%endif\n".to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert_eq!(judgement.newer.len(), 1, "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+        // A guarded or duplicated Name: is no identity: an
+        // unmatched spec carrying one beside a match cannot be
+        // established as genuinely new, even when the first
+        // spelling names a readable package.
+        for unreadable in [
+            "%if 1\nName: extra\n%endif\nVersion: 1.0\nRelease: 1\n",
+            "Name: extra\nName: extra\nVersion: 1.0\nRelease: 1\n",
+        ] {
+            let new = EffectivePackage::new(vec![
+                named_spec("foo.spec", "foo", "2.0"),
+                ("extra.spec".to_string(), unreadable.to_string()),
+            ]);
+            let judgement = judge_evr_downgrade(&new, Some(&base));
+            assert_eq!(judgement.unjudgeable.len(), 1, "{judgement:?}");
+            assert!(
+                judgement.unjudgeable[0].starts_with("extra.spec:"),
+                "{judgement:?}"
+            );
+        }
+        // A deciding tag the initial preamble names is read
+        // there: a differing subpackage spelling never
+        // reaches the reader and does not ambiguate it.
+        let new = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 3.0\nRelease: 1\n%description\nFoo.\n%package sub\nVersion: 1.0\nVersion: 0.5\n".to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert_eq!(judgement.newer.len(), 1, "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+        // A deciding tag already read single and unguarded
+        // in a later preamble stands exact past a
+        // conditional issue there.
+        let new = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nEpoch: 0\nRelease: 1\n%description\nFoo.\n%package sub\nVersion: 3.0\n%else\n"
+                .to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert_eq!(judgement.newer.len(), 1, "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+        // An Epoch: standing after an inexact span in a
+        // package preamble, absent from the initial
+        // preamble, is under-read as epoch 0 by the readers
+        // stopping at the inexact line: absent deciding
+        // tags taint on any inexact line, not only an
+        // initial-preamble one.
+        let repeated = "'{".repeat(100);
+        let new = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            format!(
+                "Name: foo\nVersion: 3.0\nRelease: 1\n%description\nFoo.\n%package sub\n%{{expand:{repeated}'}} ; echo '\n}}\nEpoch: 5\n"
+            ),
+        )]);
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert_eq!(judgement.unjudgeable.len(), 1, "{judgement:?}");
+        assert!(judgement.newer.is_empty(), "{judgement:?}");
+        assert!(
+            judgement.unjudgeable[0].contains("unreliable context"),
+            "{judgement:?}"
+        );
+        assert!(
+            !judgement.unjudgeable[0].contains("guarded or duplicated"),
+            "{judgement:?}"
+        );
+        // A guarded Name: matched by file name still judges
+        // the EVR: identity is only unreadable for matching.
+        let new = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "%if 1\nName: foo\n%endif\nVersion: 1.0\nRelease: 1\n".to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert_eq!(judgement.downgrades.len(), 1, "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+        // The shape check's suppression sees the same cleared
+        // identity: a guarded Name: with no Version:, matched
+        // by file, is the guard's refusal alone, never a
+        // duplicated spec-version-missing beside it.
+        let new = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "%if 1\nName: foo\n%endif\nRelease: 1\n".to_string(),
+        )]);
+        let findings = SpecShapeValidator.validate(&new, Some(&base), release_ctx());
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.rule != "spec-version-missing"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn version_downgrade_absent_tag_in_unreliable_context_names_the_absence() {
+        // The unreliable-context taint also fires for a tag
+        // that is absent: its absence is what is read, so the
+        // diagnostic must not presuppose the tag exists.
+        let base = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "2.0")]);
+        for (label, text, side_tag) in [
+            (
+                "absent version",
+                "Name: foo\n%else\nRelease: 1\n",
+                "the filed Version: tag",
+            ),
+            (
+                "absent epoch",
+                "Name: foo\nVersion: 3.0\n%else\nRelease: 1\n",
+                "the filed Epoch: tag",
+            ),
+            (
+                "absent release on a tie",
+                "Name: foo\nEpoch: 0\nVersion: 2.0\n%else\n",
+                "the filed Release: tag",
+            ),
+        ] {
+            let new = EffectivePackage::new(vec![("foo.spec".to_string(), text.to_string())]);
+            let judgement = judge_evr_downgrade(&new, Some(&base));
+            assert_eq!(judgement.unjudgeable.len(), 1, "{label}: {judgement:?}");
+            assert!(
+                judgement.unjudgeable[0].contains(&format!(
+                    "{side_tag} is read, or its absence is read, in unreliable context"
+                )),
+                "{label}: {judgement:?}"
+            );
+            assert!(
+                !judgement.unjudgeable[0].contains("guarded or duplicated"),
+                "{label}: {judgement:?}"
+            );
+        }
+        // The mirror on the target side names the absence too.
+        let new = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "3.0")]);
+        let absent_epoch_base = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\n%else\nRelease: 1\n".to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&new, Some(&absent_epoch_base));
+        assert_eq!(judgement.unjudgeable.len(), 1, "{judgement:?}");
+        assert!(
+            judgement.unjudgeable[0].contains(
+                "the target Epoch: tag is read, or its absence is read, in unreliable context"
+            ),
+            "{judgement:?}"
+        );
+    }
+
+    #[test]
+    fn version_downgrade_skips_without_a_base() {
+        // No base is a first submission on every target kind:
+        // no finding, the recorded skip. With a base, no target
+        // kind named still judges — the comparison needs no
+        // kind.
         let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
-        assert!(
-            VersionDowngradeValidator
-                .validate(&new, None, release_ctx())
-                .is_empty()
-        );
-        assert_eq!(
-            VersionDowngradeValidator.skipped(&new, None, release_ctx()),
-            vec!["skipped: version-downgrade: no base to compare against".to_string()]
-        );
-        // On Tumbleweed the rule never runs — not even the
-        // comparison a base would enable — so the skip says that,
-        // never a no-base line for a run that would not happen.
-        assert!(
-            VersionDowngradeValidator
-                .validate(&new, None, tumbleweed_ctx())
-                .is_empty()
-        );
-        assert_eq!(
-            VersionDowngradeValidator.skipped(&new, None, tumbleweed_ctx()),
-            vec!["skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there"
-                .to_string()]
-        );
+        for ctx in [tumbleweed_ctx(), release_ctx(), ValidationCtx::default()] {
+            assert!(
+                VersionDowngradeValidator
+                    .validate(&new, None, ctx)
+                    .is_empty(),
+                "{ctx:?}"
+            );
+            assert_eq!(
+                VersionDowngradeValidator.skipped(&new, None, ctx),
+                vec!["skipped: version-downgrade: no base to compare against".to_string()],
+                "{ctx:?}"
+            );
+        }
         let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
-        assert!(
+        assert_eq!(
             VersionDowngradeValidator
                 .validate(&new, Some(&base), ValidationCtx::default())
+                .len(),
+            1
+        );
+        assert!(
+            VersionDowngradeValidator
+                .skipped(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
+        // A submitted set with no spec records its skip loudly,
+        // never a silent pass.
+        let spec_less = EffectivePackage::new(vec![("foo.changes".to_string(), String::new())]);
+        assert!(
+            VersionDowngradeValidator
+                .validate(&spec_less, Some(&base), release_ctx())
                 .is_empty()
         );
         assert_eq!(
-            VersionDowngradeValidator.skipped(&new, Some(&base), ValidationCtx::default()),
-            vec!["skipped: version-downgrade: no submission target kind known — the downgrade was not judged"
-                .to_string()]
+            VersionDowngradeValidator.skipped(&spec_less, Some(&base), release_ctx()),
+            vec![
+                "skipped: version-downgrade: the submitted set carries no .spec file, so no EVR comparison ran"
+                    .to_string()
+            ]
         );
+    }
+
+    #[test]
+    fn judge_evr_downgrade_names_the_pair_newer_and_unjudgeable() {
+        // The typed judgement a consumer applies its override
+        // policy over: the exact EVR pair per downgrade, the
+        // newer specs, and the unjudgeable comparisons — no
+        // re-derivation from finding strings.
+        let new = EffectivePackage::new(vec![
+            named_spec("foo.spec", "foo", "1.0"),
+            named_spec("bar.spec", "bar", "3.0"),
+            named_spec("baz.spec", "baz", "%{version}"),
+        ]);
+        let base = EffectivePackage::new(vec![
+            named_spec("foo.spec", "foo", "2.0"),
+            named_spec("bar.spec", "bar", "2.0"),
+            named_spec("baz.spec", "baz", "2.0"),
+        ]);
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert_eq!(
+            judgement.downgrades,
+            vec![EvrDowngrade {
+                file: "foo.spec".to_string(),
+                filed_evr: "1.0-1".to_string(),
+                target_evr: "2.0-1".to_string(),
+            }]
+        );
+        assert_eq!(
+            judgement.newer,
+            vec!["bar.spec: filed EVR 3.0-1 is newer than 2.0-1 in the target".to_string()]
+        );
+        assert_eq!(judgement.unjudgeable.len(), 1, "{judgement:?}");
+        assert!(judgement.unjudgeable[0].starts_with("baz.spec:"));
+        assert_eq!(judgement.skipped, None);
+        // No base: the recorded first-submission skip.
+        let judgement = judge_evr_downgrade(&new, None);
+        assert!(judgement.downgrades.is_empty());
+        assert!(judgement.unjudgeable.is_empty());
+        assert!(judgement.skipped.is_some());
     }
 
     #[test]
     fn version_downgrade_compares_each_shared_spec() {
         let new = EffectivePackage::new(vec![
-            versioned_spec("foo.spec", "1.0"),
-            versioned_spec("bar.spec", "3.0"),
+            named_spec("foo.spec", "foo", "1.0"),
+            named_spec("bar.spec", "bar", "3.0"),
         ]);
         let base = EffectivePackage::new(vec![
-            versioned_spec("foo.spec", "2.0"),
-            versioned_spec("bar.spec", "3.0"),
+            named_spec("foo.spec", "foo", "2.0"),
+            named_spec("bar.spec", "bar", "3.0"),
         ]);
         let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
         assert_eq!(findings.len(), 1);
@@ -13286,45 +14607,35 @@ mod tests {
     }
 
     #[test]
-    fn registry_runs_the_downgrade_rule_with_a_release_target() {
+    fn registry_runs_the_downgrade_rule_on_every_target_kind() {
         let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
         let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
         let registry = ValidatorRegistry::new();
-        let findings = registry.run(&new, Some(&base), release_ctx());
-        assert!(
-            findings
-                .iter()
-                .any(|finding| finding.rule == "version-downgrade"),
-            "registry runs the downgrade rule: {:?}",
-            findings
-                .iter()
-                .map(|finding| finding.rule)
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            !registry
-                .run(&new, Some(&base), tumbleweed_ctx())
-                .iter()
-                .any(|finding| finding.rule == "version-downgrade"),
-            "Tumbleweed allows the downgrade"
-        );
-        assert!(
-            registry
-                .skipped(&new, Some(&base), ValidationCtx::default())
-                .iter()
-                .any(|line| line.starts_with("skipped: version-downgrade:")),
-            "no target named: the rule is reported skipped"
-        );
+        for ctx in [tumbleweed_ctx(), release_ctx(), ValidationCtx::default()] {
+            assert!(
+                registry
+                    .run(&new, Some(&base), ctx)
+                    .iter()
+                    .any(|finding| finding.rule == "version-downgrade"),
+                "{ctx:?}: registry runs the downgrade rule"
+            );
+            assert!(
+                !registry
+                    .skipped(&new, Some(&base), ctx)
+                    .iter()
+                    .any(|line| line.starts_with("skipped: version-downgrade:")),
+                "{ctx:?}: the comparison ran, so no downgrade skip"
+            );
+        }
     }
 
     #[test]
-    fn registry_reports_a_release_downgrade_once_through_the_version_validator() {
+    fn registry_reports_a_downgrade_once_through_the_version_validator() {
         // The clean changelog pair, with the base spec bumped to
-        // 2.0: a downgrade, and the only defect in the pair. On a
-        // release target the version validator refuses it, and the
-        // changelog OLDER finding defers to it — one refusal, not
-        // two. With no target kind named the changelog still
-        // reports OLDER, and the version validator stays quiet.
+        // 2.0: a downgrade, and the only defect in the pair. On
+        // every target kind — and with none named — the version
+        // validator refuses it, and the changelog OLDER finding
+        // defers to it: one refusal, not two.
         let (new, _base) = changelog_pair();
         let base = EffectivePackage::new(vec![
             (
@@ -13335,73 +14646,60 @@ mod tests {
             ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
         ]);
         let registry = ValidatorRegistry::new();
-        let findings = registry.run(&new, Some(&base), release_ctx());
-        assert_eq!(
-            findings.len(),
-            1,
-            "one refusal for one downgrade: {:?}",
-            findings
-                .iter()
-                .map(|finding| finding.rule)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            findings
-                .iter()
-                .filter(|finding| finding.rule == "version-downgrade")
-                .count(),
-            1,
-            "one version-downgrade refusal: {:?}",
-            findings
-                .iter()
-                .map(|finding| finding.rule)
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            !findings
-                .iter()
-                .any(|finding| finding.rule == "upstream-releases"),
-            "the changelog OLDER finding must defer: {:?}",
-            findings
-                .iter()
-                .map(|finding| finding.rule)
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            registry
-                .skipped(&new, Some(&base), release_ctx())
-                .iter()
-                .any(
-                    |line| line.contains("upstream-releases") && line.contains("version validator")
-                ),
-            "the deferral is reported skipped"
-        );
-        let findings = registry.run(&new, Some(&base), ValidationCtx::default());
-        assert_eq!(
-            findings.len(),
-            1,
-            "no target named: the changelog is the only voice: {:?}",
-            findings
-                .iter()
-                .map(|finding| finding.rule)
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            findings
-                .iter()
-                .any(|finding| finding.rule == "upstream-releases"),
-            "no target named: the changelog still reports OLDER: {:?}",
-            findings
-                .iter()
-                .map(|finding| finding.rule)
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            !findings
-                .iter()
-                .any(|finding| finding.rule == "version-downgrade"),
-            "no target named: the version validator stays quiet"
-        );
+        for ctx in [tumbleweed_ctx(), release_ctx(), ValidationCtx::default()] {
+            let findings = registry.run(&new, Some(&base), ctx);
+            assert_eq!(
+                findings.len(),
+                1,
+                "{ctx:?}: one refusal for one downgrade: {:?}",
+                findings
+                    .iter()
+                    .map(|finding| finding.rule)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(findings[0].rule, "version-downgrade", "{ctx:?}");
+            assert!(
+                registry.skipped(&new, Some(&base), ctx).iter().any(|line| {
+                    line.contains("upstream-releases") && line.contains("version validator")
+                }),
+                "{ctx:?}: the deferral is reported skipped"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_passes_an_epoch_bump_covering_a_version_drop() {
+        // Filed 1:1.0 over 2.0: newer by EVR, older by version
+        // alone. The changelog OLDER finding defers to the EVR
+        // verdict on every kind, so the registry passes it —
+        // no version-only refusal beside the EVR pass.
+        let (new, _base) = changelog_pair();
+        let mut files = new.files().to_vec();
+        for (name, content) in &mut files {
+            if name == "foo.spec" {
+                *content = CHANGELOG_SPEC.replace("Version: 1.0", "Epoch: 1\nVersion: 1.0");
+            }
+        }
+        let new = EffectivePackage::new(files);
+        let base = EffectivePackage::new(vec![
+            (
+                "foo.spec".to_string(),
+                CHANGELOG_SPEC.replace("Version: 1.0", "Version: 2.0"),
+            ),
+            ("foo.changes".to_string(), CHANGES_BASE.to_string()),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let registry = ValidatorRegistry::new();
+        for ctx in [tumbleweed_ctx(), release_ctx(), ValidationCtx::default()] {
+            let findings = registry.run(&new, Some(&base), ctx);
+            assert!(
+                findings
+                    .iter()
+                    .all(|finding| finding.rule != "version-downgrade"
+                        && finding.rule != "upstream-releases"),
+                "{ctx:?}: epoch bump passes: {findings:?}"
+            );
+        }
     }
     /// Registry findings for one spec plus extra name-only files.
     fn shape_findings(spec: &str, extra: &[&str]) -> Vec<Finding> {

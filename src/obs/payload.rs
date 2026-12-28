@@ -15005,10 +15005,12 @@ mod tests {
     }
 
     #[test]
-    fn file_live_files_a_downgrade_to_factory() {
-        // A downgrade is fine on Tumbleweed: the filed version is
-        // older than the target's, but the target is Factory, so
-        // the version validator stays quiet and the filing proceeds.
+    fn file_live_refuses_a_downgrade_to_factory() {
+        // A downgrade to Factory refuses like any other target:
+        // the filed EVR is older than the target's, so the
+        // version validator refuses and no request files. An
+        // intentional downgrade is a recorded consumer decision
+        // or --force, never a silent Factory pass.
         let http = with_filing_spec_versions(
             FakeHttp::new(),
             "devel:languages:python",
@@ -15060,16 +15062,16 @@ mod tests {
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
-        assert_eq!(
-            filing.file(&factory_payload()).unwrap(),
-            Some(FiledRequest {
-                id: "1400001".to_string(),
-                superseded: vec![],
-                no_recorded_devel: None,
-                freshness: FreshnessOutcome::SkippedNoClient,
-            })
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "error: version-downgrade: foo.spec: filed EVR 1.0-1 is older than 2.0-1 in the target — a downgrade"
+            ),
+            "{}",
+            err.context
         );
-        assert_eq!(http.post_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -15174,9 +15176,11 @@ mod tests {
     }
 
     #[test]
-    fn file_dry_run_files_a_downgrade_to_factory() {
-        // The same downgrade in dry-run prints "would file": the
-        // validator allows it on Tumbleweed, live and dry-run alike.
+    fn file_dry_run_refuses_a_downgrade_to_factory() {
+        // The same downgrade in dry-run refuses identically:
+        // the registry runs the same in dry-run and live, so the
+        // plan never prints "would file" for a Factory downgrade
+        // the live filing refuses.
         let http = with_filing_spec_versions(
             FakeHttp::new(),
             "devel:languages:python",
@@ -15224,15 +15228,16 @@ mod tests {
         let dry = DryRun::default();
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
-        assert_eq!(filing.file(&factory_payload()).unwrap(), None);
-        assert!(http.post_calls().is_empty());
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
-            dry.plan().iter().any(|line| line.contains(
-                "would: file submit request for foo to openSUSE:Factory"
-            )),
-            "plan: {:?}",
-            dry.plan()
+            err.context.contains(
+                "error: version-downgrade: foo.spec: filed EVR 1.0-1 is older than 2.0-1 in the target — a downgrade"
+            ),
+            "{}",
+            err.context
         );
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -20617,7 +20622,6 @@ mod tests {
                 "[dry-run] openSUSE:Factory/foo records no devel project for devel:languages:python/foo".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
                 "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
                 "[dry-run] source has no _link".to_string(),
             ]
         );
@@ -20997,7 +21001,6 @@ mod tests {
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
                 "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
                 "[dry-run] source has no _link".to_string(),
             ]
         );
@@ -21759,7 +21762,7 @@ mod tests {
                 "[dry-run] skipped: spec-change-coverage: no base given — nothing to compare against".to_string(),
                 "[dry-run] skipped: entry-claims-match-diff: no base given — nothing to compare against".to_string(),
                 "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+                "[dry-run] skipped: version-downgrade: no base to compare against".to_string(),
                 "[dry-run] source has no _link".to_string(),
             ]
         );
@@ -22002,7 +22005,6 @@ mod tests {
                 "[dry-run] would: supersede submit request 1398492 with the new request (unverified: dry-run does not check the old request is open for this target)".to_string(),
                 "[dry-run] would: supersede all other open submit requests from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
                 "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
-                "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
                 "[dry-run] source has no _link".to_string(),
             ]
         );

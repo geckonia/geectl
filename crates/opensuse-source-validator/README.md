@@ -69,7 +69,7 @@ assert_eq!(findings.len(), 1);
 assert_eq!(findings[0].severity, Severity::Error);
 assert_eq!(findings[0].rule, "source-entry-unresolved");
 assert!(findings[0].render().contains("source-entry-unresolved"));
-// No submission target is known, so that rule reports skipped.
+// No base to compare against, so that rule reports skipped.
 assert!(skipped.iter().any(|line| line.contains("version-downgrade")));
 ```
 

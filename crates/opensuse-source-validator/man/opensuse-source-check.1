@@ -50,8 +50,9 @@ entries. \fIN\fR must be at least 1.
 Downgrade error findings to warnings.
 .TP
 \fB\-\-target\fR \fBtumbleweed\fR|\fBrelease\fR
-Submission target kind for the version-downgrade guard.
-Default: none.
+Submission target kind. Default: none. Accepted for
+compatibility; the version-downgrade guard judges the full EVR
+against \fB\-\-base\fR on every target kind.
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print the usage text. Only as the sole argument.
