@@ -1,7 +1,9 @@
-//! The `.changes` validation layer: the rules over a package
-//! snapshot, the `.changes` parser, and the upstream-release
-//! types the upstream-releases rule judges. Generation and
-//! fetching stay in geectl.
+//! The `.changes` layer: the parsers (the canonical
+//! validation parser in [`changes`], the stock heading
+//! grammar in [`stock`]) and, with the `registry` feature,
+//! the rules over a package snapshot and the
+//! upstream-release types the upstream-releases rule judges.
+//! Generation and fetching stay in geectl.
 
 pub mod changes;
 pub mod files;

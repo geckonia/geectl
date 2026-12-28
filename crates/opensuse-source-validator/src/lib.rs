@@ -16,6 +16,11 @@
 //!   helpers; its scanner internals stay doc-hidden seam
 //!   items for this crate, not stable API.
 //!
+#![cfg_attr(
+    feature = "registry",
+    doc = "- [`validators`]: the validator registry and the fetching seams it judges through."
+)]
+//!
 //! The `registry` feature (on by default) carries the
 //! validator registry, the changelog rules, both standalone
 //! binaries, and the signature/archive/XML dependency tree
@@ -24,10 +29,6 @@
 //! `.changes` parser, the spec-model re-exports — sets
 //! `default-features = false` and links none of that tree;
 //! the registry example lives on the `validators` module.
-#![cfg_attr(
-    feature = "registry",
-    doc = "- [`validators`]: the validator registry and the fetching seams it judges through."
-)]
 
 pub mod changelog;
 #[cfg(feature = "registry")]
