@@ -8,7 +8,8 @@ definitions), the line-indexed document model with comment
 blocks, conditional context, and the macro-span contract plus
 the single-line tag/directive readers over the same line types
 (`document`, re-exported from `spec`), the one RPM version
-ordering and typed EVR (`version`), and the mixed-encoding
+ordering and typed EVR (`version`), the literal RPM
+file-name grammar (`rpm_file_name`), and the mixed-encoding
 text decoding the model reads through (`text`).
 
 Model only, no validation rules: `opensuse-source-validator`

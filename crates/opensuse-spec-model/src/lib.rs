@@ -30,6 +30,9 @@
 //!   the same line types.
 //! - [`version`]: the one RPM version ordering and the typed
 //!   EVR parsed fail-closed over it.
+//! - [`rpm_file_name`]: the literal
+//!   `name-version-release.arch.rpm` file-name grammar, the
+//!   source arch carried as a fact for consumer policy.
 //! - [`text`]: mixed-encoding text decoding shared with the
 //!   model; only the helpers geectl also uses are public API,
 //!   the rest is doc-hidden seam.
@@ -75,6 +78,7 @@
 //! ```
 
 pub mod document;
+pub mod rpm_file_name;
 pub mod spec;
 pub mod text;
 pub mod version;
