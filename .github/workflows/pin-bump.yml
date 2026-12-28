@@ -117,7 +117,7 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/pin-bump@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+      - uses: geckonia/shared-ci-actions/pin-bump@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         with:
           token: ${{ secrets.LOCKFILE_REFRESH_PAT }}
           token-name: LOCKFILE_REFRESH_PAT

@@ -20,6 +20,7 @@ name: Check automation token configured
 
 on:
   pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/lockfile-refresh.yml
       - .github/workflows/lockfile-refresh-token.yml
@@ -29,6 +30,14 @@ on:
 permissions:
   contents: read
 
+# A newer run for the same pull request cancels the
+# superseded one. The group names the pull request
+# number: pull_request_target runs on the base ref,
+# which every pull request shares.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   check-refresh-token:
     runs-on: ubuntu-latest
@@ -37,7 +46,7 @@ jobs:
     # has no business spending a secret-bearing run.
     if: github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
     steps:
-      - uses: geckonia/shared-ci-actions/pat-check@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+      - uses: geckonia/shared-ci-actions/pat-check@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         with:
           token: ${{ secrets.LOCKFILE_REFRESH_PAT }}
           token-name: LOCKFILE_REFRESH_PAT
