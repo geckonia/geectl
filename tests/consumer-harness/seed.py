@@ -34,8 +34,13 @@ Fail-closed bounds:
   the first mutation: a project or package that already exists
   without this harness's exact marker title (the parsed <title>,
   never a substring), a git package wired to another repo, a
-  foreign repository or prjconf, or a foreign Gitea repo is refused
-  before any write, never overwritten.
+  foreign repository or prjconf, a Gitea token belonging to another
+  login, or a foreign Gitea repo is refused before any write, never
+  overwritten. The git seed likewise refuses a repo carrying
+  foreign branches, tags, extra tracked files, or non-regular
+  (symlink/gitlink/executable) entries before writing any fixture
+  file, and its git environment is hermetic (no inherited GIT_*
+  or system/global git config).
 - State-check reads never honour proxy environment variables: the
   opener carries an empty ProxyHandler, so loopback reads (and the
   credentials on them) stay on the machine.
@@ -58,6 +63,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -79,7 +85,12 @@ WORKER_REPOSITORY = "standard"
 WORKER_PACKAGE = "consumer-pkg-a"
 DOD_URL = "https://download.opensuse.org/tumbleweed/repo/oss/"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-CONTAINER_HOST_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+# At least one letter or hyphen: a pure-numeric label is an
+# integer-IP spelling (2130706433 is 127.0.0.1 to a resolver),
+# never a container name. A digit-start name such as 9stack-gitea
+# stays valid.
+CONTAINER_HOST_RE = re.compile(r"(?=.*[a-z-])[a-z0-9]([a-z0-9_-]*[a-z0-9])?")
+HEX_IP_HOST_RE = re.compile(r"0x[0-9a-f]+")
 ARCH_RE = re.compile(r"[A-Za-z0-9_]+")
 
 
@@ -124,7 +135,10 @@ def validate_scmsync_base(raw):
     The OBS backend fetches the scmsync repo over the compose
     network, where Gitea answers under its container name (one
     label, e.g. geectl-consumer-gitea). Any other host -- a dotted
-    name, a public address -- is refused before any request.
+    name, a public address, an integer/hex IP spelling such as
+    2130706433 or 0x7f000001 (both 127.0.0.1 to a resolver, and
+    neither naming this stack's Gitea) -- is refused before any
+    request.
     """
     url = raw.strip().rstrip("/").strip()
     parts = urlsplit(url)
@@ -135,7 +149,9 @@ def validate_scmsync_base(raw):
     if parts.path or parts.query or parts.fragment:
         raise SeedError("scmsync base must be a bare base URL (no path, query, or fragment)")
     host = (parts.hostname or "").lower()
-    if host not in LOOPBACK_HOSTS and not CONTAINER_HOST_RE.fullmatch(host):
+    if host not in LOOPBACK_HOSTS and (
+            not CONTAINER_HOST_RE.fullmatch(host)
+            or HEX_IP_HOST_RE.fullmatch(host)):
         raise SeedError(
             f"scmsync base host {parts.hostname!r} is neither loopback nor a "
             "single-label container name; refusing a foreign fetch target"
@@ -354,6 +370,22 @@ class Seeder:
             )
         else:
             package_state = "reused"
+        # The token must belong to the fixture user before anything
+        # is created or pushed: a token for another login would seed
+        # into (or refuse against) the wrong account's namespace.
+        status, body = self.gitea_fetch("/api/v1/user")
+        if status != 200:
+            raise SeedError(
+                f"GET /api/v1/user returned {status}; refusing to seed "
+                "with an unverified Gitea token")
+        try:
+            login = json.loads(body).get("login")
+        except (json.JSONDecodeError, AttributeError) as err:
+            raise SeedError("GET /api/v1/user returned unreadable JSON") from err
+        if login != self.gitea_user:
+            raise SeedError(
+                f"Gitea token belongs to {login!r}, not {self.gitea_user!r}; "
+                "refusing to seed")
         status, body = self.gitea_fetch(
             f"/api/v1/repos/{self.gitea_user}/{GIT_PACKAGE}")
         if status == 404:
@@ -639,12 +671,19 @@ def make_gitea_fetch(base, token_file):
 
 
 def _clean_env(home, extra):
+    # Hermetic: no inherited GEECTL_* credentials, proxy variables,
+    # or GIT_* state (GIT_DIR/GIT_CONFIG_*/credential helpers could
+    # redirect a loopback push or persist the askpass token), and
+    # no system/global git config (url rewrites in ~/.gitconfig
+    # must not move the fixture remote). Callers re-add exactly the
+    # variables they mean through `extra`.
     env = {
         key: value for key, value in os.environ.items()
-        if not key.upper().startswith("GEECTL_")
+        if not key.upper().startswith(("GEECTL_", "GIT_"))
         and key.lower() not in ("http_proxy", "https_proxy", "all_proxy")
     }
-    env.update({"HOME": home, "XDG_CONFIG_HOME": home, "XDG_STATE_HOME": home})
+    env.update({"HOME": home, "XDG_CONFIG_HOME": home, "XDG_STATE_HOME": home,
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
     env.update(extra)
     return env
 
@@ -697,27 +736,34 @@ def make_gitea_run(geectl, base, token_file, home):
     return run
 
 
-def make_git_seed(gitea_base, token_file, gitea_user, home):
+def make_git_seed(gitea_base, token_file, gitea_user, home, push_url=None):
     """Push the git fixture over loopback; return the HEAD sha.
 
     The token reaches git through an askpass script in the seed's
     temp home (0700, removed with it), never on a command line or in
     a printed URL. An existing repo is cloned and only recommitted
     when the fixture files differ, so re-seeding is a no-op push.
+    Only two repo shapes are ours -- empty, or already seeded on
+    the fixture branch with exactly the fixture files as regular
+    blobs; foreign branches, tags, extra tracked files, or
+    non-regular entries refuse before any fixture file is written
+    (a symlinked fixture path must never be followed). push_url is
+    a test seam for a local bare repo; production derives it from
+    the validated loopback Gitea base.
     """
     def git_seed(files):
         workdir = tempfile.mkdtemp(prefix="consumer-harness-git-", dir=home)
         askpass = os.path.join(workdir, "askpass.sh")
         with open(askpass, "w", encoding="utf-8") as handle:
             handle.write("#!/bin/sh\n")
-            handle.write(f"cat '{token_file}'\n")
+            handle.write(f"cat {shlex.quote(os.path.abspath(token_file))}\n")
         os.chmod(askpass, 0o700)
         env = _clean_env(home, {
             "GIT_ASKPASS": askpass,
             "GIT_TERMINAL_PROMPT": "0",
         })
         pins = ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
-                "-c", "push.gpgsign=false"]
+                "-c", "push.gpgsign=false", "-c", "credential.helper="]
 
         def git(*args, cwd=None):
             proc = subprocess.run(
@@ -730,14 +776,54 @@ def make_git_seed(gitea_base, token_file, gitea_user, home):
                     f"{proc.stderr.strip()[-500:]}")
             return proc.stdout.strip()
 
-        parts = urlsplit(gitea_base)
-        push_url = (f"{parts.scheme}://{gitea_user}@{parts.netloc}"
-                    f"/{gitea_user}/{GIT_PACKAGE}.git")
+        url = push_url
+        if url is None:
+            parts = urlsplit(gitea_base)
+            url = (f"{parts.scheme}://{gitea_user}@{parts.netloc}"
+                   f"/{gitea_user}/{GIT_PACKAGE}.git")
         clone_dir = os.path.join(workdir, "repo")
-        git("clone", push_url, clone_dir)
-        # An empty repo clones with an unborn HEAD on the host git
-        # default branch; pin the fixture branch before committing.
-        git("checkout", "-B", GIT_BRANCH, cwd=clone_dir)
+        git("clone", url, clone_dir)
+        remote = {
+            branch.removeprefix("origin/")
+            for branch in git(
+                "for-each-ref", "--format=%(refname:short)",
+                "refs/remotes/origin", cwd=clone_dir).splitlines()
+            if branch and branch not in ("origin", "origin/HEAD")
+        }
+        if remote and remote != {GIT_BRANCH}:
+            raise SeedError(
+                f"seed repo branches {sorted(remote)} are not the fixture "
+                f"branch {GIT_BRANCH!r}; refusing foreign state")
+        if remote:
+            git("checkout", GIT_BRANCH, cwd=clone_dir)
+        else:
+            # An empty repo clones with an unborn HEAD on the host
+            # git default branch; pin the fixture branch.
+            git("checkout", "-B", GIT_BRANCH, cwd=clone_dir)
+        tags = git("tag", "--list", cwd=clone_dir)
+        if tags:
+            raise SeedError(
+                f"seed repo carries foreign tags {tags.splitlines()}; "
+                "refusing foreign state")
+        if remote:
+            entries = {}
+            for entry in git("ls-tree", "-r", "-z", "HEAD",
+                             cwd=clone_dir).split("\0"):
+                if not entry:
+                    continue
+                meta, _, name = entry.partition("\t")
+                entries[name] = meta.split(" ")[0]
+            extra = sorted(set(entries) - set(files))
+            if extra:
+                raise SeedError(
+                    f"seed repo carries foreign files {extra}; "
+                    "refusing foreign state")
+            bad = {name: mode for name, mode in entries.items()
+                   if mode != "100644"}
+            if bad:
+                raise SeedError(
+                    f"seed repo entries {bad} are not regular files; "
+                    "refusing foreign state")
         git("config", "user.name", "geectl consumer harness", cwd=clone_dir)
         git("config", "user.email", "geectl@test.invalid", cwd=clone_dir)
         for name, content in files.items():

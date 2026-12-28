@@ -91,6 +91,16 @@ validate_inputs() {
     esac
     validate_name CONSUMER_HARNESS_GITEA_CONTAINER "$GITEA_CONTAINER"
     validate_name CONSUMER_HARNESS_GITEA_VOLUME "$GITEA_VOLUME"
+    # The container name is the scmsync bridge hostname: a dotted,
+    # pure-numeric, or hex name is an address spelling to a
+    # resolver, not this stack's Gitea (seed.py refuses it too,
+    # but only after provisioning).
+    if [[ "$GITEA_CONTAINER" == *.* ]]; then
+        fail "CONSUMER_HARNESS_GITEA_CONTAINER must be a single label, got: $GITEA_CONTAINER"
+    fi
+    if [[ "$GITEA_CONTAINER" =~ ^[0-9]+$ || "$GITEA_CONTAINER" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+        fail "CONSUMER_HARNESS_GITEA_CONTAINER must not be a numeric/hex IP spelling, got: $GITEA_CONTAINER"
+    fi
     case "$WORKER" in
         0|1) ;;
         *) fail "CONSUMER_HARNESS_WORKER must be 0 or 1, got: $WORKER" ;;
@@ -207,10 +217,18 @@ seed() {
     # atomically at 0600; the Gitea token stays in its own 0600
     # file. Values are %q-quoted so a repo path with spaces still
     # sources, and the tmp file is removed on any failure.
-    local request_id tmp_env
+    local request_id git_head tmp_env
     request_id="$(printf '%s' "$seed_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["request_id"])')"
+    git_head="$(printf '%s' "$seed_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["git"]["head"])')"
     case "$request_id" in
         ''|*[!0-9]*) fail "seed returned a non-numeric request id: $request_id" ;;
+    esac
+    case "$git_head" in
+        ''|*[!0-9a-f]*) fail "seed returned a non-hex git head: $git_head" ;;
+    esac
+    case "${#git_head}" in
+        40|64) ;;
+        *) fail "seed returned a git head of unexpected length: $git_head" ;;
     esac
     tmp_env="$(mktemp "$(dirname "$ENV_FILE")/.env.local.XXXXXX")"
     local tmp_env_quoted
@@ -236,6 +254,7 @@ seed() {
         printf 'CONSUMER_HARNESS_SEED_PACKAGES=%q\n' "consumer-pkg-a,consumer-pkg-b,consumer-pkg-c"
         printf 'CONSUMER_HARNESS_GIT_PACKAGE=%q\n' "consumer-devel/consumer-pkg-git"
         printf 'CONSUMER_HARNESS_GIT_REPO=%q\n' "geectl/consumer-pkg-git"
+        printf 'CONSUMER_HARNESS_GIT_HEAD=%q\n' "$git_head"
         printf 'CONSUMER_HARNESS_WORKER=%q\n' "$WORKER"
         if [ "$WORKER" = "1" ]; then
             printf 'CONSUMER_HARNESS_BUILD_REPOSITORY=%q\n' "consumer-devel/standard/$ARCH"
