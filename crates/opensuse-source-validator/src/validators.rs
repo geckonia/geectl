@@ -1336,15 +1336,19 @@ fn judge_patch(name: &str, bytes: &[u8]) -> ByteOutcome {
 /// a line, a context-diff hunk with both ranges and their
 /// body lines, a normal-diff command with the `<`/`>` lines
 /// its ranges name, a git binary patch with its literal/delta
-/// block, or a complete git mode/rename/copy change (a new
-/// or deleted empty file is its mode line alone). A header,
-/// banner, or half a pair with no body modifies nothing and
-/// carries no diff. Lines are read lossily; a diff header is
-/// ASCII in every plausible shape.
+/// block, or a complete git mode/rename/copy change. A new
+/// or deleted empty file is its mode line (and index line)
+/// alone: a content header after the mode line makes the
+/// file non-empty, and its hunk must then complete like
+/// any other — a truncated hunk after a creation or
+/// deletion mode line carries no diff. A header, banner,
+/// or half a pair with no body modifies nothing and
+/// carries no diff. Lines are read lossily; a diff header
+/// is ASCII in every plausible shape.
 fn patch_carries_diff(bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(bytes);
     let mut scan = PatchDiffScan::default();
-    text.lines().any(|line| scan.feed(line))
+    text.lines().any(|line| scan.feed(line)) || scan.finish()
 }
 
 /// The pending-shape state of `patch_carries_diff`: at most
@@ -1361,6 +1365,11 @@ struct PatchDiffScan {
     /// `new mode` after `old mode`, the `rename to` after
     /// `rename from`, the `copy to` after `copy from`.
     git_pair: Option<&'static str>,
+    /// A `new file mode` / `deleted file mode` line
+    /// stands: the empty creation or deletion completes
+    /// when the file section ends, but a content header
+    /// after it opens the hunk that must complete.
+    git_empty_file: bool,
     unified: Option<UnifiedHunk>,
     context: Option<ContextHunk>,
     normal: Option<NormalHunk>,
@@ -1454,7 +1463,36 @@ impl PatchDiffScan {
         {
             return true;
         }
+        if self.git_empty_file {
+            if line.starts_with("index ") {
+                // The empty file's index line: the
+                // creation or deletion still stands alone.
+                return false;
+            }
+            self.git_empty_file = false;
+            if line.starts_with("--- ")
+                || line.starts_with("---\t")
+                || line.starts_with("+++ ")
+                || line.starts_with("+++\t")
+                || line.starts_with("@@")
+                || line == "GIT binary patch"
+            {
+                // A content header: the file is not empty,
+                // and the shape it opens must complete.
+                return self.feed_fresh(line);
+            }
+            // The file section ended on the mode line
+            // alone: the empty creation or deletion.
+            return true;
+        }
         self.feed_fresh(line)
+    }
+
+    /// Whether the bytes end on a complete shape no line
+    /// completed: the empty creation or deletion whose
+    /// mode line ends the patch.
+    fn finish(&self) -> bool {
+        self.git_empty_file
     }
 
     /// Read a line with no shape open.
@@ -1467,10 +1505,10 @@ impl PatchDiffScan {
         }
         if self.git_header {
             // A complete metadata change: a mode, rename,
-            // or copy pair, or the creation/deletion of an
-            // empty file, which is its mode line alone.
-            // Half a pair opens the pending state and
-            // carries nothing by itself.
+            // or copy pair. The creation/deletion of an
+            // empty file opens the pending state its
+            // section end completes. Half a pair opens the
+            // pending state and carries nothing by itself.
             for (opening, pair) in [
                 ("old mode ", "new mode "),
                 ("rename from ", "rename to "),
@@ -1482,7 +1520,8 @@ impl PatchDiffScan {
                 }
             }
             if line.starts_with("new file mode ") || line.starts_with("deleted file mode ") {
-                return true;
+                self.git_empty_file = true;
+                return false;
             }
         }
         if line == "GIT binary patch" {
@@ -4413,11 +4452,17 @@ fn ends_in_quote(line: &str) -> bool {
 /// span opens no continuation, a straddling or unclosed one
 /// is plain macro text, and a comment tail carries no quote
 /// state. The one judgement that reads past its segment is
-/// a quote opening inside a macro span, whose inert/plain
-/// reading depends on the rest of the line; feeding such a
-/// quote marks the scan invalid for reuse across segments
-/// and the caller rescans the joined line whole, exactly as
-/// before, for that exotic shape.
+/// a quote inside a macro span whose inert/plain reading
+/// appending could reverse (no closing quote in the fed
+/// text, the span ending under neither reading or only
+/// the plain one, a carried shell context, the simulation
+/// budget); the scanner marks that judgement unsettled,
+/// feeding it marks the scan invalid for reuse across
+/// segments, and the caller rescans the joined line whole,
+/// exactly as before, for that exotic shape. A quote that
+/// settles where it stands — balanced inside a macro that
+/// closes in the fed text, plain-segment, shell, or
+/// escaped — extends by segment like any other text.
 #[derive(Default)]
 struct QuoteScan {
     scanner: Option<ScannerState>,
@@ -4426,10 +4471,11 @@ struct QuoteScan {
     comment: bool,
     /// The next character is consumed with an opener.
     skip_next: bool,
-    /// A quote opened inside a macro span: the state is
-    /// exact for the text fed so far, but appending more
-    /// text could have judged that quote differently, so
-    /// the scan must not be extended.
+    /// An unsettled quote judgement stands in the fed
+    /// text: the state is exact for the text fed so far,
+    /// but appending more text could have judged that
+    /// quote differently, so the scan must not be
+    /// extended.
     invalid: bool,
     /// The last character fed, for the boundary judgement
     /// when a segment appends.
@@ -4441,17 +4487,18 @@ impl QuoteScan {
         if self.comment || self.invalid {
             return;
         }
+        if let Some(scanner) = &mut self.scanner {
+            // Extending over an appended segment: the
+            // quote-simulation budget grows with the line,
+            // as a whole-line scan's budget would.
+            scanner.grow_quote_sim_budget(text.len());
+        }
         let scanner = self.scanner.get_or_insert_with(ScannerState::span);
         for (at, c) in text.char_indices() {
             if self.skip_next {
                 self.skip_next = false;
                 self.last_fed = Some(c);
                 continue;
-            }
-            if matches!(c, '\'' | '"') && scanner.in_macro() {
-                // Exact for the text fed in this call; the
-                // scan only must not be extended later.
-                self.invalid = true;
             }
             let rest = &text[at + c.len_utf8()..];
             let step = scanner.step(c, rest, rest.chars().next());
@@ -4468,6 +4515,9 @@ impl QuoteScan {
                 _ => {}
             }
         }
+        // Exact for the text fed in this call; an
+        // unsettled judgement only bars extending later.
+        self.invalid = scanner.quote_unsettled();
     }
 
     /// Whether appending `delta` could judge the boundary
@@ -6357,9 +6407,16 @@ fn define_fact(trimmed: &str, token: &str, token_terminated: bool) -> Option<boo
         // from the token alone keeps a single token grown
         // by thousands of continuations off the square of
         // its length.
-        let could_complete = "%define".starts_with(token)
-            || "%global".starts_with(token)
-            || token.starts_with("%define-");
+        // The splice pops one trailing backslash before
+        // the appended segment lands, so the token minus
+        // that backslash is what the segment completes:
+        // `%define\` + ` foo` and a keyword split
+        // mid-spelling spell the definition the joined
+        // text carries.
+        let spliced = token.strip_suffix('\\').unwrap_or(token);
+        let could_complete = "%define".starts_with(spliced)
+            || "%global".starts_with(spliced)
+            || spliced.starts_with("%define-");
         return (!could_complete).then_some(false);
     }
     if is_define_line(trimmed) {
@@ -7473,17 +7530,37 @@ impl FilesDefinitions {
     }
 }
 
+/// The forms one macro reference stands in: braced
+/// `%{name}`, conditional `%{?name}`, parametric-call
+/// `%{name ...}`, and bare `%name` ending where the name
+/// ends.
+#[derive(Clone, Copy, Default)]
+struct ReferenceForms {
+    braced: bool,
+    conditional: bool,
+    parametric: bool,
+    bare: bool,
+}
+
+impl ReferenceForms {
+    fn merge(&mut self, other: ReferenceForms) {
+        self.braced |= other.braced;
+        self.conditional |= other.conditional;
+        self.parametric |= other.parametric;
+        self.bare |= other.bare;
+    }
+}
+
 /// The macro names `text` references in a form the
-/// expansion judges: braced `%{name}`, conditional
-/// `%{?name}`, parametric-call `%{name ...}`, and bare
-/// `%name` ending where the name ends. A conditional value
-/// form (`%{?name:value}`) references no expansion here,
-/// exactly as the substring checks it replaces read it.
-/// Each name stands once, in first-reference order.
-fn referenced_macro_names(text: &str) -> Vec<&str> {
+/// expansion judges, with the forms each stands in. A
+/// conditional value form (`%{?name:value}`) references no
+/// expansion here, exactly as the substring checks it
+/// replaces read it. Each name stands once, in
+/// first-reference order.
+fn referenced_macro_forms(text: &str) -> Vec<(&str, ReferenceForms)> {
     let bytes = text.as_bytes();
-    let mut names: Vec<&str> = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut names: Vec<(&str, ReferenceForms)> = Vec::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] != b'%' {
@@ -7508,28 +7585,140 @@ fn referenced_macro_names(text: &str) -> Vec<&str> {
             cursor += 1;
         }
         if cursor > name_start {
-            let referenced = if braced {
+            let forms = if braced {
                 match bytes.get(cursor) {
-                    Some(b'}') => true,
+                    Some(b'}') if conditional => Some(ReferenceForms {
+                        conditional: true,
+                        ..ReferenceForms::default()
+                    }),
+                    Some(b'}') => Some(ReferenceForms {
+                        braced: true,
+                        ..ReferenceForms::default()
+                    }),
                     // A parametric call; the conditional
                     // spelling with a space is no form the
                     // expansion reads.
-                    Some(b' ' | b'\t') => !conditional,
-                    _ => false,
+                    Some(b' ' | b'\t') if !conditional => Some(ReferenceForms {
+                        parametric: true,
+                        ..ReferenceForms::default()
+                    }),
+                    _ => None,
                 }
             } else {
-                true
+                Some(ReferenceForms {
+                    bare: true,
+                    ..ReferenceForms::default()
+                })
             };
-            if referenced {
+            if let Some(forms) = forms {
                 let name = &text[name_start..cursor];
-                if seen.insert(name) {
-                    names.push(name);
+                match seen.get(name) {
+                    Some(&at) => names[at].1.merge(forms),
+                    None => {
+                        seen.insert(name, names.len());
+                        names.push((name, forms));
+                    }
                 }
             }
         }
         at += 1;
     }
     names
+}
+
+/// The macro names `text` references, each once, in
+/// first-reference order.
+fn referenced_macro_names(text: &str) -> Vec<&str> {
+    referenced_macro_forms(text)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Whether a reference to `name` in one of `forms` stands
+/// in `text` as written: the braced, conditional, and
+/// parametric spellings as substrings, the bare spelling
+/// ending where the name ends. A form derived from a
+/// substituted value can fail to stand when the value's
+/// tail merges with the text after it (`%foo` before
+/// `bar` is a reference to `foobar`, not `foo`).
+fn reference_stands(text: &str, name: &str, forms: ReferenceForms) -> bool {
+    (forms.braced && text.contains(&format!("%{{{name}}}")))
+        || (forms.conditional && text.contains(&format!("%{{?{name}}}")))
+        || (forms.parametric
+            && (text.contains(&format!("%{{{name} ")) || text.contains(&format!("%{{{name}\t"))))
+        || (forms.bare && {
+            let bare = format!("%{name}");
+            text.match_indices(&bare).any(|(at, _)| {
+                let after = &text[at + bare.len()..];
+                after.is_empty()
+                    || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+        })
+}
+
+/// Substitute `value` for every braced, conditional, and
+/// bare reference to `name` in `text` in one scan, or
+/// `None` when the result would exceed the expansion
+/// budget. The budget check runs before each append that
+/// could pass it for good — the text still to copy can
+/// only shrink by its own length under later
+/// substitutions in this scan — so no oversized
+/// allocation stands. The second element says whether
+/// any reference stood to substitute.
+fn replace_defined_macro(text: &str, name: &str, value: &str) -> Option<(String, bool)> {
+    let bytes = text.as_bytes();
+    let mut rebuilt = String::with_capacity(text.len().min(FILES_ENTRY_EXPANSION_BUDGET));
+    let mut copied = 0;
+    let mut substituted = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'%' {
+            at += 1;
+            continue;
+        }
+        let mut cursor = at + 1;
+        let braced = bytes.get(cursor) == Some(&b'{');
+        if braced {
+            cursor += 1;
+            if bytes.get(cursor) == Some(&b'?') {
+                cursor += 1;
+            }
+        }
+        let name_start = cursor;
+        while bytes
+            .get(cursor)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            cursor += 1;
+        }
+        let end = if &text[name_start..cursor] != name {
+            None
+        } else if braced {
+            (bytes.get(cursor) == Some(&b'}')).then_some(cursor + 1)
+        } else {
+            // The name read maximally, so it ends where
+            // the macro name ends.
+            Some(cursor)
+        };
+        let Some(end) = end else {
+            at += 1;
+            continue;
+        };
+        rebuilt.push_str(&text[copied..at]);
+        if rebuilt.len() + value.len() > FILES_ENTRY_EXPANSION_BUDGET + (text.len() - end) {
+            return None;
+        }
+        rebuilt.push_str(value);
+        copied = end;
+        substituted = true;
+        at = end;
+    }
+    rebuilt.push_str(&text[copied..]);
+    if rebuilt.len() > FILES_ENTRY_EXPANSION_BUDGET {
+        return None;
+    }
+    Some((rebuilt, substituted))
 }
 
 /// Whether `rest` opens a definition construct spelling:
@@ -7545,6 +7734,39 @@ fn is_definition_construct(rest: &str) -> bool {
     ]
     .iter()
     .any(|keyword| rest.starts_with(keyword))
+}
+
+/// For each byte position of `text`, whether an
+/// `%{expand:` frame stands open there, judged by the
+/// shared scanner model in macro-text mode — a comment or
+/// shell quote outside a span carries no state (rpm
+/// expands macros there), while a quoted or nested closer
+/// inside the span ends nothing early. The state recorded
+/// at a position is the state before its character feeds,
+/// so a construct standing inside the frame reads open
+/// and one standing after its closing brace reads closed.
+fn expand_positions(text: &str) -> Vec<bool> {
+    let mut positions = vec![false; text.len()];
+    let mut scanner = ScannerState::macro_only();
+    let mut skip_next = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        positions[at] = scanner.in_expand();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let rest = &text[at + c.len_utf8()..];
+        let next = chars.peek().map(|&(_, next)| next);
+        match scanner.step(c, rest, next) {
+            ScanStep::MacroOpen
+            | ScanStep::PlainMacroOpen
+            | ScanStep::ShellOpen(_)
+            | ScanStep::EscapedPercent => skip_next = true,
+            _ => {}
+        }
+    }
+    positions
 }
 
 /// Scan one spec's `%files` sections over the document model:
@@ -7629,7 +7851,11 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
     // reads them; `%global` with options (rpm errors, but
     // the name must not hide) retries through `%define`.
     for (text, truncated) in &logical {
-        let expand_at = text.find("%{expand:");
+        // Where an `%{expand:` frame stands open, by byte
+        // position: a literal-percent definition inside
+        // one is rescanned, one after its closing brace
+        // is literal text. No expand opener, no scan.
+        let in_expand = text.contains("%{expand:").then(|| expand_positions(text));
         // The length of the percent run ending at the
         // previous percent, for the parity judgement
         // below without rescanning the run per percent.
@@ -7655,7 +7881,9 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
                 // rescanned, so the literal-percent form
                 // defines there after all; that shape is
                 // unjudgeable rather than a silent pass.
-                if is_definition_construct(rest) && expand_at.is_some_and(|expand| expand < at) {
+                if is_definition_construct(rest)
+                    && in_expand.as_ref().is_some_and(|positions| positions[at])
+                {
                     scan.add_unjudgeable(
                         "a definition inside an %expand could redefine a directory macro",
                     );
@@ -8319,67 +8547,55 @@ fn judge_files_entry(
     // exactly as a walk over every definition read it,
     // without the walk.
     for _ in 0..8 {
-        let mut pending: std::collections::BTreeSet<usize> = referenced_macro_names(&expanded)
-            .iter()
-            .filter_map(|name| definitions.index.get(*name).copied())
-            .collect();
+        let mut pending: std::collections::BTreeMap<usize, ReferenceForms> =
+            referenced_macro_forms(&expanded)
+                .into_iter()
+                .filter_map(|(name, forms)| definitions.index.get(name).map(|&at| (at, forms)))
+                .collect();
         let mut visited: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         let mut changed = false;
-        while let Some(at) = pending.pop_first() {
+        while let Some((at, forms)) = pending.pop_first() {
             if !visited.insert(at) {
                 continue;
             }
             let (name, value) = &definitions.defined[at];
-            let braced = format!("%{{{name}}}");
-            // The conditional reference `%{?name}` expands to
-            // the defined value exactly as `%{name}` does; the
-            // conditional-literal form `%{?name:value}` is a
-            // different shape and stays for its own check.
-            let conditional = format!("%{{?{name}}}");
-            let bare = format!("%{name}");
-            let uses_braced = expanded.contains(&braced)
-                || expanded.contains(&conditional)
-                || expanded.contains(&format!("%{{{name} "))
-                || expanded.contains(&format!("%{{{name}\t"));
-            let uses_bare = expanded.match_indices(&bare).any(|(at, _)| {
-                let after = &expanded[at + bare.len()..];
-                after.is_empty()
-                    || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            });
-            if !uses_braced && !uses_bare {
-                continue;
+            // A parametric call of a definition, or a
+            // definition with no single value, is
+            // unjudgeable where the reference stands in
+            // the entry as written; a form derived from a
+            // substituted value whose tail merged with the
+            // following text stands nowhere.
+            if (forms.parametric || value.is_none()) && reference_stands(&expanded, name, forms) {
+                return FilesEntryVerdict::Unjudgeable;
             }
             let Some(value) = value else {
+                continue;
+            };
+            let Some((next, substituted)) = replace_defined_macro(&expanded, name, value) else {
                 return FilesEntryVerdict::Unjudgeable;
             };
-            if expanded.contains(&format!("%{{{name} "))
-                || expanded.contains(&format!("%{{{name}\t"))
-            {
-                // A parametric call `%{mydir x}` of a plain
-                // definition has no single expansion here.
-                return FilesEntryVerdict::Unjudgeable;
+            if !substituted {
+                continue;
             }
-            let Some(next) = replace_within_budget(&expanded, &braced, value) else {
-                return FilesEntryVerdict::Unjudgeable;
-            };
-            let Some(next) = replace_within_budget(&next, &conditional, value) else {
-                return FilesEntryVerdict::Unjudgeable;
-            };
-            let Some(next) = replace_bare_macro_within_budget(&next, &bare, value) else {
-                return FilesEntryVerdict::Unjudgeable;
-            };
             expanded = next;
             changed = true;
             // A reference this expansion introduces to a
             // later definition expands in this pass; one
             // to an earlier or visited definition waits
-            // for the next.
-            for name in referenced_macro_names(&expanded) {
-                if let Some(&introduced) = definitions.index.get(name)
+            // for the next. The introduced references
+            // derive from the substituted value alone, so
+            // an entry referencing thousands of
+            // definitions is not rescanned whole per
+            // visited macro.
+            for (introduced_name, introduced_forms) in referenced_macro_forms(value) {
+                if let Some(&introduced) = definitions.index.get(introduced_name)
                     && introduced > at
                     && !visited.contains(&introduced)
                 {
-                    pending.insert(introduced);
+                    pending
+                        .entry(introduced)
+                        .or_default()
+                        .merge(introduced_forms);
                 }
             }
         }
@@ -8391,16 +8607,15 @@ fn judge_files_entry(
     // a cycle or a chain past the pass bound: unjudgeable,
     // braced forms first, exactly as the checks below
     // order them.
-    let referenced_defined: Vec<&str> = referenced_macro_names(&expanded)
+    let referenced_defined: Vec<ReferenceForms> = referenced_macro_forms(&expanded)
         .into_iter()
-        .filter(|name| definitions.index.contains_key(*name))
+        .filter(|(name, _)| definitions.index.contains_key(*name))
+        .map(|(_, forms)| forms)
         .collect();
-    if referenced_defined.iter().any(|name| {
-        expanded.contains(&format!("%{{{name}}}"))
-            || expanded.contains(&format!("%{{?{name}}}"))
-            || expanded.contains(&format!("%{{{name} "))
-            || expanded.contains(&format!("%{{{name}\t"))
-    }) {
+    if referenced_defined
+        .iter()
+        .any(|forms| forms.braced || forms.conditional || forms.parametric)
+    {
         return FilesEntryVerdict::Unjudgeable;
     }
     // The pre-expansion checks reapply to the expanded
@@ -8412,13 +8627,7 @@ fn judge_files_entry(
     if conditional_literal_forbidden(&expanded) {
         return FilesEntryVerdict::Forbidden;
     }
-    if referenced_defined.iter().any(|name| {
-        let bare = format!("%{name}");
-        expanded.match_indices(&bare).any(|(at, _)| {
-            let after = &expanded[at + bare.len()..];
-            after.is_empty() || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        })
-    }) {
+    if referenced_defined.iter().any(|forms| forms.bare) {
         return FilesEntryVerdict::Unjudgeable;
     }
     for (_, value, braced, conditional, bare) in FILES_DIR_MACROS {
@@ -11688,6 +11897,28 @@ mod tests {
             "source-files cross-check took {:?}",
             start.elapsed()
         );
+        // Segment patterns: no literal prefix, a suffix
+        // every file shares, and the discriminating text
+        // in the middle. Candidate generation reads the
+        // segment, so this stays near-linear too instead
+        // of verifying every file per entry.
+        let mut spec = String::from("Name: foo\nVersion: 1.0\n");
+        let mut files = Vec::new();
+        for i in 0..10000 {
+            spec.push_str(&format!("Source{i}: %{{other}}mid{i}%{{other}}.tar.gz\n"));
+            files.push((format!("xmid{i}y.tar.gz"), String::new()));
+        }
+        spec.push_str("%description\nFoo.\n");
+        files.push(("foo.spec".to_string(), spec));
+        let view = EffectivePackage::new(files);
+        let start = std::time::Instant::now();
+        let findings = SourceFilesValidator.validate(&view, None, ValidationCtx::default());
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "segment cross-check took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -13270,6 +13501,38 @@ mod tests {
             has_rule(&rules, Severity::Error, "patch-undefined"),
             "quoted closer inside macro ends nothing early: {rules:?}"
         );
+    }
+
+    #[test]
+    fn define_keyword_split_by_continuation_joins_its_body() {
+        // The splice pops the trailing backslash, so a
+        // definition keyword split by the continuation
+        // (%define\\, a split keyword, %global\\) is the
+        // definition the joined text spells: its body
+        // lines join, a %changelog-shaped body line stops
+        // nothing, and the application after the body
+        // joins its own split number.
+        for head in [
+            "%define foo %{expand:",
+            "%define\\\n foo %{expand:",
+            "%def\\\nine foo %{expand:",
+            "%global\\\n foo %{expand:",
+            "%glo\\\nbal foo %{expand:",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{head}\n%changelog\n}}\n%patch\\\n0 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{head:?} applies: {rules:?}"
+            );
+            let skipped = skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !skipped.iter().any(|line| line.contains("patches-applied")),
+                "{head:?} judged, not skipped: {skipped:?}"
+            );
+        }
     }
 
     #[test]
@@ -15986,6 +16249,35 @@ mod tests {
                 "{define} judged, not skipped: {skipped:?}"
             );
         }
+        // A literal definition after a closed %expand
+        // stands outside it: the expansion result is not
+        // rescanned, so nothing defines and the distro
+        // value judges clean. A quoted closer inside the
+        // expand ends nothing early, and a nested expand
+        // closes with its own brace.
+        for define in [
+            "%{expand:foo} %%define _mandir /usr/man",
+            "%{expand:%{foo}} %%define _mandir /usr/man",
+            "%{expand:echo '}'} %%define _mandir /usr/man",
+            "%{?with_x:%{expand:foo}} %%define _mandir /usr/man",
+            "Summary: %{expand:foo} %%define _mandir /usr/man",
+            "# %{expand:foo} %%define _mandir /usr/man",
+            "%{expand:{a,b}} %%define _mandir /usr/man",
+        ] {
+            let spec = format!("{define}\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                "{define} passes: {rules:?}"
+            );
+            let skipped = skipped_lines(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                !skipped
+                    .iter()
+                    .any(|line| line.contains("forbidden-files-paths")),
+                "{define} judged, not skipped: {skipped:?}"
+            );
+        }
         // Forbidden spellings outside %files are not file entries.
         let spec = format!(
             "{FILES_SPEC_HEAD}%install\ninstall -d %{{buildroot}}/usr/man/man1\n%files\n%{{_bindir}}/foo\n%changelog\n- moved out of /usr/man/man1\n"
@@ -16143,6 +16435,24 @@ mod tests {
                     "%{{expand:%%define _mandir /usr/man}}\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n"
                 ),
             ),
+            (
+                "literal definition inside a second expand",
+                format!(
+                    "%{{expand:foo}} %{{expand:%%define _mandir /usr/man}}\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n"
+                ),
+            ),
+            (
+                "literal definition inside an unclosed expand",
+                format!(
+                    "%{{expand: %%define _mandir /usr/man\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n"
+                ),
+            ),
+            (
+                "literal definition inside a nested expand",
+                format!(
+                    "%{{?with_x:%{{expand:%%define _mandir /usr/man}}}}\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n"
+                ),
+            ),
         ] {
             let skipped = skipped_lines(&spec, &["foo-1.0.tar.gz"]);
             assert!(
@@ -16218,6 +16528,21 @@ mod tests {
                 .any(|line| line.starts_with("skipped: forbidden-files-paths:")),
             "reverse chain reports skipped: {skipped:?}"
         );
+        // A bare reference at a substituted value's tail
+        // merges with the text after it: `%foo` before
+        // `bar` references `foobar`, never `foo`, in
+        // either definition order.
+        for defines in [
+            "%define foo /usr/man\n%define x %foo\n",
+            "%define x %foo\n%define foo /usr/man\n",
+        ] {
+            let spec = format!("{defines}{FILES_SPEC_HEAD}%files\n%{{x}}bar/foo.1.gz\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                "merged bare reference names no forbidden path: {rules:?}"
+            );
+        }
     }
 
     #[test]
@@ -16247,6 +16572,39 @@ mod tests {
             start.elapsed() < std::time::Duration::from_secs(10),
             "forbidden scan took {:?}",
             start.elapsed()
+        );
+        // One entry referencing thousands of definitions:
+        // introduced references derive from each
+        // substituted value, so the entry is not rescanned
+        // whole per visited macro. The expansion passes
+        // the entry budget and reports skipped.
+        let mut spec = String::from(FILES_SPEC_HEAD);
+        for i in 0..5000 {
+            spec.push_str(&format!("%define dir{i} /usr/share/foo{i}\n"));
+        }
+        spec.push_str("%files\n");
+        for i in 0..5000 {
+            spec.push_str(&format!("%{{dir{i}}}"));
+        }
+        spec.push('\n');
+        let view = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), spec),
+            ("foo-1.0.tar.gz".to_string(), String::new()),
+        ]);
+        let start = std::time::Instant::now();
+        let findings = ForbiddenFilesPathsValidator.validate(&view, None, ValidationCtx::default());
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "many-reference entry took {:?}",
+            start.elapsed()
+        );
+        let skipped = ForbiddenFilesPathsValidator.skipped(&view, None, ValidationCtx::default());
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line.starts_with("skipped: forbidden-files-paths:")),
+            "over-budget entry reports skipped: {skipped:?}"
         );
     }
 
@@ -16655,6 +17013,15 @@ mod tests {
             (
                 "quote",
                 "echo \"start\n",
+                "word more text here\n",
+                "end\"\n",
+            ),
+            (
+                // A balanced quote inside a closed macro on
+                // the head line settles there; the open
+                // quote after it still joins by segment.
+                "macro-quote",
+                "echo %{foo 'a'} \"start\n",
                 "word more text here\n",
                 "end\"\n",
             ),
@@ -17553,6 +17920,29 @@ mod byte_content_tests {
                 "unified zero hunk",
                 &b"--- a/x\n+++ b/x\n@@ -0,0 +0,0 @@\n"[..],
             ),
+            (
+                // A creation whose content hunk is truncated
+                // is not the empty file its mode line alone
+                // would name.
+                "new file, truncated hunk",
+                &b"diff --git a/x b/x\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n"[..],
+            ),
+            (
+                "deleted file, truncated hunk",
+                &b"diff --git a/x b/x\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n"[..],
+            ),
+            (
+                "new file, binary block truncated",
+                &b"diff --git a/x b/x\nnew file mode 100644\nindex 0000000..1111111\nGIT binary patch\nliteral 3\n"[..],
+            ),
+            (
+                "deleted file, old header only",
+                &b"diff --git a/x b/x\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/x\n"[..],
+            ),
+            (
+                "new file, header pair only",
+                &b"diff --git a/x b/x\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/x\n"[..],
+            ),
         ] {
             assert_eq!(
                 rules(&[("fix.patch", bytes)]),
@@ -17580,6 +17970,22 @@ mod byte_content_tests {
             (
                 "deleted empty file",
                 &b"diff --git a/x b/x\ndeleted file mode 100644\n"[..],
+            ),
+            (
+                "new empty file with index",
+                &b"diff --git a/x b/x\nnew file mode 100644\nindex 0000000..e69de29\n"[..],
+            ),
+            (
+                "new file with content",
+                &b"diff --git a/x b/x\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+new\n"[..],
+            ),
+            (
+                "deleted file with content",
+                &b"diff --git a/x b/x\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"[..],
+            ),
+            (
+                "new empty file before next diff",
+                &b"diff --git a/x b/x\nnew file mode 100644\ndiff --git a/y b/y\nnew file mode 100644\n"[..],
             ),
             (
                 "binary delta block",
