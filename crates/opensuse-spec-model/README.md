@@ -7,7 +7,10 @@ like rpm — the canonical section name, and numbered-tag
 definitions), the line-indexed document model with comment
 blocks, conditional context, and the macro-span contract plus
 the single-line tag/directive readers over the same line types
-(`document`, re-exported from `spec`), the one RPM version
+(`document`, re-exported from `spec`), the literal prjconf
+grammar — line kinds, conditional recognition, macro
+definitions, bounded macro expansion and `%if` condition
+evaluation, fail-closed (`prjconf`) — the one RPM version
 ordering and typed EVR (`version`), and the mixed-encoding
 text decoding the model reads through (`text`).
 
