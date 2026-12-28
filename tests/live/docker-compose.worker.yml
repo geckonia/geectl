@@ -1,0 +1,37 @@
+# Build-worker override for the live OBS stack, loaded by
+# provision.sh only when LIVE_WORKER is set (and by teardown.sh
+# always, so `down` removes the worker with the project instead of
+# leaving it as an orphan). Never loaded by default: the worker is
+# a privileged container, and the API-only live tests do not need
+# one.
+#
+# One worker, one job at a time: the smallest shape that proves
+# build results locally (single arch -- the host arch -- on the
+# seed projects). The entry script (worker-entry.sh in this
+# directory, mounted read-only at /worker-harness) starts bs_worker
+# against the stack's backend reposerver with --nocodeupdate, so
+# the build code is the image's pinned obs-build, never fetched
+# from the reposerver mid-run.
+#
+# A manual compose run needs WORKER_HARNESS_DIR set to this
+# directory (provision.sh exports it); OBS_SOURCE_DIR is the OBS
+# checkout, as in docker-compose.yml.
+services:
+  worker:
+    image: registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/backend:latest
+    labels:
+      - geectl-live.checkout=${OBS_SOURCE_DIR:-./obs}
+    volumes:
+      - ${OBS_SOURCE_DIR:-./obs}:/obs:z
+      - ${WORKER_HARNESS_DIR:?set WORKER_HARNESS_DIR to the tests/live directory}:/worker-harness:ro,z
+    privileged: true
+    # The build root's namespace/device setup is denied by the
+    # default seccomp/AppArmor profiles; the worker is a local,
+    # loopback-only fixture, so both are unconfined here and
+    # nowhere else in the stack.
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    depends_on:
+      - backend
+    command: /bin/bash /worker-harness/worker-entry.sh

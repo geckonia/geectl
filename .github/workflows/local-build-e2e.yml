@@ -165,9 +165,10 @@ jobs:
           # Local runs leave it unset and build uncached, as before.
           LIVE_CACHE: "1"
           # Enables download-on-demand in the development backend
-          # (see tests/live/provision.sh): without it the scheduler
-          # never writes a doddata entry and the fixture repository
-          # never resolves.
+          # (see tests/live/provision.sh, which also starts the
+          # bs_dodup daemon and fails closed when it does not stay
+          # up): without it the scheduler never writes a doddata
+          # entry and the fixture repository never resolves.
           LIVE_ENABLE_DOD: "1"
           # Enables the download-on-demand payload cache (see
           # tests/live/docker-compose.dod-cache.yml): the backend's
@@ -178,34 +179,6 @@ jobs:
           DOD_CACHE: "1"
           DOD_CACHE_DIR: ${{ github.workspace }}/tests/live/dod-cache
         run: bash tests/live/provision.sh
-      # The development backend does not start the download-on-demand
-      # daemon, and the fixture project's repository is
-      # download-on-demand: without it the scheduler never fetches the
-      # repository metadata or the base RPMs, and the buildinfo never
-      # resolves. `exec -d` detaches the exec session; the daemon
-      # itself runs in the foreground.
-      - name: Start the download-on-demand daemon
-        run: $COMPOSE -f tests/live/docker-compose.yml exec -d backend /obs/src/backend/bs_dodup --logfile /srv/obs/log/bs_dodup.log
-      # Fail fast when the daemon did not start: `exec -d` returns 0
-      # once the process is spawned, so a daemon that dies at once
-      # (bad flag, unwritable log, already running) would otherwise
-      # surface only as a buildinfo timeout minutes later. The lock
-      # file exists only once the daemon passed option parsing, the
-      # log open, and lock acquisition — but it also survives a dead
-      # daemon, so the process itself is checked too.
-      - name: Check the download-on-demand daemon is running
-        run: |
-          for attempt in 1 2 3 4 5 6; do
-            if $COMPOSE -f tests/live/docker-compose.yml exec -T backend sh -c 'test -f /srv/obs/run/bs_dodup.lock && ps aux | grep -q "[b]s_dodup"'; then
-              echo "bs_dodup is running (lock file present, process alive)."
-              exit 0
-            fi
-            echo "waiting for bs_dodup (attempt $attempt/6)..."
-            sleep 5
-          done
-          echo "bs_dodup did not start: no lock file and live process after 30s" >&2
-          $COMPOSE -f tests/live/docker-compose.yml logs backend | tail -30 >&2
-          exit 1
       - name: Provision local-build fixture project
         env:
           GEECTL_LIVE_URL: http://127.0.0.1:3000

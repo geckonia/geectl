@@ -42,6 +42,14 @@
 #   bash tests/gitea/provision.sh
 #   (defaults: port 3001, user `geectl`, container `docker`)
 #   GITEA_PORT=3002 CONTAINER=podman bash tests/gitea/provision.sh
+#   GITEA_CONTAINER_NAME=stack-a-gitea GITEA_VOLUME_NAME=stack-a-gitea-data \
+#     GITEA_TOKEN_FILE=tests/gitea/.gitea-token-stack-a \
+#     GITEA_PORT=3002 bash tests/gitea/provision.sh
+#   (a parallel stack: its own container, volume and token file, so
+#   the stale-instance removal below can only ever remove its own
+#   instance. Defaults are the historical names, unchanged. The
+#   scmsync bridge name for a stack is its container name:
+#   SCMSYNC_GITEA_URL=http://<GITEA_CONTAINER_NAME>:3000.)
 #   GITEA_NETWORK=geectl-scmsync_default bash tests/gitea/provision.sh
 #   (attaches the container to an existing container network as well
 #   as publishing its port on loopback, so another stack on that
@@ -74,8 +82,20 @@ if [ -z "${CONTAINER:-}" ] && [ -n "${GITEA_NETWORK:-}" ]; then
     fi
 fi
 CONTAINER="${CONTAINER:-docker}"
-CONTAINER_NAME="geectl-gitea-live"
-VOLUME_NAME="geectl-gitea-data"
+CONTAINER_NAME="${GITEA_CONTAINER_NAME:-geectl-gitea-live}"
+VOLUME_NAME="${GITEA_VOLUME_NAME:-geectl-gitea-data}"
+# Names are interpolated into container/volume commands and the
+# scmsync bridge URL: one token each, validated before any side
+# effect. A name with a slash or whitespace would split arguments
+# or escape the intended target.
+for name_pair in "GITEA_CONTAINER_NAME:$CONTAINER_NAME" "GITEA_VOLUME_NAME:$VOLUME_NAME"; do
+    case "${name_pair#*:}" in
+        ''|*[!A-Za-z0-9_.-]*)
+            echo "${name_pair%%:*} must match ^[A-Za-z0-9_.-]+$: got '${name_pair#*:}'" >&2
+            exit 1
+            ;;
+    esac
+done
 IMAGE="gitea/gitea:1.24.7"
 GITEA_PORT="${GITEA_PORT:-3001}"
 # A port is 1-65535: anything else (a hostname, a path, an empty
@@ -101,7 +121,7 @@ if [ -z "${GITEA_PASSWORD:-}" ]; then
     GITEA_PASSWORD="$(head -c 48 /dev/urandom | base64 | tr -d '=+/\n' | head -c 32)"
 fi
 GITEA_EMAIL="${GITEA_EMAIL:-geectl@test.invalid}"
-TOKEN_FILE="$SCRIPT_DIR/.gitea-token"
+TOKEN_FILE="${GITEA_TOKEN_FILE:-$SCRIPT_DIR/.gitea-token}"
 # A stale token from a previous instance must not survive a failed
 # provision (which never reaches the fresh-token write below).
 rm -f "$TOKEN_FILE"
@@ -132,7 +152,9 @@ if [ -n "${GITEA_NETWORK:-}" ]; then
 fi
 
 # A stale instance (previous run, no teardown) would make user/token
-# creation fail, so start from a fresh volume every time.
+# creation fail, so start from a fresh volume every time. Removal is
+# scoped to this stack's named container and volume only: a parallel
+# stack under different names is never touched.
 $CONTAINER stop "$CONTAINER_NAME" >/dev/null 2>&1 || true
 $CONTAINER rm "$CONTAINER_NAME" >/dev/null 2>&1 || true
 $CONTAINER volume rm "$VOLUME_NAME" >/dev/null 2>&1 || true
@@ -218,6 +240,7 @@ chmod 600 "$TOKEN_FILE"
 
 echo "Disposable Gitea instance is up."
 echo "Base URL: $BASE_URL"
+echo "Container: $CONTAINER_NAME (scmsync bridge: http://$CONTAINER_NAME:3000)"
 if [ -n "${GITHUB_ENV:-}" ]; then
     # In CI, export the URL and token for the test step. Mask the
     # token first so it never appears in a log.

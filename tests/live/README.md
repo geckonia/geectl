@@ -21,10 +21,20 @@ A throwaway OBS built from the OBS project's own development containers:
   start script from the mounted OBS source checkout
 - `frontend` — the OBS API, built from the OBS source (`src/api`) on top
   of the published `frontend-features` image
+- `worker` — one `bs_worker` (opt-in, `LIVE_WORKER=1`): the build
+  worker, for build-result proof. Privileged, one job at a time,
+  single host arch; see `docker-compose.worker.yml` and
+  `worker-entry.sh`.
 
 There is no published prebuilt frontend server image; the frontend
-is built from source. The build worker is omitted: no
+is built from source. The build worker is off by default: no API
 test builds a package, and the worker needs a privileged container.
+`LIVE_WORKER=1 LIVE_ENABLE_DOD=1 bash tests/live/provision.sh`
+starts it (the download-on-demand flag lets the scheduler resolve a
+DoD repository for the build); teardown always loads the worker
+override so `down` removes the worker with the project instead of
+leaving an orphan. The consumer harness exposes this as
+`CONSUMER_HARNESS_WORKER=1`.
 
 The instance tracks OBS master (`obs/server/unstable`), not a stable
 release, on purpose. Production api.opensuse.org deploys master
@@ -110,10 +120,13 @@ sharing one between two running backends is unproven.
 A consumer outside this repo's test suite (freshcrab's batch proof
 legs) needs stable seeded names and an env contract, not per-test
 unique state: `tests/consumer-harness/harness.sh up` reuses this
-provisioning plus the disposable Gitea, seeds
-`consumer-{home,devel,target}` with three packages and one open
-submit request, and writes `tests/consumer-harness/.env.local`.
-See `tests/consumer-harness/README.md`.
+provisioning plus the disposable Gitea (under per-stack
+container/volume/token names, so parallel stacks cannot delete each
+other), seeds `consumer-{home,devel,target}` with three packages,
+one git-backed scmsync package and one open submit request, and
+writes `tests/consumer-harness/.env.local`.
+`CONSUMER_HARNESS_WORKER=1` adds the worker and a succeeded-build
+proof. See `tests/consumer-harness/README.md`.
 
 ## The instance's credentials
 
