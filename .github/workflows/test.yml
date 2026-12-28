@@ -161,6 +161,7 @@ jobs:
           extra-test-args: |
             --lib http --features ureq/gzip
             --lib http --features ureq/charset
+            --package opensuse-source-validator --no-default-features
       - name: Tear down disposable Gitea instance
         if: always()
         run: bash tests/gitea/teardown.sh
@@ -171,6 +172,19 @@ jobs:
           cache: "false"
           checks: fmt,clippy
           clippy-args: --workspace --all-targets --features gen --locked -- -D warnings
+      # The grammar-only validator surface (default-features
+      # off) must not link the registry/signature tree back in:
+      # a dependency creeping out of the `registry` feature
+      # fails here naming itself.
+      - name: Grammar-only validator tree stays registry-free
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree --locked -p opensuse-source-validator --no-default-features --edges normal --prefix none)"
+          echo "$tree"
+          if grep -Eq '^(pgp|zip|quick-xml|md5|minisign-verify|serde|tempfile|percent-encoding) ' <<<"$tree"; then
+            echo "registry dependency leaked into the grammar-only tree" >&2
+            exit 1
+          fi
       # Dependency policy as a gate in this job: licenses,
       # advisories, sources. The shared rust-deny action installs
       # the pinned upstream prebuilt cargo-deny binary,

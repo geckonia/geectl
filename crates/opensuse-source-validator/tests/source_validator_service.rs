@@ -5,6 +5,7 @@
 //! nothing, and exits 0 clean / 1 on any finding or refusal.
 //! No network, no auth.
 
+#![cfg(feature = "registry")]
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;

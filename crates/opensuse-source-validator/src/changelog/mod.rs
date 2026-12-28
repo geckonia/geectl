@@ -6,12 +6,16 @@
 pub mod changes;
 pub mod files;
 pub mod stock;
+#[cfg(feature = "registry")]
 pub mod upstream;
+#[cfg(feature = "registry")]
 pub mod validate;
 pub use crate::spec;
 pub use crate::version;
 
+#[cfg(feature = "registry")]
 pub use upstream::{Release, UpstreamReleases, UpstreamSource};
+#[cfg(feature = "registry")]
 pub use validate::{
     ExpectedRefs, Finding, PackageSnapshot, Rule, Skipped, ValidateOptions, ValidationReport,
     system_now,

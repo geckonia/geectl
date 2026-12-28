@@ -49,6 +49,7 @@
 //! new matching shape must be taught to the extraction in the
 //! same change that introduces it.
 
+#![cfg(feature = "registry")]
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::Path;
