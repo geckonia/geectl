@@ -2536,6 +2536,28 @@ Prose Name: not a tag read
     }
 
     #[test]
+    fn document_elifnarch_and_elifnos_do_not_branch() {
+        // rpm has no `%elifnarch` / `%elifnos` branch: the
+        // lines are not conditionals, the open frame keeps
+        // its opener branch, and `%else` is the branch.
+        let doc = parse_document(
+            "%if 0\nName: a\n%elifnarch aarch64\nName: b\n%elifnos linux\nName: c\n%else\nName: d\n%endif\n",
+        );
+        for line_no in [3, 4, 5, 6] {
+            let line = doc.line(line_no).expect("line");
+            assert_eq!(line.conditional_depth(), 1, "line {line_no}");
+            assert_eq!(
+                line.conditionals[0].branch_kind,
+                ConditionalKind::If,
+                "line {line_no}"
+            );
+        }
+        let else_line = doc.line(7).expect("line");
+        assert_eq!(else_line.conditionals[0].branch_kind, ConditionalKind::Else);
+        assert!(doc.unclosed_conditionals.is_empty());
+    }
+
+    #[test]
     fn document_deep_conditional_nesting_shares_snapshots() {
         // 5,000 nested openers: one retained frame per
         // opener, O(1) snapshot per line — a copied stack

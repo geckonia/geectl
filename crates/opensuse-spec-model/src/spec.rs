@@ -661,9 +661,7 @@ pub enum ConditionalKind {
     IfNos,
     Elif,
     ElifArch,
-    ElifNArch,
     ElifOs,
-    ElifNos,
     Else,
     EndIf,
 }
@@ -677,9 +675,7 @@ impl ConditionalKind {
         ("%ifnos", ConditionalKind::IfNos),
         ("%elif", ConditionalKind::Elif),
         ("%elifarch", ConditionalKind::ElifArch),
-        ("%elifnarch", ConditionalKind::ElifNArch),
         ("%elifos", ConditionalKind::ElifOs),
-        ("%elifnos", ConditionalKind::ElifNos),
         ("%else", ConditionalKind::Else),
         ("%endif", ConditionalKind::EndIf),
     ];
@@ -736,9 +732,7 @@ impl ConditionalKind {
             self,
             ConditionalKind::Elif
                 | ConditionalKind::ElifArch
-                | ConditionalKind::ElifNArch
                 | ConditionalKind::ElifOs
-                | ConditionalKind::ElifNos
                 | ConditionalKind::Else
         )
     }
@@ -4683,16 +4677,15 @@ mod tests {
                 .count();
             assert_eq!(roles, 1, "{kind:?}");
         }
-        assert_eq!(
-            ConditionalKind::classify("%elifnarch"),
-            Some(ConditionalKind::ElifNArch)
-        );
-        assert_eq!(
-            ConditionalKind::classify("%elifnos"),
-            Some(ConditionalKind::ElifNos)
-        );
-        assert!(ConditionalKind::ElifNArch.is_branch());
-        assert!(ConditionalKind::ElifNos.is_branch());
+        // rpm has no `%elifnarch` / `%elifnos` branch (only
+        // `%elif` / `%elifarch` / `%elifos`): both tokens are
+        // not conditionals and fall through to `%else`.
+        assert_eq!(ConditionalKind::classify("%elifnarch"), None);
+        assert_eq!(ConditionalKind::classify("%elifnos"), None);
+        assert_eq!(ConditionalKind::classify_name("elifnarch"), None);
+        assert_eq!(ConditionalKind::classify_name("elifnos"), None);
+        assert!(!is_conditional_directive("%elifnarch"));
+        assert!(!is_conditional_directive("%elifnos"));
 
         let directives: Vec<_> = ParserDirectiveKind::iter().collect();
         assert_eq!(directives.len(), ParserDirectiveKind::TABLE.len());
