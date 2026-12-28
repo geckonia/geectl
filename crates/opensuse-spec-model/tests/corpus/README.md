@@ -6,11 +6,14 @@ span, tag, section, conditional, comment-block, and
 macro-span invariants (see `../corpus.rs`).
 
 The `.spec` files are copied as-is from the spec-cleaner
-project's `tests/in` fixtures
+project's `tests/in` fixtures at commit `99f5262`
 (<https://github.com/rpm-software-management/spec-cleaner>).
 They are a snapshot owned by this crate now: there is no
 sync with spec-cleaner, and local edits or additions are
-welcome when they pin model behaviour.
+welcome when they pin model behaviour; a fixture that
+legitimately exercises an inexact-context path needs a
+per-fixture exception in the harness, not a weaker
+corpus-wide assertion.
 
 Copyright (c) 2013, SUSE LINUX Products GmbH, Nuernberg,
 Germany. The fixtures are redistributed under the

@@ -10,3 +10,4 @@ packaging/** text eol=lf
 man/** text eol=lf
 completions/** text eol=lf
 crates/opensuse-source-validator/man/** text eol=lf
+crates/opensuse-spec-model/tests/corpus/*.spec text eol=lf
