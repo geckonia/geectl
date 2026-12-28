@@ -247,11 +247,13 @@ jobs:
           test-args: --workspace --locked
 
   # Minimum supported Rust version, read from Cargo.toml `rust-version`
-  # and enforced here. Skips draft pull requests;
-  # ready_for_review re-triggers it. Matches rpmcrab's
-  # rust-msrv job (minus its RPM
-  # toolchain install, which geectl does not need).
+  # and enforced here. Skips draft pull requests under a
+  # draft-suffixed name, so a skipped draft run never satisfies
+  # the required check; ready_for_review re-triggers it under
+  # the plain name. Matches rpmcrab's rust-msrv job (minus its
+  # RPM toolchain install, which geectl does not need).
   rust-msrv:
+    name: ${{ github.event.pull_request.draft && 'rust-msrv (draft)' || 'rust-msrv' }}
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -336,8 +338,11 @@ jobs:
   # Platform spread: the CLI must build and pass its tests on Windows too.
   # Lint runs here as well: clippy is not platform-independent for
   # cfg-gated code, so Linux clippy cannot see Windows-only dead code.
-  # Mirrors rust-macos.
+  # Skips draft pull requests under a draft-suffixed name, so a
+  # skipped draft run never satisfies the required check;
+  # ready_for_review re-triggers it under the plain name.
   rust-windows:
+    name: ${{ github.event.pull_request.draft && 'rust-windows (draft)' || 'rust-windows' }}
     if: ${{ !github.event.pull_request.draft }}
     runs-on: windows-2025
     timeout-minutes: 30
