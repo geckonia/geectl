@@ -183,9 +183,7 @@ fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bo
             // The brace close is matched, not the last `}`:
             // trailing text past it is no plain definition,
             // so parse for the name and poison it.
-            let close = matching_braces(format!("%{{{argument}").as_bytes())
-                .get(&1)
-                .map(|at| at - 2);
+            let close = scan_brace_close(argument.as_bytes(), 0, 1);
             let (inner, trailing) = match close {
                 Some(at) => (&argument[..at], &argument[at + 1..]),
                 None => (argument, ""),
@@ -313,12 +311,16 @@ fn definition_opens_continuation(line: &str) -> bool {
     // consumes its continuation; one in the discarded
     // text after it, or escaped, opens nothing.
     let dnl_at = openers.first().map(|opener| opener.at);
+    // Every match stands for judgement, not the first
+    // per keyword: an escaped first spelling
+    // (`\%{define:foo}`) hides no second opener.
     ["%{define:", "%{global:", "%{undefine:", "%{bcond"]
         .iter()
-        .filter_map(|keyword| line.find(keyword))
-        .any(|at| {
-            dnl_at.is_none_or(|dnl_at| at < dnl_at)
-                && (at - line[..at].trim_end_matches('\\').len()).is_multiple_of(2)
+        .any(|keyword| {
+            line.match_indices(keyword).any(|(at, _)| {
+                dnl_at.is_none_or(|dnl_at| at < dnl_at)
+                    && (at - line[..at].trim_end_matches('\\').len()).is_multiple_of(2)
+            })
         })
 }
 
@@ -448,16 +450,17 @@ enum TagSeed {
 
 /// The end of one macro token at the head of `rest`
 /// (`%{...}`, `%(...)`, `%[...]`, `%?name`, `%!?name`,
-/// `%!name`, `%name`), or `None` when no token stands
-/// there. The bracket forms match their closer by depth;
-/// an unclosed token ends nowhere judgable.
+/// `%?!name`, `%!name`, `%name`), or `None` when no token
+/// stands there. The bracket forms match their closer by
+/// depth, scanning only the token itself; an unclosed
+/// token ends nowhere judgable.
 fn macro_token_end(rest: &str) -> Option<usize> {
     let bytes = rest.as_bytes();
     if bytes.first() != Some(&b'%') {
         return None;
     }
     match bytes.get(1) {
-        Some(b'{') => matching_braces(bytes).get(&1).map(|close| close + 1),
+        Some(b'{') => scan_brace_close(bytes, 2, 1).map(|close| close + 1),
         Some(b'(') | Some(b'[') => {
             let (open, close) = if bytes[1] == b'(' {
                 (b'(', b')')
@@ -480,11 +483,13 @@ fn macro_token_end(rest: &str) -> Option<usize> {
             None
         }
         _ => {
+            // The negated conditional marker reads in
+            // either order (`%!?name`, `%?!name`), as the
+            // document model reads it.
             let mut at = 1;
-            if bytes.get(at) == Some(&b'!') {
-                at += 1;
-            }
-            if bytes.get(at) == Some(&b'?') {
+            if rest[at..].starts_with("!?") || rest[at..].starts_with("?!") {
+                at += 2;
+            } else if matches!(bytes.get(at), Some(b'!') | Some(b'?')) {
                 at += 1;
             }
             let name_start = at;
@@ -528,28 +533,47 @@ fn tag_colon_follows(rest: &str) -> bool {
 /// (`Ver%{?x}sion:` -> `Version`), or `None` when the
 /// line is not a macro-carrying tag shape: literal
 /// alphanumerics and macro tokens up to the tag colon,
-/// with at least one macro among them.
-fn macro_split_tag_literal(trimmed: &str) -> Option<String> {
+/// with at least one macro among them. The second value
+/// is the bytes the scan read, so a caller scanning many
+/// overlapping spellings on one line can budget the work
+/// instead of rescanning the suffix per spelling; a
+/// failed macro token charges the whole remaining
+/// suffix, which its closer search may have read.
+fn macro_split_tag_literal(trimmed: &str) -> (Option<String>, usize) {
+    let start_len = trimmed.len();
     let mut literal = String::new();
     let mut saw_macro = false;
     let mut rest = trimmed;
     loop {
         if rest.starts_with(':') {
-            return (saw_macro && !literal.is_empty()).then_some(literal);
+            let scanned = start_len - rest.len();
+            return (
+                (saw_macro && !literal.is_empty()).then_some(literal),
+                scanned,
+            );
         }
         if rest.starts_with('%') {
-            rest = after_macro_tokens(rest)?;
+            let Some(after) = after_macro_tokens(rest) else {
+                return (None, start_len);
+            };
+            rest = after;
             saw_macro = true;
             continue;
         }
-        let ch = rest.chars().next()?;
+        let Some(ch) = rest.chars().next() else {
+            return (None, start_len);
+        };
         if ch.is_ascii_alphanumeric() {
             literal.push(ch);
             rest = &rest[ch.len_utf8()..];
         } else if ch.is_whitespace() {
             let trimmed = rest.trim_start();
             if tag_colon_follows(rest) {
-                return (saw_macro && !literal.is_empty()).then_some(literal);
+                let scanned = start_len - trimmed.len();
+                return (
+                    (saw_macro && !literal.is_empty()).then_some(literal),
+                    scanned,
+                );
             }
             // Whitespace before a macro suffix
             // (`Version %{?y}:`) still spells the tag.
@@ -562,47 +586,51 @@ fn macro_split_tag_literal(trimmed: &str) -> Option<String> {
             {
                 rest = trimmed;
             } else {
-                return None;
+                return (None, start_len - trimmed.len());
             }
         } else {
-            return None;
+            return (None, start_len - rest.len() + ch.len_utf8());
         }
     }
 }
+
+/// The plain (unnumbered) seed tags, by normalized key:
+/// the one list the seed, macro-named, emitted, and
+/// frozen readers share.
+const PLAIN_TAG_KEYS: [&str; 12] = [
+    "summary",
+    "license",
+    "group",
+    "vendor",
+    "distribution",
+    "packager",
+    "name",
+    "version",
+    "release",
+    "url",
+    "buildarch",
+    "epoch",
+];
 
 /// A macro in or before a seedable tag name, as the
 /// normalized key it may duplicate, or `None` when the
 /// line carries no such shape.
 fn macro_named_tag(trimmed: &str) -> Option<TagSeed> {
-    const PLAIN: [(&str, &str); 12] = [
-        ("summary", "summary"),
-        ("license", "license"),
-        ("group", "group"),
-        ("vendor", "vendor"),
-        ("distribution", "distribution"),
-        ("packager", "packager"),
-        ("name", "name"),
-        ("version", "version"),
-        ("release", "release"),
-        ("url", "url"),
-        ("buildarch", "buildarch"),
-        ("epoch", "epoch"),
-    ];
-    for (tag, key) in PLAIN {
+    for tag in PLAIN_TAG_KEYS {
         if let Some(rest) = strip_ascii_case_prefix(trimmed, tag)
             && rest.starts_with('%')
             && after_macro_tokens(rest).is_some_and(tag_colon_follows)
         {
-            return Some(TagSeed::MacroNamed(key.to_string()));
+            return Some(TagSeed::MacroNamed(tag.to_string()));
         }
     }
     // A macro splitting the name or digits themselves
     // (`Ver%{?x}sion:`, `Source%{?x}0:`): the literal
     // concatenation may spell the tag.
-    if let Some(literal) = macro_split_tag_literal(trimmed) {
-        for (tag, key) in PLAIN {
+    if let Some(literal) = macro_split_tag_literal(trimmed).0 {
+        for tag in PLAIN_TAG_KEYS {
             if literal.eq_ignore_ascii_case(tag) {
-                return Some(TagSeed::MacroNamed(key.to_string()));
+                return Some(TagSeed::MacroNamed(tag.to_string()));
             }
         }
         if let Some(prefix) = family_of_literal(&literal) {
@@ -612,9 +640,9 @@ fn macro_named_tag(trimmed: &str) -> Option<TagSeed> {
     if trimmed.starts_with('%')
         && let Some(rest) = after_macro_tokens(trimmed)
     {
-        for (tag, key) in PLAIN {
+        for tag in PLAIN_TAG_KEYS {
             if tag_colon_rest(rest, tag).is_some() {
-                return Some(TagSeed::MacroNamed(key.to_string()));
+                return Some(TagSeed::MacroNamed(tag.to_string()));
             }
         }
         for (prefix, macro_prefix) in [("source", "SOURCE"), ("patch", "PATCH")] {
@@ -820,6 +848,10 @@ const MAX_COLLECT_RETAINED_BYTES: usize = 4 * MAX_EXPANDED_SPEC_VALUE_BYTES;
 enum EmittedTag {
     Literal(String),
     Family(&'static str),
+    /// The scan work budget ran out: the line may emit
+    /// any tag, so every slot poisons instead of the
+    /// unscanned spellings reading as absent.
+    All,
 }
 
 /// The numbered family a macro-carrying tag spelling may
@@ -840,15 +872,21 @@ fn family_of_literal(literal: &str) -> Option<&'static str> {
     None
 }
 
-fn macro_numbered_family(rest: &str) -> Option<&'static str> {
-    family_of_literal(&macro_split_tag_literal(rest)?)
-}
-
 fn emitted_tags(line: &str) -> Vec<EmittedTag> {
     let bytes = line.as_bytes();
     let mut literals = Vec::new();
     let mut depth = 0usize;
     let mut at = 0;
+    // Overlapping spellings each scan the remaining
+    // suffix (`%{?x:a%{?y}a%{?y}...}` with no colon), so
+    // the scan work is budgeted against the line length:
+    // past the budget the line poisons every slot
+    // ([`EmittedTag::All`]) instead of the quadratic
+    // scan running or the unscanned spellings reading
+    // absent. One scan past the budget is at most the
+    // line itself, so the total stays linear.
+    let budget = line.len().saturating_mul(8).saturating_add(1024);
+    let mut scanned = 0usize;
     while at < bytes.len() {
         if bytes[at] == b'%' && bytes.get(at + 1) == Some(&b'{') {
             depth += 1;
@@ -872,16 +910,33 @@ fn emitted_tags(line: &str) -> Vec<EmittedTag> {
                     .is_some_and(|ch| matches!(ch, ':' | '{' | '}') || ch.is_whitespace());
         if depth > 0 && boundary && (bytes[at].is_ascii_alphabetic() || bytes[at] == b'%') {
             let rest = &line[at..];
-            if let Some(prefix) = macro_numbered_family(rest) {
-                literals.push(EmittedTag::Family(prefix));
-            } else if let Some(literal) = macro_split_tag_literal(rest) {
-                literals.push(EmittedTag::Literal(literal));
+            // One scan, reused for the family and literal
+            // readings alike.
+            let (literal, scan) = macro_split_tag_literal(rest);
+            scanned = scanned.saturating_add(scan);
+            if scanned > budget {
+                literals.push(EmittedTag::All);
+                return literals;
+            }
+            if let Some(literal) = literal {
+                if let Some(prefix) = family_of_literal(&literal) {
+                    literals.push(EmittedTag::Family(prefix));
+                } else {
+                    literals.push(EmittedTag::Literal(literal));
+                }
             } else if bytes[at].is_ascii_alphabetic() {
                 let name_len = rest
                     .bytes()
                     .take_while(|byte| byte.is_ascii_alphanumeric())
                     .count();
-                if tag_colon_follows(&rest[name_len..]) {
+                let after_name = &rest[name_len..];
+                scanned = scanned
+                    .saturating_add(name_len + (after_name.len() - after_name.trim_start().len()));
+                if scanned > budget {
+                    literals.push(EmittedTag::All);
+                    return literals;
+                }
+                if tag_colon_follows(after_name) {
                     literals.push(EmittedTag::Literal(rest[..name_len].to_string()));
                 }
             }
@@ -902,26 +957,15 @@ fn emitted_tag_keys(line: &str) -> (Vec<String>, Vec<&'static str>) {
                 families.push(prefix);
                 continue;
             }
+            EmittedTag::All => {
+                families.extend(["SOURCE", "PATCH"]);
+                keys.extend(PLAIN_TAG_KEYS.map(str::to_string));
+                continue;
+            }
             EmittedTag::Literal(literal) => literal,
         };
         let key = frozen_tag_key(&literal);
-        if numbered_family(&key).is_some()
-            || matches!(
-                key.as_str(),
-                "summary"
-                    | "license"
-                    | "group"
-                    | "vendor"
-                    | "distribution"
-                    | "packager"
-                    | "name"
-                    | "version"
-                    | "release"
-                    | "url"
-                    | "buildarch"
-                    | "epoch"
-            )
-        {
+        if numbered_family(&key).is_some() || PLAIN_TAG_KEYS.contains(&key.as_str()) {
             keys.push(key);
         }
     }
@@ -934,6 +978,28 @@ fn emitted_tag_keys(line: &str) -> (Vec<String>, Vec<&'static str>) {
 enum EmbeddedPoison {
     Macro(String),
     Bcond(String),
+    /// The failed-parse scan budget ran out: an embedded
+    /// directive may have set anything, so every target
+    /// poisons instead of the unscanned spellings
+    /// reading as absent.
+    All,
+}
+
+/// The name an embedded definition may set, or `None`
+/// when the spelling is no definition. The poison needs
+/// the name alone, so the body is never read: reading it
+/// per embedded spelling rescans the remaining suffix
+/// per opener on a line of repeated definitions.
+fn embedded_definition_name(line: &str) -> Option<String> {
+    if let Some(definition) = parse_macro_definition(line) {
+        return Some(definition.name.to_string());
+    }
+    let trimmed = line.trim_ascii_start();
+    let (argument, global) = match trimmed.strip_prefix("%{define:") {
+        Some(rest) => (rest, false),
+        None => (trimmed.strip_prefix("%{global:")?, true),
+    };
+    parse_macro_definition_argument(argument, global).map(|definition| definition.name.to_string())
 }
 
 /// The directives spelled anywhere but the line head --
@@ -957,11 +1023,20 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
         .map(|opener| opener.at);
     let live = |at: usize| cutoff.is_none_or(|cutoff| at < cutoff);
     let mut poisons = Vec::new();
+    // A definition spelling that fails to parse may
+    // have scanned the whole remaining suffix for its
+    // closer (an unclosed parametric list), so failed
+    // parses charge that suffix against a budget
+    // linear in the line; past it every target poisons
+    // ([`EmbeddedPoison::All`]) instead of the
+    // quadratic scan running.
+    let budget = line.len().saturating_mul(8).saturating_add(1024);
+    let mut failed_scan = 0usize;
     for opener in &openers {
         if opener.definition
             && opener.at > head
             && live(opener.at)
-            && let Some((name, ..)) = spec_macro_definition_parts(&line[opener.at..])
+            && let Some(name) = embedded_definition_name(&line[opener.at..])
         {
             poisons.push(EmbeddedPoison::Macro(name));
         }
@@ -985,8 +1060,15 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
                 continue;
             }
             if define {
-                if let Some((name, ..)) = spec_macro_definition_parts(&line[at..]) {
-                    poisons.push(EmbeddedPoison::Macro(name));
+                match embedded_definition_name(&line[at..]) {
+                    Some(name) => poisons.push(EmbeddedPoison::Macro(name)),
+                    None => {
+                        failed_scan = failed_scan.saturating_add(line.len() - at);
+                        if failed_scan > budget {
+                            poisons.push(EmbeddedPoison::All);
+                            return poisons;
+                        }
+                    }
                 }
                 continue;
             }
@@ -1041,8 +1123,15 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
                     poisons.push(EmbeddedPoison::Macro(name));
                 }
             } else if matches!(keyword, "%define" | "%global") {
-                if let Some((name, ..)) = spec_macro_definition_parts(&line[at..]) {
-                    poisons.push(EmbeddedPoison::Macro(name));
+                match embedded_definition_name(&line[at..]) {
+                    Some(name) => poisons.push(EmbeddedPoison::Macro(name)),
+                    None => {
+                        failed_scan = failed_scan.saturating_add(line.len() - at);
+                        if failed_scan > budget {
+                            poisons.push(EmbeddedPoison::All);
+                            return poisons;
+                        }
+                    }
                 }
             } else {
                 poisons.push(EmbeddedPoison::Bcond(name));
@@ -1218,12 +1307,28 @@ pub fn collect_spec_macros_and_tags(
             }
         }
         for poison in embedded_directive_poisons(line) {
+            if matches!(poison, EmbeddedPoison::All) {
+                macro_numbered_families.extend(["SOURCE", "PATCH"]);
+                macro_named_keys.extend(PLAIN_TAG_KEYS.map(str::to_string));
+                let keys: Vec<String> = defs.keys().chain(tag_values.keys()).cloned().collect();
+                for key in keys {
+                    macro_named_keys.insert(key.clone());
+                    tag_values.remove(&key);
+                    seeded_tags.remove(&key);
+                    if !matches!(defs.get(&key), Some(State::Ambiguous)) {
+                        defs.insert(key.clone(), State::Guarded);
+                        sync(snapshot, &key, Some(&State::Guarded));
+                    }
+                }
+                continue;
+            }
             let key = match poison {
                 EmbeddedPoison::Macro(name) => name,
                 EmbeddedPoison::Bcond(name) => {
                     overridden_bconds.insert(name.clone());
                     format!("with_{name}")
                 }
+                EmbeddedPoison::All => unreachable!("handled above"),
             };
             seeded_tags.remove(&key);
             if !matches!(defs.get(&key), Some(State::Ambiguous)) {
@@ -1557,9 +1662,11 @@ const MAX_MACRO_EXPANSION_DEPTH: usize = 32;
 /// Expand the spec's own `%define` / `%global` macros in
 /// `value`: `%{name}` and `%name` from the definitions,
 /// `%{?name}` and the bare `%?name` empty when undefined,
-/// `%!?name` empty either way, `%{?name:value}` the
-/// value when defined and empty when not, `%{!?name:value}`
-/// the inverse, the bare `%{!?name}` empty either way, an
+/// `%!?name` / `%?!name` empty either way,
+/// `%{?name:value}` the value when defined and empty
+/// when not, `%{!?name:value}` / `%{?!name:value}` the
+/// inverse, the bare negated braced form empty either
+/// way, an
 /// empty conditional value reading as the bare form, and
 /// the `%{defined name}` / `%{undefined name}` /
 /// `%{with name}` / `%{without name}` builtins answering
@@ -1824,13 +1931,14 @@ impl<'a> Expander<'a> {
             if bytes[i + 1] == b'?' || bytes[i + 1] == b'!' {
                 // Bare conditional prefixes: `%?name` is the
                 // definition when defined and empty when not,
-                // `%!?name` empty either way -- the braced
-                // bare forms without braces. A `%!` with no
-                // `?` is no form this reader expands, so a
-                // name after it stays unresolved instead of
-                // reading as a definite literal.
-                let negated = bytes[i + 1] == b'!';
-                if negated && bytes.get(i + 2) != Some(&b'?') {
+                // `%!?name` / `%?!name` empty either way --
+                // the braced bare forms without braces. A
+                // `%!` with no `?` is no form this reader
+                // expands, so a name after it stays
+                // unresolved instead of reading as a
+                // definite literal.
+                let negated = input[i + 1..].starts_with("!?") || input[i + 1..].starts_with("?!");
+                if bytes[i + 1] == b'!' && !negated {
                     if bytes.get(i + 2).is_some_and(|next| {
                         next.is_ascii_alphanumeric() || *next == b'_' || *next == b'{'
                     }) {
@@ -2018,7 +2126,10 @@ impl<'a> Expander<'a> {
                 }
             };
         }
-        let (negated, body) = match inner.strip_prefix("!?") {
+        let (negated, body) = match inner
+            .strip_prefix("!?")
+            .or_else(|| inner.strip_prefix("?!"))
+        {
             Some(rest) => (true, rest),
             None => (false, inner),
         };
@@ -2099,6 +2210,25 @@ impl<'a> Expander<'a> {
     }
 }
 
+/// The index of the `}` closing a brace opened before
+/// `start` at `depth`, scanning only to that closer: a
+/// single token's end never rescans the suffix past it.
+fn scan_brace_close(bytes: &[u8], start: usize, mut depth: usize) -> Option<usize> {
+    for (at, byte) in bytes.iter().enumerate().skip(start) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The matching `}` index for every `{` in `bytes` that
 /// has one, counting nested braces. One stack pass:
 /// searching from each braced opener instead rescans the
@@ -2165,21 +2295,7 @@ fn frozen_tag_key(macro_name: &str) -> String {
         }
     }
     let lower = macro_name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "summary"
-            | "license"
-            | "group"
-            | "vendor"
-            | "distribution"
-            | "packager"
-            | "name"
-            | "version"
-            | "release"
-            | "url"
-            | "buildarch"
-            | "epoch"
-    ) {
+    if PLAIN_TAG_KEYS.contains(&lower.as_str()) {
         lower
     } else {
         macro_name.to_string()
@@ -2202,24 +2318,10 @@ pub fn frozen_spec_tag(
     macro_name: &str,
 ) -> FrozenTag {
     let key = frozen_tag_key(macro_name);
-    let seedable = numbered_family(&key).is_some()
-        || matches!(
-            key.as_str(),
-            "summary"
-                | "license"
-                | "group"
-                | "vendor"
-                | "distribution"
-                | "packager"
-                | "name"
-                | "version"
-                | "release"
-                | "url"
-                | "buildarch"
-                | "epoch"
-        );
+    let seedable = numbered_family(&key).is_some() || PLAIN_TAG_KEYS.contains(&key.as_str());
     let mut occurrences = lines.iter().filter_map(|(line, guarded)| {
         if emitted_tags(line).iter().any(|emitted| match emitted {
+            EmittedTag::All => true,
             EmittedTag::Family(prefix) => numbered_family(&key) == Some(*prefix),
             EmittedTag::Literal(literal) => {
                 frozen_tag_key(literal) == key || literal.eq_ignore_ascii_case(macro_name)
@@ -2235,6 +2337,7 @@ pub fn frozen_spec_tag(
             Some(TagSeed::MacroNamed(named)) if named == key => Some((true, None)),
             _ if !seedable => {
                 if macro_split_tag_literal(line.trim_start())
+                    .0
                     .is_some_and(|literal| literal.eq_ignore_ascii_case(macro_name))
                 {
                     Some((true, None))
@@ -2765,6 +2868,8 @@ mod tests {
             "Source0: a.tar.gz\nSource%{n}: b.tar.gz\n",
             "Source0: a.tar.gz\nSource%?n: b.tar.gz\n",
             "Source0: a.tar.gz\nSource%!?n: b.tar.gz\n",
+            "Source0: a.tar.gz\nSource%?!n: b.tar.gz\n",
+            "Patch0: a.patch\nPatch1%?!n: b.patch\n",
             "Source0: a.tar.gz\nSource%!n: b.tar.gz\n",
             "Source0: a.tar.gz\nSource%[0]: b.tar.gz\n",
             "Patch0: a.patch\nPatch1%?n: b.patch\n",
@@ -2793,6 +2898,13 @@ mod tests {
             "Version: 1\n%{?x}Version: 9\n",
             "Version%{?x}: 9\nVersion: 1\n",
             "Version: 1\nVer%{?x}sion: 9\n",
+            // Both negated marker orders spell the same
+            // conditional: `%?!x` counts exactly as `%!?x`
+            // does, wherever it splits the tag name.
+            "Version: 1\nVersion%?!x: 9\n",
+            "Version%?!x: 9\nVersion: 1\n",
+            "Version: 1\n%?!x Version: 9\n",
+            "Version: 1\nVer%?!x sion: 9\n",
             "Version: 1\nV%{?x}ersion: 9\n",
         ] {
             assert_eq!(
@@ -2926,6 +3038,18 @@ mod tests {
             Some("[][][][]")
         );
         assert_eq!(expand_spec_macros("%?g", &defs, false), None);
+        // The negated marker reads in either order, bare
+        // and braced: empty when defined, the value when
+        // not, exactly as the `!?` spelling.
+        assert_eq!(
+            expand_spec_macros(
+                "[%?!mysuffix][%?!unknown][%{?!mysuffix:no}][%{?!unknown:yes}][%{?!mysuffix}]",
+                &defs,
+                false
+            )
+            .as_deref(),
+            Some("[][][][yes][]")
+        );
         assert_eq!(
             expand_spec_macros("%?version", &defs, true).as_deref(),
             Some("%?version")
@@ -3062,6 +3186,32 @@ mod tests {
                 collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
             assert_eq!(defs.get(key), Some(&None), "{spec:?}");
         }
+        // An escaped brace directive spelled first hides
+        // nothing: a second, unescaped opener on the same
+        // line still opens the continuation, for every
+        // brace directive keyword.
+        for keyword in ["define", "global", "undefine", "bcond_without"] {
+            let spec =
+                format!("# \\%{{{keyword}:foo abc}} %{{{keyword}:bar x \\\nVersion: 9.9}}\n");
+            let lines = spec_preamble_lines(&spec);
+            assert!(lines[1].1, "{spec:?} -> {lines:?}");
+            assert_eq!(
+                frozen(&spec, MacroDuplicatePolicy::LastWins, "version"),
+                FrozenTag::Ambiguous,
+                "{spec:?}"
+            );
+        }
+        // A brace opener in the text a `%dnl` discards
+        // opens no definition chain: the `%dnl` swallows
+        // its one line and the next stands live.
+        assert_eq!(
+            frozen(
+                "# \\%{define:foo abc} %dnl %{define:bar x \\\nVersion: 9.9 \\\nRelease: 1\n",
+                MacroDuplicatePolicy::LastWins,
+                "release"
+            ),
+            FrozenTag::Value("1".to_string())
+        );
         // The continued definition itself is unresolved
         // until its full body can be modeled: storing the
         // first line alone would expand to truncated text.
@@ -3079,6 +3229,72 @@ mod tests {
                 None,
                 "{spec:?}"
             );
+        }
+    }
+
+    #[test]
+    fn emitted_and_embedded_scans_are_work_bounded() {
+        // A repeated conditional chain with no tag colon:
+        // each `a` after a closer starting a fresh scan
+        // over the remaining suffix is quadratic, so the
+        // scan work is budgeted and past the budget the
+        // line poisons every slot instead of reading the
+        // first tag definite.
+        let chain = format!("%{{?x:{}}}", "a%{?y}".repeat(2_000));
+        for spec in [
+            format!("Version: 1\n{chain}\n"),
+            format!("{chain}\nVersion: 1\n"),
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(
+                frozen(&spec, MacroDuplicatePolicy::LastWins, "version"),
+                FrozenTag::Ambiguous
+            );
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "emitted chain scan took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
+        }
+        // Plausible repeated constructs stay exact: no
+        // budget poisoning, the definite tag still reads.
+        let spec = format!("Source0: a.tar.gz\n{}\n", "%{?x:foo} ".repeat(50));
+        assert_eq!(
+            frozen(&spec, MacroDuplicatePolicy::LastWins, "SOURCE0"),
+            FrozenTag::Value("a.tar.gz".to_string())
+        );
+        // Repeated embedded brace definitions poison their
+        // target without rescanning the suffix per opener,
+        // and repeated unclosed parametric spellings --
+        // each failing parse scanning for its closer --
+        // poison every target past the failed-parse
+        // budget instead of scanning quadratically.
+        for (spec, key) in [
+            (
+                format!("Version: 1\n{}\n", "%{define:foo x ".repeat(2_000)),
+                "foo",
+            ),
+            (
+                format!("Version: 1\n{}\n", "%{define:foo( ".repeat(2_000)),
+                "version",
+            ),
+        ] {
+            let lines = spec_preamble_lines(&spec);
+            let started = std::time::Instant::now();
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            assert_eq!(defs.get(key), Some(&None), "{key}");
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "embedded scan took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
         }
     }
 

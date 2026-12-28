@@ -13752,6 +13752,10 @@ mod tests {
         // unjudgeable as conditional.
         assert!(!conditional_patch_expansion("%{?with_x:'}%{P:0}'"));
         assert!(!conditional_patch_expansion("%{!?with_x:'}%{P:0}'"));
+        // The negated conditional reads in either marker
+        // order: `%{?!with_x:...}` is conditional too.
+        assert!(conditional_patch_expansion("%{?!with_x:%{P:0}}"));
+        assert!(!conditional_patch_expansion("%{?!with_x:'}%{P:0}'"));
         assert!(!conditional_patch_expansion("%{?with_x:\"}%{P:0}\""));
         // Nested conditionals read from one model pass:
         // rescanning the remaining span per opener is
