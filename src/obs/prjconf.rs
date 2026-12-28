@@ -101,6 +101,7 @@ use opensuse_source_validator::prjconf::classify_line;
 use opensuse_source_validator::prjconf::find_brace_close;
 use opensuse_source_validator::prjconf::logical_lines;
 use opensuse_source_validator::prjconf::parse_macro_definition;
+use opensuse_source_validator::spec::is_rpm_whitespace;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -797,14 +798,14 @@ fn evaluate_buildconfig(
         let last_lineno = logical.last;
         let raw = logical.text.as_str();
         i += 1;
-        let line = raw.trim_end();
+        let line = raw.trim_end_matches(is_rpm_whitespace);
         let own_line = line_map.get(&lineno).copied();
-        let trimmed = line.trim_start();
+        let trimmed = line.trim_start_matches(is_rpm_whitespace);
         if trimmed.is_empty() {
             continue;
         }
         if !in_macros_section && let Some(marker) = trimmed.strip_prefix("### from ") {
-            let project = marker.split_whitespace().next().unwrap_or("");
+            let project = split_first_word(marker).0;
             if !project.is_empty() {
                 section_project = project.to_string();
                 section_base = lineno;
@@ -893,10 +894,9 @@ fn evaluate_buildconfig(
         // without marking content, so consecutive `FromScratch:`
         // lines are all fine).
         let is_content = !trimmed.starts_with('%')
-            && !trimmed
-                .split_whitespace()
-                .next()
-                .is_some_and(|w| w.eq_ignore_ascii_case("fromscratch:"));
+            && !split_first_word(trimmed)
+                .0
+                .eq_ignore_ascii_case("fromscratch:");
         process_line(
             line,
             own_line,
@@ -1040,12 +1040,17 @@ fn finish_groups(
     }
 }
 
-/// Split a string into its first whitespace-separated word and the
-/// rest after it (leading whitespace trimmed).
+/// Split a string into its first rpm-whitespace-separated word
+/// and the rest after it (leading rpm whitespace trimmed). A
+/// non-ASCII space separates nothing, matching the grammar's
+/// `classify_line` / `parse_macro_definition`: dispatching
+/// `define` / `global` / `undef` (and the candidate scans) on a
+/// Unicode split would invent directives the grammar rejects,
+/// e.g. an NBSP-glued `%undef` forgetting a seeded macro.
 fn split_first_word(s: &str) -> (&str, &str) {
-    let s = s.trim_start();
-    match s.find(char::is_whitespace) {
-        Some(idx) => (&s[..idx], s[idx..].trim_start()),
+    let s = s.trim_start_matches(is_rpm_whitespace);
+    match s.find(is_rpm_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim_start_matches(is_rpm_whitespace)),
         None => (s, ""),
     }
 }
@@ -1284,7 +1289,7 @@ fn process_line(
     skipped: &mut Vec<PrjconfSkipped>,
     depth: usize,
 ) {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_start_matches(is_rpm_whitespace);
     if let Some(rest) = trimmed.strip_prefix('%') {
         let (word, _) = split_first_word(rest);
         // Exact lowercase, like the conditional dispatch above:
@@ -1315,7 +1320,7 @@ fn process_line(
                     }
                     match macros.expand(trimmed) {
                         Ok(expanded) => {
-                            let expanded = expanded.trim();
+                            let expanded = expanded.trim_matches(is_rpm_whitespace);
                             if expanded.is_empty() || expanded == trimmed {
                                 return;
                             }
@@ -1466,7 +1471,7 @@ fn process_line(
             }
         }
         "distmacro" => {
-            let value = trimmed[first.len()..].trim_start();
+            let value = trimmed[first.len()..].trim_start_matches(is_rpm_whitespace);
             if let Some(def) = value.strip_prefix("%define ") {
                 let def_line = format!("%define {def}");
                 apply_macro_def_line(&def_line, macros, active);
@@ -1759,7 +1764,7 @@ fn process_substitute(
 /// `_is_in_project` / `_obs_feature_exclude_cpu_constraints` headers
 /// the concatenation prepends per config.
 fn is_injected_buildconfig_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_start_matches(is_rpm_whitespace);
     trimmed.starts_with("### from ")
         || trimmed.starts_with("#!!line ")
         || trimmed.starts_with("%define _repository ")
@@ -1782,26 +1787,28 @@ fn expected_own_section_lines(own_config: &str) -> Vec<(usize, &str)> {
         .enumerate()
         .map(|(idx, line)| (idx + 1, line))
         .collect();
-    let first_close = lines
-        .iter()
-        .position(|(_, l)| l.trim().eq_ignore_ascii_case(":macros"));
+    let first_close = lines.iter().position(|(_, l)| {
+        l.trim_matches(is_rpm_whitespace)
+            .eq_ignore_ascii_case(":macros")
+    });
     match first_close {
         Some(close_idx) => {
             let mut expected: Vec<(usize, &str)> = lines[..=close_idx].to_vec();
             let rest = &lines[close_idx + 1..];
-            let next_macros = rest
-                .iter()
-                .position(|(_, l)| l.trim().eq_ignore_ascii_case("macros:"));
+            let next_macros = rest.iter().position(|(_, l)| {
+                l.trim_matches(is_rpm_whitespace)
+                    .eq_ignore_ascii_case("macros:")
+            });
             match next_macros {
                 Some(m) => expected.extend_from_slice(&rest[..m]),
                 None => expected.extend_from_slice(rest),
             }
             expected
         }
-        None => match lines
-            .iter()
-            .position(|(_, l)| l.trim().eq_ignore_ascii_case("macros:"))
-        {
+        None => match lines.iter().position(|(_, l)| {
+            l.trim_matches(is_rpm_whitespace)
+                .eq_ignore_ascii_case("macros:")
+        }) {
             Some(m) => lines[..m].to_vec(),
             None => lines,
         },
@@ -1814,14 +1821,17 @@ fn expected_own_section_lines(own_config: &str) -> Vec<(usize, &str)> {
 /// `:macros` markers, `%` macro lines, blanks) to the end.
 fn is_trailing_macros_section(lines: &[&str]) -> bool {
     let mut lines = lines.iter().peekable();
-    while lines.peek().is_some_and(|l| l.trim().is_empty()) {
+    while lines
+        .peek()
+        .is_some_and(|l| l.trim_matches(is_rpm_whitespace).is_empty())
+    {
         lines.next();
     }
     if lines.next() != Some(&"Macros:") {
         return false;
     }
     for line in lines {
-        let trimmed = line.trim_start();
+        let trimmed = line.trim_start_matches(is_rpm_whitespace);
         if trimmed.is_empty()
             || trimmed.starts_with("### from ")
             || trimmed.eq_ignore_ascii_case("macros:")
@@ -1858,7 +1868,7 @@ fn map_buildconfig_to_own(
     let mut own_end = bc_lines.len();
     let mut in_macros = false;
     for (idx, line) in bc_lines.iter().enumerate() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(is_rpm_whitespace);
         if matches!(classify_line(trimmed), PrjconfLine::MacrosStart) {
             in_macros = true;
             continue;
@@ -1871,7 +1881,7 @@ fn map_buildconfig_to_own(
             continue;
         }
         if let Some(marker) = trimmed.strip_prefix("### from ") {
-            let project = marker.split_whitespace().next().unwrap_or("");
+            let project = split_first_word(marker).0;
             if !project.is_empty() {
                 if project == own_project {
                     own_start = Some(idx + 1);
@@ -1888,10 +1898,10 @@ fn map_buildconfig_to_own(
         None => {
             // No provenance markers: the whole text is one section,
             // attributed to the own project.
-            if bc_lines
-                .iter()
-                .any(|l| l.trim_start().starts_with("### from "))
-            {
+            if bc_lines.iter().any(|l| {
+                l.trim_start_matches(is_rpm_whitespace)
+                    .starts_with("### from ")
+            }) {
                 // Markers exist but none names the own project: the
                 // own config is not in this buildconfig.
                 return Some(HashMap::new());
@@ -1904,7 +1914,7 @@ fn map_buildconfig_to_own(
     let mut section: Vec<(usize, &str)> = Vec::new();
     let mut in_macros = false;
     for (off, line) in bc_lines[start..end].iter().enumerate() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(is_rpm_whitespace);
         if in_macros {
             if matches!(classify_line(trimmed), PrjconfLine::MacrosEnd) {
                 in_macros = false;
@@ -1942,7 +1952,7 @@ fn try_map_section(
         return None;
     }
     for ((_, bc), (_, own)) in section.iter().zip(expected.iter()) {
-        if bc.trim_end() != own.trim_end() {
+        if bc.trim_end_matches(is_rpm_whitespace) != own.trim_end_matches(is_rpm_whitespace) {
             return None;
         }
     }
@@ -1965,26 +1975,31 @@ fn try_map_section(
 /// match is the fallback. Returns `None` when no flushed block is
 /// present.
 fn strip_flushed_block<'a>(section: &'a [(usize, &'a str)]) -> Option<Vec<(usize, &'a str)>> {
-    let first = section.iter().position(|(_, l)| !l.trim().is_empty())?;
-    if section[first].1.trim() != "Macros:" {
+    let first = section
+        .iter()
+        .position(|(_, l)| !l.trim_matches(is_rpm_whitespace).is_empty())?;
+    if section[first].1.trim_matches(is_rpm_whitespace) != "Macros:" {
         return None;
     }
     let close = section
         .iter()
         .skip(first)
-        .position(|(_, l)| l.trim() == ":Macros")
+        .position(|(_, l)| l.trim_matches(is_rpm_whitespace) == ":Macros")
         .map(|p| p + first)
         .or_else(|| {
             section
                 .iter()
                 .skip(first)
-                .position(|(_, l)| l.trim().eq_ignore_ascii_case(":macros"))
+                .position(|(_, l)| {
+                    l.trim_matches(is_rpm_whitespace)
+                        .eq_ignore_ascii_case(":macros")
+                })
                 .map(|p| p + first)
         })?;
     let mut rest: Vec<(usize, &str)> = section[close + 1..].to_vec();
     let skip = rest
         .iter()
-        .position(|(_, l)| !l.trim().is_empty())
+        .position(|(_, l)| !l.trim_matches(is_rpm_whitespace).is_empty())
         .unwrap_or(rest.len());
     rest.drain(..skip);
     Some(rest)
@@ -2064,7 +2079,10 @@ const RPMCRAB_STANZA_DIRECTIVES: [&str; 3] = [
 
 /// A prjconf line with whitespace runs collapsed, for comparison.
 fn collapse_prjconf_whitespace(line: &str) -> String {
-    line.split_whitespace().collect::<Vec<_>>().join(" ")
+    line.split(is_rpm_whitespace)
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A prjconf directive line, normalised for comparison: a `#`
@@ -2075,7 +2093,8 @@ fn collapse_prjconf_whitespace(line: &str) -> String {
 /// duplicated. A `#` glued to a token (`foo#bar`) is part of the
 /// token, not a comment.
 fn normalize_prjconf_directive(line: &str) -> String {
-    line.split_whitespace()
+    line.split(is_rpm_whitespace)
+        .filter(|token| !token.is_empty())
         .take_while(|token| !token.starts_with('#'))
         .collect::<Vec<_>>()
         .join(" ")
@@ -2236,7 +2255,7 @@ fn candidate_lines(config: &str) -> Vec<(usize, String)> {
     let mut lines: Vec<(usize, String)> = Vec::new();
     let mut in_macros_section = false;
     for logical in logical_lines(config) {
-        let trimmed = logical.text.trim();
+        let trimmed = logical.text.trim_matches(is_rpm_whitespace);
         if in_macros_section {
             if matches!(classify_line(trimmed), PrjconfLine::MacrosEnd) {
                 in_macros_section = false;
@@ -2636,7 +2655,7 @@ fn reference_is_whole_operand(text: &str, reference: &MacroReference, list: bool
 /// to, bare or as the whole quoted string: the value carries
 /// that macro's value unchanged.
 fn exact_reference_name(value: &str) -> Option<String> {
-    let value = value.trim();
+    let value = value.trim_matches(is_rpm_whitespace);
     let references = top_level_references(value);
     let [reference] = references.as_slice() else {
         return None;
@@ -3319,7 +3338,7 @@ impl ObsClient<'_> {
                 ),
             ));
         }
-        if full.mapping_failed && !full.own_config.trim().is_empty() {
+        if full.mapping_failed && !full.own_config.trim_matches(is_rpm_whitespace).is_empty() {
             // The server's buildconfig does not line up with the
             // own config, so no line number can be proven: a
             // server/config mismatch, not invalid input.
@@ -3332,7 +3351,8 @@ impl ObsClient<'_> {
         // no line exists to remove. Say so explicitly instead
         // of relying on the empty intersected plan to produce
         // the same no-op.
-        let (cleaned, removed_lines) = if full.own_config.trim().is_empty() {
+        let (cleaned, removed_lines) = if full.own_config.trim_matches(is_rpm_whitespace).is_empty()
+        {
             (full.own_config.clone(), Vec::new())
         } else {
             let plan = intersect_plans(full.plans);
@@ -7161,6 +7181,74 @@ mod tests {
                 .any(|s| s.reason.contains("could not be expanded")),
             "no unexpandable skip: {:?}",
             outcome.skipped
+        );
+    }
+
+    #[test]
+    fn nbsp_separated_define_and_undef_do_not_dispatch() {
+        // A non-breaking space is not rpm whitespace, so it
+        // separates nothing: `%define\u{a0}flavor` defines no
+        // `flavor` (the grammar reads a macro literally named
+        // `define\u{a0}flavor`), `%undef\u{a0}flavor` undefines
+        // nothing, and a leading NBSP does not indent a `%undef`
+        // into dispatch. Consumer dispatch must agree with
+        // `classify_line` / `parse_macro_definition` here, or an
+        // NBSP-glued `%undef _target_os` would forget the seeded
+        // value behind the grammar's back.
+        let outcome = eval_own("%define\u{a0}flavor plain\nPrefer: %{flavor}\n", "x86_64");
+        assert!(
+            outcome
+                .skipped
+                .iter()
+                .any(|s| s.reason.contains("could not be expanded")),
+            "no unexpandable skip: {:?}",
+            outcome.skipped
+        );
+        assert!(outcome.state.lists.get("prefer").unwrap().is_empty());
+
+        for own in [
+            "%define flavor plain\n%undef\u{a0}flavor\nPrefer: %{flavor}\n",
+            "%define flavor plain\n\u{a0}%undef flavor\nPrefer: %{flavor}\n",
+        ] {
+            let outcome = eval_own(own, "x86_64");
+            let prefer = outcome.state.lists.get("prefer").unwrap();
+            assert_eq!(
+                prefer.iter().map(|t| t.token.as_str()).collect::<Vec<_>>(),
+                vec!["plain"],
+                "{own:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nbsp_separated_candidate_define_is_not_a_definition() {
+        // The candidate scans share the consumer dispatch: an
+        // NBSP-glued `%define` is not a definition site, so the
+        // gate refuses the line as macro-expanded content instead
+        // of inventing a `flavor` definition `classify_line`
+        // rejects.
+        let findings = candidate_unsupported_findings(
+            "home:test",
+            "%define\u{a0}flavor plain\n%if \"%{flavor}\" == \"plain\"\nPrefer: foo\n%endif\n",
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.message.contains("macro-expanded content at line 1")),
+            "expected unsupported macro-expanded content: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn nbsp_glued_stanza_directive_does_not_count_as_present() {
+        // Stanza presence is judged on the same rpm whitespace
+        // as dispatch: an NBSP-glued `Prefer:` line is an unknown
+        // keyword to the evaluator, so it must not suppress
+        // adding the real directive.
+        let config = "Prefer:\u{a0}rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat\n";
+        assert_eq!(
+            rpmcrab_missing_directives(config),
+            vec!["Prefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint"]
         );
     }
 
