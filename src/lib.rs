@@ -98,6 +98,10 @@
 //! - [`version`]: the one RPM version ordering and the typed
 //!   EVR (`[epoch:]version[-release]`) parsed fail-closed over
 //!   it, for consumers comparing EVRs.
+//! - [`capability`]: the literal RPM capability and
+//!   rich-dependency grammar (`Capability`, `RichDependency`)
+//!   parsed fail-closed; which tree shapes a consumer judges
+//!   is consumer policy.
 //! - [`working_copy`]: the git working copy — checkout, update,
 //!   status, diff, add, rm, addremove, commit, pull, and resolve
 //!   over one OBS package or one git-backed package, through the
@@ -166,6 +170,13 @@ pub(crate) mod auth_breaker;
 pub mod backend;
 pub mod branch_marker;
 pub mod buildcrab;
+/// The capability grammar lives in `opensuse-spec-model`
+/// (re-exported by the validator crate); re-exported so
+/// `geectl::capability` paths compile beside
+/// `geectl::version`.
+pub mod capability {
+    pub use opensuse_source_validator::capability::{Capability, CapabilityOp, RichDependency};
+}
 pub mod changelog;
 pub mod checkout_record;
 // Beta clippy large_unopt_stack_frames fires on the clap derive

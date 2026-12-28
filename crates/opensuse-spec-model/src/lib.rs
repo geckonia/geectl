@@ -22,6 +22,10 @@
 //!   classification beside the `%`-token form, and the rpm
 //!   whitespace / macro-name predicates consumers
 //!   judge directive positions by.
+//! - [`capability`]: the literal RPM capability and
+//!   rich-dependency grammar (`Capability`,
+//!   `RichDependency`); which tree shapes a consumer
+//!   judges is consumer policy.
 //! - [`document`]: the line-indexed document model over
 //!   [`spec`]: every line classified with line number, byte
 //!   span, section and conditional context, comment blocks,
@@ -74,6 +78,7 @@
 //! assert_eq!(info.subpackages, ["foo-devel"]);
 //! ```
 
+pub mod capability;
 pub mod document;
 pub mod spec;
 pub mod text;
