@@ -354,15 +354,15 @@ pub fn spec_preamble_lines(spec_text: &str) -> Vec<(&str, bool)> {
         let directive = line.split_ascii_whitespace().next().unwrap_or("");
         if spec_if_directive(directive) {
             depth += 1;
-        } else if directive == "%endif"
-            && line
-                .trim_ascii()
-                .strip_prefix("%endif")
-                .is_some_and(|rest| {
-                    rest.is_empty()
-                        || rest.trim_ascii_start().starts_with('#')
-                            && rest.starts_with(|c: char| c.is_ascii_whitespace())
-                })
+        } else if line
+            .trim_ascii()
+            .strip_prefix("%endif")
+            .is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with('#')
+                    || rest.starts_with(|c: char| c.is_ascii_whitespace())
+                        && rest.trim_ascii_start().starts_with('#')
+            })
         {
             // Only the exact lowercase closer closes, with
             // nothing but a comment after it: an opener may
@@ -524,6 +524,36 @@ fn tag_colon_follows(rest: &str) -> bool {
         || (after.trim_start().len() != after.len() && after.trim_start().starts_with(':'))
 }
 
+/// The literal tag name a macro-split spelling may spell
+/// (`Ver%{?x}sion:` -> `Version`), or `None` when the
+/// line is not a macro-carrying tag shape: literal
+/// alphanumerics and macro tokens up to the tag colon,
+/// with at least one macro among them.
+fn macro_split_tag_literal(trimmed: &str) -> Option<String> {
+    let mut literal = String::new();
+    let mut saw_macro = false;
+    let mut rest = trimmed;
+    loop {
+        if rest.starts_with(':') {
+            return (saw_macro && !literal.is_empty()).then_some(literal);
+        }
+        if rest.starts_with('%') {
+            rest = after_macro_tokens(rest)?;
+            saw_macro = true;
+            continue;
+        }
+        let ch = rest.chars().next()?;
+        if ch.is_ascii_alphanumeric() {
+            literal.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else if ch.is_ascii_whitespace() && tag_colon_follows(rest) {
+            return (saw_macro && !literal.is_empty()).then_some(literal);
+        } else {
+            return None;
+        }
+    }
+}
+
 /// A macro in or before a seedable tag name, as the
 /// normalized key it may duplicate, or `None` when the
 /// line carries no such shape.
@@ -548,6 +578,25 @@ fn macro_named_tag(trimmed: &str) -> Option<TagSeed> {
             && after_macro_tokens(rest).is_some_and(tag_colon_follows)
         {
             return Some(TagSeed::MacroNamed(key.to_string()));
+        }
+    }
+    // A macro splitting the name or digits themselves
+    // (`Ver%{?x}sion:`, `Source%{?x}0:`): the literal
+    // concatenation may spell the tag.
+    if let Some(literal) = macro_split_tag_literal(trimmed) {
+        for (tag, key) in PLAIN {
+            if literal.eq_ignore_ascii_case(tag) {
+                return Some(TagSeed::MacroNamed(key.to_string()));
+            }
+        }
+        for (prefix, macro_prefix) in [("source", "SOURCE"), ("patch", "PATCH")] {
+            if let Some(digits) = strip_ascii_case_prefix(&literal, prefix)
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                let number = digits.trim_start_matches('0');
+                let number = if number.is_empty() { "0" } else { number };
+                return Some(TagSeed::MacroNamed(format!("{macro_prefix}{number}")));
+            }
         }
     }
     if trimmed.starts_with('%')
@@ -808,9 +857,6 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
             if (define && at <= head) || !live(at) {
                 continue;
             }
-            if (at - line[..at].trim_end_matches('\\').len()) % 2 == 1 {
-                continue;
-            }
             if define {
                 if let Some((name, ..)) = spec_macro_definition_parts(&line[at..]) {
                     poisons.push(EmbeddedPoison::Macro(name));
@@ -818,6 +864,13 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
                 continue;
             }
             let rest = &line[at + keyword.len()..];
+            // The bcond name may stand after whitespace;
+            // the undefine form may not.
+            let rest = if keyword == "%{undefine:" {
+                rest
+            } else {
+                rest.trim_ascii_start()
+            };
             let name_len = rest
                 .bytes()
                 .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
@@ -847,9 +900,7 @@ fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
             // Escaped or glued spellings are literal text or
             // a longer macro invocation, never the directive.
             let before = &line[..at];
-            if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                || (before.len() - before.trim_end_matches('\\').len()) % 2 == 1
-            {
+            if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
                 continue;
             }
             let Some(name) = spec_keyword_name(&line[at..], keyword) else {
@@ -2004,7 +2055,14 @@ pub fn frozen_spec_tag(
             }
             Some(TagSeed::MacroNamed(named)) if named == key => Some((true, None)),
             _ if !seedable => {
-                spec_tag_presence(line, &format!("{macro_name}:")).map(|value| (*guarded, value))
+                if macro_split_tag_literal(line.trim_ascii_start())
+                    .is_some_and(|literal| literal.eq_ignore_ascii_case(macro_name))
+                {
+                    Some((true, None))
+                } else {
+                    spec_tag_presence(line, &format!("{macro_name}:"))
+                        .map(|value| (*guarded, value))
+                }
             }
             _ => None,
         });
@@ -2118,6 +2176,18 @@ mod tests {
         );
         let lines = spec_preamble_lines("%if 0\nVersion: 9\n%endif # comment\nRelease: 1\n");
         assert!(!lines[3].1, "release after endif comment: {lines:?}");
+        // A macro-named second occurrence counts against
+        // a generic frozen tag too, not only seedable ones.
+        assert_eq!(
+            frozen(
+                "BuildRequires: a\nBuildRequires%{?x}: b\n",
+                MacroDuplicatePolicy::LastWins,
+                "buildrequires"
+            ),
+            FrozenTag::Ambiguous
+        );
+        let lines = spec_preamble_lines("%if 0\nVersion: 9\n%endif#comment\nRelease: 1\n");
+        assert!(!lines[3].1, "release after endif#comment: {lines:?}");
         // Leading exotic whitespace before a tag is
         // present-refused, never absent.
         assert_eq!(
@@ -2474,6 +2544,9 @@ mod tests {
             "Source0: a.tar.gz\nSource%!n: b.tar.gz\n",
             "Source0: a.tar.gz\nSource%[0]: b.tar.gz\n",
             "Patch0: a.patch\nPatch1%?n: b.patch\n",
+            "Source0: a.tar.gz\nSource%{?x}0: b.tar.gz\n",
+            "Source0: a.tar.gz\nSou%{?x}rce0: b.tar.gz\n",
+            "Source0: a.tar.gz\nSource0%{?x}0: b.tar.gz\n",
             "Source0: a.tar.gz\nSource%{n}\u{a0}: b.tar.gz\n",
         ] {
             let key = if spec.starts_with("Patch") {
@@ -2495,6 +2568,8 @@ mod tests {
             "Version: 1\nVersion%?x: 9\n",
             "Version: 1\n%{?x}Version: 9\n",
             "Version%{?x}: 9\nVersion: 1\n",
+            "Version: 1\nVer%{?x}sion: 9\n",
+            "Version: 1\nV%{?x}ersion: 9\n",
         ] {
             assert_eq!(
                 frozen(spec, MacroDuplicatePolicy::LastWins, "version"),
@@ -2748,6 +2823,19 @@ mod tests {
         let lines = spec_preamble_lines("%{bcond_without:foo}\n");
         let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
         assert_eq!(defs.get("with_foo"), Some(&None));
+        // Escaped spellings still execute in comments, and
+        // the brace bcond name may stand after whitespace.
+        for (spec, key) in [
+            ("%define foo 1\n# \\%{undefine:foo}\n", "foo"),
+            ("%define foo 1\n# \\%undefine foo\n", "foo"),
+            ("%{bcond_without: foo}\n", "with_foo"),
+            ("%{bcond_without:\tfoo}\n", "with_foo"),
+        ] {
+            let lines = spec_preamble_lines(spec);
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            assert_eq!(defs.get(key), Some(&None), "{spec:?}");
+        }
         // The continued definition itself is unresolved
         // until its full body can be modeled: storing the
         // first line alone would expand to truncated text.
