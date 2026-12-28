@@ -22,6 +22,11 @@
 //!   classification beside the `%`-token form, and the rpm
 //!   whitespace / macro-name predicates consumers
 //!   judge directive positions by.
+//! - [`preamble`]: the spec preamble macro model — the
+//!   lines before the first section header, the definitions
+//!   and tags collected from them, bounded fail-closed
+//!   expansion of the spec's own macros, and frozen tag
+//!   values expanded where the tag stands.
 //! - [`document`]: the line-indexed document model over
 //!   [`spec`]: every line classified with line number, byte
 //!   span, section and conditional context, comment blocks,
@@ -74,6 +79,7 @@
 //! ```
 
 pub mod document;
+pub mod preamble;
 pub mod spec;
 pub mod text;
 pub mod version;
