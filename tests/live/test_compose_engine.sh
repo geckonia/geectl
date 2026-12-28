@@ -112,7 +112,7 @@ expect_not_contains() {
 # Reset every per-scenario knob to a fail-closed default, then the
 # scenario sets the ones it needs. Call at the start of each scenario.
 reset_scenario_env() {
-    unset COMPOSE
+    unset COMPOSE CONTAINER
     export STUB_PODMAN_PS_EXIT=1 STUB_PODMAN_VERSION=1
     export STUB_DOCKER_PS_EXIT=1 STUB_DOCKER_VERSION=1
     export STUB_PODMAN_PS="$SCENARIO_DIR/podman.ps"
@@ -136,6 +136,15 @@ reset_scenario_env() {
     # next one: unset it here.
     unset STUB_PODMAN_PS_ALL_EXIT STUB_DOCKER_PS_ALL_EXIT STUB_DOCKERCOMPOSE_PS_ALL_EXIT
     unset STUB_PODMAN_PS_ALL_ERR STUB_DOCKER_PS_ALL_ERR
+    export STUB_PODMAN_CONTAINERS="$SCENARIO_DIR/podman.containers"
+    export STUB_DOCKER_CONTAINERS="$SCENARIO_DIR/docker.containers"
+    export STUB_PODMAN_VOLUMES="$SCENARIO_DIR/podman.volumes"
+    export STUB_DOCKER_VOLUMES="$SCENARIO_DIR/docker.volumes"
+    : > "$STUB_PODMAN_CONTAINERS"; : > "$STUB_DOCKER_CONTAINERS"
+    : > "$STUB_PODMAN_VOLUMES"; : > "$STUB_DOCKER_VOLUMES"
+    unset STUB_PODMAN_CONTAINER_LS_EXIT STUB_DOCKER_CONTAINER_LS_EXIT
+    unset STUB_PODMAN_VOLUME_LS_EXIT STUB_DOCKER_VOLUME_LS_EXIT
+    unset STUB_PODMAN_INFO_EXIT STUB_DOCKER_INFO_EXIT
     : > "$CALL_LOG"
     rm -f "$SCENARIO_DIR/cookie.count"
     rm -f "$LIVE_DIR"/.compose-engine-geectl-live-test-*
@@ -166,6 +175,11 @@ reset_scenario_env() {
 #   STUB_<ENGINE>_INSPECT_MOUNT: /obs bind source the mounts inspect
 #     answers as one NUL-terminated record (default: none)
 #   STUB_<ENGINE>_INSPECT_EXIT: exit code of bare `inspect`
+#   STUB_<ENGINE>_CONTAINERS / _VOLUMES: files whose contents
+#     `container ls -a` / `volume ls` print (one name per line;
+#     empty by default, i.e. no stale instance)
+#   STUB_<ENGINE>_CONTAINER_LS_EXIT / _VOLUME_LS_EXIT / _INFO_EXIT:
+#     exit codes of those listings and of bare `info` (default 0)
 # (The stub engines answer `ls` too, but no script probes with it:
 # `ls` is not implemented by every provider the scripts support.)
 # `compose exec -T <service> <cmd>` answers the commands the live
@@ -234,8 +248,40 @@ case "\${1:-}" in
             *) : ;;
         esac
         ;;
-    pull|run|stop|rm|volume|logs)
+    pull|run|stop|rm|logs)
         log "\$*"
+        ;;
+    container)
+        # `container ls -a --format ...`: the list-based existence
+        # check in the gitea scripts. Names come from
+        # STUB_<ENGINE>_CONTAINERS; a forced exit models an
+        # unreachable engine, which must refuse, never read as
+        # "no stale instance".
+        log "\$*"
+        case "\${2:-}" in
+            ls)
+                cat "\${STUB_${upper}_CONTAINERS:-/dev/null}" 2>/dev/null || true
+                exit "\${STUB_${upper}_CONTAINER_LS_EXIT:-0}"
+                ;;
+            *)
+                echo "stub $engine: unexpected arguments: \$*" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    volume)
+        log "\$*"
+        case "\${2:-}" in
+            ls)
+                cat "\${STUB_${upper}_VOLUMES:-/dev/null}" 2>/dev/null || true
+                exit "\${STUB_${upper}_VOLUME_LS_EXIT:-0}"
+                ;;
+            *) : ;;
+        esac
+        ;;
+    info)
+        log "\$*"
+        exit "\${STUB_${upper}_INFO_EXIT:-0}"
         ;;
     network)
         shift
@@ -921,7 +967,7 @@ down_status=$?
 if [ "$down_status" -ne 0 ]; then
     fail "B5 teardown exited $down_status: $(cat "$SCENARIO_DIR/down.err")"
 fi
-expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose.yml down -v" "B5 down ran on podman"
+expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose.yml -f $LIVE_DIR/docker-compose.worker.yml down -v" "B5 down ran on podman with the worker override"
 expect_contains "$(cat "$SCENARIO_DIR/down.out")" "recorded at provision" "B5 recorded engine announced"
 
 scenario "B6 teardown refuses when the other engine holds the project"
@@ -1391,6 +1437,52 @@ if [ "$gitea_status" -ne 0 ]; then
 fi
 expect_contains "$(cat "$CALL_LOG")" "podman run -d --name geectl-gitea-live" "G4 podman runs gitea"
 expect_not_contains "$(cat "$CALL_LOG")" "docker run -d" "G4 docker must not run gitea"
+
+scenario "G5 gitea removes exactly its stale container and volume"
+reset_scenario_env
+export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0 STUB_NETWORK_EXISTS=0
+printf 'geectl-gitea-live\nother-stack-gitea\n' > "$STUB_DOCKER_CONTAINERS"
+printf 'geectl-gitea-data\nother-stack-gitea-data\n' > "$STUB_DOCKER_VOLUMES"
+printf 'docker compose\n' > "$LIVE_DIR/.compose-engine-geectl-live-test-gitea"
+run_gitea geectl-live-test-gitea_default
+gitea_status=$?
+if [ "$gitea_status" -ne 0 ]; then
+    fail "G5 gitea exited $gitea_status: $(cat "$SCENARIO_DIR/gitea.err")"
+fi
+expect_contains "$(cat "$CALL_LOG")" "docker stop geectl-gitea-live" "G5 stale container stopped"
+expect_contains "$(cat "$CALL_LOG")" "docker rm geectl-gitea-live" "G5 stale container removed"
+expect_contains "$(cat "$CALL_LOG")" "docker volume rm geectl-gitea-data" "G5 stale volume removed"
+expect_not_contains "$(cat "$CALL_LOG")" "other-stack" "G5 foreign names untouched"
+expect_contains "$(cat "$CALL_LOG")" "docker run -d --name geectl-gitea-live" "G5 docker runs gitea"
+
+scenario "G6 gitea refuses when the container listing fails"
+reset_scenario_env
+export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0 STUB_NETWORK_EXISTS=0
+export STUB_DOCKER_CONTAINER_LS_EXIT=1
+printf 'docker compose\n' > "$LIVE_DIR/.compose-engine-geectl-live-test-gitea"
+run_gitea geectl-live-test-gitea_default
+gitea_status=$?
+if [ "$gitea_status" -eq 0 ]; then
+    fail "G6 gitea must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/gitea.err")" "cannot list containers" "G6 refusal names the failed listing"
+expect_not_contains "$(cat "$CALL_LOG")" "run -d" "G6 no container started"
+expect_not_contains "$(cat "$CALL_LOG")" "pull" "G6 no image pull before the refusal"
+expect_not_contains "$(cat "$CALL_LOG")" "stop" "G6 no cleanup before the refusal"
+
+scenario "G7 gitea refuses when the volume listing fails"
+reset_scenario_env
+export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0 STUB_NETWORK_EXISTS=0
+export STUB_DOCKER_VOLUME_LS_EXIT=1
+printf 'docker compose\n' > "$LIVE_DIR/.compose-engine-geectl-live-test-gitea"
+run_gitea geectl-live-test-gitea_default
+gitea_status=$?
+if [ "$gitea_status" -eq 0 ]; then
+    fail "G7 gitea must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/gitea.err")" "cannot list volumes" "G7 refusal names the failed listing"
+expect_not_contains "$(cat "$CALL_LOG")" "run -d" "G7 no container started"
+expect_not_contains "$(cat "$CALL_LOG")" "pull" "G7 no image pull before the refusal"
 
 # --- Summary ----------------------------------------------------------
 echo "---"
