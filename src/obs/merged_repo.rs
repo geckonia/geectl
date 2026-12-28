@@ -3505,7 +3505,9 @@ mod tests {
         // depth zero and stays malformed.
         for name in [
             "4-compute-module.txt)",
+            "400.txt)",
             "de)",
+            "fr;fr-ca)",
             "firmware(brcm/brcmfmac43241b4-sdio.Intel",
             "locale(texlive-asternote-doc:en",
         ] {
@@ -3518,6 +3520,10 @@ mod tests {
         }
         assert!(format_capability("4-compute-module.txt)=1", None, None, None, None).is_err());
         assert!(!valid_capability_string("4-compute-module.txt)=1"));
+        assert!(format_capability("firmware(brcm/foo bar", None, None, None, None).is_err());
+        assert!(format_capability("4-compute module.txt)", None, None, None, None).is_err());
+        assert!(format_capability("(bash or zsh))", None, None, None, None).is_err());
+        assert!(format_capability("(bash)foo", None, None, None, None).is_err());
         // The operator gate uses signed depth: a fragment
         // that closes before it opens does not reopen a
         // qualifier, so an operator after the reopening
@@ -3556,6 +3562,30 @@ mod tests {
         assert_eq!(
             format_capability("(foo >= 1.0 or bar)", None, None, None, None).unwrap(),
             "(foo >= 1.0 or bar)"
+        );
+    }
+
+    #[test]
+    fn primary_provides_carry_unbalanced_parenthesis_names() {
+        // The unbalanced-parenthesis provides real primary
+        // metadata carries, in both directions, survive the
+        // primary parse instead of failing the whole
+        // snapshot.
+        let xml = primary_fixture().replace(
+            "<rpm:entry name=\"/bin/bash\"/>",
+            concat!(
+                "<rpm:entry name=\"4-compute-module.txt)\"/>",
+                "<rpm:entry name=\"firmware(brcm/brcmfmac43241b4-sdio.Intel\"/>",
+            ),
+        );
+        let packages = parse_primary(&xml).unwrap();
+        assert_eq!(
+            packages[0].binary.provides,
+            vec![
+                "bash = 5.3.20-11.1",
+                "4-compute-module.txt)",
+                "firmware(brcm/brcmfmac43241b4-sdio.Intel",
+            ]
         );
     }
 
