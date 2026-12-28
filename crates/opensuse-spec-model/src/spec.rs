@@ -871,13 +871,19 @@ pub fn is_separator_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t')
 }
 
-/// A plain macro name: an ASCII letter or `_` followed by
-/// ASCII alphanumerics and `_`. The only argument form
-/// whose `defined`/`with` return is certainly `0` or `1`,
-/// and the name grammar a definition registers.
-pub fn is_plain_macro_name(text: &str) -> bool {
-    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+/// Whether `name`, taken whole, is a macro name as this
+/// model reads one: an ASCII letter or `_`, then ASCII
+/// letters, digits, or `_`. The one grammar definition
+/// parsing judges by, applied there to the maximal
+/// `[A-Za-z0-9_]` run it extracts: a definition reads
+/// `%define a-b body` as defining `a` with body `-b body`,
+/// while a consumer holding a composed whole name is
+/// judged stricter, so `is_macro_name("a-b")` is false.
+/// It is also the only argument form whose
+/// `defined`/`with` return is certainly `0` or `1`.
+pub fn is_macro_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The macro a `Source<n>`/`Patch<n>` tag registers
@@ -1011,7 +1017,7 @@ fn definition_from_argument<'a>(
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
     let (name, tail) = rest.split_at(end);
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+    if !is_macro_name(name) {
         return None;
     }
     let (body, options) = if let Some(params) = tail.strip_prefix('(') {
@@ -1086,9 +1092,8 @@ pub fn parse_macro_undefinition(line: &str) -> Option<&str> {
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
     let (name, tail) = rest.split_at(end);
-    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && (tail.is_empty() || tail.starts_with(is_separator_whitespace)))
-    .then_some(name)
+    (is_macro_name(name) && (tail.is_empty() || tail.starts_with(is_separator_whitespace)))
+        .then_some(name)
 }
 
 /// The number of a numbered tag definition: absent (bare
@@ -4630,6 +4635,31 @@ mod tests {
         assert_eq!(ParserDirectiveKind::classify("define"), None);
         assert_eq!(ParserDirectiveKind::classify_name("definex"), None);
         assert_eq!(SectionKind::classify_name(""), None);
+        // Mixed case: sections fold, conditional/parser do not.
+        assert_eq!(
+            SectionKind::classify_name("ChangeLog"),
+            Some(SectionKind::Changelog)
+        );
+        assert_eq!(
+            SectionKind::classify_name("Generate_BuildRequires"),
+            Some(SectionKind::GenerateBuildRequires)
+        );
+        assert_eq!(ConditionalKind::classify_name("IfArch"), None);
+        assert_eq!(ConditionalKind::classify_name("ELIFOS"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("Define"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("BCOND_WITH"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("bcond_With"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("DNL"), None);
+        // Padded or suffixed names are no name either.
+        assert_eq!(SectionKind::classify_name(" changelog"), None);
+        assert_eq!(SectionKind::classify_name("changelog "), None);
+        assert_eq!(ConditionalKind::classify_name(" ifarch"), None);
+        assert_eq!(ConditionalKind::classify_name("ifarch "), None);
+        assert_eq!(ConditionalKind::classify_name("ifarchx"), None);
+        assert_eq!(ParserDirectiveKind::classify_name(" define"), None);
+        assert_eq!(ParserDirectiveKind::classify_name("define\t"), None);
+        assert_eq!(ConditionalKind::classify_name(""), None);
+        assert_eq!(ParserDirectiveKind::classify_name(""), None);
     }
 
     #[test]
@@ -4647,12 +4677,23 @@ mod tests {
     }
 
     #[test]
-    fn plain_macro_name_grammar_is_exact() {
-        for name in ["foo", "_foo", "foo1", "F_2", "_"] {
-            assert!(is_plain_macro_name(name), "{name}");
+    fn macro_name_grammar_is_exact() {
+        for name in ["foo", "_foo", "foo1", "F_2", "_", "_9", "Z9_", "with_x"] {
+            assert!(is_macro_name(name), "{name}");
         }
-        for name in ["", "1foo", "foo-bar", "foo.bar", "foo ", "%foo", "f\u{f6}o"] {
-            assert!(!is_plain_macro_name(name), "{name}");
+        for name in [
+            "",
+            "1foo",
+            "foo-bar",
+            "foo.bar",
+            "foo ",
+            "%foo",
+            "f\u{f6}o",
+            "foo:bar",
+            "\u{e9}foo",
+            "foo\u{e9}",
+        ] {
+            assert!(!is_macro_name(name), "{name}");
         }
     }
 
