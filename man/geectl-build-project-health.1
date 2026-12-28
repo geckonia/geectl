@@ -1,0 +1,30 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-build-project-health 1  "geectl-build-project-health 0.5.6" 
+.SH NAME
+geectl\-build\-project\-health \- Read the project health aging report: the broken and unresolvable package cells of a project, each with its age inputs (latest completed job, latest source revision). Read\-only; rebuild triggers and aging thresholds are the caller\*(Aqs policy. Any unread input fails the whole read
+.SH SYNOPSIS
+\fBgeectl build project\-health\fR [\fB\-\-repository\fR] [\fB\-\-arch\fR] [\fB\-\-limit\fR] [\fB\-\-offset\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> 
+.SH DESCRIPTION
+Read the project health aging report: the broken and unresolvable package cells of a project, each with its age inputs (latest completed job, latest source revision). Read\-only; rebuild triggers and aging thresholds are the caller\*(Aqs policy. Any unread input fails the whole read
+.SH OPTIONS
+.TP
+\fB\-\-repository\fR \fI<REPOSITORY>\fR
+Only these repositories (repeatable)
+.TP
+\fB\-\-arch\fR \fI<ARCH>\fR
+Only these architectures (repeatable)
+.TP
+\fB\-\-limit\fR \fI<LIMIT>\fR
+Page size (1..=500, default 100): rows are in (package, repository, arch) order and age inputs are read for the page only
+.TP
+\fB\-\-offset\fR \fI<OFFSET>\fR [default: 0]
+Rows to skip before the page; walk `next_offset` in the payload until it is null
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project to read
+.SH VERSION
+v0.5.6
