@@ -34,6 +34,11 @@
 //!   rich-dependency grammar (`Capability`,
 //!   `RichDependency`); which tree shapes a consumer
 //!   judges is consumer policy.
+//! - [`preamble`]: the spec preamble macro model — the
+//!   lines before the first section header, the definitions
+//!   and tags collected from them, bounded fail-closed
+//!   expansion of the spec's own macros, and frozen tag
+//!   values expanded where the tag stands.
 //! - [`document`]: the line-indexed document model over
 //!   [`spec`]: every line classified with line number, byte
 //!   span, section and conditional context, comment blocks,
@@ -98,6 +103,7 @@
 pub mod baselibs;
 pub mod capability;
 pub mod document;
+pub mod preamble;
 pub mod prjconf;
 pub mod rpm_file_name;
 pub mod spec;
