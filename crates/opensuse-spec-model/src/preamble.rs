@@ -823,20 +823,29 @@ fn emitted_tag_literals(line: &str) -> Vec<String> {
             at += 1;
             continue;
         }
-        if depth > 0
-            && bytes[at].is_ascii_alphabetic()
-            && (at == 0 || matches!(bytes[at - 1], b':' | b'{' | b' ' | b'\t'))
-        {
+        // A tag spelling at a brace-body boundary, literal
+        // or macro-carrying (`Ver%{?y}sion:`,
+        // `%{?y}Version:`, `Source%{n}:`): the same
+        // macro-name machinery as a line-head tag.
+        let boundary = at == 0
+            || line.is_char_boundary(at)
+                && line[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| matches!(ch, ':' | '{' | '}') || ch.is_whitespace());
+        if depth > 0 && boundary && (bytes[at].is_ascii_alphabetic() || bytes[at] == b'%') {
             let rest = &line[at..];
-            let name_len = rest
-                .bytes()
-                .take_while(|byte| byte.is_ascii_alphanumeric())
-                .count();
-            if tag_colon_follows(&rest[name_len..]) {
-                literals.push(rest[..name_len].to_string());
+            if let Some(literal) = macro_split_tag_literal(rest) {
+                literals.push(literal);
+            } else if bytes[at].is_ascii_alphabetic() {
+                let name_len = rest
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_alphanumeric())
+                    .count();
+                if tag_colon_follows(&rest[name_len..]) {
+                    literals.push(rest[..name_len].to_string());
+                }
             }
-            at += name_len.max(1);
-            continue;
         }
         at += 1;
     }
@@ -2285,6 +2294,10 @@ mod tests {
                 "buildrequires",
             ),
             ("Version: 1\nVer%{?x}sion\u{a0}: 9\n", "version"),
+            ("Version: 1\n%{?x:Ver%{?y}sion: 9}\n", "version"),
+            ("Version: 1\n%{?x:Version%{?y}: 9}\n", "version"),
+            ("Version: 1\n%{?x:%{?y}Version: 9}\n", "version"),
+            ("Source0: a.tar.gz\n%{?x:Source%{n}: b.tar.gz}\n", "SOURCE0"),
         ] {
             assert_eq!(
                 frozen(spec, MacroDuplicatePolicy::LastWins, key),
