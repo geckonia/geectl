@@ -2108,6 +2108,15 @@ pub(crate) struct QuoteState {
     /// report the line unjudgeable instead of judging
     /// the longer span exactly.
     sim_budget: Option<usize>,
+    /// Quote-decision work spent in this scan: the
+    /// closing-quote search, the quoted-segment scans,
+    /// and every simulation charge. A caller walking
+    /// adjacent spans under one shared budget charges
+    /// this work against its own scan budget, so a
+    /// simulation that read the remaining suffix is
+    /// charged for the suffix it read, not the token it
+    /// returned.
+    sim_work: usize,
     /// The simulation budget ran out: quote judgement
     /// past this point is the inert fallback, exotic
     /// composition beyond the judged bound.
@@ -2237,7 +2246,9 @@ impl QuoteState {
                     self.unsettled = true;
                     return false;
                 }
-                let Some(close_at) = quote_closes_at(c, rest) else {
+                let (close_at, searched) = quote_closes_at(c, rest);
+                self.sim_work = self.sim_work.saturating_add(searched);
+                let Some(close_at) = close_at else {
                     self.no_close = Some(c);
                     self.unsettled = true;
                     return false;
@@ -2290,6 +2301,9 @@ impl QuoteState {
         // nested macro keeps the span open on the line
         // under the plain reading.
         let segment = &rest[..close_at];
+        // The opener and reactive scans below each read
+        // the segment; charge both reads.
+        self.sim_work = self.sim_work.saturating_add(2 * segment.len());
         let bytes = segment.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -2393,12 +2407,14 @@ impl QuoteState {
         let budget = self.sim_budget.unwrap_or(0);
         match simulate_span(closers, text, body, stop_when_empty, Some(budget)) {
             Some((result, scanned)) => {
+                self.sim_work = self.sim_work.saturating_add(scanned);
                 self.sim_budget = Some(budget.saturating_sub(scanned));
                 Some(result)
             }
             None => {
                 // The capped scan spent the whole budget;
                 // later quotes must not rescan it again.
+                self.sim_work = self.sim_work.saturating_add(budget);
                 self.sim_budget = Some(0);
                 self.budget_exhausted = true;
                 None
@@ -2410,15 +2426,40 @@ impl QuoteState {
     /// line length: a multiple of it, so a line's
     /// ordinary quotes never exhaust it.
     fn ensure_sim_budget(&mut self, rest: &str) {
-        self.sim_budget.get_or_insert_with(|| {
+        if self.sim_budget.is_none() {
+            // Sizing the budget from the line reads the
+            // remaining line once; a caller walking
+            // adjacent spans seeds one shared budget
+            // instead, so the sizing scan does not repeat
+            // per span over the quote-bearing suffix.
             let line_len = rest.find('\n').unwrap_or(rest.len());
-            line_len.saturating_mul(8).saturating_add(4096)
-        });
+            self.sim_work = self.sim_work.saturating_add(line_len);
+            self.sim_budget = Some(line_len.saturating_mul(8).saturating_add(4096));
+        }
+    }
+
+    /// Seed the simulation budget from a caller sharing
+    /// one budget over a walk of adjacent spans: the
+    /// budget is then the walk's, not this span's line,
+    /// and no sizing scan reads the suffix.
+    pub(crate) fn seed_sim_budget(&mut self, budget: usize) {
+        self.sim_budget = Some(budget);
+    }
+
+    /// The simulation budget left, when one stands.
+    pub(crate) fn sim_budget_remaining(&self) -> Option<usize> {
+        self.sim_budget
+    }
+
+    /// Quote-decision work spent in this scan.
+    pub(crate) fn sim_work(&self) -> usize {
+        self.sim_work
     }
 
     /// Charge `cost` against the simulation budget:
     /// false, marking the scan exotic, when it runs out.
     fn charge_sim_budget(&mut self, cost: usize) -> bool {
+        self.sim_work = self.sim_work.saturating_add(cost);
         let budget = self.sim_budget.unwrap_or(0);
         if cost > budget {
             self.sim_budget = Some(0);
@@ -2514,22 +2555,24 @@ fn simulate_span(
 }
 
 /// Where `quote` closes in `rest`, honouring backslash
-/// escapes inside double quotes.
-fn quote_closes_at(quote: char, rest: &str) -> Option<usize> {
+/// escapes inside double quotes, and the bytes the
+/// search read: to the closing quote, or to the line
+/// end when none stands there.
+fn quote_closes_at(quote: char, rest: &str) -> (Option<usize>, usize) {
     let mut escaped = false;
     for (at, c) in rest.char_indices() {
         if c == '\n' {
-            return None;
+            return (None, at);
         }
         if escaped {
             escaped = false;
         } else if c == '\\' && quote == '"' {
             escaped = true;
         } else if c == quote {
-            return Some(at);
+            return (Some(at), at + c.len_utf8());
         }
     }
-    None
+    (None, rest.len())
 }
 
 /// What one character is to a scan, under the shared
@@ -2853,6 +2896,22 @@ impl ScannerState {
     #[doc(hidden)]
     pub fn grow_quote_sim_budget(&mut self, appended_len: usize) {
         self.quote.grow_sim_budget(appended_len);
+    }
+
+    /// Seed the quote-simulation budget from a caller
+    /// sharing one budget over a walk of adjacent spans.
+    pub(crate) fn seed_quote_sim_budget(&mut self, budget: usize) {
+        self.quote.seed_sim_budget(budget);
+    }
+
+    /// The quote-simulation budget left, when one stands.
+    pub(crate) fn quote_sim_budget_remaining(&self) -> Option<usize> {
+        self.quote.sim_budget_remaining()
+    }
+
+    /// Quote-decision work spent in this scan.
+    pub(crate) fn quote_sim_work(&self) -> usize {
+        self.quote.sim_work()
     }
 
     /// Open a macro frame for a `%{`/`%(` opener whose
@@ -3375,8 +3434,13 @@ pub fn numbered_tag_definition<'a>(line: &'a str, tag: &str) -> Option<NumberedT
 /// document span model (`Patch%{?n:{2}}:` ends at the
 /// macro's own `}`, not the brace group's).
 pub(crate) fn consume_macro_number(mut rest: &str) -> Option<&str> {
+    // One quote-simulation budget over the whole chain:
+    // a quoted closer in each token otherwise resets
+    // the budget per token and rescans the remaining
+    // suffix for its line end, quadratic in the chain.
+    let mut budget = rest.len().saturating_mul(8).saturating_add(4096);
     while rest.starts_with('%') {
-        rest = consume_one_macro_number(rest).ok()?;
+        rest = consume_one_macro_number(rest, &mut budget).0.ok()?;
     }
     Some(rest)
 }
@@ -3384,14 +3448,22 @@ pub(crate) fn consume_macro_number(mut rest: &str) -> Option<&str> {
 /// Consume one macro expansion at the head of `rest`,
 /// the single-token form of [`consume_macro_number`]:
 /// the text after it, or the bytes the failed token
-/// scan read. A caller consuming a chain token by
-/// token beside forms this reader does not consume
-/// (`%[..]`) reads each token once; retrying the
-/// whole-chain reader per token instead rescans the
-/// chain quadratically when a later token fails it.
-pub(crate) fn consume_one_macro_number(rest: &str) -> Result<&str, usize> {
+/// scan read, with the quote-decision work the span
+/// scan spent beside it. A caller consuming a chain
+/// token by token beside forms this reader does not
+/// consume (`%[..]`) reads each token once under one
+/// shared quote-simulation `budget` (sized by the
+/// caller from the chain length and reused over the
+/// chain); retrying the whole-chain reader per token
+/// instead rescans the chain quadratically when a
+/// later token fails it, and a fresh budget per token
+/// rescans the quote-bearing suffix per quoted closer.
+pub(crate) fn consume_one_macro_number<'a>(
+    rest: &'a str,
+    budget: &mut usize,
+) -> (Result<&'a str, usize>, usize) {
     if !rest.starts_with('%') {
-        return Err(0);
+        return (Err(0), 0);
     }
     if !rest[1..].starts_with(['{', '(']) {
         // Bare macro number (`Patch%n:`): the macro name
@@ -3411,9 +3483,9 @@ pub(crate) fn consume_one_macro_number(rest: &str) -> Result<&str, usize> {
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
             .count();
         if name_len == 0 {
-            return Err(name_start);
+            return (Err(name_start), 0);
         }
-        return Ok(&rest[name_start + name_len..]);
+        return (Ok(&rest[name_start + name_len..]), 0);
     }
     // The document span model owns where the macro
     // number ends, first span only: rescanning the
@@ -3423,13 +3495,13 @@ pub(crate) fn consume_one_macro_number(rest: &str) -> Result<&str, usize> {
     // ends nowhere judgable: the shape is refused like
     // an unclosed one, never numbered by the fallback
     // end.
-    let span = crate::document::first_macro_span(rest);
+    let (span, work) = crate::document::first_macro_span_budgeted(rest, budget);
     // The span scan read to its closer, or to the end
     // of the text when it never closed.
     let scanned = span.as_ref().map_or(rest.len(), |span| span.span.end);
     match span.filter(|span| span.span.start == 0 && span.closed && span.exact) {
-        Some(span) => Ok(&rest[span.span.end..]),
-        None => Err(scanned),
+        Some(span) => (Ok(&rest[span.span.end..]), work),
+        None => (Err(scanned), work),
     }
 }
 
@@ -3719,17 +3791,25 @@ fn source_value_glob_pattern(value: &str) -> String {
     let normalized = expand_known_macros(base, None, None);
     let mut pattern = String::new();
     let mut rest = normalized.as_str();
+    // One quote-simulation budget over every macro in
+    // the value: a quoted closer in each otherwise
+    // resets the budget per macro and rescans the
+    // remaining suffix for its line end, quadratic in
+    // adjacent quoted macros.
+    let mut budget = normalized.len().saturating_mul(8).saturating_add(4096);
     while let Some(idx) = rest.find("%{") {
         pattern.push_str(&rest[..idx]);
         pattern.push('*');
         // One macro span under the shared span contract:
         // a nested macro or a balanced quoted closer does
         // not end the wildcard early.
-        // First-span scan only: rescanning the remaining
-        // suffix per wildcard is quadratic in adjacent
-        // macro references.
-        let span =
-            crate::document::first_macro_span(&rest[idx..]).filter(|span| span.span.start == 0);
+        // First-span scan only, under the shared budget
+        // above: rescanning the remaining suffix per
+        // wildcard is quadratic in adjacent macro
+        // references.
+        let span = crate::document::first_macro_span_budgeted(&rest[idx..], &mut budget)
+            .0
+            .filter(|span| span.span.start == 0);
         match span {
             Some(span) if span.closed && span.exact => rest = &rest[idx + span.span.end..],
             _ => {
@@ -5514,6 +5594,22 @@ mod tests {
             "%{?with_x:%{name}}-1.tar.gz",
             "foo-1.tar.gz"
         ));
+        // Adjacent quoted-closer macros wildcard one span
+        // at a time under one shared quote-simulation
+        // budget: resetting it per macro rescans the
+        // remaining suffix per span, quadratic in the
+        // number of macros.
+        let value = format!("{}.tar.gz", "%{x:\"}\"}".repeat(32_000));
+        let started = std::time::Instant::now();
+        assert!(source_value_matches(&value, "x.tar.gz"));
+        #[cfg(not(debug_assertions))]
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "source glob quoted-closer walk took {:?}",
+            started.elapsed()
+        );
+        #[cfg(debug_assertions)]
+        let _ = started;
     }
 
     #[test]

@@ -515,17 +515,27 @@ fn macro_token_end(rest: &str) -> Result<usize, usize> {
 /// with the bytes the scan read. Each token is read
 /// once, by the macro-number reader where it consumes
 /// the token and by the token reader for the forms it
-/// refuses (`%[..]`, an inexact span's brace end):
-/// retrying a whole-chain consumer per token instead
-/// rescans the chain quadratically when a later token
-/// fails it, and the scan charge a budgeting caller
-/// reads is the work actually done, a cheap failed
-/// token charging its marker alone.
+/// refuses (`%[..]`, an inexact span's brace end),
+/// under one quote-simulation budget shared over the
+/// chain: retrying a whole-chain consumer per token
+/// instead rescans the chain quadratically when a
+/// later token fails it, and a fresh simulation budget
+/// per token rescans the quote-bearing suffix per
+/// quoted closer. The scan charge a budgeting caller
+/// reads is the work actually done -- the token bytes
+/// plus the quote-decision work beside them, a cheap
+/// failed token charging its marker alone -- so an
+/// overlapping spelling whose simulation read the
+/// suffix charges the suffix, not the token it
+/// returned.
 fn after_macro_tokens(mut rest: &str) -> (Option<&str>, usize) {
     let mut consumed = false;
     let mut scanned = 0usize;
+    let mut budget = rest.len().saturating_mul(8).saturating_add(4096);
     while rest.starts_with('%') {
-        let after = match consume_one_macro_number(rest) {
+        let (number, work) = consume_one_macro_number(rest, &mut budget);
+        scanned = scanned.saturating_add(work);
+        let after = match number {
             Ok(after) => {
                 scanned = scanned.saturating_add(rest.len() - after.len());
                 after
@@ -3378,6 +3388,50 @@ mod tests {
             ),
             FrozenTag::Ambiguous
         );
+        // A chain of quoted-closer tokens reads each token
+        // once: the quote simulation budget is shared over
+        // the chain instead of resetting per token and
+        // rescanning the quote-bearing suffix for its line
+        // end. The same chain at a tag head, inside a
+        // conditional emission, in a comment, and in a tag
+        // value alike.
+        let quoted = "%{?x:\"}\"}".repeat(32_000);
+        for (spec, expected) in [
+            (
+                format!("Version: 1\nVersion{quoted}%[0]: 9\n"),
+                FrozenTag::Ambiguous,
+            ),
+            (
+                format!("Version: 1\nVersion{quoted}: 9\n"),
+                FrozenTag::Ambiguous,
+            ),
+            (
+                format!("Version: 1\n%{{?z:Version{quoted}: 9}}\n"),
+                FrozenTag::Ambiguous,
+            ),
+            (
+                format!("# {quoted}\nVersion: 1\n"),
+                FrozenTag::Value("1".to_string()),
+            ),
+            (
+                format!("Summary: {quoted}\nVersion: 1\n"),
+                FrozenTag::Value("1".to_string()),
+            ),
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(
+                frozen(&spec, MacroDuplicatePolicy::LastWins, "version"),
+                expected
+            );
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "quoted-closer chain scan took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
+        }
     }
 
     #[test]
