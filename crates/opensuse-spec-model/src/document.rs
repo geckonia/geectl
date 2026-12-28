@@ -978,7 +978,8 @@ pub enum ContinuationKind {
     /// comment, or indented: exactly one continuation
     /// line is inert text, however it ends. A column-0
     /// `%dnl` consumes nothing, and a `%dnl` glued to a
-    /// preceding construct consumes only if that
+    /// preceding construct — a multiline span's closer
+    /// on its line included — consumes only if that
     /// construct expands to text, which the literal
     /// model does not judge: it records no continuation
     /// there and the consumer's expansion policy refuses
@@ -1665,10 +1666,12 @@ fn line_continues(physical: &str) -> bool {
 /// One candidate opener on a line, by literal shape
 /// alone: `at` is its byte offset in the line, where
 /// the standing pass judges whether a counted span
-/// covers it.
+/// covers it and, for a `%dnl`, what kind it stands as.
+/// The scan judges no kind itself: text a counted span
+/// covers on the line would otherwise decide it.
 struct LineOpener {
     at: usize,
-    kind: LineOpenerKind,
+    definition: bool,
 }
 
 enum LineOpenerKind {
@@ -1681,13 +1684,14 @@ enum LineOpenerKind {
     /// A column-0 `%dnl`: no continuation, but the text
     /// from the opener on this line is inert.
     DiscardOnly,
-    /// A `%dnl` glued to a preceding construct, with no
-    /// literal text before it: it consumes only when
-    /// that construct expands to text, expansion
-    /// judgement the literal model refuses, so a
-    /// standing one records no opener and decides the
-    /// line — the next line stands live and the
-    /// consumer's policy judges the uncertainty.
+    /// A `%dnl` glued to a preceding construct or a
+    /// multiline span's closer, with no literal text in
+    /// its top-level segment: it consumes only when that
+    /// construct expands to text, expansion judgement
+    /// the literal model refuses, so a standing one
+    /// records no opener and decides the line — the next
+    /// line stands live and the consumer's policy judges
+    /// the uncertainty.
     GluedDnl,
 }
 
@@ -1697,7 +1701,8 @@ enum LineOpenerKind {
 /// not reach the physical line end and is no candidate;
 /// conditional (`%?define`) and backslash-escaped
 /// (`\%define`) spellings are none either. Which
-/// candidate decides the line is the standing pass's
+/// candidate decides the line, and what kind a `%dnl`
+/// candidate stands as, is the standing pass's
 /// judgement at each candidate's offset: a covered
 /// candidate is inert body text and the scan's next
 /// candidate may stand after the closer, while the
@@ -1710,13 +1715,11 @@ fn scan_line_openers(line: &str) -> Vec<LineOpener> {
     let indent = line.len() - trimmed.len();
     let mut openers = Vec::new();
     let mut index = 0;
-    let mut literal = false;
     while index < trimmed.len() {
         let c = trimmed[index..].chars().next().expect("index in bounds");
         if c == '\\' {
             // An escaped character is literal text: `\%`
             // opens no construct, `\\%define` does.
-            literal = true;
             index += 1;
             if index < trimmed.len() {
                 index += trimmed[index..].chars().next().expect("index").len_utf8();
@@ -1724,16 +1727,12 @@ fn scan_line_openers(line: &str) -> Vec<LineOpener> {
             continue;
         }
         if c != '%' {
-            literal = true;
             index += c.len_utf8();
             continue;
         }
         let Some(construct) = parse_macro_construct(trimmed, index) else {
             break;
         };
-        if let MacroConstructKind::Escaped = construct.kind {
-            literal = true;
-        }
         if let MacroConstructKind::Plain {
             name,
             conditional: None,
@@ -1744,28 +1743,57 @@ fn scan_line_openers(line: &str) -> Vec<LineOpener> {
                 "define" | "global" if parse_macro_definition(&trimmed[index..]).is_some() => {
                     openers.push(LineOpener {
                         at: indent + index,
-                        kind: LineOpenerKind::Definition,
+                        definition: true,
                     });
                 }
-                "dnl" => {
-                    let kind = if literal || indent > 0 {
-                        LineOpenerKind::Dnl
-                    } else if index == 0 {
-                        LineOpenerKind::DiscardOnly
-                    } else {
-                        LineOpenerKind::GluedDnl
-                    };
-                    openers.push(LineOpener {
-                        at: indent + index,
-                        kind,
-                    });
-                }
+                "dnl" => openers.push(LineOpener {
+                    at: indent + index,
+                    definition: false,
+                }),
                 _ => {}
             }
         }
         index = construct.span.end.max(index + 1);
     }
     openers
+}
+
+/// Judge a standing `%dnl` candidate's kind from its
+/// top-level segment: the line text from the end of the
+/// last counted span that opened before the line — the
+/// line start when none did — to the candidate. Literal
+/// text in the segment (mid-text, a comment spelling,
+/// indentation, an escaped percent, text before a
+/// same-line construct) makes it consuming; a segment
+/// of constructs alone, or empty past a closer, is
+/// glued and expansion-dependent; an empty segment at
+/// the line start is the column-0 discard. Text a
+/// counted span covers judges nothing.
+fn dnl_opener_kind(segment: &str, at_line_start: bool) -> LineOpenerKind {
+    if segment.is_empty() {
+        return if at_line_start {
+            LineOpenerKind::DiscardOnly
+        } else {
+            LineOpenerKind::GluedDnl
+        };
+    }
+    let mut index = 0;
+    while index < segment.len() {
+        let c = segment[index..].chars().next().expect("index in bounds");
+        if c != '%' {
+            // Literal text, an escape included: the
+            // `%dnl` is reached mid-text.
+            return LineOpenerKind::Dnl;
+        }
+        let Some(construct) = parse_macro_construct(segment, index) else {
+            break;
+        };
+        if let MacroConstructKind::Escaped = construct.kind {
+            return LineOpenerKind::Dnl;
+        }
+        index = construct.span.end.max(index + 1);
+    }
+    LineOpenerKind::GluedDnl
 }
 
 /// Classify every line of `text` into a [`SpecDocument`].
@@ -1824,7 +1852,14 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
     // span still covers (before the closer, or after an
     // inner closer the outer span covers) is inert body
     // text that decides nothing: the next candidate
-    // after the closer may still stand. A span opening
+    // after the closer may still stand. A standing
+    // `%dnl` candidate's kind is judged from its
+    // top-level segment — the line text since the last
+    // counted span that opened before the line released
+    // it — never from text that span covers, so one
+    // glued to the closer is expansion-dependent while
+    // literal text after the closer, or before a
+    // same-line construct, consumes. A span opening
     // under a standing comment or discard tail, on a
     // line a consuming `%dnl` swallows, or at or after
     // the top-level `%changelog` is raw text, not a
@@ -1853,7 +1888,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
     let mut context_exact: Vec<bool> = Vec::with_capacity(raw.len());
     let mut pending_continuation: Option<LineContinuation> = None;
     let mut in_changelog = false;
-    let mut active_ends: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    let mut active_ends: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
     let mut inexact_ends: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
     let mut tainted = false;
     // Spans arrive sorted by start, so the spans opening
@@ -1862,7 +1897,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
     for (index, range) in raw.iter().enumerate() {
         while active_ends
             .peek()
-            .is_some_and(|Reverse(end)| *end <= range.start)
+            .is_some_and(|Reverse((end, _))| *end <= range.start)
         {
             active_ends.pop();
         }
@@ -1902,6 +1937,10 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
         } else {
             Vec::new().into_iter().peekable()
         };
+        // The top-level segment a standing `%dnl` is
+        // judged from starts at the line start and
+        // resets at each counted span release below.
+        let mut segment_start = range.start;
         let mut comment_standing = false;
         let mut discard_standing = false;
         let mut opens_changelog = false;
@@ -1925,8 +1964,19 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
             else {
                 break;
             };
-            while active_ends.peek().is_some_and(|Reverse(end)| *end <= at) {
-                active_ends.pop();
+            while active_ends
+                .peek()
+                .is_some_and(|Reverse((end, _))| *end <= at)
+            {
+                let Reverse((end, start)) = active_ends.pop().expect("peeked");
+                // A counted span that opened before the
+                // line releases the top-level segment at
+                // its end; a same-line span does not, so
+                // literal text before it still judges a
+                // glued `%dnl` consuming.
+                if start < range.start && end > segment_start {
+                    segment_start = end;
+                }
             }
             while inexact_ends.peek().is_some_and(|Reverse(end)| *end <= at) {
                 inexact_ends.pop();
@@ -1948,7 +1998,12 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
                     continue;
                 }
                 opener_decided = true;
-                match candidate.kind {
+                let kind = if candidate.definition {
+                    LineOpenerKind::Definition
+                } else {
+                    dnl_opener_kind(&text[segment_start..at], segment_start == range.start)
+                };
+                match kind {
                     LineOpenerKind::Definition => {
                         if line_continues(physical[index]) {
                             grant = Some(ContinuationKind::Definition);
@@ -1972,7 +2027,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
                 && !discard_standing
                 && !dnl_swallowed;
             if counted {
-                active_ends.push(Reverse(span.span.end));
+                active_ends.push(Reverse((span.span.end, span.span.start)));
                 if !span.exact {
                     inexact_ends.push(Reverse(span.span.end));
                 }
@@ -3977,6 +4032,142 @@ Prose Name: not a tag read
         let doc = parse_document("%{nil}%dnl %define y \\\n%changelog\n- entry\n");
         assert!(!doc.line(2).expect("line").continued);
         assert_eq!(doc.changelog().expect("changelog").directive_line, 2);
+
+        // A `%dnl` glued to a multiline span's closer
+        // consumes nothing: kind is judged from the
+        // top-level segment since the last counted span
+        // that opened before the line released it, so text
+        // inside that span — its closer, body text, a
+        // comment spelling, indentation before the closer,
+        // a covered definition spelling — is not literal
+        // text before the `%dnl`. Glued through a same-line
+        // construct is expansion-dependent alike.
+        for closer in [
+            "}%dnl x \\",
+            "}%{nil}%dnl x \\",
+            "bar }%dnl x \\",
+            "# }%dnl x \\",
+            "  }%dnl x \\",
+            "%define x }%dnl x \\",
+            "%dnl }%dnl x \\",
+            "\\% }%dnl x \\",
+            "%% }%dnl x \\",
+            "}%foo%dnl x \\",
+        ] {
+            let text = format!("%{{expand:\n{closer}\n%changelog\n- entry\n");
+            let doc = parse_document(&text);
+            assert!(!doc.line(3).expect("line").continued, "{closer}");
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                3,
+                "{closer}"
+            );
+        }
+        // Shell and nested closers, a span opened in a
+        // definition body, and one opened in a shell
+        // section release the judgement the same way.
+        for (text, changelog_line) in [
+            ("%(echo\n)%dnl x \\\n%changelog\n- entry\n", 3),
+            ("%{expand: %{expand:\n}}%dnl x \\\n%changelog\n- entry\n", 3),
+            (
+                "%define a \\\n%{expand:\n}%dnl x \\\n%changelog\n- entry\n",
+                4,
+            ),
+            ("%build\n%{expand:\n}%dnl x \\\n%changelog\n- entry\n", 4),
+        ] {
+            let doc = parse_document(text);
+            assert!(!doc.line(changelog_line).expect("line").continued, "{text}");
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                changelog_line,
+                "{text}"
+            );
+        }
+        // A glued post-closer `%dnl` also discards nothing
+        // and decides the line: a span in its tail counts,
+        // and a definition spelling after it grants
+        // nothing.
+        let doc = parse_document("%{expand:\n}%dnl %{expand:\n%changelog\n}\nName: foo\n");
+        assert_eq!(doc.line(3).expect("covered").macro_depth, 1);
+        assert!(doc.changelog().is_none());
+        assert_eq!(doc.line(5).expect("name").macro_depth, 0);
+        let doc = parse_document("%{expand:\n}%dnl %define y \\\n%changelog\n- entry\n");
+        assert!(!doc.line(3).expect("line").continued);
+        assert_eq!(doc.changelog().expect("changelog").directive_line, 3);
+
+        // Literal text in the segment after the closer
+        // still consumes, as does literal text before a
+        // same-line construct the `%dnl` is glued to: only
+        // counted-span text is excluded from the judgement.
+        for (text, consumed_line, changelog_line) in [
+            (
+                "%{expand:\n} %dnl x \\\n%changelog \\\n%changelog\n- entry\n",
+                3,
+                4,
+            ),
+            (
+                "%{expand:\n}foo%{nil}%dnl x \\\n%changelog \\\n%changelog\n- entry\n",
+                3,
+                4,
+            ),
+            (
+                "%{expand:\n}%{nil} %dnl x \\\n%changelog \\\n%changelog\n- entry\n",
+                3,
+                4,
+            ),
+            (
+                "foo%{nil}%dnl x \\\n%changelog \\\n%changelog\n- entry\n",
+                2,
+                3,
+            ),
+            (
+                " %{nil}%dnl x \\\n%changelog \\\n%changelog\n- entry\n",
+                2,
+                3,
+            ),
+            (
+                "%{expand:\n}%% %dnl x \\\n%changelog \\\n%changelog\n- entry\n",
+                3,
+                4,
+            ),
+        ] {
+            let doc = parse_document(text);
+            let consumed = doc.line(consumed_line).expect("consumed");
+            assert!(consumed.continued, "{text}");
+            assert_eq!(
+                consumed.kind,
+                LineKind::Continuation(LineContinuation {
+                    opener_line: consumed_line - 1,
+                    kind: ContinuationKind::Dnl,
+                    chains: false,
+                }),
+                "{text}"
+            );
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                changelog_line,
+                "{text}"
+            );
+        }
+        // An uncounted span's closer is literal text, not a
+        // release: spelled in a comment or a `%dnl` tail,
+        // the span covers nothing and the `}` before the
+        // `%dnl` makes it consuming.
+        for opener in ["# %{expand:", "foo %dnl %{expand:"] {
+            let text = format!("{opener}\n}}%dnl x \\\n%changelog \\\n%changelog\n- entry\n");
+            let doc = parse_document(&text);
+            assert!(doc.line(3).expect("consumed").continued, "{opener}");
+            assert_eq!(
+                doc.changelog().expect("changelog").directive_line,
+                4,
+                "{opener}"
+            );
+        }
+        // A definition glued to the closer stands and
+        // grants like one after literal text.
+        let doc = parse_document("%{expand:\n}%define x \\\n%changelog\n%changelog\n- entry\n");
+        assert!(doc.line(3).expect("continued").continued);
+        assert_eq!(doc.changelog().expect("changelog").directive_line, 4);
 
         // Backslash-CR continues nothing; even runs and
         // trailing whitespace continue nothing.
