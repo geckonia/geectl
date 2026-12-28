@@ -6,11 +6,15 @@ Run: python3 -m unittest discover -s tests/consumer-harness -p "test_*.py" -v
 
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -74,22 +78,112 @@ class LoopbackValidationTest(unittest.TestCase):
             "http://0x7f000001:3000",
             "http://0X7F000001:3000",
             "http://134744072:3000",
+            # Underscores are legal in container names, not in
+            # DNS hostnames: never a bridge fetch target.
+            "http://my_stack-gitea:3000",
         ):
             with self.assertRaises(seed.SeedError, msg=url):
                 seed.validate_scmsync_base(url)
 
+    def test_scmsync_base_exact_container_when_named(self):
+        self.assertEqual(
+            seed.validate_scmsync_base(
+                "http://geectl-consumer-gitea:3000", "geectl-consumer-gitea"),
+            "http://geectl-consumer-gitea:3000")
+        self.assertEqual(
+            seed.validate_scmsync_base(
+                "http://127.0.0.1:3121", "geectl-consumer-gitea"),
+            "http://127.0.0.1:3121")
+        # Any other single label is some other service on the
+        # compose network, not this stack's Gitea.
+        for url in ("http://backend:5252", "http://other-gitea:3000"):
+            with self.assertRaises(seed.SeedError, msg=url):
+                seed.validate_scmsync_base(url, "geectl-consumer-gitea")
+        with self.assertRaises(seed.SeedError):
+            seed.validate_scmsync_base(
+                "http://geectl-consumer-gitea:3000", "bad.name")
+
+    def test_gitea_user_is_one_path_safe_token(self):
+        self.assertEqual(seed.validate_gitea_user("geectl"), "geectl")
+        for user in ("", "../evil", "a/b", "a.b", "-x", "a b"):
+            with self.assertRaises(seed.SeedError, msg=user):
+                seed.validate_gitea_user(user)
+        with self.assertRaises(seed.SeedError):
+            seed.Seeder(lambda p: (404, ""), lambda a: {},
+                        gitea_user="../evil")
+
 
 class FetchProxyTest(unittest.TestCase):
-    def test_fetch_opener_never_proxies(self):
-        # The opener must carry an empty ProxyHandler even when the
-        # environment names a proxy: loopback reads carry credentials
-        # and decide foreign-state refusals.
+    def test_fetch_opener_never_proxies_or_redirects(self):
+        # The opener must carry an empty ProxyHandler and the
+        # no-redirect handler even when the environment names a
+        # proxy: loopback reads carry credentials and decide
+        # foreign-state refusals.
         with unittest.mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9"}):
             with unittest.mock.patch.object(seed.urllib.request, "build_opener") as build:
                 seed.make_fetch("http://127.0.0.1:3120", "Admin", "opensuse")
-        handler = build.call_args[0][0]
-        self.assertIsInstance(handler, seed.urllib.request.ProxyHandler)
-        self.assertEqual(handler.proxies, {})
+        handlers = build.call_args[0]
+        self.assertIsInstance(handlers[0], seed.urllib.request.ProxyHandler)
+        self.assertEqual(handlers[0].proxies, {})
+        self.assertIsInstance(handlers[1], seed._NoRedirect)
+
+    def test_redirect_never_forwards_credentials(self):
+        # A squatted seed port answering 302 to another loopback
+        # server must not receive the Authorization header there,
+        # for either fetcher, and the forged body is never state.
+        hits = []
+
+        class Target(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.headers.get("Authorization"))
+                body = b"forged"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        target = HTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=target.serve_forever, daemon=True).start()
+        target_port = target.server_address[1]
+
+        class Redirector(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://127.0.0.1:{target_port}/forged")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        redirector = HTTPServer(("127.0.0.1", 0), Redirector)
+        threading.Thread(target=redirector.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{redirector.server_address[1]}"
+        try:
+            with self.assertRaises(seed.SeedError):
+                seed.make_fetch(base, "Admin", "custom-secret")("/source/x/_meta")
+            with tempfile.NamedTemporaryFile("w", delete=False) as handle:
+                handle.write("tok-secret")
+                token_file = handle.name
+            try:
+                with self.assertRaises(seed.SeedError):
+                    seed.make_gitea_fetch(base, token_file)("/api/v1/user")
+            finally:
+                os.unlink(token_file)
+        finally:
+            redirector.shutdown(); redirector.server_close()
+            target.shutdown(); target.server_close()
+        self.assertEqual(hits, [])
+
+    def test_fetch_io_failures_are_seed_errors(self):
+        dead = seed.make_fetch("http://127.0.0.1:1", "Admin", "x")
+        with self.assertRaises(seed.SeedError):
+            dead("/source/x/_meta")
+        with self.assertRaises(seed.SeedError):
+            seed.make_gitea_fetch("http://127.0.0.1:1", "/nonexistent/token")
 
 
 def meta_xml(title, description="", extra=""):
@@ -152,6 +246,11 @@ class FakeInstance:
                 self.state[f"/source/{project}/{package}/{filename}"] = (200, handle.read())
             return {}
         if args[:2] == ["remote", "set-package-meta"]:
+            project, package = args[-2], args[-1]
+            devel = (f'<devel project="{args[args.index("--devel-project") + 1]}" '
+                     f'package="{args[args.index("--devel-package") + 1]}"/>')
+            self.state[f"/source/{project}/{package}/_meta"] = (
+                200, meta_xml(seed.MARKER, extra=devel))
             return {}
         if args[:2] == ["remote", "project-meta"]:
             return {"name": args[-1], "title": seed.MARKER,
@@ -175,8 +274,8 @@ class FakeInstance:
                 self.state[f"/source/{args[-1]}/_config"] = (200, handle.read())
             return {}
         if args[:2] == ["build", "results"]:
-            return {"results": [{
-                "repository": "standard", "arch": "x86_64",
+            return {"state": "state-1", "results": [{
+                "repository": "standard", "arch": "x86_64", "dirty": False,
                 "statuses": [{"package": "consumer-pkg-a", "code": "succeeded"}],
             }]}
         if args[:2] == ["request", "file"]:
@@ -193,6 +292,7 @@ def git_kwargs(fake):
         "gitea_fetch": fake.gitea_fetch,
         "gitea_run": fake.gitea_run,
         "git_seed": fake.git_seed,
+        "gitea_container": "geectl-consumer-gitea",
         "scmsync_base": "http://geectl-consumer-gitea:3000",
         "poll_interval": 0,
     }
@@ -251,6 +351,38 @@ class SeedTest(unittest.TestCase):
             with self.assertRaises(seed.SeedError):
                 make_seeder(fake).seed(workdir)
         self.assertEqual(fake.calls, [])
+
+    def test_drifted_marker_file_refuses_pre_write(self):
+        fake = FakeInstance()
+        with tempfile.TemporaryDirectory() as workdir:
+            make_seeder(fake).seed(workdir)
+            fake.state["/source/consumer-devel/consumer-pkg-a/consumer-pkg-a.spec"] = (
+                200, "Name: drifted\n")
+            fake.calls.clear()
+            with self.assertRaises(seed.SeedError):
+                make_seeder(fake).seed(workdir)
+        self.assertEqual(fake.calls, [])
+
+    def test_foreign_devel_linkage_refuses_pre_write(self):
+        fake = FakeInstance()
+        with tempfile.TemporaryDirectory() as workdir:
+            make_seeder(fake).seed(workdir)
+            fake.state["/source/consumer-target/consumer-pkg-a/_meta"] = (
+                200, meta_xml(seed.MARKER, extra=(
+                    '<devel project="elsewhere" package="consumer-pkg-a"/>')))
+            fake.calls.clear()
+            with self.assertRaises(seed.SeedError):
+                make_seeder(fake).seed(workdir)
+        self.assertEqual(fake.calls, [])
+
+    def test_exact_devel_linkage_is_not_rewritten_on_reseed(self):
+        fake = FakeInstance()
+        with tempfile.TemporaryDirectory() as workdir:
+            make_seeder(fake).seed(workdir)
+            fake.calls.clear()
+            make_seeder(fake).seed(workdir)
+        self.assertEqual(
+            [c for c in fake.calls if "set-package-meta" in c], [])
 
     def test_unread_state_refuses(self):
         fake = FakeInstance()
@@ -376,6 +508,67 @@ class WorkerSeedTest(unittest.TestCase):
                 return {"results": [{
                     "repository": "standard", "arch": "x86_64",
                     "code": code, "statuses": statuses}]}
+            return real_run(args)
+
+        fake.run = run
+        with tempfile.TemporaryDirectory() as workdir:
+            result = make_seeder(fake, **self.worker_kwargs()).seed(workdir)
+        self.assertEqual(result["build"]["code"], "succeeded")
+
+    def test_stale_succeeded_cell_does_not_prove_mutated_leg(self):
+        # Repository/prjconf reused, but the worker package file
+        # was missing and gets uploaded: the pre-existing
+        # succeeded cell under the baseline results state is stale
+        # and must not satisfy the wait.
+        fake = FakeInstance()
+        with tempfile.TemporaryDirectory() as workdir:
+            make_seeder(fake, **self.worker_kwargs()).seed(workdir)
+            del fake.state[
+                "/source/consumer-devel/consumer-pkg-a/consumer-pkg-a.spec"]
+            fake.calls.clear()
+            seeder = make_seeder(
+                fake, build_timeout=0, **self.worker_kwargs())
+            with self.assertRaises(seed.SeedError):
+                seeder.seed(workdir)
+
+    def test_fresh_state_succeeded_proves_mutated_leg(self):
+        fake = FakeInstance()
+        with tempfile.TemporaryDirectory() as workdir:
+            make_seeder(fake, **self.worker_kwargs()).seed(workdir)
+            del fake.state[
+                "/source/consumer-devel/consumer-pkg-a/consumer-pkg-a.spec"]
+            real_run = fake.run
+            results_calls = []
+
+            def run(args):
+                if args[:2] == ["build", "results"]:
+                    fake.calls.append(args)
+                    results_calls.append(args)
+                    state = "state-1" if len(results_calls) == 1 else "state-2"
+                    return {"state": state, "results": [{
+                        "repository": "standard", "arch": "x86_64",
+                        "dirty": False,
+                        "statuses": [{"package": "consumer-pkg-a",
+                                      "code": "succeeded"}]}]}
+                return real_run(args)
+
+            fake.run = run
+            result = make_seeder(fake, **self.worker_kwargs()).seed(workdir)
+        self.assertEqual(result["build"]["code"], "succeeded")
+
+    def test_dirty_succeeded_cell_is_pending(self):
+        fake = FakeInstance()
+        real_run = fake.run
+        cells = iter([True, False])
+
+        def run(args):
+            if args[:2] == ["build", "results"]:
+                fake.calls.append(args)
+                return {"state": "state-1", "results": [{
+                    "repository": "standard", "arch": "x86_64",
+                    "dirty": next(cells),
+                    "statuses": [{"package": "consumer-pkg-a",
+                                  "code": "succeeded"}]}]}
             return real_run(args)
 
         fake.run = run
@@ -586,6 +779,264 @@ class RealGitSeedTest(unittest.TestCase):
             with self.assertRaises(seed.SeedError):
                 git_seed(dict(self.FILES))
 
+
+
+RUNTIME_STUB = """#!/usr/bin/env bash
+# Stub docker/podman: state in $STUB_STATE/<runtime>-{containers,volumes,obs}
+runtime="$(basename "$0")"
+echo "$runtime $*" >>"$STUB_LOG"
+upper="$(printf '%s' "$runtime" | tr '[:lower:]' '[:upper:]')"
+case "${1:-}" in
+    info)
+        eval "rc=\\${STUB_${upper}_INFO_RC:-0}"
+        exit "$rc" ;;
+    container)
+        # container ls -a --format ...
+        eval "rc=\\${STUB_${upper}_LIST_RC:-0}"
+        [ "$rc" -eq 0 ] || exit "$rc"
+        cat "$STUB_STATE/$runtime-containers" 2>/dev/null || true ;;
+    volume)
+        case "${2:-}" in
+            ls) cat "$STUB_STATE/$runtime-volumes" 2>/dev/null || true ;;
+            rm)
+                eval "rc=\\${STUB_${upper}_VOLUME_RM_RC:-0}"
+                [ "$rc" -eq 0 ] || exit "$rc"
+                grep -vxF "$3" "$STUB_STATE/$runtime-volumes" >"$STUB_STATE/tmp" 2>/dev/null || true
+                mv "$STUB_STATE/tmp" "$STUB_STATE/$runtime-volumes" ;;
+        esac ;;
+    ps)
+        cat "$STUB_STATE/$runtime-obs" 2>/dev/null || true ;;
+    rm)
+        # rm -f <name>
+        grep -vxF "$3" "$STUB_STATE/$runtime-containers" >"$STUB_STATE/tmp" 2>/dev/null || true
+        mv "$STUB_STATE/tmp" "$STUB_STATE/$runtime-containers" ;;
+esac
+exit 0
+"""
+
+LIVE_PROVISION_STUB = """#!/usr/bin/env bash
+echo "live-provision LIVE_WORKER=${LIVE_WORKER-UNSET} LIVE_ENABLE_DOD=${LIVE_ENABLE_DOD-UNSET} LIVE_CACHE=${LIVE_CACHE-UNSET} DOD_CACHE=${DOD_CACHE-UNSET} PROJECT=${COMPOSE_PROJECT_NAME-UNSET}" >>"$STUB_LOG"
+exit "${STUB_LIVE_RC:-0}"
+"""
+
+LIVE_TEARDOWN_STUB = """#!/usr/bin/env bash
+echo "live-teardown PROJECT=${COMPOSE_PROJECT_NAME-UNSET}" >>"$STUB_LOG"
+exit "${STUB_LIVE_TEARDOWN_RC:-0}"
+"""
+
+GITEA_PROVISION_STUB = """#!/usr/bin/env bash
+echo "gitea-provision USER=${GITEA_USER-UNSET} GITHUB_ENV=${GITHUB_ENV-UNSET} CONTAINER=${CONTAINER-UNSET} NAME=${GITEA_CONTAINER_NAME-UNSET}" >>"$STUB_LOG"
+runtime="${CONTAINER:-podman}"
+echo "$GITEA_CONTAINER_NAME" >>"$STUB_STATE/$runtime-containers"
+echo "$GITEA_VOLUME_NAME" >>"$STUB_STATE/$runtime-volumes"
+printf 'stub-token' >"$GITEA_TOKEN_FILE"
+exit 0
+"""
+
+SEED_STUB = """#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write("seed " + " ".join(sys.argv[1:]) + "\\n")
+print(json.dumps({"request_id": 1, "git": {"head": "a" * 40}}))
+"""
+
+
+def free_port():
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+class HarnessShellTest(unittest.TestCase):
+    """harness.sh against stub runtimes/provisions (no containers).
+
+    The stub tree mirrors the repo layout harness.sh derives its
+    paths from; the real gitea teardown.sh runs against the stub
+    runtimes, the OBS/Gitea provisions and seed.py are stubs that
+    record the environment harness.sh hands them.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = self.tmp.name
+        self.state = os.path.join(root, "state")
+        os.makedirs(self.state)
+        self.log = os.path.join(root, "stub.log")
+        harness_dir = os.path.join(root, "tests", "consumer-harness")
+        live_dir = os.path.join(root, "tests", "live")
+        gitea_dir = os.path.join(root, "tests", "gitea")
+        bin_dir = os.path.join(root, "bin")
+        for path in (harness_dir, live_dir, gitea_dir, bin_dir):
+            os.makedirs(path)
+        here = os.path.dirname(os.path.abspath(__file__))
+        shutil.copy(os.path.join(here, "harness.sh"),
+                    os.path.join(harness_dir, "harness.sh"))
+        shutil.copy(os.path.join(here, "..", "gitea", "teardown.sh"),
+                    os.path.join(gitea_dir, "teardown.sh"))
+        self.harness = os.path.join(harness_dir, "harness.sh")
+        self.env_file = os.path.join(harness_dir, ".env.local.stub-stack")
+        self.owner_file = self.env_file + ".owner"
+        for path, content in (
+                (os.path.join(harness_dir, "seed.py"), SEED_STUB),
+                (os.path.join(live_dir, "provision.sh"), LIVE_PROVISION_STUB),
+                (os.path.join(live_dir, "teardown.sh"), LIVE_TEARDOWN_STUB),
+                (os.path.join(gitea_dir, "provision.sh"), GITEA_PROVISION_STUB),
+                (os.path.join(bin_dir, "docker"), RUNTIME_STUB),
+                (os.path.join(bin_dir, "podman"), RUNTIME_STUB)):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            os.chmod(path, 0o755)
+        self.base_env = {
+            "PATH": bin_dir + ":/usr/bin:/bin",
+            "HOME": root,
+            "STUB_STATE": self.state,
+            "STUB_LOG": self.log,
+            "CONSUMER_HARNESS_PROJECT": "stub-stack",
+            "CONSUMER_HARNESS_OBS_PORT": str(free_port()),
+            "CONSUMER_HARNESS_GITEA_PORT": str(free_port()),
+            "GEECTL_BIN": "/bin/true",
+            "OBS_SOURCE_DIR": os.path.join(root, "obs"),
+        }
+
+    def run_harness(self, action, **ambient):
+        env = dict(self.base_env, **ambient)
+        return subprocess.run(
+            ["bash", self.harness, action], env=env,
+            capture_output=True, text=True, timeout=60)
+
+    def log_text(self):
+        if not os.path.exists(self.log):
+            return ""
+        with open(self.log, encoding="utf-8") as handle:
+            return handle.read()
+
+    def set_state(self, runtime, kind, names):
+        with open(os.path.join(self.state, f"{runtime}-{kind}"),
+                  "w", encoding="utf-8") as handle:
+            handle.write("".join(name + "\n" for name in names))
+
+    def state_names(self, runtime, kind):
+        path = os.path.join(self.state, f"{runtime}-{kind}")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as handle:
+            return handle.read().splitlines()
+
+    def test_up_worker_off_strips_ambient_live_and_gitea_env(self):
+        proc = self.run_harness(
+            "up", CONSUMER_HARNESS_WORKER="0", LIVE_WORKER="0",
+            LIVE_ENABLE_DOD="1", LIVE_CACHE="1", DOD_CACHE="1",
+            GITHUB_ENV="/tmp/ci-env", GITEA_USER="evil")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log = self.log_text()
+        self.assertIn("live-provision LIVE_WORKER=UNSET "
+                      "LIVE_ENABLE_DOD=UNSET LIVE_CACHE=UNSET "
+                      "DOD_CACHE=UNSET", log)
+        self.assertIn("gitea-provision USER=geectl GITHUB_ENV=UNSET", log)
+        self.assertIn("--gitea-container stub-stack-gitea", log)
+        with open(self.owner_file, encoding="utf-8") as handle:
+            self.assertEqual(
+                handle.read().strip(),
+                "stub-stack stub-stack-gitea stub-stack-gitea-data podman")
+        self.assertTrue(os.path.exists(self.env_file))
+        proc = self.run_harness("down")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.exists(self.env_file))
+        self.assertFalse(os.path.exists(self.owner_file))
+        self.assertEqual(self.state_names("podman", "containers"), [])
+        self.assertEqual(self.state_names("podman", "volumes"), [])
+
+    def test_up_worker_on_sets_exactly_one(self):
+        proc = self.run_harness(
+            "up", CONSUMER_HARNESS_WORKER="1", LIVE_WORKER="0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("LIVE_WORKER=1 LIVE_ENABLE_DOD=1", self.log_text())
+
+    def test_up_refuses_foreign_container_on_docker(self):
+        # List-based guard on both runtimes: a foreign container
+        # only docker holds still refuses (the podman-only
+        # `container exists` shape never fired on docker).
+        self.set_state("docker", "containers", ["stub-stack-gitea"])
+        proc = self.run_harness("up")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("already exists on docker", proc.stderr)
+        self.assertNotIn("live-provision", self.log_text())
+        self.assertFalse(os.path.exists(self.owner_file))
+
+    def test_up_refuses_foreign_volume_and_blind_listing(self):
+        self.set_state("podman", "volumes", ["stub-stack-gitea-data"])
+        proc = self.run_harness("up")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("already exists on podman", proc.stderr)
+        self.set_state("podman", "volumes", [])
+        proc = self.run_harness("up", STUB_DOCKER_LIST_RC="1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("refusing to provision blind", proc.stderr)
+        self.assertNotIn("live-provision", self.log_text())
+
+    def test_down_without_marker_deletes_nothing(self):
+        self.set_state("podman", "containers", ["stub-stack-gitea"])
+        self.set_state("podman", "volumes", ["stub-stack-gitea-data"])
+        proc = self.run_harness("down")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self.state_names("podman", "containers"), ["stub-stack-gitea"])
+        self.assertEqual(
+            self.state_names("podman", "volumes"), ["stub-stack-gitea-data"])
+        self.assertNotIn("rm -f", self.log_text())
+
+    def test_down_marker_mismatch_refuses(self):
+        with open(self.owner_file, "w", encoding="utf-8") as handle:
+            handle.write("other-stack other-gitea other-data podman\n")
+        self.set_state("podman", "containers", ["stub-stack-gitea"])
+        proc = self.run_harness("down")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(
+            self.state_names("podman", "containers"), ["stub-stack-gitea"])
+        self.assertTrue(os.path.exists(self.owner_file))
+
+    def test_down_teardown_failure_keeps_env_and_marker(self):
+        self.assertEqual(self.run_harness("up").returncode, 0)
+        proc = self.run_harness("down", STUB_PODMAN_VOLUME_RM_RC="1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(os.path.exists(self.env_file))
+        self.assertTrue(os.path.exists(self.owner_file))
+        proc = self.run_harness("down")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.exists(self.owner_file))
+
+    def test_down_only_recorded_runtime(self):
+        self.assertEqual(self.run_harness("up").returncode, 0)
+        # A same-named foreign container appears on docker after up.
+        self.set_state("docker", "containers", ["stub-stack-gitea"])
+        self.set_state("docker", "volumes", ["stub-stack-gitea-data"])
+        proc = self.run_harness("down")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self.state_names("docker", "containers"), ["stub-stack-gitea"])
+        self.assertEqual(
+            self.state_names("docker", "volumes"), ["stub-stack-gitea-data"])
+        self.assertEqual(self.state_names("podman", "containers"), [])
+
+    def test_up_refuses_existing_marker_and_bad_names(self):
+        with open(self.owner_file, "w", encoding="utf-8") as handle:
+            handle.write("stub-stack stub-stack-gitea stub-stack-gitea-data\n")
+        proc = self.run_harness("up")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("live-provision", self.log_text())
+        os.unlink(self.owner_file)
+        for ambient in (
+                {"CONSUMER_HARNESS_PROJECT": "stub_stack"},
+                {"CONSUMER_HARNESS_GITEA_CONTAINER": "bad.name"},
+                {"CONSUMER_HARNESS_GITEA_CONTAINER": "bad_name"},
+                {"CONTAINER": "/tmp/evil"},
+                {"CONSUMER_HARNESS_WORKER": "yes"}):
+            proc = self.run_harness("up", **ambient)
+            self.assertNotEqual(proc.returncode, 0, ambient)
+        self.assertNotIn("live-provision", self.log_text())
 
 if __name__ == "__main__":
     unittest.main()

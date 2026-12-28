@@ -1,5 +1,5 @@
 # Build-worker override for the live OBS stack, loaded by
-# provision.sh only when LIVE_WORKER is set (and by teardown.sh
+# provision.sh only when LIVE_WORKER=1 (and by teardown.sh
 # always, so `down` removes the worker with the project instead of
 # leaving it as an orphan). Never loaded by default: the worker is
 # a privileged container, and the API-only live tests do not need

@@ -333,17 +333,32 @@ const SCMSYNC_CONTAINER_NAME: &str = "geectl-gitea-live";
 
 fn scmsync_container_name() -> String {
     match std::env::var("GITEA_CONTAINER_NAME") {
-        Ok(name)
-            if !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) =>
-        {
-            name
-        }
-        Ok(name) => panic!("GITEA_CONTAINER_NAME must match ^[A-Za-z0-9_.-]+$; got {name:?}"),
+        Ok(name) if valid_container_name(&name) => name,
+        Ok(name) => panic!("GITEA_CONTAINER_NAME must be a single DNS label; got {name:?}"),
         Err(_) => SCMSYNC_CONTAINER_NAME.to_string(),
     }
+}
+
+/// A container bridge hostname is one DNS label: dotted or
+/// underscored names are not hostnames, and a pure-numeric or hex
+/// name is an address spelling to a resolver, never this stack's
+/// Gitea. The same bound seed.py and the harness enforce. Pure.
+fn valid_container_name(name: &str) -> bool {
+    let label = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.chars().any(|c| c.is_ascii_alphabetic() || c == '-');
+    let hex_ip = name.len() > 2
+        && name[..2].eq_ignore_ascii_case("0x")
+        && name[2..].chars().all(|c| c.is_ascii_hexdigit());
+    label && !hex_ip
 }
 
 /// Validate a bridge base URL: trim whitespace, strip trailing
@@ -5566,6 +5581,23 @@ mod tests {
         assert!(
             validate_scmsync_base_for("http://geectl-gitea-live:3000", "stack-a-gitea").is_err()
         );
+    }
+
+    #[test]
+    fn valid_container_name_is_one_dns_label() {
+        assert!(valid_container_name("geectl-gitea-live"));
+        assert!(valid_container_name("9stack-gitea"));
+        for name in [
+            "",
+            "stack.gitea",
+            "stack_gitea",
+            "-stack",
+            "stack-",
+            "2130706433",
+            "0x7f000001",
+        ] {
+            assert!(!valid_container_name(name), "{name}");
+        }
     }
 
     #[test]

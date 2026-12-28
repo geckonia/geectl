@@ -49,7 +49,12 @@
 #   see tests/live/compose-engine.sh)
 #   LIVE_CACHE=1 bash tests/live/provision.sh
 #   (loads docker-compose.cache.yml, the CI-only BuildKit cache for
-#   the frontend image build; local runs leave it unset)
+#   the frontend image build; local runs leave it unset. Every
+#   boolean opt-in here -- LIVE_CACHE, LIVE_WORKER,
+#   LIVE_ENABLE_DOD, DOD_CACHE -- is exactly 1 to enable and
+#   unset/0 to disable; any other value refuses before any side
+#   effect, so an ambient LIVE_WORKER=0 can never start the
+#   privileged worker.)
 #   COMPOSE_PROJECT_NAME=geectl-live-2 FRONTEND_PORT=3001 \
 #     OBS_SOURCE_DIR=tests/live/obs-2 bash tests/live/provision.sh
 #   (a second stack on port 3001: its own containers, volumes, and
@@ -101,6 +106,19 @@ obs_parent="$(cd -P "$(dirname "$OBS_SOURCE_DIR")" 2>/dev/null && pwd -P || true
 if [ -n "$obs_parent" ]; then
     OBS_SOURCE_DIR="$obs_parent/$(basename "$OBS_SOURCE_DIR")"
 fi
+# Boolean opt-ins are exactly 1, validated before anything is
+# cloned, built, or started: a stray ambient value (0, false, yes)
+# must neither enable a privileged/cache leg nor be silently
+# read as intent.
+for opt_in in LIVE_CACHE LIVE_WORKER LIVE_ENABLE_DOD DOD_CACHE; do
+    case "${!opt_in:-}" in
+        ''|0|1) ;;
+        *)
+            echo "$opt_in must be exactly 1 to enable or unset/0 to disable; got '${!opt_in}'" >&2
+            exit 1
+            ;;
+    esac
+done
 OBS_REPO="https://github.com/openSUSE/open-build-service.git"
 # The obs-build (suse-build) release installed into
 # src/backend/build. OBS master pins that submodule to a commit
@@ -131,7 +149,7 @@ if [ -z "${COMPOSE:-}" ]; then
     COMPOSE="$(resolve_compose_command "$COMPOSE_FILE")"
 fi
 # CI-only frontend build cache (see docker-compose.cache.yml): when
-# LIVE_CACHE is set, the cache override file is added to every
+# LIVE_CACHE=1, the cache override file is added to every
 # compose invocation. It only affects the frontend build
 # (cache_from/cache_to); all other commands behave identically.
 # Local runs leave LIVE_CACHE unset and never load the file,
@@ -148,28 +166,28 @@ COMPOSE_FILES=(-f "$COMPOSE_FILE")
 if compose_is_podman "$COMPOSE"; then
     COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.podman.yml")
 fi
-if [ -n "${LIVE_CACHE:-}" ]; then
+if [ "${LIVE_CACHE:-}" = "1" ]; then
     COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.cache.yml")
-    echo "Frontend build cache enabled (LIVE_CACHE is set)."
+    echo "Frontend build cache enabled (LIVE_CACHE=1)."
 fi
 # Opt-in build worker (see docker-compose.worker.yml): loaded only
-# when LIVE_WORKER is set, so default runs never start a privileged
+# when LIVE_WORKER=1, so default runs never start a privileged
 # container. The worker entry scripts live beside this script; the
 # override mounts that directory read-only.
-if [ -n "${LIVE_WORKER:-}" ]; then
+if [ "${LIVE_WORKER:-}" = "1" ]; then
     export WORKER_HARNESS_DIR="$SCRIPT_DIR"
     COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.worker.yml")
-    echo "Build worker enabled (LIVE_WORKER is set)."
+    echo "Build worker enabled (LIVE_WORKER=1)."
 fi
 # CI-only download-on-demand payload cache (see
-# docker-compose.dod-cache.yml): when DOD_CACHE is set, the backend's
+# docker-compose.dod-cache.yml): when DOD_CACHE=1, the backend's
 # fixture :full directory is served from DOD_CACHE_DIR (default
 # ./dod-cache, next to this file) — bind-mounted at the colon-free
 # /srv/obs/dod-cache and linked into place once the backend is up —
 # so the fetched RPMs and the parsed metadata survive the container.
 # Local runs leave DOD_CACHE unset and never load the file, so podman
 # and plain docker runs are unchanged.
-if [ -n "${DOD_CACHE:-}" ]; then
+if [ "${DOD_CACHE:-}" = "1" ]; then
     COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.dod-cache.yml")
     # The link into the backend and the fixture script agree on the
     # arch through FIXTURE_ARCH: default it to the host arch here so
@@ -188,7 +206,7 @@ case "$FIXTURE_ARCH" in
         ;;
 esac
     export DOD_CACHE_DIR="${DOD_CACHE_DIR:-$SCRIPT_DIR/dod-cache}"
-    echo "Download-on-demand cache enabled (DOD_CACHE is set)."
+    echo "Download-on-demand cache enabled (DOD_CACHE=1)."
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 BASE_URL="http://127.0.0.1:${FRONTEND_PORT}"
@@ -1834,7 +1852,7 @@ fi
 # starts. The backend start script copies the template only when
 # BSConfig.pm is missing, so creating it here is safe; the write is
 # idempotent for a reused checkout.
-if [ -n "${LIVE_ENABLE_DOD:-}" ]; then
+if [ "${LIVE_ENABLE_DOD:-}" = "1" ]; then
     bsconfig="$OBS_SOURCE_DIR/src/backend/BSConfig.pm"
     if [ ! -f "$bsconfig" ]; then
         cp "$OBS_SOURCE_DIR/src/backend/BSConfig.pm.template" "$bsconfig"
@@ -1899,7 +1917,7 @@ $COMPOSE "${COMPOSE_FILES[@]}" run --rm --no-deps \
 # boots instead of exiting on a missing database.
 echo "Starting backend and frontend ..."
 $COMPOSE "${COMPOSE_FILES[@]}" up -d backend frontend
-if [ -n "${LIVE_WORKER:-}" ]; then
+if [ "${LIVE_WORKER:-}" = "1" ]; then
     echo "Starting build worker ..."
     $COMPOSE "${COMPOSE_FILES[@]}" up -d worker
     # The backend image's development sign keyring is owned by the
@@ -1946,7 +1964,7 @@ fi
 # fail the same way. The restore re-creates the mount runner-owned
 # on every run, so the handoff runs here, after the backend is up,
 # rather than once in the workflow.
-if [ -n "${DOD_CACHE:-}" ]; then
+if [ "${DOD_CACHE:-}" = "1" ]; then
     dod_full="/srv/obs/build/geectl:e2e/standard/${FIXTURE_ARCH}/:full"
     $COMPOSE "${COMPOSE_FILES[@]}" exec -T backend sh -c 'd="$(dirname "$1")"; mkdir -p "$d"; p="$(dirname "$d")"; chown obsrun "$d" "$p" "$(dirname "$p")"; chown obsrun /srv/obs/dod-cache; if [ -e "$1" ] && [ ! -L "$1" ]; then echo "unexpected non-symlink at $1; refusing to link the download-on-demand cache over it" >&2; exit 1; fi; ln -sfn /srv/obs/dod-cache "$1"' _ "$dod_full"
 fi
@@ -2000,7 +2018,7 @@ echo "Backend is up."
 # later. The lock file proves option parsing, log open and lock
 # acquisition; it survives a dead daemon, so the process is
 # checked too.
-if [ -n "${LIVE_ENABLE_DOD:-}" ]; then
+if [ "${LIVE_ENABLE_DOD:-}" = "1" ]; then
     echo "Starting download-on-demand daemon ..."
     $COMPOSE "${COMPOSE_FILES[@]}" exec -d backend \
         /obs/src/backend/bs_dodup --logfile /srv/obs/log/bs_dodup.log

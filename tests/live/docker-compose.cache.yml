@@ -1,7 +1,7 @@
 # CI-only BuildKit cache for the live frontend image build.
 #
 # This is an override file, loaded only when provision.sh runs with
-# LIVE_CACHE set (the `live` workflow sets it). It is NOT
+# LIVE_CACHE=1 (the `live` workflow sets it). It is NOT
 # loaded by default: local runs (docker or podman) build the frontend
 # uncached, exactly as before.
 #

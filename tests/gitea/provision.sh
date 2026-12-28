@@ -82,20 +82,38 @@ if [ -z "${CONTAINER:-}" ] && [ -n "${GITEA_NETWORK:-}" ]; then
     fi
 fi
 CONTAINER="${CONTAINER:-docker}"
+# CONTAINER names an executable every step below runs: only the
+# two runtimes this script knows, never an ambient binary path.
+case "$CONTAINER" in
+    docker|podman) ;;
+    *)
+        echo "CONTAINER must be docker or podman; got '$CONTAINER'" >&2
+        exit 1
+        ;;
+esac
 CONTAINER_NAME="${GITEA_CONTAINER_NAME:-geectl-gitea-live}"
 VOLUME_NAME="${GITEA_VOLUME_NAME:-geectl-gitea-data}"
 # Names are interpolated into container/volume commands and the
-# scmsync bridge URL: one token each, validated before any side
-# effect. A name with a slash or whitespace would split arguments
-# or escape the intended target.
-for name_pair in "GITEA_CONTAINER_NAME:$CONTAINER_NAME" "GITEA_VOLUME_NAME:$VOLUME_NAME"; do
-    case "${name_pair#*:}" in
-        ''|*[!A-Za-z0-9_.-]*)
-            echo "${name_pair%%:*} must match ^[A-Za-z0-9_.-]+$: got '${name_pair#*:}'" >&2
-            exit 1
-            ;;
-    esac
-done
+# scmsync bridge URL, validated before any side effect. The
+# container name is that bridge hostname: one DNS label (dotted
+# or underscored names are not hostnames, numeric/hex names are
+# address spellings). The volume name is one token.
+case "$CONTAINER_NAME" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9-]*|*-)
+        echo "GITEA_CONTAINER_NAME must be a single DNS label; got '$CONTAINER_NAME'" >&2
+        exit 1
+        ;;
+esac
+if [[ "$CONTAINER_NAME" =~ ^[0-9]+$ || "$CONTAINER_NAME" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+    echo "GITEA_CONTAINER_NAME must not be a numeric/hex IP spelling; got '$CONTAINER_NAME'" >&2
+    exit 1
+fi
+case "$VOLUME_NAME" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*)
+        echo "GITEA_VOLUME_NAME must match ^[A-Za-z0-9][A-Za-z0-9_.-]*$: got '$VOLUME_NAME'" >&2
+        exit 1
+        ;;
+esac
 IMAGE="gitea/gitea:1.24.7"
 GITEA_PORT="${GITEA_PORT:-3001}"
 # A port is 1-65535: anything else (a hostname, a path, an empty
@@ -114,6 +132,14 @@ if [ "${#GITEA_PORT}" -gt 5 ] || [ "$GITEA_PORT" -lt 1 ] || [ "$GITEA_PORT" -gt 
 fi
 BASE_URL="http://127.0.0.1:${GITEA_PORT}"
 GITEA_USER="${GITEA_USER:-geectl}"
+# The login is interpolated into admin/API paths: one path-safe
+# token, validated before any side effect.
+case "$GITEA_USER" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_-]*)
+        echo "GITEA_USER must match ^[A-Za-z0-9][A-Za-z0-9_-]*$: got '$GITEA_USER'" >&2
+        exit 1
+        ;;
+esac
 # A random password when none is supplied: the default must not be
 # a fixed, guessable value. The password is only used once, by the
 # provision step, to create the user and the token.
@@ -154,10 +180,25 @@ fi
 # A stale instance (previous run, no teardown) would make user/token
 # creation fail, so start from a fresh volume every time. Removal is
 # scoped to this stack's named container and volume only: a parallel
-# stack under different names is never touched.
-$CONTAINER stop "$CONTAINER_NAME" >/dev/null 2>&1 || true
-$CONTAINER rm "$CONTAINER_NAME" >/dev/null 2>&1 || true
-$CONTAINER volume rm "$VOLUME_NAME" >/dev/null 2>&1 || true
+# stack under different names is never touched. Existence is
+# list-based (the same shape on docker and podman; `container
+# exists` is podman-only) and removal failures refuse: a stale
+# container that cannot be removed must not read as a fresh start.
+if ! containers="$($CONTAINER container ls -a --format '{{.Names}}' 2>/dev/null)"; then
+    echo "cannot list containers on $CONTAINER; refusing to provision blind" >&2
+    exit 1
+fi
+if grep -qxF "$CONTAINER_NAME" <<<"$containers"; then
+    $CONTAINER stop "$CONTAINER_NAME" >/dev/null
+    $CONTAINER rm "$CONTAINER_NAME" >/dev/null
+fi
+if ! volumes="$($CONTAINER volume ls --format '{{.Name}}' 2>/dev/null)"; then
+    echo "cannot list volumes on $CONTAINER; refusing to provision blind" >&2
+    exit 1
+fi
+if grep -qxF "$VOLUME_NAME" <<<"$volumes"; then
+    $CONTAINER volume rm "$VOLUME_NAME" >/dev/null
+fi
 
 echo "Starting Gitea ($IMAGE) ..."
 # Pull the image first, with retries: Docker Hub rate-limits anonymous
