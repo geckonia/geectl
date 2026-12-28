@@ -16,7 +16,10 @@
 //! ordering over the full `[epoch:]version[-release]`
 //! spelling, parsed fail-closed: a consumer comparing EVRs
 //! reads the one definition here instead of splitting the
-//! spelling itself.
+//! spelling itself. [`compare_dependency_evr`] is the
+//! dependency-bound reading of the same spelling (librpm
+//! `rpmverOverlap`), where an unnamed release overlaps
+//! instead of comparing as empty.
 
 use std::cmp::Ordering;
 
@@ -47,9 +50,11 @@ pub fn is_evr_part(part: &str) -> bool {
 /// One RPM EVR — `[epoch:]version[-release]` — as typed
 /// components. An absent epoch is `None`, distinct from an
 /// explicit `0:`, and an absent release is `None`, distinct
-/// from a stored empty one: a dependency bound that names no
-/// epoch or no release judges only the components it names,
-/// so the distinction is part of the value. Ordering is
+/// from a stored empty one: the distinction is part of the
+/// value, because the dependency-bound reading
+/// ([`compare_dependency_evr`]) does not compare a release
+/// either side leaves unnamed, while an unnamed epoch still
+/// reads as 0 there. Ordering is
 /// RPM's: epoch first (absent is 0), then version, then
 /// release (absent compares as empty), each by `rpmvercmp`.
 /// Equality is ordering equality: `1.0` and `0:1.0` are the
@@ -148,11 +153,45 @@ impl Ord for Evr {
 /// Compare two EVR spellings the way RPM does, fail-closed:
 /// `None` when either spelling is not an EVR [`Evr::parse`]
 /// accepts, never a guessed ordering. A caller comparing a
-/// package EVR against a dependency bound reads the bound's
-/// named components off [`Evr`] instead: a component the
-/// bound does not name is not compared.
+/// package EVR against a dependency bound reads
+/// [`compare_dependency_evr`] instead: there a release
+/// either side does not name is not compared.
 pub fn compare_evr(a: &str, b: &str) -> Option<Ordering> {
     Some(Evr::parse(a)?.cmp(&Evr::parse(b)?))
+}
+
+/// Compare a package EVR against a dependency bound the way
+/// RPM dependency overlap (`rpmverOverlap`) does, fail-closed:
+/// `None` when either spelling is not an EVR [`Evr::parse`]
+/// accepts, so a malformed bound covers nothing, never a
+/// guessed ordering. The epoch always compares, an absent
+/// epoch reading as 0 on both sides, before the version:
+/// `3:2.0-1` is greater than an epoch-less `2.0` bound (it
+/// does not satisfy `<= 2.0`) and `1:2.0-1` is greater than
+/// `3.0` (it does not satisfy `< 3.0`). The release compares
+/// only when both sides name it; a release omitted on either
+/// side overlaps, reading equal at that component, so a
+/// provider `2.0` satisfies `= 2.0-1` and a provider `2.0-1`
+/// satisfies `= 2.0`, while two named releases still order.
+/// This differs from [`compare_evr`] exactly there: an absent
+/// release is not the empty release here.
+pub fn compare_dependency_evr(evr: &str, bound: &str) -> Option<Ordering> {
+    let evr = Evr::parse(evr)?;
+    let bound = Evr::parse(bound)?;
+    let ordering = evr
+        .epoch
+        .unwrap_or(0)
+        .cmp(&bound.epoch.unwrap_or(0))
+        .then_with(|| compare_versions(&evr.version, &bound.version));
+    if ordering != Ordering::Equal {
+        return Some(ordering);
+    }
+    match (&evr.release, &bound.release) {
+        (Some(evr_release), Some(bound_release)) => {
+            Some(compare_versions(evr_release, bound_release))
+        }
+        _ => Some(Ordering::Equal),
+    }
 }
 
 /// Strip a prose `v` prefix: a leading `v`/`V` is the changelog
@@ -407,6 +446,96 @@ mod tests {
         assert!(compare_versions("1.0.1.RC1", "1.0.1") == Ordering::Greater);
         assert!(compare_versions("1.0~rc1", "1.0") == Ordering::Less);
         assert!(compare_versions("1.0", "1.00") == Ordering::Equal);
+        // Segment rules: numeric segments compare numerically
+        // and beat alpha segments, alpha segments compare
+        // lexically, leading zeros carry no weight, and
+        // separators are skipped.
+        assert_eq!(compare_versions("1.10", "1.9"), Ordering::Greater);
+        assert_eq!(compare_versions("2.0", "10.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.01", "1.1"), Ordering::Equal);
+        assert_eq!(compare_versions("1.0a", "1.0b"), Ordering::Less);
+        assert_eq!(compare_versions("1.01", "1.0a"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0", "1-0"), Ordering::Equal);
+        assert_eq!(compare_versions("1_0", "1.0"), Ordering::Equal);
+        // `~` sorts before everything, including the end of
+        // the string and a bare `~`; `^` sorts after the end
+        // of the string but before any other segment.
+        assert_eq!(compare_versions("1.0~rc1~git2", "1.0~rc1"), Ordering::Less);
+        assert_eq!(compare_versions("~", "1.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.0~", "1.0"), Ordering::Less);
+        assert_eq!(compare_versions("~", "~"), Ordering::Equal);
+        assert_eq!(compare_versions("1.0^git1", "1.0"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0^git1", "1.0.1"), Ordering::Less);
+        // An empty spelling sorts before a real version.
+        assert_eq!(compare_versions("", ""), Ordering::Equal);
+        assert_eq!(compare_versions("", "1.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.0", ""), Ordering::Greater);
+    }
+
+    #[test]
+    fn dependency_bound_overlap_compares_epoch_and_named_releases() {
+        use Ordering::*;
+        // Epoch always compares, absent reading as 0 on both
+        // sides, before the version (librpm rpmverOverlap):
+        // a positive provider epoch is not ignored by an
+        // epoch-less bound, so `3:2.0-1` does not satisfy
+        // `<= 2.0` and `1:2.0-1` does not satisfy `< 3.0`.
+        assert_eq!(compare_dependency_evr("3:2.0-1", "2.0"), Some(Greater));
+        assert_eq!(compare_dependency_evr("1:2.0-1", "3.0"), Some(Greater));
+        assert_eq!(compare_dependency_evr("5:1.0-1", "1.0-1"), Some(Greater));
+        assert_eq!(compare_dependency_evr("0:2.0-1", "2.0"), Some(Equal));
+        assert_eq!(compare_dependency_evr("2.0-1", "1:2.0"), Some(Less));
+        assert_eq!(compare_dependency_evr("2.1-1", "2.0"), Some(Greater));
+        assert_eq!(compare_dependency_evr("2:1.0-5", "2:1.0"), Some(Equal));
+        assert_eq!(compare_dependency_evr("3:1.0-1", "2:1.0"), Some(Greater));
+        assert_eq!(compare_dependency_evr("1.0-1", "0:1.0"), Some(Equal));
+        assert_eq!(compare_dependency_evr("1:1.0-1", "0:1.0"), Some(Greater));
+        // Release compares only when both sides name it; an
+        // omission on either side overlaps (equal at that
+        // component), so a provider `2.0` satisfies
+        // `= 2.0-1` just as `2.0-1` satisfies `= 2.0`. This
+        // is where overlap differs from `compare_evr`, which
+        // reads an absent release as empty and orders it
+        // below a named one.
+        assert_eq!(compare_dependency_evr("2.0-1", "2.0"), Some(Equal));
+        assert_eq!(compare_dependency_evr("2.0", "2.0-1"), Some(Equal));
+        assert_eq!(compare_dependency_evr("2:1.0", "2:1.0-5"), Some(Equal));
+        assert_eq!(compare_evr("2.0", "2.0-1"), Some(Less));
+        // Two named releases still order.
+        assert_eq!(compare_dependency_evr("1.0-2", "1.0-1"), Some(Greater));
+        assert_eq!(compare_dependency_evr("1.0-1", "1.0-2"), Some(Less));
+        assert_eq!(compare_dependency_evr("1.0-1", "1.0-1"), Some(Equal));
+        // Malformed spellings cover nothing: an empty
+        // release, a dash in the version, a second dash,
+        // degenerate versions and an epoch that overflows
+        // u64 are malformed, never saturated or split into a
+        // covering bound.
+        for (evr, bound) in [
+            ("1.0-1", ""),
+            ("1.0-1", "foo:1.0"),
+            ("1.0-1", ":1.0"),
+            ("1.0-1", "-1"),
+            ("1.0-1", "1.0)"),
+            ("", "1.0"),
+            ("foo:1.0-1", "1.0"),
+            ("2.0-1", "3.0-"),
+            ("1.0-1", "1.0-1-2"),
+            ("1.0-1", "1.0--1"),
+            ("1.0-1", "."),
+            ("1.0-1", "~"),
+            ("1.0-1", "^"),
+            ("1.0-1", "..."),
+            ("1.0-1", ".1"),
+            ("1.0-1", "99999999999999999999999:1.0"),
+            ("3.0-", "3.0"),
+            ("1.0-1-2", "1.0"),
+        ] {
+            assert_eq!(
+                compare_dependency_evr(evr, bound),
+                None,
+                "{evr:?} vs {bound:?}"
+            );
+        }
     }
 
     #[test]

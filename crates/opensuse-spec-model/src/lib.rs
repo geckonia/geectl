@@ -37,8 +37,9 @@
 //! The doc-hidden items in [`version`] (`is_evr_part`,
 //! `same_version`, `VersionKey`) are the same kind of seam:
 //! the stable surface is the ordering itself
-//! (`compare_versions`, `compare_evr`, `Evr`, and the token
-//! helpers), not the grouping key or component predicate
+//! (`compare_versions`, `compare_evr`,
+//! `compare_dependency_evr`, `Evr`, and the token helpers),
+//! not the grouping key or component predicate
 //! the changelog and validator internals share.
 //!
 //! The remaining doc-hidden items in [`spec`] are the
