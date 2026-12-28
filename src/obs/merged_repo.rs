@@ -108,6 +108,22 @@ pub struct RepoFile {
     pub owner: Option<String>,
 }
 
+/// The source identity of one binary package: the source
+/// package it was built from, as its sourcerpm filename spells
+/// it. The filename carries no epoch, so the version and
+/// release are the source package's own, which a subpackage
+/// `%version` override can make differ from the binary's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RepoSource {
+    /// The source package name.
+    pub name: String,
+    /// The source package version.
+    pub version: String,
+    /// The source package release.
+    pub release: String,
+}
+
 /// One binary package in a repository snapshot: its identity,
 /// dependency capabilities as `name [operator EVR]` strings, and
 /// the files it carries.
@@ -121,6 +137,13 @@ pub struct RepoBinary {
     /// The epoch-version-release: `epoch:version-release` with a
     /// non-zero epoch, `version-release` without one.
     pub evr: String,
+    /// The source package the binary was built from, when the
+    /// metadata reports one: a target row's `rpm:sourcerpm`, a
+    /// candidate header's `SOURCERPM` tag. `None` is unknown,
+    /// never a name guessed from the binary name; a reported
+    /// sourcerpm that does not parse is malformed metadata, an
+    /// error, never a guessed identity either.
+    pub source: Option<RepoSource>,
     /// The provided capabilities.
     pub provides: Vec<String>,
     /// The required capabilities. Candidate prerequires merge
@@ -377,6 +400,41 @@ fn valid_name_component(value: &str) -> bool {
         && !value
             .chars()
             .any(|ch| ch.is_whitespace() || ch == '/' || ch == ':')
+}
+
+/// The source identity a sourcerpm filename spells:
+/// `name-version-release.src.rpm` (or `.nosrc.rpm`). Only the
+/// final two hyphen segments are the version and release —
+/// neither carries a hyphen — so a hyphenated source name
+/// survives whole, and nothing assumes the binary
+/// version/release equals the source one. Anything else is
+/// malformed, never a guessed name: a missing suffix, a
+/// missing or empty segment, or a segment carrying whitespace,
+/// a path separator, or an epoch colon.
+fn parse_source_rpm(value: &str) -> Result<RepoSource, String> {
+    let malformed = || format!("a malformed sourcerpm {value:?}");
+    let stem = value
+        .strip_suffix(".nosrc.rpm")
+        .or_else(|| value.strip_suffix(".src.rpm"))
+        .ok_or_else(malformed)?;
+    let (rest, release) = stem.rsplit_once('-').ok_or_else(malformed)?;
+    let (name, version) = rest.rsplit_once('-').ok_or_else(malformed)?;
+    if !valid_name_component(name)
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || !name.chars().any(|ch| ch.is_ascii_alphanumeric())
+        || !valid_version_component(version)
+        || !valid_version_component(release)
+        || version.contains('/')
+        || release.contains('/')
+    {
+        return Err(malformed());
+    }
+    Ok(RepoSource {
+        name: name.to_string(),
+        version: version.to_string(),
+        release: release.to_string(),
+    })
 }
 
 /// Whether a capability name is well-formed for the
@@ -655,6 +713,7 @@ enum Capture {
     Arch,
     Checksum,
     File,
+    SourceRpm,
 }
 
 /// Shared streaming state for the primary and filelists parses:
@@ -764,6 +823,7 @@ struct PrimaryRow {
     seen_version: bool,
     seen_location: bool,
     seen_format: bool,
+    source: Option<RepoSource>,
     sections: BTreeSet<&'static str>,
     provides: Vec<String>,
     requires: Vec<String>,
@@ -829,6 +889,7 @@ impl PrimaryRow {
                 name,
                 arch,
                 evr: format_evr(self.epoch.as_deref(), &version, &release),
+                source: self.source,
                 provides: self.provides,
                 requires: self.requires,
                 conflicts: self.conflicts,
@@ -942,6 +1003,8 @@ fn parse_primary_full(
                                         "a package row carries two <{tag}> sections"
                                     )));
                                 }
+                            } else if tag.strip_prefix("rpm:").unwrap_or(&tag) == "sourcerpm" {
+                                state.capturing = Some(Capture::SourceRpm);
                             } else if tag == "file" {
                                 row.file_kind = metadata_attr(&start, "type").map_err(malformed)?;
                                 state.capturing = Some(Capture::File);
@@ -1034,6 +1097,12 @@ fn parse_primary_full(
                             if tag == "file" {
                                 return Err(malformed(
                                     "a package format carries an empty <file/> element".to_string(),
+                                ));
+                            }
+                            if tag.strip_prefix("rpm:").unwrap_or(&tag) == "sourcerpm" {
+                                return Err(malformed(
+                                    "a package format carries an empty <rpm:sourcerpm/> element"
+                                        .to_string(),
                                 ));
                             }
                             if let Some(section) = capability_section(&tag)
@@ -1166,6 +1235,15 @@ fn parse_primary_full(
                                     ));
                                 }
                                 row.checksum = Some(value);
+                            }
+                            Capture::SourceRpm => {
+                                if row.source.is_some() {
+                                    return Err(malformed(
+                                        "a package row carries two <rpm:sourcerpm> elements"
+                                            .to_string(),
+                                    ));
+                                }
+                                row.source = Some(parse_source_rpm(&value).map_err(malformed)?);
                             }
                             Capture::File => {
                                 if value.is_empty() {
@@ -2160,10 +2238,22 @@ impl<'a> ObsClient<'a> {
                     header_paths.len()
                 )));
             }
+            let source = match &header.source_rpm {
+                Some(sourcerpm) => Some(parse_source_rpm(sourcerpm).map_err(|detail| {
+                    GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "the candidate binary {filename:?} in {project}/{repository}/{arch} carries {detail} in its RPM header"
+                        ),
+                    )
+                })?),
+                None => None,
+            };
             binaries.push(RepoBinary {
                 name,
                 arch: binary_arch,
                 evr,
+                source,
                 provides: dedup(info.provides),
                 requires: dedup(requires),
                 conflicts: dedup(info.conflicts),
@@ -2977,6 +3067,96 @@ mod tests {
             && file.owner.is_none()));
         assert_eq!(binaries[1].binary.evr, "2:5.3.20-11.1");
         assert_eq!(binaries[1].binary.requires, vec!["bash >= 5.0"]);
+        // The sourcerpm the primary row carries is the binary's
+        // source identity; a row carrying none has none, never a
+        // name guessed from the binary name.
+        assert_eq!(
+            bash.source,
+            Some(RepoSource {
+                name: "bash".to_string(),
+                version: "5.3.20".to_string(),
+                release: "11.1".to_string(),
+            })
+        );
+        assert_eq!(binaries[1].binary.source, None);
+        assert_eq!(binaries[2].binary.source, None);
+    }
+
+    #[test]
+    fn sourcerpm_source_identity_shapes() {
+        let source_of = |sourcerpm: &str| {
+            let xml = primary_fixture().replace("bash-5.3.20-11.1.src.rpm", sourcerpm);
+            parse_primary(&xml).map(|rows| rows[0].binary.source.clone())
+        };
+        // A hyphenated source name whose version and release
+        // differ from the binary's (a subpackage %version
+        // override): only the final two hyphen segments are the
+        // source version and release.
+        assert_eq!(
+            source_of("my-hyphenated-source-9.9-2.3.src.rpm").unwrap(),
+            Some(RepoSource {
+                name: "my-hyphenated-source".to_string(),
+                version: "9.9".to_string(),
+                release: "2.3".to_string(),
+            })
+        );
+        // The nosrc spelling carries the same identity.
+        assert_eq!(
+            source_of("bash-5.3.20-11.1.nosrc.rpm").unwrap(),
+            Some(RepoSource {
+                name: "bash".to_string(),
+                version: "5.3.20".to_string(),
+                release: "11.1".to_string(),
+            })
+        );
+        // A row with no sourcerpm element has no source
+        // identity.
+        let xml = primary_fixture().replace(
+            "<rpm:sourcerpm>bash-5.3.20-11.1.src.rpm</rpm:sourcerpm>",
+            "",
+        );
+        assert_eq!(parse_primary(&xml).unwrap()[0].binary.source, None);
+        // A present but malformed sourcerpm is malformed
+        // metadata, never a guessed source name: no source
+        // suffix, a missing segment, an empty segment, a name
+        // or version carrying whitespace, a path separator, or
+        // an epoch colon.
+        for malformed in [
+            "bash-5.3.20-11.1.rpm",
+            "bash-5.3.20-11.1.src",
+            ".src.rpm",
+            "bash-5.3.src.rpm",
+            "bash--11.1.src.rpm",
+            "bash-5.3.20-.src.rpm",
+            "-5.3.20-11.1.src.rpm",
+            "bash doc-5.3.20-11.1.src.rpm",
+            "foo/bar-5.3.20-11.1.src.rpm",
+            "bash-1:5.3.20-11.1.src.rpm",
+            "bash-5.3.20-11.1.src.rpm/extra",
+        ] {
+            assert!(
+                source_of(malformed).is_err(),
+                "malformed sourcerpm {malformed:?} must be an error"
+            );
+        }
+        // An empty element, an empty text, and a second
+        // sourcerpm element are malformed the same way.
+        for xml in [
+            primary_fixture().replace(
+                "<rpm:sourcerpm>bash-5.3.20-11.1.src.rpm</rpm:sourcerpm>",
+                "<rpm:sourcerpm/>",
+            ),
+            primary_fixture().replace(
+                "<rpm:sourcerpm>bash-5.3.20-11.1.src.rpm</rpm:sourcerpm>",
+                "<rpm:sourcerpm></rpm:sourcerpm>",
+            ),
+            primary_fixture().replace(
+                "</rpm:sourcerpm>",
+                "</rpm:sourcerpm><rpm:sourcerpm>other-1-1.src.rpm</rpm:sourcerpm>",
+            ),
+        ] {
+            assert!(parse_primary(&xml).is_err());
+        }
     }
 
     #[test]
@@ -3162,12 +3342,20 @@ mod tests {
     }
 
     fn candidate_rpm_version(version: &str) -> Vec<u8> {
+        let sourcerpm = format!("bash-{version}-1.1.src.rpm");
+        candidate_rpm_sourcerpm(version, Some(&sourcerpm))
+    }
+
+    fn candidate_rpm_sourcerpm(version: &str, sourcerpm: Option<&str>) -> Vec<u8> {
         crate::rpm::build_rpm_with_identity(
             "bash",
-            "x86_64",
-            None,
-            version,
-            "1.1",
+            &crate::rpm::RpmIdentity {
+                arch: "x86_64",
+                epoch: None,
+                version,
+                release: "1.1",
+                source_rpm: sourcerpm,
+            },
             &["bash = 5.3.21-1.1"],
             &[
                 ("/bin/bash", 0o100755, 0, "", "aaa111"),
@@ -3291,6 +3479,16 @@ mod tests {
         let candidate = &cell.candidate[0];
         assert_eq!(candidate.name, "bash");
         assert_eq!(candidate.evr, "5.3.21-1.1");
+        // The candidate header SOURCERPM tag is its source
+        // identity, the same shape the target rows carry.
+        assert_eq!(
+            candidate.source,
+            Some(RepoSource {
+                name: "bash".to_string(),
+                version: "5.3.21".to_string(),
+                release: "1.1".to_string(),
+            })
+        );
         assert_eq!(candidate.requires, vec!["libc.so.6()(64bit)", "/bin/sh"]);
         assert_eq!(candidate.conflicts, vec!["oldbash"]);
         let files: Vec<(&str, Option<bool>, Option<bool>)> = candidate
@@ -4356,6 +4554,39 @@ mod tests {
                 err.context
             );
         }
+    }
+
+    #[test]
+    fn merged_repo_candidate_malformed_sourcerpm_is_an_error() {
+        // A candidate header SOURCERPM tag that does not parse
+        // is malformed metadata, never an unknown or guessed
+        // source identity.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                CANDIDATE_FILEINFO,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm",
+                &candidate_rpm_sourcerpm("5.3.21", Some("bash-5.3.21.rpm")),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(
+            err.context.contains("malformed sourcerpm"),
+            "{}",
+            err.context
+        );
     }
 
     #[test]
