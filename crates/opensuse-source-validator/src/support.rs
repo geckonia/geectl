@@ -3029,19 +3029,77 @@ fn is_soft_delimiter_byte(byte: u8) -> bool {
 
 use std::io::Read as _;
 
+/// The most bytes `md5_of_file` hashes (1 GiB): the largest
+/// file a caller hashes is a source download capped at the
+/// same bound, and a file past it refuses instead of
+/// streaming without bound.
+#[doc(hidden)]
+pub const MAX_MD5_FILE_BYTES: u64 = 1 << 30;
+
 /// The md5 of a file, streamed in 64 KiB chunks: a large file
-/// never sits in memory whole.
+/// never sits in memory whole. The open is the guarded one
+/// the snapshot loader reads through — non-blocking and
+/// without following a symlink — and the opened file must
+/// be the regular file the path names, at most
+/// [`MAX_MD5_FILE_BYTES`] long, before any byte is read: a
+/// FIFO cannot hang the hash, a device or a link to one
+/// cannot stream into it, and a file that grows or shrinks
+/// while it is read refuses instead of hashing a size the
+/// open never saw. The read itself is capped one byte past
+/// the opened size, so growth is caught by the stream, not
+/// only by the metadata.
 #[doc(hidden)]
 pub fn md5_of_file(path: &Path) -> Result<String, crate::error::Error> {
-    let file = std::fs::File::open(path).map_err(|e| {
+    let invalid = |reason: &str| {
+        crate::error::Error::new(
+            crate::error::ErrorKind::InvalidInput,
+            format!("failed to read {}: {reason}", path.display()),
+        )
+    };
+    let file = open_file_nofollow_nonblocking(path).map_err(|e| {
+        if path_is_directory(path) {
+            return invalid("path is a directory");
+        }
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return invalid("path is a symlink");
+        }
         crate::error::Error::new(
             crate::error::ErrorKind::InternalError,
             format!("failed to read {}: {e}", path.display()),
         )
     })?;
-    let mut reader = std::io::BufReader::new(file);
+    let meta = file.metadata().map_err(|e| {
+        crate::error::Error::new(
+            crate::error::ErrorKind::InternalError,
+            format!("failed to read {}: {e}", path.display()),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let link = std::fs::symlink_metadata(path).map_err(|e| {
+            crate::error::Error::new(
+                crate::error::ErrorKind::InternalError,
+                format!("failed to read {}: {e}", path.display()),
+            )
+        })?;
+        if (link.dev(), link.ino()) != (meta.dev(), meta.ino()) {
+            return Err(invalid(
+                "path does not name the file that was opened (symlink or swapped path)",
+            ));
+        }
+    }
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(invalid("not a regular file"));
+    }
+    if meta.len() > MAX_MD5_FILE_BYTES {
+        return Err(invalid(&format!("file exceeds {MAX_MD5_FILE_BYTES} bytes")));
+    }
+    let mut reader = std::io::BufReader::new(file).take(meta.len() + 1);
     let mut context = md5::Context::new();
     let mut buf = [0u8; 65536];
+    let mut total: u64 = 0;
     loop {
         let n = reader.read(&mut buf).map_err(|e| {
             crate::error::Error::new(
@@ -3052,7 +3110,11 @@ pub fn md5_of_file(path: &Path) -> Result<String, crate::error::Error> {
         if n == 0 {
             break;
         }
+        total += n as u64;
         context.consume(&buf[..n]);
+    }
+    if total != meta.len() {
+        return Err(invalid("file changed size while it was read"));
     }
     Ok(format!("{:x}", context.finalize()))
 }
@@ -3073,4 +3135,67 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 /// everything else (including `/`) is percent-encoded per byte.
 pub fn encode_path_segment(segment: &str) -> String {
     utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
+}
+
+#[cfg(test)]
+mod md5_tests {
+    use super::*;
+
+    #[test]
+    fn md5_of_regular_file_hashes() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let file = dir.path().join("data");
+        std::fs::write(&file, b"hello\n").expect("write");
+        assert_eq!(
+            md5_of_file(&file).expect("hash"),
+            "b1946ac92492d2347c6235b4d2611184"
+        );
+    }
+
+    #[test]
+    fn md5_refuses_non_regular_and_over_cap_files() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        // A directory is not a regular file.
+        assert!(md5_of_file(dir.path()).is_err(), "directory refuses");
+        // Over the cap refuses from the metadata, before
+        // any read: a sparse file past the cap is enough.
+        let big = dir.path().join("big");
+        let file = std::fs::File::create(&big).expect("create");
+        file.set_len(MAX_MD5_FILE_BYTES + 1).expect("sparse");
+        drop(file);
+        let error = md5_of_file(&big).expect_err("over cap refuses");
+        assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test-only mkfifo; the crate has no env seam
+    fn md5_refuses_fifo_symlink_and_device_without_hanging() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let fifo = dir.path().join("fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo must be available to create the test FIFO");
+        assert!(status.success(), "mkfifo must create the test FIFO");
+        // The open is non-blocking and the type check
+        // refuses before a read: no writer is needed for
+        // this to return.
+        assert!(md5_of_file(&fifo).is_err(), "fifo refuses");
+        let link = dir.path().join("zero");
+        std::os::unix::fs::symlink("/dev/zero", &link).expect("symlink");
+        assert!(md5_of_file(&link).is_err(), "symlink refuses");
+        assert!(
+            md5_of_file(Path::new("/dev/zero")).is_err(),
+            "device refuses"
+        );
+        // A symlink to a regular file refuses too: the
+        // hash names the file the path names, never a
+        // target outside it.
+        let data = dir.path().join("data");
+        std::fs::write(&data, b"hello\n").expect("write");
+        let data_link = dir.path().join("data-link");
+        std::os::unix::fs::symlink(&data, &data_link).expect("symlink");
+        assert!(md5_of_file(&data_link).is_err(), "file symlink refuses");
+    }
 }
