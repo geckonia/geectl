@@ -77,6 +77,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use fs2::FileExt;
+use opensuse_source_validator::rpm_file_name::RpmFileName;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -8964,23 +8965,16 @@ fn multibuild_flavors(source_dir: &Path) -> Result<Option<Vec<String>>, GeectlEr
     Ok(Some(flavors))
 }
 
-/// The package name of an RPM filename (`name-version-release.arch.rpm`
-/// -> `name`): the version and release are split off from the right,
-/// and the arch after the last dot. A source RPM has no binary name
-/// to resolve, so it never matches. None when the filename is not a
-/// shaped RPM name at all.
+/// The binary package name of an RPM file name, read through
+/// the canonical grammar (`opensuse_spec_model::rpm_file_name`):
+/// a spelling that grammar refuses never resolves, and a
+/// source RPM has no binary name to resolve, so it never
+/// matches either. The sole caller fails loudly when no
+/// candidate remains, so a refused spelling is never a
+/// silently skipped binary.
 fn rpm_package_name(filename: &str) -> Option<String> {
-    if filename.ends_with(".src.rpm") || filename.ends_with(".nosrc.rpm") {
-        return None;
-    }
-    let stem = filename.strip_suffix(".rpm")?;
-    let without_arch = stem.rsplit_once('.')?.0;
-    let without_release = without_arch.rsplit_once('-')?.0;
-    let name = without_release.rsplit_once('-')?.0;
-    if name.is_empty() {
-        return None;
-    }
-    Some(name.to_string())
+    let parsed = RpmFileName::parse(filename)?;
+    (!parsed.is_source()).then_some(parsed.name)
 }
 
 /// Whether an rpmlist names sccache for the engine: a line
@@ -16207,6 +16201,19 @@ mod tests {
         assert_eq!(rpm_package_name("foo-1.0-1.nosrc.rpm"), None);
         assert_eq!(rpm_package_name("not-an-rpm"), None);
         assert_eq!(rpm_package_name("foo.rpm"), None);
+        // Spellings the canonical grammar refuses never resolve
+        // to a binary name, however the segments split.
+        for bad in [
+            "foo-1-1.SRC.rpm",
+            "foo--1.x86_64.rpm",
+            "foo-1-.x86_64.rpm",
+            "foo bar-1-1.x86_64.rpm",
+            "foo%{bar}-1-1.x86_64.rpm",
+            "foo-1:2-3.x86_64.rpm",
+            "foo-1-1.X86_64.rpm",
+        ] {
+            assert_eq!(rpm_package_name(bad), None, "{bad}");
+        }
     }
 
     #[test]
