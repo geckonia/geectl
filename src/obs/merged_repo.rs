@@ -701,8 +701,20 @@ fn repodata_file(path: String, kind: Option<&str>) -> Result<RepoFile, String> {
 }
 
 /// One primary-metadata package row, before the filelists join.
+/// Beside the pkgid, the row retains the binding material a
+/// bounded per-file identity read needs to fetch this exact
+/// binary and prove it got it: the checksum type the pkgid is
+/// spelled in, the location href the binary is fetched from
+/// (relative to the source base, resolved and origin-checked
+/// at fetch time), and the declared package size, when the
+/// row carries one, for the fetch cap check before any
+/// download. None of it is public surface: `RepoBinary` stays
+/// the judged row, and a fetch leaf decides what it exposes.
 struct PrimaryPackage {
     pkgid: String,
+    checksum_type: String,
+    location_href: String,
+    package_size: Option<u64>,
     binary: RepoBinary,
 }
 
@@ -820,6 +832,10 @@ struct PrimaryRow {
     version: Option<String>,
     release: Option<String>,
     checksum: Option<String>,
+    checksum_type: Option<String>,
+    location_href: Option<String>,
+    package_size: Option<u64>,
+    seen_size: bool,
     seen_version: bool,
     seen_location: bool,
     seen_format: bool,
@@ -876,6 +892,22 @@ impl PrimaryRow {
         if pkgid.is_empty() {
             return Err("a package row carries an empty checksum".to_string());
         }
+        // The pkgid binding a per-file identity fetch verifies
+        // against: only the digest types a fetch can verify,
+        // spelled exactly, and a location href that is a plain
+        // relative path under the source base. Anything else
+        // is malformed metadata, never a row fetched on trust
+        // or pointed outside its repository.
+        let checksum_type = match self.checksum_type.as_deref() {
+            Some(kind @ ("sha256" | "sha512")) => kind.to_string(),
+            _ => {
+                return Err("a package row carries no verifiable checksum type".to_string());
+            }
+        };
+        let location_href = self
+            .location_href
+            .filter(|href| valid_location_href(href))
+            .ok_or_else(|| "a package row carries a malformed location href".to_string())?;
         if let Some(epoch) = &self.epoch
             && !epoch.bytes().all(|byte| byte.is_ascii_digit())
         {
@@ -885,6 +917,9 @@ impl PrimaryRow {
         }
         Ok(PrimaryPackage {
             pkgid,
+            checksum_type,
+            location_href,
+            package_size: self.package_size,
             binary: RepoBinary {
                 name,
                 arch,
@@ -980,8 +1015,22 @@ fn parse_primary_full(
                         [] => match tag.as_str() {
                             "name" => state.capturing = Some(Capture::Name),
                             "arch" => state.capturing = Some(Capture::Arch),
-                            "checksum" => state.capturing = Some(Capture::Checksum),
-                            "version" | "location" => {
+                            "checksum" => {
+                                if metadata_attr(&start, "pkgid")
+                                    .map_err(malformed)?
+                                    .as_deref()
+                                    != Some("YES")
+                                {
+                                    return Err(malformed(
+                                        "a package row checksum is not marked pkgid=\"YES\""
+                                            .to_string(),
+                                    ));
+                                }
+                                row.checksum_type =
+                                    metadata_attr(&start, "type").map_err(malformed)?;
+                                state.capturing = Some(Capture::Checksum);
+                            }
+                            "version" | "location" | "size" => {
                                 return Err(malformed(format!(
                                     "a package row carries a non-empty <{tag}> element"
                                 )));
@@ -1083,13 +1132,44 @@ fn parse_primary_full(
                                         "a package row carries two <location> elements".to_string(),
                                     ));
                                 }
-                                if metadata_attr(&empty, "href").map_err(malformed)?.is_none() {
+                                let href = metadata_attr(&empty, "href").map_err(malformed)?;
+                                if href.is_none() {
                                     return Err(malformed(
                                         "a package row carries a <location> with no href"
                                             .to_string(),
                                     ));
                                 }
+                                row.location_href = href;
                                 row.seen_location = true;
+                            }
+                            "size" => {
+                                if row.seen_size {
+                                    return Err(malformed(
+                                        "a package row carries two <size> elements".to_string(),
+                                    ));
+                                }
+                                row.seen_size = true;
+                                // The declared package size is
+                                // fetch-cap material: a present
+                                // but unparsable one is malformed,
+                                // never an unknown size a cap
+                                // check waves through. An absent
+                                // attribute stays unknown.
+                                if let Some(package) =
+                                    metadata_attr(&empty, "package").map_err(malformed)?
+                                {
+                                    row.package_size = Some(
+                                        package
+                                            .parse::<u64>()
+                                            .ok()
+                                            .filter(|size| *size > 0)
+                                            .ok_or_else(|| {
+                                                malformed(format!(
+                                                    "a package row carries a malformed package size {package:?}"
+                                                ))
+                                            })?,
+                                    );
+                                }
                             }
                             _ => {}
                         },
@@ -1578,7 +1658,140 @@ fn parse_filelists(
 #[derive(Debug)]
 struct SourceBinary {
     pkgid: String,
+    /// The digest type the pkgid is spelled in (`sha256` or
+    /// `sha512`): the binding a per-file identity fetch
+    /// verifies the fetched binary against.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retained binding material for the bounded per-file identity read; the fetch leaf that reads it is gated on the design decisions in docs/merged-repo-file-identity-design.md"
+        )
+    )]
+    checksum_type: String,
+    /// The location href the binary is fetched from, relative
+    /// to the source base.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retained binding material for the bounded per-file identity read; the fetch leaf that reads it is gated on the design decisions in docs/merged-repo-file-identity-design.md"
+        )
+    )]
+    location_href: String,
+    /// The declared package size, when the primary row
+    /// carries one, for the fetch cap check.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retained binding material for the bounded per-file identity read; the fetch leaf that reads it is gated on the design decisions in docs/merged-repo-file-identity-design.md"
+        )
+    )]
+    package_size: Option<u64>,
     binary: RepoBinary,
+}
+
+/// Whether a primary `<location href>` is a plain relative
+/// path a per-file identity fetch may resolve under its
+/// source base: non-empty, a valid component, no scheme, no
+/// leading slash, no backslash, and no `..` or empty segment.
+/// Resolution and the same-origin check still happen at fetch
+/// time; this refuses the shapes that must never reach it.
+fn valid_location_href(href: &str) -> bool {
+    valid_component(href)
+        && !href.starts_with('/')
+        && !href
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '\\' | ':' | '%' | '?' | '#'))
+        && href
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != ".." && segment != ".")
+}
+
+/// The usrmerge alias of one path, when it has one: `/bin`,
+/// `/sbin`, `/lib`, and `/lib64` are symlinks into `/usr` on a
+/// usrmerged system, so a candidate `/usr/bin/bash` and a
+/// survivor `/bin/bash` co-own one path. Only the leading
+/// component aliases; the rest of the path is literal.
+fn usrmerge_alias(path: &str) -> Option<String> {
+    for (from, to) in [
+        ("/bin/", "/usr/bin/"),
+        ("/sbin/", "/usr/sbin/"),
+        ("/lib/", "/usr/lib/"),
+        ("/lib64/", "/usr/lib64/"),
+        ("/usr/bin/", "/bin/"),
+        ("/usr/sbin/", "/sbin/"),
+        ("/usr/lib/", "/lib/"),
+        ("/usr/lib64/", "/lib64/"),
+    ] {
+        if let Some(rest) = path.strip_prefix(from) {
+            return Some(format!("{to}{rest}"));
+        }
+    }
+    // The alias directories themselves.
+    match path {
+        "/bin" => Some("/usr/bin".to_string()),
+        "/sbin" => Some("/usr/sbin".to_string()),
+        "/lib" => Some("/usr/lib".to_string()),
+        "/lib64" => Some("/usr/lib64".to_string()),
+        "/usr/bin" => Some("/bin".to_string()),
+        "/usr/sbin" => Some("/sbin".to_string()),
+        "/usr/lib" => Some("/lib".to_string()),
+        "/usr/lib64" => Some("/lib64".to_string()),
+        _ => None,
+    }
+}
+
+/// Plan a bounded per-file identity read: the indices of the
+/// target rows whose filelists paths overlap a candidate
+/// path, usrmerge aliases included, in target order. This is
+/// path overlap only — which overlapping rows are co-owning
+/// survivors (co-installable, not obsoleted, conflicting, or
+/// replaced by the candidate) is the judge's call, made
+/// before or after planning, never guessed here. Past `cap`
+/// the plan refuses whole: a truncated selection read as the
+/// whole co-owner set would judge the unplanned remainder on
+/// missing identity, so the caller decides the cap and the
+/// refusal, never a partial fetch.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "planner for the bounded per-file identity read; the fetch leaf that calls it is gated on the design decisions in docs/merged-repo-file-identity-design.md"
+    )
+)]
+fn coowning_survivors(
+    candidate: &[RepoBinary],
+    target: &[SourceBinary],
+    cap: usize,
+) -> Result<Vec<usize>, String> {
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for binary in candidate {
+        for file in &binary.files {
+            paths.insert(file.path.clone());
+            if let Some(alias) = usrmerge_alias(&file.path) {
+                paths.insert(alias);
+            }
+        }
+    }
+    let mut selected = Vec::new();
+    for (at, source_binary) in target.iter().enumerate() {
+        if source_binary
+            .binary
+            .files
+            .iter()
+            .any(|file| paths.contains(&file.path))
+        {
+            if selected.len() >= cap {
+                return Err(format!(
+                    "more than {cap} target binaries co-own a candidate path: the per-file identity read refuses past its cap"
+                ));
+            }
+            selected.push(at);
+        }
+    }
+    Ok(selected)
 }
 
 /// Join primary and filelists rows by pkgid into the whole
@@ -1613,6 +1826,9 @@ fn join_repodata(
         }
         binaries.push(SourceBinary {
             pkgid: package.pkgid,
+            checksum_type: package.checksum_type,
+            location_href: package.location_href,
+            package_size: package.package_size,
             binary: package.binary,
         });
     }
@@ -4733,5 +4949,173 @@ mod tests {
             .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
             .unwrap_err();
         assert!(err.context.contains("RPM header names"), "{}", err.context);
+    }
+    #[test]
+    fn primary_row_retains_pkgid_binding_for_file_identity() {
+        // The bounded per-file identity read (#1541) binds a
+        // fetched survivor RPM to its snapshot row by the
+        // primary checksum (type and pkgid value), the location
+        // href it is fetched from, and the declared package
+        // size the fetch cap is checked against before any
+        // download. The parse retains all three; a row whose
+        // binding material is missing or malformed is refused,
+        // never carried as fetchable on trust.
+        let xml = primary_fixture().replace(
+            "<location href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"/>",
+            "<size package=\"12345\" installed=\"67890\" archive=\"12000\"/><location href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"/>",
+        );
+        let rows = parse_primary(&xml).unwrap();
+        assert_eq!(rows[0].pkgid, "aaa");
+        assert_eq!(rows[0].checksum_type, "sha256");
+        assert_eq!(rows[0].location_href, "x86_64/bash-5.3.20-11.1.x86_64.rpm");
+        assert_eq!(rows[0].package_size, Some(12345));
+        // A row with no <size> keeps an unknown size, never a
+        // fabricated zero the cap check would wave through.
+        assert_eq!(rows[1].package_size, None);
+        // The join carries the binding through to the source
+        // binary the planner selects from.
+        let binaries = join_repodata(
+            parse_primary(&xml).unwrap(),
+            parse_lists(&filelists_fixture()).unwrap(),
+            "openSUSE:Tumbleweed",
+            "dod",
+        )
+        .unwrap();
+        assert_eq!(binaries[0].checksum_type, "sha256");
+        assert_eq!(
+            binaries[0].location_href,
+            "x86_64/bash-5.3.20-11.1.x86_64.rpm"
+        );
+        assert_eq!(binaries[0].package_size, Some(12345));
+        for (label, mutated) in [
+            (
+                "unsupported checksum type",
+                primary_fixture().replace(
+                    "<checksum type=\"sha256\" pkgid=\"YES\">aaa</checksum>",
+                    "<checksum type=\"md5\" pkgid=\"YES\">aaa</checksum>",
+                ),
+            ),
+            (
+                "checksum not marked pkgid",
+                primary_fixture().replace(
+                    "<checksum type=\"sha256\" pkgid=\"YES\">aaa</checksum>",
+                    "<checksum type=\"sha256\">aaa</checksum>",
+                ),
+            ),
+            (
+                "checksum with no type",
+                primary_fixture().replace(
+                    "<checksum type=\"sha256\" pkgid=\"YES\">aaa</checksum>",
+                    "<checksum pkgid=\"YES\">aaa</checksum>",
+                ),
+            ),
+            (
+                "absolute location href",
+                primary_fixture().replace(
+                    "href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"",
+                    "href=\"/x86_64/bash-5.3.20-11.1.x86_64.rpm\"",
+                ),
+            ),
+            (
+                "escaping location href",
+                primary_fixture().replace(
+                    "href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"",
+                    "href=\"../bash-5.3.20-11.1.x86_64.rpm\"",
+                ),
+            ),
+            (
+                "scheme location href",
+                primary_fixture().replace(
+                    "href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"",
+                    "href=\"https://example.invalid/bash.rpm\"",
+                ),
+            ),
+            (
+                "encoded traversal location href",
+                primary_fixture().replace(
+                    "href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"",
+                    "href=\"%2e%2e/bash-5.3.20-11.1.x86_64.rpm\"",
+                ),
+            ),
+            (
+                "query location href",
+                primary_fixture().replace(
+                    "href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"",
+                    "href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm?x=1\"",
+                ),
+            ),
+            (
+                "malformed package size",
+                primary_fixture().replace(
+                    "<location href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"/>",
+                    "<size package=\"12x\"/><location href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"/>",
+                ),
+            ),
+            (
+                "duplicated size element",
+                primary_fixture().replace(
+                    "<location href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"/>",
+                    "<size package=\"1\"/><size package=\"2\"/><location href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"/>",
+                ),
+            ),
+        ] {
+            assert!(parse_primary(&mutated).is_err(), "{label} must be refused");
+        }
+    }
+
+    #[test]
+    fn coowning_survivor_planner_is_bounded_and_usrmerge_aware() {
+        // The planner selects exactly the target rows whose
+        // filelists paths overlap a candidate path, usrmerge
+        // aliases included (/bin against /usr/bin and back),
+        // and refuses past its cap instead of returning a
+        // truncated partial selection a judge would read as
+        // the whole co-owner set.
+        let target = join_repodata(
+            parse_primary(&primary_fixture()).unwrap(),
+            parse_lists(&filelists_fixture()).unwrap(),
+            "openSUSE:Tumbleweed",
+            "dod",
+        )
+        .unwrap();
+        let candidate_file = |path: &str| RepoFile {
+            path: path.to_string(),
+            is_dir: Some(false),
+            ghost: Some(false),
+            digest: None,
+            link_target: None,
+            mode: None,
+            owner: None,
+        };
+        let candidate = vec![RepoBinary {
+            name: "bash".to_string(),
+            arch: "x86_64".to_string(),
+            evr: "5.3.21-1.1".to_string(),
+            source: None,
+            provides: Vec::new(),
+            requires: Vec::new(),
+            conflicts: Vec::new(),
+            obsoletes: Vec::new(),
+            // /usr/bin/bash overlaps the /bin/bash both bash
+            // rows carry through the usrmerge alias; nothing
+            // overlaps bash-doc.
+            files: vec![candidate_file("/usr/bin/bash")],
+        }];
+        assert_eq!(
+            coowning_survivors(&candidate, &target, 8).unwrap(),
+            vec![0, 2]
+        );
+        // Past the cap the planner refuses whole.
+        assert!(coowning_survivors(&candidate, &target, 1).is_err());
+        // No overlap selects nothing, and a zero cap with no
+        // overlap is still an empty selection, not an error.
+        let disjoint = vec![RepoBinary {
+            files: vec![candidate_file("/opt/nowhere")],
+            ..candidate[0].clone()
+        }];
+        assert_eq!(
+            coowning_survivors(&disjoint, &target, 0).unwrap(),
+            Vec::<usize>::new()
+        );
     }
 }
