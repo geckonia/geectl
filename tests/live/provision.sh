@@ -22,7 +22,7 @@
 #      server image — the OBS project builds it from source, and so do we.
 #   2. Starts the database and cache, waits for the database.
 #   3. Builds the frontend image (with the BuildKit GitHub Actions
-#      cache when LIVE_CACHE is set — see docker-compose.cache.yml).
+#      cache when LIVE_CACHE=1 — see docker-compose.cache.yml).
 #   4. Runs `rake dev:bootstrap` in a one-off frontend container. That
 #      creates the database and seeds it, including the Admin user
 #      (`Admin` / `opensuse` — the OBS development default, published in
@@ -37,7 +37,7 @@
 #
 # The worker is not started by default: no API test builds a
 # package, and the worker needs a privileged container. Jobs that
-# prove build results opt in with LIVE_WORKER (see below), which
+# prove build results opt in with LIVE_WORKER=1 (see below), which
 # loads docker-compose.worker.yml and starts one worker.
 #
 # Usage:
@@ -65,7 +65,7 @@
 #   LIVE_WORKER=1 LIVE_ENABLE_DOD=1 bash tests/live/provision.sh
 #   (also start the privileged build worker -- one worker, one job,
 #   single host arch -- so build-result legs can be proven locally.
-#   LIVE_ENABLE_DOD lets the scheduler resolve a download-on-demand
+#   LIVE_ENABLE_DOD=1 lets the scheduler resolve a download-on-demand
 #   repository for the build. Off by default.)
 #   PROVISION_LOCK_TIMEOUT_SECONDS=30 bash tests/live/provision.sh
 #   (how long to wait when another provision.sh run is already
@@ -1847,7 +1847,7 @@ fi
 # config template sets no `enable_download_on_demand`, so the
 # scheduler never writes a doddata entry for a download-on-demand
 # repository and the download-on-demand daemon has nothing to fetch.
-# Jobs that need a repository resolved opt in with LIVE_ENABLE_DOD,
+# Jobs that need a repository resolved opt in with LIVE_ENABLE_DOD=1,
 # which writes the flag into the backend config before the backend
 # starts. The backend start script copies the template only when
 # BSConfig.pm is missing, so creating it here is safe; the write is
@@ -2009,7 +2009,7 @@ done
 echo "Backend is up."
 
 # The development backend does not start the download-on-demand
-# daemon: with LIVE_ENABLE_DOD the scheduler writes doddata entries,
+# daemon: with LIVE_ENABLE_DOD=1 the scheduler writes doddata entries,
 # but nothing fetches the repository metadata or base RPMs until
 # bs_dodup runs. Start it here (the local-build workflow used to
 # start it by hand after provisioning) and fail closed when it does

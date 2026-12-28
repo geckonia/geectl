@@ -243,7 +243,9 @@ guard_gitea_names() {
         if grep -qxF "$GITEA_CONTAINER" <<<"$names"; then
             fail "container $GITEA_CONTAINER already exists on $runtime; refusing to replace it (tear that stack down first, or set CONSUMER_HARNESS_GITEA_CONTAINER)"
         fi
-        names="$(list_names "$runtime" volume)"
+        rc=0
+        names="$(list_names "$runtime" volume)" || rc=$?
+        [ "$rc" -eq 0 ] || fail "foreign-state guard could not list $runtime volumes; refusing to provision blind"
         if grep -qxF "$GITEA_VOLUME" <<<"$names"; then
             fail "volume $GITEA_VOLUME already exists on $runtime; refusing to delete it (tear that stack down first, or set CONSUMER_HARNESS_GITEA_VOLUME)"
         fi
@@ -325,7 +327,10 @@ write_owner_marker() {
     # the same stack both pass the guards, but only one writes the
     # marker; the other refuses here, before provisioning.
     if ! (umask 077; set -C; printf '%s\n' "$OWNER_CONTENT" >"$OWNER_FILE") 2>/dev/null; then
-        fail "ownership marker $OWNER_FILE already exists ($(cat "$OWNER_FILE" 2>/dev/null)); a stack already owns this env file -- down it first or set CONSUMER_HARNESS_PROJECT/ENV_FILE"
+        if [ -f "$OWNER_FILE" ]; then
+            fail "ownership marker $OWNER_FILE already exists ($(cat "$OWNER_FILE" 2>/dev/null)); a stack already owns this env file -- down it first or set CONSUMER_HARNESS_PROJECT/ENV_FILE"
+        fi
+        fail "cannot write ownership marker $OWNER_FILE (env-file directory missing or unwritable?)"
     fi
 }
 
