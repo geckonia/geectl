@@ -329,7 +329,7 @@ impl PrjconfMacros {
 
     /// Expand macros in `text` against this table. Supports
     /// `%%`, `%name`, `%{name}`, `%{?name}`,
-    /// `%{?name:expr}`, `%{!?name:expr}`, `%{name:-default}`
+    /// `%{?name:expr}`, `%{!?name:expr}` / `%{?!name:expr}`, `%{name:-default}`
     /// and `%{sub %name start length}` (the 1-based
     /// substring form prjconf conditions carry). Anything
     /// else with a `%` is unevaluatable.
@@ -594,6 +594,22 @@ fn expand_braced(
     macros: &PrjconfMacros,
     depth: usize,
 ) -> Result<String, Unevaluatable> {
+    if let Some(body) = inner
+        .strip_prefix("!?")
+        .or_else(|| inner.strip_prefix("?!"))
+    {
+        let (name, expr) = split_colon_expr(body);
+        if macros.unknown.contains(&name) {
+            return Err(Unevaluatable);
+        }
+        if !macros.defs.contains_key(&name) {
+            return match expr {
+                Some(expr) => expand_macros(expr, macros, depth + 1),
+                None => Err(Unevaluatable),
+            };
+        }
+        return Ok(String::new());
+    }
     if let Some(body) = inner.strip_prefix('?') {
         let (name, expr) = split_colon_expr(body);
         if macros.unknown.contains(&name) {
@@ -603,19 +619,6 @@ fn expand_braced(
             return match expr {
                 Some(expr) => expand_macros(expr, macros, depth + 1),
                 None => expand_macros(&macros.defs[&name], macros, depth + 1),
-            };
-        }
-        return Ok(String::new());
-    }
-    if let Some(body) = inner.strip_prefix("!?") {
-        let (name, expr) = split_colon_expr(body);
-        if macros.unknown.contains(&name) {
-            return Err(Unevaluatable);
-        }
-        if !macros.defs.contains_key(&name) {
-            return match expr {
-                Some(expr) => expand_macros(expr, macros, depth + 1),
-                None => Err(Unevaluatable),
             };
         }
         return Ok(String::new());
@@ -671,7 +674,7 @@ fn expand_braced(
     expand_macros(&macros.defs[name], macros, depth + 1)
 }
 
-/// Split a `%{?name...}` / `%{!?name...}` body into the name and the
+/// Split a `%{?name...}` / `%{!?name...}` / `%{?!name...}` body into the name and the
 /// optional `:expr` after it.
 fn split_colon_expr(body: &str) -> (String, Option<&str>) {
     let name: String = body
@@ -1102,6 +1105,20 @@ mod tests {
             table.define(name, value);
         }
         table
+    }
+
+    #[test]
+    fn negated_marker_either_order_expands() {
+        // `%{?!x:yes}` is the negated conditional in the
+        // other marker order, as rpm reads it.
+        let table = macros(&[]);
+        assert_eq!(table.expand("%{?!x:yes}"), Ok("yes".to_string()));
+        assert_eq!(table.expand("%{!?x:yes}"), Ok("yes".to_string()));
+        let table = macros(&[("x", "1")]);
+        assert_eq!(table.expand("%{?!x:yes}"), Ok(String::new()));
+        let mut table = PrjconfMacros::new();
+        table.mark_unknown("x");
+        assert_eq!(table.expand("%{?!x:yes}"), Err(Unevaluatable));
     }
 
     #[test]
