@@ -59,7 +59,7 @@
 /// The `arch`/`targettype`/`targetarch` prefixes narrowing
 /// one config line, stripped once each in that order with
 /// one exact value each, as `mkbaselibs` strips them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct BaselibsPrefixes {
     /// The `arch <value>` prefix.
     pub arch: Option<String>,
@@ -101,7 +101,7 @@ impl BaselibsPrefixes {
 
 /// One package a `baselibs.conf` names, with the prefixes
 /// that narrow when the naming applies.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BaselibsNamed {
     /// The named package.
     pub name: String,
@@ -415,6 +415,7 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
     let mut section_prefixes = BaselibsPrefixes::default();
     let mut order = 0usize;
     let mut regex_seen = false;
+    let mut named_seen: std::collections::HashSet<BaselibsNamed> = std::collections::HashSet::new();
     for line in text.lines() {
         let line = strip_trailing_comment(line.trim());
         if line.is_empty() || line.starts_with('#') {
@@ -459,7 +460,15 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
             None
         };
         if let Some((source, start)) = targets_at {
-            if start == tokens.len() || source.as_deref().is_some_and(|arch| arch.contains('<')) {
+            let malformed_target = tokens[start..].iter().any(|target| {
+                target.contains('<')
+                    || target.starts_with(':')
+                    || (target.matches(':').count() > 1 && !target.contains(','))
+            });
+            if start == tokens.len()
+                || malformed_target
+                || source.as_deref().is_some_and(|arch| arch.contains('<'))
+            {
                 conf.unrecognised.push(BaselibsUnrecognised {
                     section: section.clone(),
                     line: line.to_owned(),
@@ -544,7 +553,7 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
                 name: name.to_owned(),
                 prefixes,
             };
-            if !conf.named.contains(&named) {
+            if named_seen.insert(named.clone()) {
                 conf.named.push(named);
             }
             continue;
@@ -1504,5 +1513,17 @@ mod tests {
                 }),
             ]
         );
+    }
+    #[test]
+    fn targets_declaration_refuses_placeholder_and_malformed_targets() {
+        for line in ["targets <targetarch>", "targets :32bit", "targets i686:a:b"] {
+            let conf = parse_baselibs_conf(&format!("{line}\n"));
+            assert!(conf.targets.is_empty(), "{line}");
+            assert_eq!(conf.unrecognised.len(), 1, "{line}");
+        }
+        let conf = parse_baselibs_conf(
+            "libfoo1\nlibfoo1\narch x86_64 package libfoo1\narch x86_64 package libfoo1\n",
+        );
+        assert_eq!(conf.named.len(), 3);
     }
 }
