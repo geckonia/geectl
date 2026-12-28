@@ -450,7 +450,8 @@ fn parse_source_rpm(value: &str) -> Result<RepoSource, String> {
 /// Whether a capability name is well-formed for the
 /// `name [operator EVR]` spelling: a valid component with
 /// no whitespace anywhere in a non-rich name and no
-/// operator spelling at parenthesis depth zero. A rich
+/// operator spelling at signed parenthesis depth zero
+/// or below. A rich
 /// dependency is the whole name
 /// parenthesised — `(bash or zsh)`, `(foo >= 1.0 or bar)` —
 /// and legitimately carries spaces and operators inside the
@@ -469,9 +470,9 @@ fn parse_source_rpm(value: &str) -> Result<RepoSource, String> {
 /// one whitespace-free token either way, so balance does
 /// not affect the parse. The operator gate uses signed
 /// depth, though: an operator is inside a qualifier only
-/// at signed depth above zero, so a fragment that closes
-/// before it opens (`a)(=1`) does not reopen one and its
-/// operator stays refused, while one-direction fragments
+/// at signed depth above zero, so unmatched closes count
+/// against later opens and only a net-positive depth
+/// reopens a qualifier, while one-direction fragments
 /// and an operator in a never-closed qualifier
 /// (`foo(bar=1`) stay accepted. Whitespace anywhere in a
 /// non-rich name, or an operator at signed depth zero or
@@ -3544,7 +3545,7 @@ mod tests {
         // as `firmware(brcm/...`, and signed depth is
         // positive at the operator, so the name stays one
         // unambiguous token.
-        for name in ["foo(bar=1", "foo(bar(baz=1)"] {
+        for name in ["foo(bar=1", "foo(bar(baz=1)", "a)((=1", ")"] {
             assert_eq!(
                 format_capability(name, None, None, None, None).unwrap(),
                 name
