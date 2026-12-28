@@ -40,6 +40,15 @@ fn corpus_parses_with_exact_invariants() {
         for (index, line) in doc.lines.iter().enumerate() {
             assert_eq!(line.number, index + 1, "{name}: line numbers sequential");
             assert!(
+                line.span.start >= prev_end
+                    && line.span.end <= text.len()
+                    && text[prev_end..line.span.start]
+                        .chars()
+                        .all(|c| c == '\n' || c == '\r'),
+                "{name}:{}: spans partition the text modulo terminators",
+                line.number
+            );
+            assert!(
                 line.span.start >= prev_end && line.span.end <= text.len(),
                 "{name}:{}: span {:?} ordered and in bounds",
                 line.number,
@@ -125,6 +134,9 @@ fn corpus_parses_with_exact_invariants() {
             prev_end = line.span.end;
         }
 
+        *totals.entry("macro_span").or_insert(0) += doc.macro_spans.len();
+        *totals.entry("comment_block").or_insert(0) += doc.comment_blocks.len();
+        *totals.entry("unclosed_conditional").or_insert(0) += doc.unclosed_conditionals.len();
         for span in &doc.macro_spans {
             assert!(
                 span.span.end <= text.len() && span.exact,
@@ -156,6 +168,7 @@ fn corpus_parses_with_exact_invariants() {
             .map(|(_, tag)| tag.value.trim().to_owned());
         if let (Some(info_name), Some(doc_name)) = (&info.name, &doc_name) {
             assert_eq!(info_name, doc_name, "{name}: Name agrees across readings");
+            *totals.entry("name_agree").or_insert(0) += 1;
         }
     }
 
@@ -172,6 +185,10 @@ fn corpus_parses_with_exact_invariants() {
         ("parser", 357),
         ("section", 1111),
         ("tag", 2304),
+        ("unclosed_conditional", 1),
+        ("name_agree", 252),
+        ("comment_block", 290),
+        ("macro_span", 2357),
     ]
     .into_iter()
     .collect();

@@ -1,2 +1,4 @@
 # Verbatim upstream text; the comments are upstream's.
 tests/local_build_e2e/tumbleweed.conf
+crates/opensuse-spec-model/tests/corpus/rpmpreamble.spec
+crates/opensuse-spec-model/tests/corpus/spec-cleaner.spec
