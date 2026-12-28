@@ -431,9 +431,10 @@ struct PreambleLine<'a> {
 /// The shared preamble scanner over spec bytes. Conditional
 /// state updates only on lines that are not continuations, in
 /// the order the Release scan always applied: a conditional
-/// open increments before the line is judged, `%else` /
-/// `%elif*` clear a literal-`%if 0` inactive block at their own
-/// depth, and `%endif` decrements after clearing. Conditional
+/// open increments before the line is judged, `%else` and
+/// the `%elif` forms clear a literal-`%if 0` inactive block
+/// at their own depth, and `%endif` decrements after
+/// clearing. Conditional
 /// spellings are exact-case, like rpm: `%IF` opens nothing and
 /// `%ENDIF` closes nothing.
 struct PreambleScanner<'a> {
@@ -822,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_missing_ambiguous_or_continued_release() {
+    fn elifnarch_and_elifnos_do_not_clear_inactive_release_block() {
         // rpm has no `%elifnarch` / `%elifnos` branch: neither
         // clears the literal-`%if 0` block, so the dead
         // `Release: 1` stays dead and `Release: 3` is the one.
@@ -833,6 +834,10 @@ mod tests {
             let range = release_value_range(spec.as_bytes()).expect("release");
             assert_eq!(&spec[range], "3");
         }
+    }
+
+    #[test]
+    fn refuses_missing_ambiguous_or_continued_release() {
         for spec in [
             "Name: foo\n%package sub\nRelease: 2\n",
             "%if 0\nRelease: 1\n%else\nRelease: 2\n%endif\n",
