@@ -6633,6 +6633,21 @@ fn record_files_undefinition(
     }
 }
 
+/// Whether `rest` opens a definition construct spelling:
+/// the plain and brace forms of define/global/undefine.
+fn is_definition_construct(rest: &str) -> bool {
+    [
+        "%define",
+        "%global",
+        "%undefine",
+        "%{define:",
+        "%{global:",
+        "%{undefine:",
+    ]
+    .iter()
+    .any(|keyword| rest.starts_with(keyword))
+}
+
 /// Scan one spec's `%files` sections over the document model:
 /// every entry line in a `%files` section, conditional guards
 /// judged as if they held, comments and parser directives
@@ -6662,15 +6677,18 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
     // backslash before trailing space ends the line, and
     // the next definition stands on its own. A join over
     // budget keeps the name and marks the value
-    // unjudgeable. Comment and changelog lines define
-    // nothing.
+    // unjudgeable. A comment line still defines: rpm
+    // expands macros in comments, so `# %define _mandir
+    // /usr/man` redefines the directory macro. Changelog
+    // lines define nothing here: the changelog is prose
+    // after the entries, and a definition spelled there
+    // names no value the entries above it carried.
     let mut logical: Vec<(String, bool)> = Vec::new();
     let mut lines = document.lines.iter();
     while let Some(line) = lines.next() {
-        if line.text.trim_start().starts_with('#')
-            || line
-                .section
-                .is_some_and(|section| section.kind == SectionKind::Changelog)
+        if line
+            .section
+            .is_some_and(|section| section.kind == SectionKind::Changelog)
         {
             continue;
         }
@@ -6713,10 +6731,37 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
     // reads them; `%global` with options (rpm errors, but
     // the name must not hide) retries through `%define`.
     for (text, truncated) in &logical {
+        let expand_at = text.find("%{expand:");
+        // The length of the percent run ending at the
+        // previous percent, for the parity judgement
+        // below without rescanning the run per percent.
+        let mut percent_run = 0usize;
+        let mut previous_at: Option<usize> = None;
         for (at, _) in text.match_indices('%') {
+            percent_run = if previous_at == Some(at.wrapping_sub(1)) && at > 0 {
+                percent_run + 1
+            } else {
+                1
+            };
+            previous_at = Some(at);
             let rest = &text[at..];
-            // `%%define` is a literal percent, not a construct.
-            if at > 0 && text[..at].ends_with('%') {
+            // A definition construct executes when the
+            // percent run it stands in is odd: `%define`
+            // and `%%%define` (a literal `%%` then the
+            // construct) define, `%%define` and
+            // `%%%%define` are literal percent text. The
+            // run before this percent is even exactly when
+            // the whole run is odd.
+            if percent_run.is_multiple_of(2) {
+                // Inside `%{expand:...}` the expansion is
+                // rescanned, so the literal-percent form
+                // defines there after all; that shape is
+                // unjudgeable rather than a silent pass.
+                if is_definition_construct(rest) && expand_at.is_some_and(|expand| expand < at) {
+                    scan.add_unjudgeable(
+                        "a definition inside an %expand could redefine a directory macro",
+                    );
+                }
                 continue;
             }
             if let Some((argument, global)) = [("%{define:", false), ("%{global:", true)]
@@ -14610,6 +14655,16 @@ mod tests {
             "Summary: Foo %{define:mydir /usr/man}",
             "%define paths /usr/share/foo\\\\\n%define mydir /usr/man",
             "%define paths /usr/share/foo\\ \n%define mydir /usr/man",
+            // rpm expands macros in comments, and an odd
+            // percent run still carries the construct:
+            // both define.
+            "# %define mydir /usr/man",
+            "#%define mydir /usr/man",
+            "# %global mydir /usr/man",
+            "# %{define:mydir /usr/man}",
+            "%%%define mydir /usr/man",
+            "# %%%define mydir /usr/man",
+            "%%%%%define mydir /usr/man",
         ] {
             let spec = format!("{define}\n{FILES_SPEC_HEAD}%files\n%{{mydir}}/foo.1.gz\n");
             let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
@@ -14868,6 +14923,30 @@ mod tests {
                 "{entry} judged, not skipped: {skipped:?}"
             );
         }
+        // An even percent run is literal text: the
+        // definition spelling after it defines nothing,
+        // in a comment or not, and the distro value
+        // judges clean.
+        for define in [
+            "%%define _mandir /usr/man",
+            "# %%define _mandir /usr/man",
+            "%%%%define _mandir /usr/man",
+            "%%{define:_mandir /usr/man}",
+        ] {
+            let spec = format!("{define}\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "files-forbidden-path"),
+                "{define} passes: {rules:?}"
+            );
+            let skipped = skipped_lines(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                !skipped
+                    .iter()
+                    .any(|line| line.contains("forbidden-files-paths")),
+                "{define} judged, not skipped: {skipped:?}"
+            );
+        }
         // Forbidden spellings outside %files are not file entries.
         let spec = format!(
             "{FILES_SPEC_HEAD}%install\ninstall -d %{{buildroot}}/usr/man/man1\n%files\n%{{_bindir}}/foo\n%changelog\n- moved out of /usr/man/man1\n"
@@ -15000,6 +15079,30 @@ mod tests {
             (
                 "parent traversal after a macro segment",
                 format!("{FILES_SPEC_HEAD}%files\n%{{foo_dir}}/../usr/man/man1/foo.1.gz\n"),
+            ),
+            (
+                "redefined dir macro in a comment",
+                format!(
+                    "# %define _mandir /usr/man\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n"
+                ),
+            ),
+            (
+                "redefined dir macro after an escaped percent",
+                format!(
+                    "%%%define _mandir /usr/man\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n"
+                ),
+            ),
+            (
+                "undefined macro in a comment",
+                format!(
+                    "%define mydir /usr/man\n# %undefine mydir\n{FILES_SPEC_HEAD}%files\n%{{mydir}}/foo.1.gz\n"
+                ),
+            ),
+            (
+                "literal definition inside an expand",
+                format!(
+                    "%{{expand:%%define _mandir /usr/man}}\n{FILES_SPEC_HEAD}%files\n%{{_mandir}}/foo.1.gz\n"
+                ),
             ),
         ] {
             let skipped = skipped_lines(&spec, &["foo-1.0.tar.gz"]);
