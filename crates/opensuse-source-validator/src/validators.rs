@@ -3402,7 +3402,14 @@ fn baselibs_references(text: &str) -> (Vec<(usize, String)>, Vec<String>) {
 
 /// Whether a token is shaped like a plain package name: the
 /// RPM name characters, no macro, placeholder, path, or quote
-/// a judge would have to guess at.
+/// a judge would have to guess at. The edges differ from the
+/// literal file-name name charset
+/// (`opensuse_spec_model::rpm_file_name`) by context: here a
+/// token is judged or skipped, never refused, so a leading
+/// `_` is not plain (skipped) while `~`/`^` stay judgeable;
+/// in a file name the leading `_` parses and `~`/`^` refuse
+/// as EVR characters in the name segment. Neither predicate
+/// substitutes for the other.
 fn is_package_name_shape(name: &str) -> bool {
     name.chars()
         .next()
