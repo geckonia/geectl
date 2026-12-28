@@ -521,25 +521,35 @@ fn valid_capability_name(name: &str) -> bool {
     true
 }
 
-/// Whether an EVR string is well-formed: an optional numeric
-/// epoch, a version, and an optional release, each component
-/// unambiguous in the `epoch:version-release` spelling.
+/// Whether a capability EVR string is well-formed as the
+/// third token of the `name operator EVR` spelling: one
+/// whitespace-free token carrying no operator spelling.
+/// Hyphens and colons inside it are real primary metadata,
+/// not ambiguity: a dependency EVR is one string in the RPM
+/// header, and createrepo splits it at the first hyphen, so
+/// `pkgconfig(libfec) = 3.0.0-git-8b843ea-dirty` reports
+/// version `3.0.0` with release `git-8b843ea-dirty`,
+/// `kernel-uname-r = 7.3.10-1-default` likewise, and
+/// `pkgconfig(ftgl) = 2:4:0` carries a colon in the version
+/// component. Whether the EVR orders is the judge's call
+/// (an unparsable EVR reads Unknown there, never a guessed
+/// ordering); refusing it here would fail the whole
+/// snapshot on real input. Package rows keep the strict
+/// component rule: a package version/release carries no
+/// hyphen or colon.
 fn valid_evr_string(evr: &str) -> bool {
-    let rest = match evr.split_once(':') {
-        Some((epoch, rest)) => {
-            if epoch.is_empty() || !epoch.bytes().all(|byte| byte.is_ascii_digit()) {
-                return false;
-            }
-            rest
-        }
-        None => evr,
-    };
-    match rest.split_once('-') {
-        Some((version, release)) => {
-            valid_version_component(version) && valid_version_component(release)
-        }
-        None => valid_version_component(rest),
-    }
+    valid_component(evr)
+        && !evr
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '<' | '>' | '='))
+}
+
+/// Whether one capability version/release component, as
+/// repodata splits the dependency EVR, is well-formed: the
+/// same bound as [`valid_evr_string`] on each part, so the
+/// rejoined spelling is exactly the reported EVR.
+fn valid_capability_evr_component(value: &str) -> bool {
+    valid_evr_string(value)
 }
 
 /// Whether a whole capability string, as the fileinfo
@@ -618,8 +628,12 @@ fn format_capability(
             "capability {name:?} carries flags without a version"
         ));
     };
-    if !valid_version_component(version)
-        || release.is_some_and(|release| !valid_version_component(release))
+    // An empty release attribute is repodata spelling an
+    // absent release (`pkgconfig(ftgl)` reports `rel=""`),
+    // never a release component.
+    let release = release.filter(|release| !release.is_empty());
+    if !valid_capability_evr_component(version)
+        || release.is_some_and(|release| !valid_capability_evr_component(release))
     {
         return Err(format!(
             "capability {name:?} carries a malformed version or release"
@@ -3451,11 +3465,72 @@ mod tests {
         assert!(format_capability("bash", None, None, Some("1"), None).is_err());
         assert!(format_capability("bash", Some("NE"), None, Some("1"), None).is_err());
         assert!(format_capability("bash", Some("EQ"), Some("x"), Some("1"), None).is_err());
-        // A version or release component with whitespace, '-',
-        // or ':' would make the spelling ambiguous.
-        assert!(format_capability("bash", Some("EQ"), None, Some("1-2"), None).is_err());
-        assert!(format_capability("bash", Some("EQ"), None, Some("1:2"), None).is_err());
+        // Whitespace or an operator spelling in a version or
+        // release component would make the spelling
+        // ambiguous; hyphens and colons inside the component
+        // are real primary metadata (see `valid_evr_string`)
+        // and rejoin into exactly the reported EVR.
+        assert!(format_capability("bash", Some("EQ"), None, Some("1 2"), None).is_err());
         assert!(format_capability("bash", Some("EQ"), None, Some("1"), Some("1 2")).is_err());
+        assert!(format_capability("bash", Some("EQ"), None, Some(">=1"), None).is_err());
+        assert_eq!(
+            format_capability(
+                "pkgconfig(libfec)",
+                Some("EQ"),
+                Some("0"),
+                Some("3.0.0"),
+                Some("git-8b843ea-dirty"),
+            )
+            .unwrap(),
+            "pkgconfig(libfec) = 3.0.0-git-8b843ea-dirty"
+        );
+        assert_eq!(
+            format_capability(
+                "kernel-uname-r",
+                Some("EQ"),
+                Some("0"),
+                Some("7.3.10"),
+                Some("1-default"),
+            )
+            .unwrap(),
+            "kernel-uname-r = 7.3.10-1-default"
+        );
+        assert_eq!(
+            format_capability(
+                "pattern-icon()",
+                Some("EQ"),
+                Some("0"),
+                Some("pattern"),
+                Some("basis-addon"),
+            )
+            .unwrap(),
+            "pattern-icon() = pattern-basis-addon"
+        );
+        // A colon in the version component and an empty
+        // release attribute: the empty release is absent,
+        // never a trailing hyphen.
+        assert_eq!(
+            format_capability(
+                "pkgconfig(ftgl)",
+                Some("EQ"),
+                Some("2"),
+                Some("4:0"),
+                Some(""),
+            )
+            .unwrap(),
+            "pkgconfig(ftgl) = 2:4:0"
+        );
+        // The fileinfo spelling of the same shapes validates
+        // as one capability string.
+        for capability in [
+            "pkgconfig(libfec) = 3.0.0-git-8b843ea-dirty",
+            "kernel-uname-r = 7.3.10-1-default",
+            "pkgconfig(ftgl) = 2:4:0",
+        ] {
+            assert!(valid_capability_string(capability), "{capability}");
+        }
+        assert!(!valid_capability_string("bash = >=1"));
+        assert!(!valid_capability_string("bash = 1 2"));
         // A rich-dependency name carries spaces legitimately.
         assert_eq!(
             format_capability("(bash or zsh)", None, None, None, None).unwrap(),
@@ -3586,6 +3661,33 @@ mod tests {
                 "bash = 5.3.20-11.1",
                 "4-compute-module.txt)",
                 "firmware(brcm/brcmfmac43241b4-sdio.Intel",
+            ]
+        );
+    }
+
+    #[test]
+    fn primary_provides_carry_hyphenated_capability_evrs() {
+        // The capability EVRs real primary metadata carries
+        // whose version/release components hold hyphens or a
+        // colon, and the empty-release spelling, survive the
+        // primary parse instead of failing the whole
+        // snapshot.
+        let xml = primary_fixture().replace(
+            "<rpm:entry name=\"/bin/bash\"/>",
+            concat!(
+                "<rpm:entry name=\"pkgconfig(libfec)\" flags=\"EQ\" epoch=\"0\" ver=\"3.0.0\" rel=\"git-8b843ea-dirty\"/>",
+                "<rpm:entry name=\"kernel-uname-r\" flags=\"EQ\" epoch=\"0\" ver=\"7.3.10\" rel=\"1-default\"/>",
+                "<rpm:entry name=\"pkgconfig(ftgl)\" flags=\"EQ\" epoch=\"2\" ver=\"4:0\" rel=\"\"/>",
+            ),
+        );
+        let packages = parse_primary(&xml).unwrap();
+        assert_eq!(
+            packages[0].binary.provides,
+            vec![
+                "bash = 5.3.20-11.1",
+                "pkgconfig(libfec) = 3.0.0-git-8b843ea-dirty",
+                "kernel-uname-r = 7.3.10-1-default",
+                "pkgconfig(ftgl) = 2:4:0",
             ]
         );
     }
@@ -3849,13 +3951,16 @@ mod tests {
             ))
             .is_err()
         );
-        // A capability version carrying a '-' would make the
-        // EVR spelling ambiguous; a capability name past the
-        // attribute cap is refused like captured text.
+        // A capability version carrying whitespace would
+        // make the EVR spelling ambiguous (a hyphen inside
+        // it is real metadata and parses, pinned by
+        // `primary_provides_carry_hyphenated_capability_evrs`);
+        // a capability name past the attribute cap is
+        // refused like captured text.
         assert!(
             parse_primary(&primary_fixture().replace(
                 "ver=\"5.0\"/></rpm:requires>",
-                "ver=\"5.0-1\"/></rpm:requires>"
+                "ver=\"5.0 1\"/></rpm:requires>"
             ))
             .is_err()
         );
@@ -5414,7 +5519,7 @@ mod tests {
         // rich-dependency expression (or a second operator)
         // would parse as a different capability: malformed,
         // never passed through to the judge.
-        for requires in ["foo bar", "foo = 1 = 2", "foo = 1-2-3"] {
+        for requires in ["foo bar", "foo = 1 = 2", "foo = >=1"] {
             let fileinfo = CANDIDATE_FILEINFO.replace(
                 "<requires>libc.so.6()(64bit)</requires>",
                 &format!("<requires>{requires}</requires>"),
