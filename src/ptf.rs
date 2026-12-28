@@ -823,11 +823,19 @@ mod tests {
 
     #[test]
     fn refuses_missing_ambiguous_or_continued_release() {
+        // rpm has no `%elifnarch` / `%elifnos` branch: neither
+        // clears the literal-`%if 0` block, so the dead
+        // `Release: 1` stays dead and `Release: 3` is the one.
+        for spec in [
+            "%if 0\nRelease: 9\n%elifnarch x86_64\nRelease: 1\n%endif\nRelease: 3\n",
+            "%if 0\nRelease: 9\n%elifnos linux\nRelease: 1\n%endif\nRelease: 3\n",
+        ] {
+            let range = release_value_range(spec.as_bytes()).expect("release");
+            assert_eq!(&spec[range], "3");
+        }
         for spec in [
             "Name: foo\n%package sub\nRelease: 2\n",
             "%if 0\nRelease: 1\n%else\nRelease: 2\n%endif\n",
-            "%if 0\nRelease: 9\n%elifnarch x86_64\nRelease: 1\n%endif\nRelease: 3\n",
-            "%if 0\nRelease: 9\n%elifnos linux\nRelease: 1\n%endif\nRelease: 3\n",
             "Release: 1\\\n.2\n",
             "Release: %{lua:\nprint(7)\n}\n",
             "Release: %{lua: print(7) -- %( { ) }\n}\n",
