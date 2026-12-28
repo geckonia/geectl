@@ -2530,7 +2530,7 @@ struct CandidateDefinition {
 /// One macro reference in a candidate text: the referenced
 /// name, whether the reference is a plain `%name` / `%{name}`,
 /// and its byte span in the text. A conditional
-/// (`%{?name:...}`, `%{!?name:...}`), default
+/// (`%{?name:...}`, `%{!?name:...}` / `%{?!name:...}`), default
 /// (`%{name:-...}`), parameterised (`%{name args}`) or
 /// otherwise non-plain braced form is not plain: its value
 /// depends on definedness or call-site semantics the candidate
@@ -2564,6 +2564,7 @@ fn macro_references(text: &str) -> Vec<MacroReference> {
             let inner = &tail[..close];
             let body = inner
                 .strip_prefix("!?")
+                .or_else(|| inner.strip_prefix("?!"))
                 .or_else(|| inner.strip_prefix('?'))
                 .unwrap_or(inner);
             let name: String = body
