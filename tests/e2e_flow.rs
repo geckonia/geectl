@@ -324,9 +324,27 @@ fn gitea_url() -> Option<String> {
     }
 }
 
-/// The Gitea container name on the shared compose network: the
-/// only non-loopback host the bridge URL may name.
+/// The default Gitea container name on the shared compose
+/// network: the only non-loopback host the bridge URL may name.
+/// A parallel stack provisions Gitea under its own name
+/// (`GITEA_CONTAINER_NAME` in tests/gitea/provision.sh) and sets
+/// the same variable here, so the bridge URL follows the stack.
 const SCMSYNC_CONTAINER_NAME: &str = "geectl-gitea-live";
+
+fn scmsync_container_name() -> String {
+    match std::env::var("GITEA_CONTAINER_NAME") {
+        Ok(name)
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) =>
+        {
+            name
+        }
+        Ok(name) => panic!("GITEA_CONTAINER_NAME must match ^[A-Za-z0-9_.-]+$; got {name:?}"),
+        Err(_) => SCMSYNC_CONTAINER_NAME.to_string(),
+    }
+}
 
 /// Validate a bridge base URL: trim whitespace, strip trailing
 /// slashes, require a bare base (no path, query, or fragment), and
@@ -338,6 +356,10 @@ const SCMSYNC_CONTAINER_NAME: &str = "geectl-gitea-live";
 /// targets. Pure, so it is unit-testable; `scmsync_gitea_url` turns
 /// the error into a panic at the boundary.
 fn validate_scmsync_base(raw: &str) -> Result<String, String> {
+    validate_scmsync_base_for(raw, &scmsync_container_name())
+}
+
+fn validate_scmsync_base_for(raw: &str, container_name: &str) -> Result<String, String> {
     let url = raw.trim().trim_end_matches('/').trim().to_string();
     if !url.starts_with("http://") {
         return Err(format!(
@@ -357,14 +379,14 @@ fn validate_scmsync_base(raw: &str) -> Result<String, String> {
     }
     if after_scheme.contains(['/', '?', '#']) {
         return Err(format!(
-            "must be a bare base URL (http://geectl-gitea-live:3000), with no path, query, or fragment; got {}",
+            "must be a bare base URL (http://{container_name}:3000), with no path, query, or fragment; got {}",
             sanitize_url_for_error(&url)
         ));
     }
     let host = url_host(&url);
-    if !host.eq_ignore_ascii_case(SCMSYNC_CONTAINER_NAME) {
+    if !host.eq_ignore_ascii_case(container_name) {
         return Err(format!(
-            "must be the Gitea container (http://{SCMSYNC_CONTAINER_NAME}:3000); got {}",
+            "must be the Gitea container (http://{container_name}:3000); got {}",
             sanitize_url_for_error(&url)
         ));
     }
@@ -5532,6 +5554,17 @@ mod tests {
         assert_eq!(
             validate_scmsync_base("http://geectl-gitea-live:3000").unwrap(),
             "http://geectl-gitea-live:3000"
+        );
+    }
+
+    #[test]
+    fn validate_scmsync_base_for_accepts_a_parallel_stack_name() {
+        assert_eq!(
+            validate_scmsync_base_for("http://stack-a-gitea:3000", "stack-a-gitea").unwrap(),
+            "http://stack-a-gitea:3000"
+        );
+        assert!(
+            validate_scmsync_base_for("http://geectl-gitea-live:3000", "stack-a-gitea").is_err()
         );
     }
 

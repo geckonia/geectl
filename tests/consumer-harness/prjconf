@@ -1,0 +1,1223 @@
+# Build configuration for the consumer harness worker leg: the
+# base-system closure a noarch fixture package needs. Every plain
+# resolver directive line (Prefer/Ignore/FileProvides/Substitute/
+# Support/Required/Preinstall/VMinstall/ExpandFlags) is derived
+# from the Tumbleweed config
+# (tests/local_build_e2e/tumbleweed.conf), macro-carrying lines
+# dropped: the Prefer/Ignore set resolves the provider choices and
+# build-env markers the scheduler otherwise reports as
+# unresolvable. Conditional directives (BuildFlags, ExportFilter,
+# Type and friends, many scoped by %if on repository/project) are
+# deliberately not extracted: unconditionally they would change
+# what builds. The full Tumbleweed config is not seeded here:
+# geectl's prjconf set validates the candidate locally and refuses
+# constructs it does not model (conditional macro branches), and a
+# consumer fixture needs the smallest honest closure, not
+# Factory's. Regenerate by extracting those directive lines from
+# the Tumbleweed config and dropping lines containing "%{".
+Prefer: -yast2-schema-micro -yast2-schema
+ExpandFlags: macroserial:20260903
+ExpandFlags: kiwi-nobasepackages
+ExpandFlags: docker-nobasepackages
+Prefer: -libasan8-gcc13
+Prefer: -libasan8-gcc13-32bit
+Prefer: -libtsan2-gcc13
+Prefer: -libubsan1-gcc13
+Prefer: -libubsan1-gcc13-32bit
+Prefer: -libgfortran5-gcc13
+Prefer: -libasan8-gcc14
+Prefer: -libasan8-gcc14-32bit
+Prefer: -libubsan1-gcc14
+Prefer: -libubsan1-gcc14-32bit
+Prefer: -libtsan2-gcc14
+Prefer: -libgfortran5-gcc14
+Prefer: -libgfortran5-gcc14
+Prefer: -libtsan2-gcc15
+Prefer: -libasan8-gcc15
+Prefer: -libasan8-gcc15-32bit
+Prefer: -libubsan1-gcc15
+Prefer: -libubsan1-gcc15-32bit
+Prefer: -libgcc_s1-gcc13
+Prefer: -libgcc_s1-gcc7
+Prefer: -libstdc++6-gcc13
+Prefer: -libstdc++6-gcc7
+Prefer: -libgomp1-gcc14
+Prefer: -libatomic1-gcc14
+Prefer: -liblsan0-gcc14
+Prefer: -libhwasan0-gcc14
+Prefer: -libitm1-gcc14
+Prefer: -libobjc4-gcc14 -libasan8-gcc14 -libubsan1-gcc14
+Prefer: -libtsan2-gcc14
+Prefer: libubsan1
+Prefer: libgfortran5
+Substitute: kiwi-image:docker python3-kiwi kiwi-systemdeps-containers container-build-checks-vendor-openSUSE container-build-checks-strict
+Substitute: system-packages:docker docker createrepo_c container-build-checks-vendor-openSUSE container-build-checks-strict skopeo umoci
+Substitute: system-packages:podman podman buildah createrepo_c release-compare container-build-checks-vendor-openSUSE container-build-checks-strict skopeo umoci
+Ignore: container-build-checks-strict
+Substitute: kiwi-image:docker python3-kiwi kiwi-systemdeps-containers container-build-checks-vendor-openSUSE
+Substitute: system-packages:docker docker createrepo_c container-build-checks-vendor-openSUSE skopeo umoci
+Substitute: system-packages:podman podman buildah createrepo_c release-compare container-build-checks-vendor-openSUSE skopeo umoci
+Substitute: system-packages:productcompose product-composer package-translations openSUSE-appstream-process perl-YAML-LibYAML
+Prefer: -mkmedia
+Substitute: kiwi-setup:image  python3-kiwi createrepo_c containment-tik-img-to-rpm
+Substitute: kiwi-image:tbz    python3-kiwi
+Substitute: kiwi-image:oem    kiwi-systemdeps-containers kiwi-systemdeps-disk-images xorriso
+Substitute: kiwi-image:appx   wsl-appx appx-util
+Prefer: kiwi-systemdeps-filesystems
+Prefer: kiwi-systemdeps-disk-images
+Prefer: kiwi-systemdeps-iso-media
+Substitute: obs:cli_debug_packages gdb vim strace less
+Substitute: kiwi-packagemanager:instsource product-builder-plugin-Tumbleweed
+Substitute: system-packages:kiwi-product product-builder
+Substitute: build-packages:docker %image_package_conflicts patterns-base-fips
+Substitute: build-packages:kiwi %image_package_conflicts patterns-base-fips
+Substitute: system-packages:mkosi:rpm mkosi createrepo kmod btrfsprogs cpio dosfstools squashfs tar xz zstd policycoreutils udev
+Substitute: build-packages:mkosi:rpm %image_package_conflicts
+Substitute: kiwi python3-kiwi
+Prefer: installation-images-openSUSE installation-images-debuginfodeps-openSUSE
+Substitute: netcfg netcfg libnss_usrfiles2
+Prefer: python3-kiwi
+Prefer: liblua5_4-5 liblua5_3-5
+Prefer: libtolua++-5_4-devel libtolua++-5_3-devel libtolua++-5_1-devel
+ExpandFlags: keepfilerequires
+FileProvides: /bin/awk busybox-gawk gawk
+FileProvides: /bin/bash bash bash-legacybin
+FileProvides: /bin/cat busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/chmod busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/cp busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/csh tcsh
+FileProvides: /bin/fuser busybox-psmisc psmisc
+FileProvides: /bin/gawk gawk
+FileProvides: /bin/grep busybox-grep grep
+FileProvides: /bin/hostname busybox-hostname hostname
+FileProvides: /bin/ksh mksh
+FileProvides: /bin/ln busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/logger busybox-util-linux util-linux-systemd
+FileProvides: /bin/ls busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/mkdir busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/mktemp busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/rm busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/sed busybox-sed sed
+FileProvides: /bin/sh bash-legacybin bash-sh busybox-sh dash-sh zsh-sh
+FileProvides: /bin/stty busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/su busybox-util-linux util-linux
+FileProvides: /bin/tar busybox-tar tar
+FileProvides: /bin/touch busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/true busybox-coreutils coreutils coreutils-single
+FileProvides: /bin/zsh zsh
+FileProvides: /etc/bash.bashrc aaa_base
+FileProvides: /etc/mime.types aaa_base
+FileProvides: /sbin/install-info info
+FileProvides: /sbin/ip busybox-iproute2 iproute2
+FileProvides: /sbin/isserial blog
+FileProvides: /sbin/ldconfig glibc
+FileProvides: /sbin/modprobe busybox-kmod kmod
+FileProvides: /sbin/service aaa_base
+FileProvides: /sbin/startproc sysvinit-tools
+FileProvides: /sbin/unix2_chkpwd pam
+FileProvides: /usr/bin/7z 7zip
+FileProvides: /usr/bin/Xvnc xorg-x11-Xvnc
+FileProvides: /usr/bin/appstreamcli AppStream
+FileProvides: /usr/bin/ar binutils busybox-misc
+FileProvides: /usr/bin/at at
+FileProvides: /usr/bin/awk busybox-gawk gawk
+FileProvides: /usr/bin/base64 busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/basename busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/bash bash
+FileProvides: /usr/bin/batch at
+FileProvides: /usr/bin/bats bats
+FileProvides: /usr/bin/bc bc busybox-bc
+FileProvides: /usr/bin/bcc-lua bcc-lua
+FileProvides: /usr/bin/bpftrace bpftrace
+FileProvides: /usr/bin/bpftrace bpftrace
+FileProvides: /usr/bin/bzip2 busybox-bzip2 bzip2
+FileProvides: /usr/bin/cat busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/cdda2wav cdda2wav
+FileProvides: /usr/bin/cdrdao cdrdao
+FileProvides: /usr/bin/cdrecord cdrecord
+FileProvides: /usr/bin/chardetect python314-chardet python313-chardet
+FileProvides: /usr/bin/chfn shadow
+FileProvides: /usr/bin/chgrp busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/chmod busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/chown busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/chsh shadow
+FileProvides: /usr/bin/cksum busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/clang clang
+FileProvides: /usr/bin/clear busybox-ncurses-utils ncurses-utils
+FileProvides: /usr/bin/clisp clisp
+FileProvides: /usr/bin/cmp busybox-diffutils diffutils
+FileProvides: /usr/bin/col util-linux
+FileProvides: /usr/bin/comm busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/convert ImageMagick
+FileProvides: /usr/bin/cp busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/cpan perl
+FileProvides: /usr/bin/cpio busybox-cpio cpio
+FileProvides: /usr/bin/crontab cronie
+FileProvides: /usr/bin/csh tcsh
+FileProvides: /usr/bin/csplit coreutils coreutils-single
+FileProvides: /usr/bin/ctags ctags etags universal-ctags
+FileProvides: /usr/bin/cut busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/cwebp libwebp-tools
+FileProvides: /usr/bin/date busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/dbus-daemon dbus-1-daemon
+FileProvides: /usr/bin/dbus-launch dbus-1 dbus-1-x11
+FileProvides: /usr/bin/dbus-run-session dbus-1-daemon
+FileProvides: /usr/bin/dd busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/df busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/dialog dialog
+FileProvides: /usr/bin/diff busybox-diffutils diffutils
+FileProvides: /usr/bin/dig bind-utils
+FileProvides: /usr/bin/dirname busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/docker docker docker-stable podman-docker
+FileProvides: /usr/bin/du busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/echo busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/ed busybox-ed ed
+FileProvides: /usr/bin/edit-xml-catalog sgml-skel
+FileProvides: /usr/bin/enc2xs perl
+FileProvides: /usr/bin/env busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/eremaeactl python314-django-eremaea2 python313-django-eremaea2
+FileProvides: /usr/bin/escript erlang
+FileProvides: /usr/bin/eu-strip elfutils
+FileProvides: /usr/bin/expand busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/expect expect
+FileProvides: /usr/bin/expr busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/false busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/file file
+FileProvides: /usr/bin/find busybox-findutils findutils
+FileProvides: /usr/bin/findmnt util-linux-systemd
+FileProvides: /usr/bin/fipscheck fipscheck
+FileProvides: /usr/bin/fold busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/fontforge fontforge
+FileProvides: /usr/bin/foomatic-rip cups-filters
+FileProvides: /usr/bin/fuser busybox-psmisc psmisc
+FileProvides: /usr/bin/fusermount fuse
+FileProvides: /usr/bin/fusermount3 fuse3
+FileProvides: /usr/bin/gawk gawk
+FileProvides: /usr/bin/gencat glibc
+FileProvides: /usr/bin/get_kernel_version aaa_base
+FileProvides: /usr/bin/getconf glibc
+FileProvides: /usr/bin/getent glibc
+FileProvides: /usr/bin/getopt busybox-util-linux util-linux
+FileProvides: /usr/bin/gettext gettext-runtime gettext-runtime-mini
+FileProvides: /usr/bin/git git-core
+FileProvides: /usr/bin/gjs gjs
+FileProvides: /usr/bin/gjs-console gjs
+FileProvides: /usr/bin/glxinfo Mesa-demo-x
+FileProvides: /usr/bin/gmake make
+FileProvides: /usr/bin/gpg gpg2
+FileProvides: /usr/bin/grep busybox-grep grep
+FileProvides: /usr/bin/groups busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/gs ghostscript gswrap
+FileProvides: /usr/bin/gs.bin ghostscript
+FileProvides: /usr/bin/guile guile
+FileProvides: /usr/bin/gunzip busybox-gzip gzip zstd-gzip
+FileProvides: /usr/bin/gzip busybox-gzip gzip zstd-gzip
+FileProvides: /usr/bin/head busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/hostname busybox-hostname hostname
+FileProvides: /usr/bin/iconv glibc
+FileProvides: /usr/bin/id busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/install busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/install-catalog sgml-skel
+FileProvides: /usr/bin/instantfpc fpc
+FileProvides: /usr/bin/ipcrm busybox-util-linux util-linux
+FileProvides: /usr/bin/ipcs busybox-util-linux util-linux
+FileProvides: /usr/bin/ipmitool ipmitool
+FileProvides: /usr/bin/join coreutils coreutils-single
+FileProvides: /usr/bin/jpegoptim jpegoptim
+FileProvides: /usr/bin/jpegtran libjpeg-turbo
+FileProvides: /usr/bin/julia julia julia-compat juliaup
+FileProvides: /usr/bin/kill busybox-util-linux util-linux
+FileProvides: /usr/bin/killall busybox-psmisc psmisc
+FileProvides: /usr/bin/ksh93 ksh
+FileProvides: /usr/bin/less busybox-less less
+FileProvides: /usr/bin/llc llvm
+FileProvides: /usr/bin/ln busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/locale glibc
+FileProvides: /usr/bin/localedef glibc
+FileProvides: /usr/bin/logger busybox-util-linux util-linux-systemd
+FileProvides: /usr/bin/logname busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/lp cups-client
+FileProvides: /usr/bin/lpr cups-client
+FileProvides: /usr/bin/ls busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/lua lua51 lua53 lua54
+FileProvides: /usr/bin/lua5.1 lua51
+FileProvides: /usr/bin/lua5.3 lua53
+FileProvides: /usr/bin/lua5.4 lua54
+FileProvides: /usr/bin/luatex texlive-luatex-bin
+FileProvides: /usr/bin/lzop busybox-misc lzop
+FileProvides: /usr/bin/m4 m4
+FileProvides: /usr/bin/mailx mailx
+FileProvides: /usr/bin/make make
+FileProvides: /usr/bin/man busybox-man man mandoc
+FileProvides: /usr/bin/mandoc mandoc-bin
+FileProvides: /usr/bin/md5sum busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/mkdir busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/mkfifo busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/mkisofs mkisofs
+FileProvides: /usr/bin/mknod busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/mktemp busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/mogrify ImageMagick
+FileProvides: /usr/bin/more busybox-util-linux util-linux
+FileProvides: /usr/bin/mount busybox-util-linux util-linux
+FileProvides: /usr/bin/msgfmt gettext-runtime gettext-runtime-mini
+FileProvides: /usr/bin/mv busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/newaliases exim postfix postfix-bdb sendmail
+FileProvides: /usr/bin/newgrp shadow
+FileProvides: /usr/bin/nice busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/nl busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/nm binutils
+FileProvides: /usr/bin/nmtui NetworkManager-tui
+FileProvides: /usr/bin/node nodejs-common
+FileProvides: /usr/bin/node22 nodejs22
+FileProvides: /usr/bin/node24 nodejs24
+FileProvides: /usr/bin/node26 nodejs26
+FileProvides: /usr/bin/nohup busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/nslookup bind-utils busybox-bind-utils
+FileProvides: /usr/bin/oathtool oath-toolkit
+FileProvides: /usr/bin/ocamlrun ocaml-runtime
+FileProvides: /usr/bin/ocamlrun-a100 ocaml
+FileProvides: /usr/bin/octave octave-cli
+FileProvides: /usr/bin/od busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/odbcinst unixODBC
+FileProvides: /usr/bin/openssl libressl openssl-3
+FileProvides: /usr/bin/oxipng oxipng
+FileProvides: /usr/bin/passwd busybox-adduser shadow
+FileProvides: /usr/bin/paste busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/patch busybox-patch patch
+FileProvides: /usr/bin/pathchk coreutils coreutils-single
+FileProvides: /usr/bin/pdflatex texlive-latex-bin-bin
+FileProvides: /usr/bin/perl perl-base
+FileProvides: /usr/bin/php php8-cli
+FileProvides: /usr/bin/php8 php8-cli
+FileProvides: /usr/bin/pidof busybox-procps procps
+FileProvides: /usr/bin/pkexec pkexec
+FileProvides: /usr/bin/pkg-config pkgconf-pkg-config
+FileProvides: /usr/bin/pmpython pcp
+FileProvides: /usr/bin/podman podman
+FileProvides: /usr/bin/pr coreutils coreutils-single
+FileProvides: /usr/bin/printf busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/ps busybox-procps procps
+FileProvides: /usr/bin/pwd busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/pwscore libpwquality-tools
+FileProvides: /usr/bin/python3 python313-base
+FileProvides: /usr/bin/python3.10 python310-base
+FileProvides: /usr/bin/python3.11 python311-base
+FileProvides: /usr/bin/python3.12 python312-base
+FileProvides: /usr/bin/python3.13 python313-base
+FileProvides: /usr/bin/python3.13t python313-nogil-base
+FileProvides: /usr/bin/python3.14 python314-base
+FileProvides: /usr/bin/python3.14t python314-nogil-base
+FileProvides: /usr/bin/python3.9 python39-base
+FileProvides: /usr/bin/qemu-img qemu-img
+FileProvides: /usr/bin/qemu-nbd qemu-img
+FileProvides: /usr/bin/qemu-system-x86_64 qemu-x86
+FileProvides: /usr/bin/qrencode qrencode
+FileProvides: /usr/bin/readcd readcd
+FileProvides: /usr/bin/readlink busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/renice busybox-util-linux util-linux
+FileProvides: /usr/bin/rm busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/rmdir busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/rpm2cpio rpm
+FileProvides: /usr/bin/rsync rsync
+FileProvides: /usr/bin/ruby ruby4.0
+FileProvides: /usr/bin/ruby.ruby4.0 ruby4.0
+FileProvides: /usr/bin/runawk runawk
+FileProvides: /usr/bin/sbcl sbcl-bin
+FileProvides: /usr/bin/scheme-srfi-7 scheme48
+FileProvides: /usr/bin/scour  python314-scour python313-scour
+FileProvides: /usr/bin/sed busybox-sed sed
+FileProvides: /usr/bin/sgml-register-catalog sgml-skel
+FileProvides: /usr/bin/sh bash-sh busybox-sh dash-sh zsh-sh
+FileProvides: /usr/bin/sha512sum busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/sinfo slurm
+FileProvides: /usr/bin/sleep busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/smbclient samba-client
+FileProvides: /usr/bin/snobol4 snobol4
+FileProvides: /usr/bin/sort busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/split busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/squeue slurm
+FileProvides: /usr/bin/ssh-keygen openssh-common
+FileProvides: /usr/bin/stap systemtap
+FileProvides: /usr/bin/stat busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/strip binutils
+FileProvides: /usr/bin/stty busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/su busybox-util-linux util-linux
+FileProvides: /usr/bin/sum busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/sync busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/systemd-dissect systemd
+FileProvides: /usr/bin/tack tack
+FileProvides: /usr/bin/tail busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/tar busybox-tar tar
+FileProvides: /usr/bin/tclsh tcl
+FileProvides: /usr/bin/tee busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/test busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/texlua texlive-luatex-bin
+FileProvides: /usr/bin/time busybox-time time
+FileProvides: /usr/bin/timeout busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/touch busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/tput ncurses-utils
+FileProvides: /usr/bin/tr busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/true busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/tsort busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/ttf2tfm texlive-ttfutils-bin
+FileProvides: /usr/bin/tty busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/ukify systemd-ukify
+FileProvides: /usr/bin/umount busybox-util-linux util-linux
+FileProvides: /usr/bin/uname busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/uncompress busybox-gzip gzip
+FileProvides: /usr/bin/unexpand busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/uniq busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/unzip busybox-unzip unzip unzip-rcc
+FileProvides: /usr/bin/updmap texlive-scripts-bin
+FileProvides: /usr/bin/virsh libvirt-client
+FileProvides: /usr/bin/vulkaninfo vulkan-tools
+FileProvides: /usr/bin/wayland-info wayland-utils
+FileProvides: /usr/bin/wc busybox-coreutils coreutils coreutils-single
+FileProvides: /usr/bin/which busybox-which which
+FileProvides: /usr/bin/wish tk
+FileProvides: /usr/bin/xargs busybox-findutils findutils
+FileProvides: /usr/bin/xdg-desktop-icon xdg-utils
+FileProvides: /usr/bin/xdg-desktop-menu xdg-utils
+FileProvides: /usr/bin/xdg-email xdg-utils
+FileProvides: /usr/bin/xdg-icon-resource xdg-utils
+FileProvides: /usr/bin/xdg-mime xdg-utils
+FileProvides: /usr/bin/xdg-open xdg-utils
+FileProvides: /usr/bin/xdg-screensaver xdg-utils-screensaver
+FileProvides: /usr/bin/xdg-su xdg-utils
+FileProvides: /usr/bin/xdpyinfo xdpyinfo
+FileProvides: /usr/bin/xkbcomp xkbcomp
+FileProvides: /usr/bin/xmlcatalog libxml2-tools
+FileProvides: /usr/bin/xmllint libxml2-tools
+FileProvides: /usr/bin/xsltproc libxslt-tools
+FileProvides: /usr/bin/xz busybox-xz xz
+FileProvides: /usr/bin/zcat busybox-gzip gzip zstd-gzip
+FileProvides: /usr/bin/zstd zstd
+FileProvides: /usr/sbin/a2enflag apache2
+FileProvides: /usr/sbin/a2enmod apache2
+FileProvides: /usr/sbin/agetty util-linux
+FileProvides: /usr/sbin/btrfs btrfsprogs
+FileProvides: /usr/sbin/fonts-config fonts-config
+FileProvides: /usr/sbin/groupadd shadow
+FileProvides: /usr/sbin/groupdel shadow
+FileProvides: /usr/sbin/groupmod shadow
+FileProvides: /usr/sbin/iconvconfig glibc
+FileProvides: /usr/sbin/ipsec strongswan-ipsec
+FileProvides: /usr/sbin/lpadmin cups-client
+FileProvides: /usr/sbin/nbdkit nbdkit-server
+FileProvides: /usr/sbin/nologin busybox-util-linux util-linux
+FileProvides: /usr/sbin/semanage policycoreutils-python-utils
+FileProvides: /usr/sbin/sendmail busybox-sendmail exim msmtp-mta postfix postfix-bdb sendmail
+FileProvides: /usr/sbin/service aaa_base
+FileProvides: /usr/sbin/shutdown shepherd-bins systemd systemd-mini
+FileProvides: /usr/sbin/smartctl smartmontools
+FileProvides: /usr/sbin/update-alternatives update-alternatives
+FileProvides: /usr/sbin/useradd shadow
+FileProvides: /usr/sbin/userdel shadow
+FileProvides: /usr/sbin/usermod shadow
+FileProvides: /usr/bin/Xvfb xorg-x11-server-Xvfb
+FileProvides: /usr/bin/busybox busybox
+FileProvides: /usr/bin/qemu-system-aarch64 qemu-arm
+FileProvides: /usr/bin/racket racket
+FileProvides: /usr/bin/zsh zsh
+FileProvides: /usr/sbin/ldconfig glibc
+FileProvides: /usr/sbin/showconsole blog
+FileProvides: /usr/bin/chattr e2fsprogs
+FileProvides: /usr/bin/rexx ooRexx
+FileProvides: /usr/bin/festival festival
+FileProvides: /usr/bin/ronn ruby4.0-rubygem-ronn-ng
+FileProvides: /usr/bin/gtk-update-icon-cache gtk3-tools
+FileProvides: /usr/bin/who coreutils-systemd
+FileProvides: /usr/bin/guile1 guile1
+Prefer: bash-sh
+Prefer: -bash-legacybin
+Prefer: -busybox-bc
+Prefer: -busybox-bzip2
+Prefer: -busybox-coreutils -coreutils-single
+Prefer: -busybox-cpio
+Prefer: -busybox-diffutils
+Prefer: -busybox-dos2unix
+Prefer: -busybox-ed
+Prefer: -busybox-findutils
+Prefer: -busybox-gawk
+Prefer: -busybox-grep
+Prefer: -busybox-gzip -zstd-gzip
+Prefer: -busybox-hostname
+Prefer: -busybox-iproute2
+Prefer: -busybox-iputils
+Prefer: -busybox-kmod
+Prefer: -busybox-less
+Prefer: -busybox-misc
+Prefer: -busybox-ncurses-utils
+Prefer: -busybox-procps
+Prefer: -busybox-psmisc
+Prefer: -busybox-sed
+Prefer: -busybox-tar
+Prefer: -busybox-unzip
+Prefer: -busybox-util-linux
+Prefer: -podman-docker
+Prefer: -docker-stable -docker-stable-buildx -docker
+Ignore: glib2-stage1-devel:this-is-only-for-build-envs
+Prefer: -glib2-stage1-devel
+Prefer: -hplip-ppds-hpcups
+Prefer: -kernel-vanilla -kernel-longterm -kernel-64kb -kernel-kvmsmall
+Prefer: -cni-plugins -cni
+Prefer: -sequoia-octopus-librnp
+Prefer: -gdm-systemd
+Prefer: -python313-uv -python314-uv
+Prefer: -exfat-utils
+Prefer: -mt-st schily-mt
+Prefer: -python314-numpy1-devel -python313-numpy1-devel
+Prefer: -python314-numpy1 -python313-numpy1
+Prefer: -python314-click81
+Prefer: -python313-click81
+Prefer: -oo7-daemon
+Prefer: -python314-pypdf -python313-pypdf
+Prefer: -libyui-ncurses-pkg16
+Prefer: -libncurses6-compat
+Prefer: -libmarkdown2-devel
+Prefer: -libSDL3_image0
+Prefer: -tomcat10 -tomcat10-lib tomcat tomcat-lib
+Prefer: -tomcat10-servlet-6_0-api tomcat-servlet-4_0-api
+Prefer: -libxkbregistry-devel-32bit
+Prefer: -qt6-wayland-integration
+Prefer: -python314-Django4
+Prefer: -python313-Django4
+Prefer: -python313-Django5
+Prefer: -python314-Django5
+Prefer: -dbus-broker-allow-restart
+Prefer: -libsundials_core7-mvapich2 -libsundials_core7-openmpi4 -libsundials_core7-openmpi5
+Prefer: -libkdecoration2-devel
+Prefer: -freerdp-devel
+Prefer: -registries-conf-suse
+Prefer: -libcmocka-cmake-devel-32bit
+Prefer: -libcurl-mini4
+Prefer: -systemd-devel-32bit
+Prefer: -liboqs-devel-32bit
+Prefer: -libz-ng-compat1-32bit
+Prefer: -libcapi20-devel-32bit
+Prefer: -ansible-core-2.18
+Prefer: -ansible-core-2.19
+Prefer: -ansible-core-2.20
+Prefer: -selinux-policy-minimum
+Prefer: -wb-cifs-idmap-plugin
+Prefer: -hawk2
+Prefer: -glew_EGL-devel
+Prefer: -ollama
+Prefer: -leafnode
+Prefer: -wlroots-0_18-devel
+Prefer: -perl-Devel-GlobalDestruction -perl-Devel-OverloadInfo
+Prefer: -perl-IPC-ShareLite
+Prefer: -libnetcdf22-openmpi4 -libnetcdf22-openmpi5
+Prefer: openSUSE-repos-Tumbleweed
+Prefer: patterns-base-basesystem
+Prefer: -dhcp-client
+Prefer: -error-codes
+Prefer: -python313-Django6
+Prefer: -python314-Django6
+Prefer: -zig-rpm-macros0.14
+Prefer: -zig-rpm-macros0.15
+Prefer: libopencv_highgui413
+Prefer: qemu-ipxe
+ExpandFlags: preinstallexpand
+Preinstall: rpm -rpm-config-SUSE
+VMinstall: perl-base
+VMinstall: util-linux
+VMinstall: grep
+VMinstall: kernel-obs-build
+Required: rpm-build
+Support: gcc-PIE
+Support: perl
+Support: build-mkbaselibs compat-usrmerge-build
+Prefer:  build-mkbaselibs
+Support: brp-check-suse
+Support: post-build-checks
+Support: suse-reproducible-builds
+Support: build-compare
+Support: rpmlint-mini
+Support: rpmlint-strict
+Prefer: -coreutils-single
+Prefer: systemd-default-settings-branding-openSUSE
+Prefer: distribution-logos-openSUSE-Tumbleweed
+Prefer: awesome:awesome-branding-upstream
+Prefer: cinnamon-gschemas:cinnamon-gschemas-branding-upstream
+Prefer: enlightenment-theme-upstream
+Prefer: patterns-gnome-gnome_basic:ibus
+Prefer: gdm:gdm-branding-upstream
+Prefer: gfxboot-branding-openSUSE
+Prefer: icewm-theme-branding
+Prefer: libcinnamon-desktop-data:libcinnamon-desktop-data-branding-upstream
+Prefer: libgarcon-1-0:libgarcon-branding-upstream
+Prefer: libgarcon-data:libgarcon-branding-upstream
+Prefer: libgio-2_0-0:gio-branding-upstream
+Prefer: libpurple-branding-upstream
+Prefer: libreoffice:libreoffice-branding-upstream
+Prefer: libxfce4ui:libxfce4ui-branding-upstream
+Prefer: lightdm-gtk-greeter:lightdm-gtk-greeter-branding-upstream
+Prefer: mate-desktop-gschemas:mate-desktop-gschemas-branding-upstream
+Prefer: NetworkManager:NetworkManager-branding-openSUSE
+Prefer: PackageKit:PackageKit-branding-upstream
+Prefer: sway:sway-branding-upstream
+Prefer: systemd-presets-branding-openSUSE
+Prefer: wallpaper-branding-openSUSE
+Prefer: waybar:waybar-branding-upstream
+Prefer: xfce4-notifyd:xfce4-notifyd-branding-upstream
+Prefer: xfce4-settings:xfce4-settings-branding-upstream
+Prefer: xfdesktop:xfdesktop-branding-upstream
+Prefer: yast2-qt:yast2-qt-branding-openSUSE
+Prefer: branding-openSUSE
+Prefer: chrony-pool-openSUSE
+Prefer: greetd-branding-openSUSE
+Prefer: -grub2-branding-kalpa
+Prefer: hwdata
+Prefer: xfce4-panel-branding-openSUSE:xfce4-whiskermenu-plugin
+Prefer: patterns-xfce-xfce:mate-calc
+Prefer: gettext-tools-mini gettext-runtime-mini
+Prefer: ghostscript-mini
+Prefer: krb5-mini krb5-mini-devel
+Prefer: krb5-mini-devel:krb5-mini
+Prefer: libdebuginfod1 debuginfod-client
+Prefer: libudev-mini1 udev-debuginfo libudev1-debuginfo
+Prefer: libuna-mini-devel libuna1-mini
+Prefer: libunbound-devel-mini
+Prefer: systemd-mini systemd-mini-devel libsystemd0-mini
+Prefer: systemd-mini-devel:systemd-mini
+Prefer: udev-mini
+Ignore: cmake-mini:this-is-only-for-build-envs
+Ignore: dummy-release:this-is-only-for-build-envs
+Ignore: envsubst-mini:this-is-only-for-build-envs
+Ignore: erlang-rebar-obs:this-is-only-for-build-envs
+Ignore: ffmpeg-7-mini-devel:this-is-only-for-build-envs
+Ignore: ffmpeg-7-mini-libs:this-is-only-for-build-envs
+Ignore: ffmpeg-8-mini-devel:this-is-only-for-build-envs
+Ignore: ffmpeg-8-mini-libs:this-is-only-for-build-envs
+Ignore: ffmpeg-9-mini-devel:this-is-only-for-build-envs
+Ignore: ffmpeg-9-mini-libs:this-is-only-for-build-envs
+Ignore: gettext-runtime-mini:this-is-only-for-build-envs
+Ignore: gettext-tools-mini:this-is-only-for-build-envs
+Ignore: ghc-bootstrap-helpers:this-is-only-for-build-envs
+Ignore: ghc-bootstrap:this-is-only-for-build-envs
+Ignore: ghostscript-mini:this-is-only-for-build-envs
+Ignore: harfbuzz-bootstrap:this-is-only-for-build-envs
+Ignore: jdk-bootstrap:this-is-only-for-build-envs
+Ignore: krb5-mini-devel:this-is-only-for-build-envs
+Ignore: krb5-mini:this-is-only-for-build-envs
+Ignore: libpxbackend-1_0-mini:this-is-only-for-build-envs
+Ignore: libsystemd0-mini:this-is-only-for-build-envs
+Ignore: libudev-mini1:this-is-only-for-build-envs
+Ignore: libunbound-devel-mini:this-is-only-for-build-envs
+Ignore: postgresql13-devel-mini:this-is-only-for-build-envs
+Ignore: postgresql14-devel-mini:this-is-only-for-build-envs
+Ignore: postgresql16-devel-mini:this-is-only-for-build-envs
+Ignore: postgresql17-devel-mini:this-is-only-for-build-envs
+Ignore: postgresql18-devel-mini:this-is-only-for-build-envs
+Ignore: rpmlint-mini:this-is-only-for-build-envs
+Ignore: reproducible-faketools:this-is-only-for-build-envs
+Ignore: systemd-mini-container:this-is-only-for-build-envs
+Ignore: systemd-mini:this-is-only-for-build-envs
+Ignore: udev-mini:this-is-only-for-build-envs
+Ignore: autoconf:info
+Ignore: automake:info
+Ignore: binutils:info
+Ignore: bison:info
+Ignore: coreutils:info
+Ignore: cpio:info
+Ignore: dejagnu:info
+Ignore: diffutils:info
+Ignore: findutils:info
+Ignore: flex:info
+Ignore: gawk:info
+Ignore: gettext-runtime:info
+Ignore: gettext-tools:info
+Ignore: grep:info
+Ignore: groff:info
+Ignore: gzip:info
+Ignore: help2man:info
+Ignore: libgcrypt-devel:info
+Ignore: libtool:info
+Ignore: m4:info
+Ignore: make:info
+Ignore: sed:info
+Ignore: tar:info
+Ignore: util-linux:info
+Ignore: polkit-default-privs:polkit
+Ignore: libeconf:python-libeconf
+Ignore: syslog-service:sysvinit(network)
+Ignore: syslog-service:service(network)
+Ignore: tcl:sqlite3-tcl
+Ignore: Mesa:Mesa-dri
+Ignore: Mesa:Mesa-gallium
+Ignore: libglvnd:Mesa-dri
+Prefer: libudev1:udev
+Prefer: cmake-mini
+Ignore: python314-pip:ca-certificates
+Ignore: python313-pip:ca-certificates
+Ignore: python312-pip:ca-certificates
+Ignore: python311-pip:ca-certificates
+Prefer: -suse-build-key
+Prefer: postfix
+Prefer: -cyrus-sasl-bdb-devel
+Prefer: spamassassin:curl
+Prefer: -Catch2-2-devel
+Prefer: -urw-base35-fonts
+Prefer: -python314-txt2tags
+Prefer: -libcontainers-default-policy
+Prefer: -protobuf21-devel
+Prefer: -python314-urllib3_1 -python313-urllib3_1
+Prefer: -python314-magic -python313-magic
+Prefer: -gcr3-ssh-agent -gcr3-viewer
+Prefer: -python314-Cython0 -python313-Cython0
+Prefer: chrony
+Prefer: -python314-SQLAlchemy1 -python313-SQLAlchemy1
+Prefer: -python314-PyQt6
+Prefer: -python313-PyQt6
+Prefer: man
+Prefer: go -go1.22 -go1.25
+Prefer: kernel-default-base
+Prefer: -libpxbackend-1_0
+Prefer: python314-html2text
+Prefer: python313-html2text
+Prefer: -budgie-desktop
+Prefer: python314-tornado
+Prefer: python313-tornado
+Prefer: -libopenblas_openmp0 -libopenblas_pthreads0
+Prefer: -compatlibopenblas_openmp0 -compatlibopenblas_pthreads0
+Prefer: PackageKit-backend-zypp
+Prefer: -python313-sip6-devel
+Prefer: -python313-sip4 -python313-sip4-devel
+Prefer: -pipewire-libjack-0_3-devel libjack0
+Prefer: -dbus-1-daemon -dbus-1
+Prefer: perl-base perl
+Prefer: perl-JSON-XS
+Prefer: lightdm-gtk-greeter
+Prefer: apache2:apache2-prefork
+Prefer: php8:php8-cli
+Prefer: -libomp18-devel -libomp19-devel -libomp20-devel -libomp21-devel -libomp22-devel -rocm-omp-devel
+Prefer: -python314-nbclassic
+Prefer: -NetworkManager
+Prefer: syslogd
+Prefer: notification-daemon
+Prefer: nodejs-default nodejs-devel-default npm-default
+Prefer: -libhs5-vectorscan5
+Prefer: libpulse0-32bit libsane1-32bit pipewire-pulseaudio
+Prefer: vtk-java
+Prefer: eclipse-swt
+Prefer: -Aeon-release -Kalpa-release
+Prefer: -libplacebo5-devel
+Prefer: wine-32bit wine-devel-32bit wine-devel
+Prefer: -account-utils
+Prefer: -run0-wrappers
+Prefer: -virtualbox-kmp-longterm
+Prefer: -nunit3-devel
+Prefer: -python3-spglib
+Prefer: -cups-filters2
+Prefer: -fmt-9-devel
+Prefer: -fmt-10-devel
+Prefer: -libz-ng-compat1 -zlib-ng-compat-devel
+Prefer: -patterns-microos-desktop-common
+Prefer: -indi-devel
+Prefer: -erlang27-epmd -erlang27
+Prefer: -mbedtls-3-devel -mbedtls-2-devel
+Prefer: -plocate
+Prefer: -FAudio-devel-32bit
+Prefer: -ImageMagick-devel-32bit
+Prefer: -Mesa-libEGL-devel-32bit
+Prefer: -Mesa-libGL-devel-32bit
+Prefer: -Mesa-libGLESv1_CM-devel-32bit
+Prefer: -Mesa-libGLESv2-devel-32bit
+Prefer: -NetworkManager-devel-32bit
+Prefer: -alsa-devel-32bit
+Prefer: -alsa-topology-devel-32bit
+Prefer: -at-spi2-core-devel-32bit
+Prefer: -audit-devel-32bit
+Prefer: -augeas-devel-32bit
+Prefer: -binutils-devel-32bit
+Prefer: -blas-devel-32bit
+Prefer: -bluez-devel-32bit
+Prefer: -cairo-devel-32bit
+Prefer: -cblas-devel-32bit
+Prefer: -cppunit-devel-32bit
+Prefer: -cracklib-devel-32bit
+Prefer: -cups-devel-32bit
+Prefer: -cyrus-sasl-devel-32bit
+Prefer: -dbus-1-devel-32bit
+Prefer: -dbus-1-glib-devel-32bit
+Prefer: -device-mapper-devel-32bit
+Prefer: -dirac-devel-32bit
+Prefer: -flac-devel-32bit
+Prefer: -fltk-devel-32bit
+Prefer: -fontconfig-devel-32bit
+Prefer: -freeglut-devel-32bit
+Prefer: -freetype2-devel-32bit
+Prefer: -gd-devel-32bit
+Prefer: -gdbm-devel-32bit
+Prefer: -gdk-pixbuf-devel-32bit
+Prefer: -giflib-devel-32bit
+Prefer: -glib2-devel-32bit
+Prefer: -glibc-devel-32bit
+Prefer: -glu-devel-32bit
+Prefer: -gmp-devel-32bit
+Prefer: -gstreamer-devel-32bit
+Prefer: -gstreamer-plugins-base-devel-32bit
+Prefer: -gtk2-devel-32bit
+Prefer: -gtk3-devel-32bit
+Prefer: -hunspell-devel-32bit
+Prefer: -isl-devel-32bit
+Prefer: -keyutils-devel-32bit
+Prefer: -krb5-devel-32bit
+Prefer: -lapack-devel-32bit
+Prefer: -lapacke-devel-32bit
+Prefer: -libICE-devel-32bit
+Prefer: -libMagick++-devel-32bit
+Prefer: -libQt5Concurrent-devel-32bit
+Prefer: -libQt5Core-devel-32bit
+Prefer: -libQt5DBus-devel-32bit
+Prefer: -libQt5Gui-devel-32bit
+Prefer: -libQt5Network-devel-32bit
+Prefer: -libQt5OpenGL-devel-32bit
+Prefer: -libQt5OpenGLExtensions-devel-static-32bit
+Prefer: -libQt5PrintSupport-devel-32bit
+Prefer: -libQt5Sql-devel-32bit
+Prefer: -libQt5Test-devel-32bit
+Prefer: -libQt5Widgets-devel-32bit
+Prefer: -libQt5Xml-devel-32bit
+Prefer: -libSDL_gfx-devel-32bit
+Prefer: -libSM-devel-32bit
+Prefer: -libX11-devel-32bit
+Prefer: -libXau-devel-32bit
+Prefer: -libXaw-devel-32bit
+Prefer: -libXaw3d-devel-32bit
+Prefer: -libXcomposite-devel-32bit
+Prefer: -libXcursor-devel-32bit
+Prefer: -libXdamage-devel-32bit
+Prefer: -libXdmcp-devel-32bit
+Prefer: -libXext-devel-32bit
+Prefer: -libXfixes-devel-32bit
+Prefer: -libXfont2-devel-32bit
+Prefer: -libXft-devel-32bit
+Prefer: -libXi-devel-32bit
+Prefer: -libXinerama-devel-32bit
+Prefer: -libXmu-devel-32bit
+Prefer: -libXpm-devel-32bit
+Prefer: -libXrandr-devel-32bit
+Prefer: -libXrender-devel-32bit
+Prefer: -libXres-devel-32bit
+Prefer: -libXss-devel-32bit
+Prefer: -libXt-devel-32bit
+Prefer: -libXtst-devel-32bit
+Prefer: -libXv-devel-32bit
+Prefer: -libXvMC-devel-32bit
+Prefer: -libXxf86vm-devel-32bit
+Prefer: -libacl-devel-32bit
+Prefer: -libaio-devel-32bit
+Prefer: -libattr-devel-32bit
+Prefer: -libavc1394-devel-32bit
+Prefer: -libblkid-devel-32bit
+Prefer: -libbrotli-devel-32bit
+Prefer: -libbz2-devel-32bit
+Prefer: -libcelt-devel-32bit
+Prefer: -libcmocka-devel-32bit
+Prefer: -libcom_err-devel-32bit
+Prefer: -libcurl-devel-32bit
+Prefer: -libdb-4_8-devel-32bit
+Prefer: -libdbi-devel-32bit
+Prefer: -libdbusmenu-qt5-devel-32bit
+Prefer: -libdrm-devel-32bit
+Prefer: -libelf-devel-32bit
+Prefer: -libexif-devel-32bit
+Prefer: -libexpat-devel-32bit
+Prefer: -libext2fs-devel-32bit
+Prefer: -libfabric-devel-32bit
+Prefer: -libfdisk-devel-32bit
+Prefer: -libfdt-devel-32bit
+Prefer: -libffi-devel-32bit
+Prefer: -libfl-devel-32bit
+Prefer: -libfontenc-devel-32bit
+Prefer: -libgbm-devel-32bit
+Prefer: -libgck-devel-32bit
+Prefer: -libgcr-devel-32bit
+Prefer: -libgcrypt-devel-32bit
+Prefer: -libglvnd-devel-32bit
+Prefer: -libgnutls-devel-32bit
+Prefer: -libgpg-error-devel-32bit
+Prefer: -libgphoto2-devel-32bit
+Prefer: -libgsm-devel-32bit
+Prefer: -libicu-devel-32bit
+Prefer: -libjack-devel-32bit
+Prefer: -libjbig-devel-32bit
+Prefer: -libjpeg8-devel-32bit
+Prefer: -liblcms2-devel-32bit
+Prefer: -libmount-devel-32bit
+Prefer: -libnettle-devel-32bit
+Prefer: -libnl3-devel-32bit
+Prefer: -libnotify-devel-32bit
+Prefer: -libpcap-devel-32bit
+Prefer: -libpng12-compat-devel-32bit
+Prefer: -libpng12-devel-32bit
+Prefer: -libpng16-compat-devel-32bit
+Prefer: -libpng16-devel-32bit
+Prefer: -libpulse-devel-32bit
+Prefer: -libqb-devel-32bit
+Prefer: -libqt5-qtconnectivity-devel-32bit
+Prefer: -libqt5-qtdeclarative-devel-32bit
+Prefer: -libqt5-qtlocation-devel-32bit
+Prefer: -libqt5-qtmultimedia-devel-32bit
+Prefer: -libqt5-qtserialport-devel-32bit
+Prefer: -libqt5-qtspeech-devel-32bit
+Prefer: -libqt5-qtsvg-devel-32bit
+Prefer: -libqt5-qttools-devel-32bit
+Prefer: -libqt5-qtwayland-devel-32bit
+Prefer: -libqt5-qtwebchannel-devel-32bit
+Prefer: -libqt5-qtwebsockets-devel-32bit
+Prefer: -libqt5-qtx11extras-devel-32bit
+Prefer: -libqt5-qtxmlpatterns-devel-32bit
+Prefer: -libraw1394-devel-32bit
+Prefer: -libsmartcols-devel-32bit
+Prefer: -libsoup-devel-32bit
+Prefer: -libsoup2-devel-32bit
+Prefer: -libstdc++-devel-32bit
+Prefer: -libtasn1-devel-32bit
+Prefer: -libtiff-devel-32bit
+Prefer: -libunistring-devel-32bit
+Prefer: -libusb-1_0-devel-32bit
+Prefer: -libuuid-devel-32bit
+Prefer: -libv4l-devel-32bit
+Prefer: -libva-devel-32bit
+Prefer: -libva-gl-devel-32bit
+Prefer: -libvdpau-devel-32bit
+Prefer: -libverto-devel-32bit
+Prefer: -libvorbis-devel-32bit
+Prefer: -libwebp-devel-32bit
+Prefer: -libxcb-devel-32bit
+Prefer: -libxcrypt-devel-32bit
+Prefer: -libxkbcommon-devel-32bit
+Prefer: -libxkbcommon-x11-devel-32bit
+Prefer: -libxkbfile-devel-32bit
+Prefer: -libxml2-devel-32bit
+Prefer: -libxslt-devel-32bit
+Prefer: -libzstd-devel-32bit
+Prefer: -lzo-devel-32bit
+Prefer: -mpc-devel-32bit
+Prefer: -mpfr-devel-32bit
+Prefer: -mpg123-devel-32bit
+Prefer: -ncurses-devel-32bit
+Prefer: -net-snmp-devel-32bit
+Prefer: -ocl-icd-devel-32bit
+Prefer: -openal-soft-devel-32bit
+Prefer: -openldap2-devel-32bit
+Prefer: -pam-devel-32bit
+Prefer: -pango-devel-32bit
+Prefer: -pciutils-devel-32bit
+Prefer: -pcsc-lite-devel-32bit
+Prefer: -pipewire-libjack-0_3-32bit
+Prefer: -popt-devel-32bit
+Prefer: -rdma-core-devel-32bit
+Prefer: -readline-devel-32bit
+Prefer: -samba-devel-32bit
+Prefer: -sane-backends-devel-32bit
+Prefer: -spirv-tools-devel-32bit
+Prefer: -tslib-devel-32bit
+Prefer: -unixODBC-devel-32bit
+Prefer: -vkd3d-devel-32bit
+Prefer: -vulkan-devel-32bit
+Prefer: -wayland-devel-32bit
+Prefer: -wine-devel-32bit
+Prefer: -wine-staging-devel-32bit
+Prefer: -xcb-util-cursor-devel-32bit
+Prefer: -xcb-util-devel-32bit
+Prefer: -xcb-util-image-devel-32bit
+Prefer: -xcb-util-keysyms-devel-32bit
+Prefer: -xcb-util-renderutil-devel-32bit
+Prefer: -xcb-util-wm-devel-32bit
+Prefer: -xz-devel-32bit
+Prefer: -zlib-devel-32bit
+Prefer: -zvbi-devel-32bit
+Prefer: -zziplib-devel-32bit
+Prefer: opencv-devel
+Prefer: openssl
+Prefer: enchant-1-backends
+Prefer: enchant-2-backend-hunspell
+Prefer: libOpenSceneGraph-devel libOpenThreads-devel
+Prefer: -scala-bootstrap
+Prefer: -maven-compiler-plugin-bootstrap -maven-resources-plugin-bootstrap -maven-jar-plugin-bootstrap
+Prefer: -maven-javadoc-plugin-bootstrap -maven-plugin-plugin-bootstrap -maven-failsafe-plugin-bootstrap
+Prefer: -maven-surefire-plugin-bootstrap -maven-surefire-report-plugin-bootstrap -stringtemplate4-bootstrap
+Prefer: -mingw64-headers-dummy-pthread -mingw32-headers-dummy-pthread
+Prefer: opencv
+Prefer: xorg-x11-Xvnc:icewm
+Prefer: cracklib-dict-small
+Prefer: libstdc++6 libgcc_s1 libquadmath0 libhwasan0 libgccjit0
+Prefer: libstdc++6-32bit
+Prefer: syslog-service
+Prefer: poppler-tools
+Prefer: -libjpeg62-devel
+Prefer: microcode_ctl:kernel-default
+Prefer: yast2-control-center-qt
+Prefer: wine
+Prefer: ndesk-dbus ndesk-dbus-glib tomcat-jsp-2_3-api
+Prefer: -servletapi4 -servletapi5
+Prefer: icewm-lite
+Prefer: mono-addins
+Prefer: texlive-xmltex texlive-tools texlive-jadetex
+Prefer: -geronimo-jta-1_0_1B-api -geronimo-jms-1_1-api -geronimo-jta-1_1-api javamail
+Prefer: rpcbind
+Prefer: wicked-service
+Prefer: ant:xerces-j2
+Prefer: dhcp-client:dhcp
+Prefer: libGLw1
+Prefer: -cinnamon
+Prefer: -libreoffice -busybox-links -busybox -busybox-coreutils -busybox-grep -busybox-sed -busybox-xz -busybox-gzip -busybox-which
+Prefer: -icc-profiles
+Prefer: vala
+Prefer: geronimo-servlet-2_4-api
+Prefer: libhdf5_hl100 -libhdf5-103-mvapich2 -libhdf5_cpp103-mvapich2 -libhdf5-103-openmpi4 -libhdf5_cpp103-openmpi4
+Prefer: libhdf5_hl310 -libhdf5-310-mvapich2 -libhdf5_cpp310-mvapich2 -libhdf5-310-openmpi4 -libhdf5_cpp310-openmpi4 -libhdf5-310-openmpi5 -libhdf5_cpp310-openmpi5
+Prefer: -openmpi4-libs
+Prefer: -openmpi4-config
+Prefer: fftw3-devel
+Prefer: star
+Prefer: xmlgraphics-commons:apache-commons-io
+Prefer: -glib2-devel-32bit -typelib-1_0-Gst-1_0-32bit
+Prefer: postgresql postgresql-server postgresql-devel postgresql-server-devel
+Prefer: postgresql18-devel-mini
+Prefer: -unzip-rcc
+Prefer: -primus
+Prefer: -staging-build-key
+Prefer: -clutter-gst-devel
+Prefer: ffmpeg-7-mini-libs
+Prefer: ffmpeg-7-mini-devel
+Prefer: ffmpeg-9-mini-libs
+Prefer: ffmpeg-9-mini-devel
+Prefer: kernel-default-devel
+Prefer: libclang13 libc++1 libc++abi1 libc++-devel libc++abi-devel
+Prefer: clang23-devel clang22-devel clang21-devel clang20-devel clang19-devel clang18-devel
+Prefer: llvm23-devel llvm22-devel llvm21-devel llvm20-devel llvm19-devel llvm18-devel
+Prefer: llvm23-libclang13 llvm21-libclang13 llvm20-libclang13 llvm19-libclang13 llvm18-libclang13
+Prefer: -llvm21-gold -llvm22-gold
+Prefer: wxWidgets-3_2-devel
+Prefer: libopenssl-devel
+Prefer: libqca-qt5-2 qca-qt5-plugins
+Prefer: -xaw3dd -amanda
+Prefer: libgcc_s1 libgcc_s1-32bit
+Prefer: libffi-devel
+Prefer: libatomic1 libitm1 liblsan0 libtsan0 libubsan0
+Prefer: libatomic1-32bit libcilkrts5-32bit libitm1-32bit libubsan0-32bit
+Prefer: libgomp1 libgomp1-32bit
+Prefer: libobjc4 libquadmath0
+Prefer: libusb-compat-devel
+Prefer: libusb-0_1-4
+Prefer: libreoffice:xerces-j2
+Prefer: glibc-devel
+Prefer: netcdf-devel
+Prefer: NetworkManager:dhcp-client
+Prefer: libpopt0 makeinfo
+Prefer: -apache2-mod_perl
+Prefer: libgnome-keyring-devel
+Prefer: gnome-keyring-32bit
+Prefer: linux-glibc-devel
+Prefer: squid
+Prefer: libpng16-compat-devel
+Prefer: -libpng12-0
+Prefer: perl-Mail-SPF:perl-Error
+Prefer: -xml-commons-apis-bootstrap -xml-commons-resolver-bootstrap
+Prefer: xmlgraphics-fop:xerces-j2
+Prefer: cogl-devel
+Prefer: -perl-XML-SAX perl-Test-YAML -perl-Pod-Usage
+Prefer: libpsm2-compat
+Prefer: mozilla-nss-certs
+Prefer: dracut
+Prefer: -perl-App-cpanminus
+Prefer: -typelib-1_0-MediaArt-2_0
+Prefer: -typelib-1_0-Gtk-2_0 -typelib-1_0-Gtk-4_0 -typelib-1_0-GooCanvas-2_0
+Prefer: typelib-1_0-GtkSource-4
+Prefer: gettext-its-gtk3 gtk3-schema
+Prefer: ghostscript-devel
+Prefer: libotf-devel
+Prefer: libsane1
+Prefer: libglfw3
+Prefer: -wl-clipboard
+Ignore: installation-images-openSUSE:cracklib-dict-full
+Ignore: openSUSE-release:openSUSE-release-ftp,openSUSE-release-dvd5,openSUSE-release-biarch,openSUSE-release-livecdkde,openSUSE-release-livecdgnome
+Ignore: Tumbleweed-release:Tumbleweed-release-ftp,Tumbleweed-release-dvd5,Tunbleweed-release-biarch,Tumbleweed-release-livecdkde,Tumbleweed-release-livecdgnome
+Ignore: openSUSE-MicroOS-release:openSUSE-MicroOS-release-dvd,openSUSE-MicroOS-release-kubic-dvd
+Ignore: MicroOS-release:openSUSE-MicroOS-release-dvd,openSUSE-MicroOS-release-kubic-dvd
+Ignore: MicroOS-release:MicroOS-release-ftp,MicroOS-release-dvd
+Ignore: cracklib:cracklib-dict
+Ignore: aaa_base:aaa_skel,suse-release,logrotate,ash,distribution-release,udev
+Ignore: rpm:suse-build-key,build-key
+Ignore: cloud-init:cloud-init-config
+Ignore: xorg-x11:x11-tools,resmgr,xkeyboard-config,xorg-x11-Mesa,libusb,freetype2,libjpeg,libpng
+Ignore: xorg-x11-server:xorg-x11-driver-input,xorg-x11-driver-video
+Ignore: apache2:logrotate
+Ignore: libxml2-devel:readline-devel
+Ignore: gnutls:lzo,libopencdk
+Ignore: gnutls-devel:lzo-devel,libopencdk-devel
+Ignore: pango:cairo,glitz,libpixman,libpng
+Ignore: cairo-devel:libpixman-devel
+Ignore: scrollkeeper:docbook_4
+Ignore: python-devel:python-tk
+Ignore: libgtk-3-0:adwaita-icon-theme
+Ignore: libgtk-3-0:gdk-pixbuf-loader-rsvg
+Ignore: samba-libs:krb5
+Ignore: libxfce4ui-1-0:exo-tools
+Ignore: docbook_4:iso_ent,xmlcharent
+Ignore: docbook-xsl-stylesheets:xmlcharent
+Ignore: liby2util-devel:libstdc++-devel,openssl-devel
+Ignore: yast2:yast2-ncurses,yast2_theme,perl-Config-Crontab,yast2-xml,SuSEfirewall2
+Ignore: yast2-core:netcat,hwinfo,wireless-tools,sysfsutils
+Ignore: yast2-core-devel:libxcrypt-devel,hwinfo-devel,blocxx-devel,sysfsutils,libstdc++-devel
+Ignore: yast2-packagemanager-devel:rpm-devel,curl-devel,openssl-devel
+Ignore: yast2-devtools:libxslt
+Ignore: yast2-iscsi-lio-server:lio-utils
+Ignore: yast2-installation:yast2-update,yast2-mouse,yast2-country,yast2-bootloader,yast2-packager,yast2-network,yast2-online-update,yast2-users,release-notes,autoyast2-installation
+Ignore: yast2-bootloader:bootloader-theme
+Ignore: yast2-packager:yast2-x11,libyui_pkg
+Ignore: autoyast2:yast2-schema
+Ignore: yast2-x11:sax2-libsax-perl
+Ignore: openslp-devel:openssl-devel
+Ignore: tetex:expat,fontconfig,freetype2,libjpeg,ghostscript-x11,xaw3d,gd,dialog
+Ignore: texlive-bin:ghostscript-x11
+Ignore: texlive-bin-omega:ghostscript-x11
+Ignore: yast2-country:yast2-trans-stats
+Ignore: tpb:tpctl-kmp
+Ignore: tpctl:tpctl-kmp
+Ignore: mkinitrd:pciutils
+Ignore: pciutils:pciutils-ids
+Ignore: postfix:iproute2
+Ignore: aaa_base:systemd
+Ignore: gpm:systemd
+Ignore: openssh:systemd
+Ignore: cronie:systemd
+Ignore: systemd:kbd
+Ignore: systemd:kmod
+Ignore: systemd:systemd-presets-branding
+Ignore: systemd:pam-config
+Ignore: systemd:udev
+Ignore: pesign:systemd
+Ignore: logrotate:cron
+Ignore: texlive-filesystem:cron
+Ignore: xinit:xterm
+Ignore: xdm:xterm
+Ignore: gnome-control-center:gnome-themes-accessibility
+Ignore: libgio-2_0-0:dbus-launch
+Ignore: man:groff-full
+Ignore: git-core:rsync
+Ignore: apache2:systemd
+Ignore: icewm-lite:icewm
+Ignore: cluster-glue:sudo
+Ignore: ncurses-32bit
+Ignore: mailx:smtp_daemon
+Ignore: cron:smtp_daemon
+Ignore: postfix:sysvinit(syslog)
+Ignore: cups:sysvinit(syslog)
+Ignore: jython:servlet
+Ignore: ispell:ispell_dictionary,ispell_english_dictionary
+Ignore: aspell:aspel_dictionary,aspell_dictionary
+Ignore: smartlink-softmodem:kernel,kernel-nongpl
+Ignore: libreoffice-de:myspell-german-dictionary
+Ignore: libreoffice:libreoffice-i18n
+Ignore: libreoffice:libreoffice-icon-themes
+Ignore: mediawiki:php-session,php-gettext,php-zlib,php-mysql,mod_php_any
+Ignore: squirrelmail:mod_php_any,php-session,php-gettext,php-iconv,php-mbstring,php-openssl
+Ignore: perl-Log-Log4perl:rrdtool
+Ignore: horde:mod_php_any,php-gettext,php-mcrypt,php-imap,php-pear-log,php-pear,php-session,php
+Ignore: xerces-j2:xml-commons-apis,xml-commons-resolver
+Ignore: xdg-menu:desktop-data
+Ignore: nessus-libraries:nessus-core
+Ignore: mono-tools:mono(gconf-sharp),mono(glade-sharp),mono(gnome-sharp),mono(gtkhtml-sharp),mono(atk-sharp),mono(gdk-sharp),mono(glib-sharp),mono(gtk-sharp),mono(pango-sharp)
+Ignore: vcdimager:libcdio.so.6,libcdio.so.6(CDIO_6),libiso9660.so.4,libiso9660.so.4(ISO9660_4)
+Ignore: libcdio:libcddb.so.2
+Ignore: coreutils:coreutils-lang
+Ignore: cpio:cpio-lang
+Ignore: glib2:glib2-lang
+Ignore: gtk2:gtk2-lang
+Ignore: gtk:gtk-lang
+Ignore: atk:atk-lang
+Ignore: MozillaThunderbird:pinentry-dialog
+Ignore: seamonkey:pinentry-dialog
+Ignore: pinentry:pinentry-dialog
+Ignore: gpg2:gpg2-lang
+Ignore: util-linux:util-linux-lang
+Ignore: compiz:compiz-decorator
+Ignore: icecream:gcc-c++
+Ignore: gnome-menus:gnome-menus-branding
+Ignore: epiphany:epiphany-branding
+Ignore: gnome-control-center:gnome-control-center-branding
+Ignore: MozillaFirefox:MozillaFirefox-branding
+Ignore: yast2:yast2-branding
+Ignore: plymouth:plymouth-branding
+Ignore: plymouth:suspend
+Ignore: yast2-qt:yast2-branding
+Ignore: yast2-theme-SLE:yast2-branding
+Ignore: compiz:compiz-branding
+Ignore: texlive:perl-Tk texlive-bin:perl-Tk
+Ignore: xfce4-desktop:xfce4-desktop-branding
+Ignore: xfce4-panel:xfce4-panel-branding
+Ignore: xfce4-session:xfce4-session-branding
+Ignore: kdebase4-runtime:kdebase4-runtime-branding
+Ignore: transmission-common:transmission-ui
+Ignore: sysvinit-tools:mkinitrd cifs-utils:mkinitrd
+Ignore: gpg2:pinentry
+Ignore: sysconfig:sysvinit(network)
+Ignore: syslog-service:logrotate
+Ignore: libglue-devel:cluster-glue
+Ignore: libqca2:gpg2
+Ignore: NetworkManager:wpa_supplicant
+Ignore: NetworkManager:dhcp-client
+Ignore: libgio-2_0-0:dbus-1-x11
+Ignore: libgio-2_0-0:dbus-1
+Prefer: libgio-2_0-0:dbus-1
+Ignore: libgamin-1-0:gamin-server
+Ignore: libfam0-gamin:gamin-server
+Ignore: avahi:sysvinit(network)
+Ignore: cluster-glue:sysvinit(network)
+Ignore: dracut:systemd-sysvinit
+Ignore: yui_backend
+Prefer: ruby4.0-rubygem-fast_gettext
+Prefer: -ruby4.0-rubygem-rack-test-0_6
+Prefer: cargo
+Prefer: java-25-openjdk-devel java-25-openjdk java-25-openjdk-headless java-25-openjdk-javadoc
+Prefer: java-21-openjdk-devel java-21-openjdk java-21-openjdk-headless java-21-openjdk-javadoc
+Prefer: java-17-openjdk-devel java-17-openjdk java-17-openjdk-headless java-17-openjdk-javadoc
+Prefer: java-11-openjdk-devel java-11-openjdk java-11-openjdk-headless java-11-openjdk-javadoc
+Prefer: java-1_8_0-openj9-devel java-1_8_0-openj9 java-1_8_0-openj9-headless
+Prefer: java-1_8_0-openjdk-devel java-1_8_0-openjdk java-1_8_0-openjdk-headless java-1_8_0-openjdk-javadoc
+Substitute: glibc-devel-32bit glibc-devel-32bit glibc-32bit
+Substitute: glibc-devel-32bit glibc-devel-64bit
+Substitute: glibc-devel-32bit
+Substitute: kernel-binary-packages kernel-default kernel-smp kernel-bigsmp kernel-debug kernel-xen
+Substitute: kernel-binary-packages kernel-default kernel-debug
+Substitute: kernel-binary-packages kernel-default kernel-smp kernel-xen
+Substitute: kernel-binary-packages kernel-default kernel-ppc64 kernel-ps3
+Substitute: kernel-binary-packages kernel-default kernel-ppc64
+Substitute: kernel-binary-packages kernel-s390
+Substitute: kernel-binary-packages kernel-default
+Substitute: yast2-theme-SLED
+Substitute: yast2-theme-SLE
+# Macro-carrying Prefer lines from the Tumbleweed config, expanded
+# with that config's own %define values (lua_pref, php_pref,
+# ffmpeg_pref, rb_default_ruby_suffix).
+Prefer: lua54 lua53
+Prefer: lua54-devel lua53-devel
+Prefer: php8
+Prefer: php8-cli
+Prefer: php8-devel
+Prefer: php8-pear
+Prefer: php8-tokenizer
+Prefer: apache2-mod_php8
+Prefer: ffmpeg-8-mini-libs
+Prefer: ffmpeg-8-mini-devel
+Prefer: ffmpeg-8 ffmpeg-8-libavcodec-devel ffmpeg-8-libavformat-devel ffmpeg-8-libavutil-devel ffmpeg-8-libswscale-devel ffmpeg-8-libavdevice-devel ffmpeg-8-libavfilter-devel
+Prefer: ruby4.0-rubygem-asciidoctor
+Prefer: ruby4.0-rubygem-bundler
+Prefer: ruby4.0-rubygem-cfa
+Prefer: ruby4.0-rubygem-cheetah
+Prefer: ruby4.0-rubygem-gem2rpm
+Prefer: ruby4.0-rubygem-inifile
+Prefer: ruby4.0-rubygem-kramdown
+Prefer: ruby4.0-rubygem-mini_portile2
+Prefer: ruby4.0-rubygem-ronn
+Prefer: ruby4.0-rubygem-rspec
+Prefer: ruby4.0-rubygem-ruby-dbus
+Prefer: ruby4.0-rubygem-sass
+Prefer: ruby4.0-rubygem-sass-rails
+Prefer: ruby4.0-rubygem-yard

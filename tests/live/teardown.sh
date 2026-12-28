@@ -331,6 +331,12 @@ for container_id in $project_containers; do
 done
 
 
-$COMPOSE -f "$COMPOSE_FILE" down -v
+# The worker override is always loaded for `down`: a stack
+# provisioned with LIVE_WORKER must lose its worker with the
+# project, not leave it as an orphan. Loading it when no worker
+# exists removes nothing extra. WORKER_HARNESS_DIR only satisfies
+# the override's mount interpolation; down creates no containers.
+WORKER_HARNESS_DIR="$SCRIPT_DIR" $COMPOSE -f "$COMPOSE_FILE" \
+    -f "$SCRIPT_DIR/docker-compose.worker.yml" down -v
 echo "Live OBS instance torn down (containers and volumes removed)."
 echo "OBS source left at $OBS_SOURCE_DIR for reuse."

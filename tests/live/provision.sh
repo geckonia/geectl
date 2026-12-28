@@ -35,8 +35,10 @@
 #      a write will work.
 #   6. Prints the base URL for the harness (`GEECTL_LIVE_URL`).
 #
-# The worker is deliberately not started: no test builds a package, and
-# the worker needs a privileged container.
+# The worker is not started by default: no API test builds a
+# package, and the worker needs a privileged container. Jobs that
+# prove build results opt in with LIVE_WORKER (see below), which
+# loads docker-compose.worker.yml and starts one worker.
 #
 # Usage:
 #   OBS_SOURCE_DIR=/path/to/open-build-service bash tests/live/provision.sh
@@ -55,6 +57,11 @@
 #   cross-instance live test needs both stacks up. The second stack
 #   gets its own OBS checkout: the two backends mount the checkout,
 #   and sharing one between two running backends is unproven.)
+#   LIVE_WORKER=1 LIVE_ENABLE_DOD=1 bash tests/live/provision.sh
+#   (also start the privileged build worker -- one worker, one job,
+#   single host arch -- so build-result legs can be proven locally.
+#   LIVE_ENABLE_DOD lets the scheduler resolve a download-on-demand
+#   repository for the build. Off by default.)
 #   PROVISION_LOCK_TIMEOUT_SECONDS=30 bash tests/live/provision.sh
 #   (how long to wait when another provision.sh run is already
 #   working on the same checkout; default 1800)
@@ -144,6 +151,15 @@ fi
 if [ -n "${LIVE_CACHE:-}" ]; then
     COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.cache.yml")
     echo "Frontend build cache enabled (LIVE_CACHE is set)."
+fi
+# Opt-in build worker (see docker-compose.worker.yml): loaded only
+# when LIVE_WORKER is set, so default runs never start a privileged
+# container. The worker entry scripts live beside this script; the
+# override mounts that directory read-only.
+if [ -n "${LIVE_WORKER:-}" ]; then
+    export WORKER_HARNESS_DIR="$SCRIPT_DIR"
+    COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.worker.yml")
+    echo "Build worker enabled (LIVE_WORKER is set)."
 fi
 # CI-only download-on-demand payload cache (see
 # docker-compose.dod-cache.yml): when DOD_CACHE is set, the backend's
@@ -1883,6 +1899,21 @@ $COMPOSE "${COMPOSE_FILES[@]}" run --rm --no-deps \
 # boots instead of exiting on a missing database.
 echo "Starting backend and frontend ..."
 $COMPOSE "${COMPOSE_FILES[@]}" up -d backend frontend
+if [ -n "${LIVE_WORKER:-}" ]; then
+    echo "Starting build worker ..."
+    $COMPOSE "${COMPOSE_FILES[@]}" up -d worker
+    # The backend image's development sign keyring is owned by the
+    # frontend user, but signd runs as root: under rootless podman
+    # the ownership mapping leaves gpg-agent unable to use the
+    # secret key, every build sticks in `signing`, and the sign
+    # log shows "No secret key". Hand the keyring and phrases to
+    # root (the signd user) and migrate the legacy secring into
+    # gpg-agent's private-keys store, so signing works; proven by
+    # a build reaching `succeeded` instead of sticking in
+    # `signing`.
+    $COMPOSE "${COMPOSE_FILES[@]}" exec -T backend sh -c \
+        'chown -R root:root /root/.gnupg /root/.phrases && chmod 700 /root/.gnupg && gpg --homedir /root/.gnupg --batch --list-secret-keys >/dev/null'
+fi
 
 # The lock stays held through the readiness probes below: a
 # teardown starting now would tear the stack down while provision
@@ -1958,6 +1989,33 @@ until $COMPOSE "${COMPOSE_FILES[@]}" exec -T frontend ruby -r net/http -e 'begin
     sleep 10
 done
 echo "Backend is up."
+
+# The development backend does not start the download-on-demand
+# daemon: with LIVE_ENABLE_DOD the scheduler writes doddata entries,
+# but nothing fetches the repository metadata or base RPMs until
+# bs_dodup runs. Start it here (the local-build workflow used to
+# start it by hand after provisioning) and fail closed when it does
+# not stay up: exec -d returns once spawned, so a daemon dying at
+# once would otherwise surface only as a build timeout minutes
+# later. The lock file proves option parsing, log open and lock
+# acquisition; it survives a dead daemon, so the process is
+# checked too.
+if [ -n "${LIVE_ENABLE_DOD:-}" ]; then
+    echo "Starting download-on-demand daemon ..."
+    $COMPOSE "${COMPOSE_FILES[@]}" exec -d backend \
+        /obs/src/backend/bs_dodup --logfile /srv/obs/log/bs_dodup.log
+    dodup_deadline=$((SECONDS + 60))
+    until $COMPOSE "${COMPOSE_FILES[@]}" exec -T backend sh -c \
+        'test -f /srv/obs/run/bs_dodup.lock && ps aux | grep -q "[b]s_dodup"'; do
+        if [ "$SECONDS" -ge "$dodup_deadline" ]; then
+            echo "bs_dodup did not start within 60s" >&2
+            $COMPOSE "${COMPOSE_FILES[@]}" logs backend | tail -30 >&2
+            exit 1
+        fi
+        sleep 5
+    done
+    echo "Download-on-demand daemon is running."
+fi
 
 echo "Live OBS instance is up."
 echo "Base URL: $BASE_URL"

@@ -4,6 +4,7 @@
 # The disposable Gitea instance's token, written by tests/gitea/provision.sh
 # (0600). Never committed; removed by tests/gitea/teardown.sh.
 /tests/gitea/.gitea-token
+/tests/gitea/.gitea-token-*
 # The OBS source checkouts for the live instance (cloned by
 # tests/live/provision.sh, e.g. tests/live/obs-2 for a second
 # concurrent run). They are throwaway copies of the OBS
@@ -23,3 +24,4 @@ tests/live/dod-cache/
 # development-default credentials, 0600). Never committed; removed
 # by harness.sh down.
 /tests/consumer-harness/.env.local
+/tests/consumer-harness/.env.local.*

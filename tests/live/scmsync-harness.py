@@ -36,6 +36,10 @@ for a local run after provisioning both instances):
   the repo (default: GEECTL_GITEA_URL). On the shared compose
   network this is the Gitea container name, e.g.
   http://geectl-gitea-live:3000.
+- GITEA_CONTAINER_NAME: the stack's Gitea container name (default
+  geectl-gitea-live). A parallel stack provisions Gitea under its
+  own name (tests/gitea/provision.sh) and sets this plus
+  SCMSYNC_GITEA_URL=http://<name>:3000 to match.
 
 Setup shape (from the #23 sequenced plan):
 - Gitea repo: public, default branch main, created with
@@ -119,7 +123,8 @@ RUNDIR_PREFIX = "/tmp/scmsync-harness-"
 # The Gitea container on the shared compose network (see
 # tests/gitea/provision.sh): the only non-loopback host the
 # backend-facing URL may name.
-SCMSYNC_CONTAINER_NAME = "geectl-gitea-live"
+SCMSYNC_CONTAINER_NAME = os.environ.get(
+    "GITEA_CONTAINER_NAME", "geectl-gitea-live")
 
 
 def log(msg):
