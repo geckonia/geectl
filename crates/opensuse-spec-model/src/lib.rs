@@ -22,6 +22,14 @@
 //!   classification beside the `%`-token form, and the rpm
 //!   whitespace / macro-name predicates consumers
 //!   judge directive positions by.
+//! - [`baselibs`]: the literal `baselibs.conf` grammar —
+//!   the `mkbaselibs` directive model (naming, `block!`,
+//!   targets, dependency/scriptlet and shaping lines with
+//!   their sections and prefixes, unrecognised lines
+//!   recorded with their section) and the package-reference
+//!   grammar the source check judges, unjudged lines
+//!   reported with their reason. Generation, refusal, and
+//!   staleness policy stay in the consumers.
 //! - [`document`]: the line-indexed document model over
 //!   [`spec`]: every line classified with line number, byte
 //!   span, section and conditional context, comment blocks,
@@ -74,6 +82,7 @@
 //! assert_eq!(info.subpackages, ["foo-devel"]);
 //! ```
 
+pub mod baselibs;
 pub mod document;
 pub mod spec;
 pub mod text;

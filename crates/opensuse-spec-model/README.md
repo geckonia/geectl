@@ -8,8 +8,13 @@ definitions), the line-indexed document model with comment
 blocks, conditional context, and the macro-span contract plus
 the single-line tag/directive readers over the same line types
 (`document`, re-exported from `spec`), the one RPM version
-ordering and typed EVR (`version`), and the mixed-encoding
-text decoding the model reads through (`text`).
+ordering and typed EVR (`version`), the mixed-encoding
+text decoding the model reads through (`text`), and the
+literal `baselibs.conf` grammar (`baselibs`: the
+`mkbaselibs` directive model and the package-reference
+grammar, with unrecognised/unjudged lines recorded;
+generation, refusal, and staleness policy stay in the
+consumers).
 
 Model only, no validation rules: `opensuse-source-validator`
 depends on this crate and re-exports it, so model-only consumers

@@ -3282,7 +3282,34 @@ fn baselibs_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
             ],
         );
     };
-    let (references, mut skipped) = baselibs_references(text);
+    let mut references: Vec<(usize, String)> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for reference_line in opensuse_spec_model::baselibs::baselibs_package_references(text) {
+        use opensuse_spec_model::baselibs::{BaselibsReferenceLine, BaselibsUnjudgedReason};
+        match reference_line {
+            BaselibsReferenceLine::Reference(reference) => {
+                references.push((reference.line, reference.name));
+            }
+            BaselibsReferenceLine::Unjudged(unjudged) => {
+                let line_no = unjudged.line;
+                skipped.push(match unjudged.reason {
+                    BaselibsUnjudgedReason::PackageSegmentNamesNoPlainPackage => format!(
+                        "skipped: baselibs: baselibs.conf:{line_no}: the package segment names no plain package, so it was not judged"
+                    ),
+                    BaselibsUnjudgedReason::TokensAfterPackageSegment => format!(
+                        "skipped: baselibs: baselibs.conf:{line_no}: tokens after the package segment were not judged"
+                    ),
+                    BaselibsUnjudgedReason::NotPlainPackageName(token) => format!(
+                        "skipped: baselibs: baselibs.conf:{line_no}: {} is not a plain package name, so it was not judged",
+                        echo_spec_token(&token)
+                    ),
+                    BaselibsUnjudgedReason::MultiTokenLine => format!(
+                        "skipped: baselibs: baselibs.conf:{line_no}: a multi-token line outside the arch/targettype/targetarch/targetname directives was not judged"
+                    ),
+                });
+            }
+        }
+    }
     if references.is_empty() {
         return (Vec::new(), skipped);
     }
@@ -3308,108 +3335,6 @@ fn baselibs_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
         ));
     }
     (findings, skipped)
-}
-
-/// The package references of a `baselibs.conf` text, with
-/// 1-based line numbers, and the skipped lines for shapes this
-/// check does not judge. See [`BaselibsValidator`] for the
-/// judged shapes.
-fn baselibs_references(text: &str) -> (Vec<(usize, String)>, Vec<String>) {
-    // A single initial UTF-8 BOM is an encoding marker, not
-    // part of the first line, as in the `_service` parser.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut references = Vec::new();
-    let mut skipped = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let line_no = index + 1;
-        // An indented line is a directive for the package named
-        // above it; it references no built package itself.
-        if line.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        // A trailing comment is not part of the reference: a
-        // package name carries no `#`.
-        let code = match trimmed.find(" #") {
-            Some(at) => trimmed[..at].trim_end(),
-            None => trimmed,
-        };
-        let tokens: Vec<&str> = code.split_whitespace().collect();
-        let Some(first) = tokens.first() else {
-            continue;
-        };
-        if matches!(*first, "arch" | "targettype" | "targetarch" | "targetname") {
-            // Configuration, not a reference — except every
-            // `package <name>` segment, each naming a package
-            // the directive configures; a second segment is
-            // judged like the first, never silently passed
-            // behind it.
-            let mut covered = vec![false; tokens.len()];
-            let mut first_segment = None;
-            for (at, token) in tokens.iter().enumerate() {
-                if *token != "package" {
-                    continue;
-                }
-                first_segment.get_or_insert(at);
-                covered[at] = true;
-                if at + 1 < tokens.len() {
-                    covered[at + 1] = true;
-                }
-                match tokens.get(at + 1) {
-                    Some(name) if is_package_name_shape(name) => {
-                        references.push((line_no, name.to_string()));
-                    }
-                    _ => skipped.push(format!(
-                        "skipped: baselibs: baselibs.conf:{line_no}: the package segment names no plain package, so it was not judged"
-                    )),
-                }
-            }
-            // A bare token after the first segment belongs to
-            // no segment and is no configuration this check
-            // judges: report the line skipped rather than pass
-            // the tail silently; the segments above are still
-            // judged.
-            if let Some(first) = first_segment
-                && covered[first..].iter().any(|covered| !covered)
-            {
-                skipped.push(format!(
-                    "skipped: baselibs: baselibs.conf:{line_no}: tokens after the package segment were not judged"
-                ));
-            }
-            continue;
-        }
-        if tokens.len() == 1 {
-            let name = first.strip_prefix('+').unwrap_or(first);
-            if is_package_name_shape(name) {
-                references.push((line_no, name.to_string()));
-            } else {
-                skipped.push(format!(
-                    "skipped: baselibs: baselibs.conf:{line_no}: {} is not a plain package name, so it was not judged",
-                    echo_spec_token(first)
-                ));
-            }
-        } else {
-            skipped.push(format!(
-                "skipped: baselibs: baselibs.conf:{line_no}: a multi-token line outside the arch/targettype/targetarch/targetname directives was not judged"
-            ));
-        }
-    }
-    (references, skipped)
-}
-
-/// Whether a token is shaped like a plain package name: the
-/// RPM name characters, no macro, placeholder, path, or quote
-/// a judge would have to guess at.
-fn is_package_name_shape(name: &str) -> bool {
-    name.chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '~' | '^'))
 }
 
 impl SourceValidator for BaselibsValidator {
