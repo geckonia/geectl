@@ -3249,7 +3249,8 @@ fn built_packages(view: &EffectivePackage) -> BuiltPackages {
 /// lines are ignored; indented or prefixed directive, filter,
 /// and `block!` lines name no built package, and header
 /// configuration naming no package (prefixes alone, the
-/// `arch <src> <dst>` pair, a `targetname` template) is not a
+/// `arch <src> <dst>` pair, a `targetname` template, a
+/// `targets` declaration) is not a
 /// reference. Anything else — a multi-token line naming no
 /// plain package, a placeholder or macro name — is reported
 /// skipped with its line, never silently passed and never
