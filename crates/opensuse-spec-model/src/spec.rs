@@ -5,6 +5,10 @@
 //! lines. First occurrence wins for the tags; a value is the rest
 //! of the line, trimmed, macros left as-is.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use crate::text::has_suffix_ci;
 
 /// The single-line tag/directive readers and their line
@@ -3308,31 +3312,38 @@ fn subpackage_name(main: &str, args: &[&str]) -> Option<String> {
 /// parameter against an archive name through it — the service
 /// expands the value the same way, so the refusal must too.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    glob_here(&pat, 0, &txt, 0)
+    // The ascii shape every file name carries matches on
+    // bytes with no allocation; anything else matches on
+    // characters, one `?` per character either way.
+    if pattern.is_ascii() && text.is_ascii() {
+        glob_here(pattern.as_bytes(), 0, text.as_bytes(), 0)
+    } else {
+        let pat: Vec<char> = pattern.chars().collect();
+        let txt: Vec<char> = text.chars().collect();
+        glob_here(&pat, 0, &txt, 0)
+    }
 }
 
 /// The index just past the `]` closing the `[...]` class starting
 /// at `pat[start]`, or `None` when the class never closes — an
 /// unterminated `[` is a literal `[`, not a class.
-fn class_end(pat: &[char], start: usize) -> Option<usize> {
+fn class_end<T: Copy + PartialEq + From<u8>>(pat: &[T], start: usize) -> Option<usize> {
     let mut i = start + 1;
-    if i < pat.len() && (pat[i] == '!' || pat[i] == '^') {
+    if i < pat.len() && (pat[i] == T::from(b'!') || pat[i] == T::from(b'^')) {
         i += 1;
     }
     // A `]` first is a literal member, not the closer.
-    if i < pat.len() && pat[i] == ']' {
+    if i < pat.len() && pat[i] == T::from(b']') {
         i += 1;
     }
     while i < pat.len() {
         // A `\` quotes the next character: an escaped `]` is a
         // literal member, never the closer.
-        if pat[i] == '\\' {
+        if pat[i] == T::from(b'\\') {
             i += 2;
             continue;
         }
-        if pat[i] == ']' {
+        if pat[i] == T::from(b']') {
             return Some(i + 1);
         }
         i += 1;
@@ -3343,8 +3354,8 @@ fn class_end(pat: &[char], start: usize) -> Option<usize> {
 /// One member of a `[...]` class at `pat[*i]`, advancing past
 /// it: a `\` quotes the next character, so `\-` is a literal `-`
 /// and `\]` a literal `]` — never a range operator or the closer.
-fn class_member(pat: &[char], i: &mut usize) -> char {
-    if pat[*i] == '\\' && *i + 1 < pat.len() {
+fn class_member<T: Copy + PartialEq + From<u8>>(pat: &[T], i: &mut usize) -> T {
+    if pat[*i] == T::from(b'\\') && *i + 1 < pat.len() {
         *i += 2;
         pat[*i - 1]
     } else {
@@ -3357,9 +3368,14 @@ fn class_member(pat: &[char], i: &mut usize) -> char {
 /// Whether `c` is a member of the `[...]` class spanning
 /// `pat[start..end]` (`end` is the index just past the closing
 /// `]`): ranges, `!`/`^` negation, a `-` at either end literal.
-fn class_matches(pat: &[char], start: usize, end: usize, c: char) -> bool {
+fn class_matches<T: Copy + PartialEq + PartialOrd + From<u8>>(
+    pat: &[T],
+    start: usize,
+    end: usize,
+    c: T,
+) -> bool {
     let mut i = start + 1;
-    let negated = if i < end && (pat[i] == '!' || pat[i] == '^') {
+    let negated = if i < end && (pat[i] == T::from(b'!') || pat[i] == T::from(b'^')) {
         i += 1;
         true
     } else {
@@ -3370,7 +3386,7 @@ fn class_matches(pat: &[char], start: usize, end: usize, c: char) -> bool {
         // A `]` first is a literal member; past that point a `]`
         // would have closed the class, so none appears here.
         let lo = class_member(pat, &mut i);
-        if i < end - 1 && pat[i] == '-' && i + 1 < end - 1 {
+        if i < end - 1 && pat[i] == T::from(b'-') && i + 1 < end - 1 {
             // `x-y`: a range, the closer excluded as the high end.
             i += 1;
             let hi = class_member(pat, &mut i);
@@ -3389,15 +3405,19 @@ fn class_matches(pat: &[char], start: usize, end: usize, c: char) -> bool {
 /// `[...]`, 0 when the pattern at `pi` does not match `c`. A `*`
 /// never matches here — it falls through to the star branch — and
 /// an unterminated `[` is a literal `[`.
-fn single_match_len(pat: &[char], pi: usize, c: char) -> usize {
+fn single_match_len<T: Copy + PartialEq + PartialOrd + From<u8>>(
+    pat: &[T],
+    pi: usize,
+    c: T,
+) -> usize {
     // A `\` quotes the next pattern character: `\*` is a literal
     // `*`, `\[` a literal `[` — never a wildcard or a class.
-    if pat[pi] == '\\' && pi + 1 < pat.len() {
+    if pat[pi] == T::from(b'\\') && pi + 1 < pat.len() {
         return if pat[pi + 1] == c { 2 } else { 0 };
     }
     // A terminated `[...]` class is tried before the literal: a
     // literal `[` only ever matches an unterminated `[`.
-    if pat[pi] == '[' {
+    if pat[pi] == T::from(b'[') {
         if let Some(end) = class_end(pat, pi) {
             if class_matches(pat, pi, end, c) {
                 return end - pi;
@@ -3405,12 +3425,12 @@ fn single_match_len(pat: &[char], pi: usize, c: char) -> usize {
             return 0;
         }
         // Unterminated `[`: literal.
-        if c == '[' {
+        if c == T::from(b'[') {
             return 1;
         }
         return 0;
     }
-    if pat[pi] == '?' || (pat[pi] != '*' && pat[pi] == c) {
+    if pat[pi] == T::from(b'?') || (pat[pi] != T::from(b'*') && pat[pi] == c) {
         return 1;
     }
     0
@@ -3419,7 +3439,12 @@ fn single_match_len(pat: &[char], pi: usize, c: char) -> usize {
 /// Iterative `*`/`?`/`[...]` glob, linear in the text per star: the
 /// recursive version backtracked over every split per `*`
 /// (exponential worst case).
-fn glob_here(pat: &[char], mut pi: usize, txt: &[char], mut ti: usize) -> bool {
+fn glob_here<T: Copy + PartialEq + PartialOrd + From<u8>>(
+    pat: &[T],
+    mut pi: usize,
+    txt: &[T],
+    mut ti: usize,
+) -> bool {
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0;
     while ti < txt.len() {
@@ -3434,8 +3459,8 @@ fn glob_here(pat: &[char], mut pi: usize, txt: &[char], mut ti: usize) -> bool {
                 continue;
             }
         }
-        if pi < pat.len() && pat[pi] == '*' {
-            while pi < pat.len() && pat[pi] == '*' {
+        if pi < pat.len() && pat[pi] == T::from(b'*') {
+            while pi < pat.len() && pat[pi] == T::from(b'*') {
                 pi += 1;
             }
             star_pi = Some(pi);
@@ -3448,7 +3473,7 @@ fn glob_here(pat: &[char], mut pi: usize, txt: &[char], mut ti: usize) -> bool {
             return false;
         }
     }
-    while pi < pat.len() && pat[pi] == '*' {
+    while pi < pat.len() && pat[pi] == T::from(b'*') {
         pi += 1;
     }
     pi == pat.len()
@@ -3492,6 +3517,13 @@ fn url_basename(value: &str) -> &str {
 /// only in the pinning: the expanded matcher expands `%{name}`/
 /// `%{version}` to the spec's values, this one wildcards them.
 pub fn source_value_matches(value: &str, file: &str) -> bool {
+    glob_match(&source_value_glob_pattern(value), file)
+}
+
+/// The glob pattern a `Source:`/`Patch:` value matches
+/// through, derived once so a value judged against many
+/// files derives it once, not per file.
+fn source_value_glob_pattern(value: &str) -> String {
     let base = url_basename(value);
     let normalized = expand_known_macros(base, None, None);
     let mut pattern = String::new();
@@ -3524,8 +3556,7 @@ pub fn source_value_matches(value: &str, file: &str) -> bool {
     // placeholder (see [`expand_known_macros`]): restore the literal
     // `%` now that no `%{...}` is left to turn into `*`, so the
     // escaped text matches literally instead of through the glob.
-    let pattern = pattern.replace(ESCAPED_PERCENT, "%");
-    glob_match(&pattern, file)
+    pattern.replace(ESCAPED_PERCENT, "%")
 }
 
 /// Expand the macros the spec itself pins — `%{name}`/`%name` and
@@ -3703,8 +3734,293 @@ pub fn source_value_matches_expanded(
     name: Option<&str>,
     version: Option<&str>,
 ) -> bool {
+    source_value_matcher(value, name, version).matches(file)
+}
+
+/// One `Source:`/`Patch:` value with its glob pattern
+/// derived: the entry side of the source-files cross-check,
+/// matched against a [`SourceFileIndex`] so thousands of
+/// entries against thousands of files stay near-linear
+/// instead of deriving a pattern per entry/file pair.
+/// Doc-hidden seam, not stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceValueMatcher {
+    pattern: String,
+}
+
+/// Derive the matcher for one entry value with the spec's
+/// own `Name:`/`Version:` pinned, exactly as
+/// [`source_value_matches_expanded`] judges it.
+#[doc(hidden)]
+pub fn source_value_matcher(
+    value: &str,
+    name: Option<&str>,
+    version: Option<&str>,
+) -> SourceValueMatcher {
     let expanded = expand_known_macros(value, name, version);
-    source_value_matches(&expanded, file)
+    SourceValueMatcher {
+        pattern: source_value_glob_pattern(&expanded),
+    }
+}
+
+impl SourceValueMatcher {
+    /// Whether the entry names `file`.
+    pub fn matches(&self, file: &str) -> bool {
+        glob_match(&self.pattern, file)
+    }
+
+    /// The derived glob pattern.
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+}
+
+/// The matcher for the `.obscpio` archive a tarball entry
+/// resolves through, or `None` when the entry names no
+/// tarball a buildtime service generates. The caller gates
+/// on the package carrying a `_service` file, exactly as
+/// [`resolves_via_obscpio`] does. Doc-hidden seam.
+#[doc(hidden)]
+pub fn obscpio_probe_matcher(
+    value: &str,
+    name: Option<&str>,
+    version: Option<&str>,
+) -> Option<SourceValueMatcher> {
+    let base = url_basename(value);
+    let suffix = TARBALL_SUFFIXES
+        .iter()
+        .find(|suffix| has_suffix_ci(base, suffix))?;
+    let stem = &base[..base.len() - suffix.len()];
+    Some(source_value_matcher(
+        &format!("{stem}.obscpio"),
+        name,
+        version,
+    ))
+}
+
+/// The file side of the source-files cross-check, indexed
+/// for entry matching: a literal pattern reads the exact
+/// map, a wildcard pattern reads only the files sharing
+/// its literal prefix or suffix, and a pattern with neither
+/// scans with its longest literal segment as the filter.
+/// Matching indices cache by pattern, so repeated entries
+/// match once. Doc-hidden seam, not stable API.
+#[doc(hidden)]
+pub struct SourceFileIndex<'a> {
+    files: &'a [String],
+    exact: HashMap<&'a str, Vec<usize>>,
+    /// File indices sorted by name, for prefix ranges.
+    sorted: Vec<usize>,
+    /// Reversed names with their file index, sorted, for
+    /// suffix ranges.
+    reversed: Vec<(String, usize)>,
+    cache: RefCell<HashMap<String, Rc<Vec<usize>>>>,
+}
+
+impl<'a> SourceFileIndex<'a> {
+    pub fn new(files: &'a [String]) -> Self {
+        let mut exact: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, file) in files.iter().enumerate() {
+            exact.entry(file.as_str()).or_default().push(index);
+        }
+        let mut sorted: Vec<usize> = (0..files.len()).collect();
+        sorted.sort_by(|&a, &b| files[a].cmp(&files[b]));
+        let mut reversed: Vec<(String, usize)> = files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| (file.chars().rev().collect(), index))
+            .collect();
+        reversed.sort();
+        SourceFileIndex {
+            files,
+            exact,
+            sorted,
+            reversed,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The indices of the files the entry names.
+    pub fn matching(&self, matcher: &SourceValueMatcher) -> Rc<Vec<usize>> {
+        if let Some(cached) = self.cache.borrow().get(matcher.pattern()) {
+            return Rc::clone(cached);
+        }
+        let matching = Rc::new(self.compute_matching(matcher.pattern()));
+        self.cache
+            .borrow_mut()
+            .insert(matcher.pattern().to_string(), Rc::clone(&matching));
+        matching
+    }
+
+    /// Whether the entry names any file in the index.
+    pub fn any_match(&self, matcher: &SourceValueMatcher) -> bool {
+        !self.matching(matcher).is_empty()
+    }
+
+    fn compute_matching(&self, pattern: &str) -> Vec<usize> {
+        if let Some(literal) = pattern_literal(pattern) {
+            return self
+                .exact
+                .get(literal.as_str())
+                .cloned()
+                .unwrap_or_default();
+        }
+        if pattern.bytes().all(|b| b == b'*') {
+            return (0..self.files.len()).collect();
+        }
+        let prefix = pattern_literal_prefix(pattern);
+        let suffix = pattern_literal_suffix(pattern);
+        let prefix_range = (!prefix.is_empty()).then(|| {
+            let start = self
+                .sorted
+                .partition_point(|&index| self.files[index].as_str() < prefix.as_str());
+            let end = self.sorted.partition_point(|&index| {
+                let name = self.files[index].as_str();
+                name < prefix.as_str() || name.starts_with(prefix.as_str())
+            });
+            start..end
+        });
+        let suffix_range = (!suffix.is_empty()).then(|| {
+            let reversed_prefix: String = suffix.chars().rev().collect();
+            let start = self
+                .reversed
+                .partition_point(|(name, _)| name.as_str() < reversed_prefix.as_str());
+            let end = self.reversed.partition_point(|(name, _)| {
+                name.as_str() < reversed_prefix.as_str()
+                    || name.starts_with(reversed_prefix.as_str())
+            });
+            start..end
+        });
+        // The smaller candidate range verifies; a pattern
+        // with no literal end scans with its longest
+        // literal segment as the filter.
+        let candidates: Vec<usize> = match (prefix_range, suffix_range) {
+            (Some(prefix), Some(suffix)) if suffix.len() < prefix.len() => self.reversed[suffix]
+                .iter()
+                .map(|&(_, index)| index)
+                .collect(),
+            (Some(prefix), _) => self.sorted[prefix].to_vec(),
+            (None, Some(suffix)) => self.reversed[suffix]
+                .iter()
+                .map(|&(_, index)| index)
+                .collect(),
+            (None, None) => {
+                let segment = pattern_longest_literal_segment(pattern);
+                return self
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, file)| {
+                        (segment.is_empty() || file.contains(segment.as_str()))
+                            && glob_match(pattern, file)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+            }
+        };
+        candidates
+            .into_iter()
+            .filter(|&index| glob_match(pattern, &self.files[index]))
+            .collect()
+    }
+}
+
+/// The literal file name a pattern names exactly, with
+/// glob escapes resolved, or `None` when the pattern
+/// carries a wildcard or class.
+fn pattern_literal(pattern: &str) -> Option<String> {
+    let mut literal = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => literal.push(chars.next().unwrap_or('\\')),
+            '*' | '?' | '[' => return None,
+            _ => literal.push(c),
+        }
+    }
+    Some(literal)
+}
+
+/// The literal text a pattern starts with, before its
+/// first wildcard or class, escapes resolved: every file
+/// it matches starts with this text.
+fn pattern_literal_prefix(pattern: &str) -> String {
+    let mut prefix = String::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => prefix.push(chars.next().unwrap_or('\\')),
+            '*' | '?' | '[' => break,
+            _ => prefix.push(c),
+        }
+    }
+    prefix
+}
+
+/// The literal text a pattern ends with, after its last
+/// wildcard or class, escapes resolved: every file it
+/// matches ends with this text.
+fn pattern_literal_suffix(pattern: &str) -> String {
+    let mut suffix_start = 0;
+    let mut chars = pattern.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '*' | '?' | '[' | ']' => suffix_start = at + c.len_utf8(),
+            _ => {}
+        }
+    }
+    pattern_literal(&pattern[suffix_start..]).unwrap_or_default()
+}
+
+/// The longest literal run inside a pattern, escapes
+/// resolved: every file it matches contains this text. A
+/// class interior is no literal run — a file matching
+/// `*[abc]*` contains one of the letters, never the
+/// class text — and an unterminated `[` is literal.
+fn pattern_longest_literal_segment(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut longest = String::new();
+    let mut current = String::new();
+    let flush = |current: &mut String, longest: &mut String| {
+        if current.len() > longest.len() {
+            *longest = std::mem::take(current);
+        } else {
+            current.clear();
+        }
+    };
+    let mut at = 0;
+    while at < chars.len() {
+        match chars[at] {
+            '\\' => {
+                current.push(chars.get(at + 1).copied().unwrap_or('\\'));
+                at += 2;
+            }
+            '*' | '?' => {
+                flush(&mut current, &mut longest);
+                at += 1;
+            }
+            '[' => match class_end(&chars, at) {
+                Some(end) => {
+                    flush(&mut current, &mut longest);
+                    at = end;
+                }
+                None => {
+                    current.push('[');
+                    at += 1;
+                }
+            },
+            c => {
+                current.push(c);
+                at += 1;
+            }
+        }
+    }
+    flush(&mut current, &mut longest);
+    longest
 }
 
 /// The tarball suffixes a source directory may carry: a plain
@@ -3752,19 +4068,13 @@ pub fn resolves_via_obscpio(
     if !files.iter().any(|file| file == "_service") {
         return false;
     }
-    let base = url_basename(value);
-    let Some(suffix) = TARBALL_SUFFIXES
-        .iter()
-        .find(|suffix| has_suffix_ci(base, suffix))
-    else {
+    let Some(matcher) = obscpio_probe_matcher(value, name, version) else {
         return false;
     };
-    let stem = &base[..base.len() - suffix.len()];
-    let probe = format!("{stem}.obscpio");
     files
         .iter()
         .filter(|file| file.ends_with(".obscpio"))
-        .any(|file| source_value_matches_expanded(&probe, file, name, version))
+        .any(|file| matcher.matches(file))
 }
 
 #[cfg(test)]
@@ -4717,6 +5027,64 @@ mod tests {
         let file = "x".repeat(200) + "-1.0.tar.gz";
         assert!(source_value_matches(&value, &file));
         assert!(!source_value_matches(&value, "other-2.0.tar.gz"));
+    }
+
+    #[test]
+    fn source_file_index_matches_the_pairwise_reading() {
+        // Every pattern shape the index accelerates —
+        // literal, prefix, suffix, class, segment scan,
+        // all-wildcard — names exactly the files the
+        // pairwise matcher names.
+        let files: Vec<String> = [
+            "foo-1.0.tar.gz",
+            "foo-2.0.tar.gz",
+            "bar-1.0.tar.gz",
+            "foo.patch",
+            "fix-crash.patch",
+            "README.md",
+            "foo-%{version}.tar.gz",
+            "a1.txt",
+            "a2.txt",
+            "ab.txt",
+            "a",
+            "xbx",
+        ]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+        let index = SourceFileIndex::new(&files);
+        for value in [
+            "foo-1.0.tar.gz",
+            "%{name}-%{version}.tar.gz",
+            "%{name}-%{other}.tar.gz",
+            "foo-%{version}.tar.gz",
+            "foo-%%{version}.tar.gz",
+            "%{other}.patch",
+            "%.patch",
+            "%{other}",
+            "a?.txt",
+            "a[12].txt",
+            "a[!1].txt",
+            "*[abc]*",
+            "?[a-c]?",
+            "https://example.com/foo-1.0.tar.gz?download=1",
+            "missing.tar.gz",
+        ] {
+            let matcher = source_value_matcher(value, Some("foo"), Some("1.0"));
+            let mut indexed: Vec<&str> = index
+                .matching(&matcher)
+                .iter()
+                .map(|&at| files[at].as_str())
+                .collect();
+            indexed.sort_unstable();
+            let mut pairwise: Vec<&str> = files
+                .iter()
+                .filter(|file| source_value_matches_expanded(value, file, Some("foo"), Some("1.0")))
+                .map(|file| file.as_str())
+                .collect();
+            pairwise.sort_unstable();
+            assert_eq!(indexed, pairwise, "{value}");
+        }
     }
 
     #[test]

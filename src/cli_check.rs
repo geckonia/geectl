@@ -54,7 +54,7 @@
 
 use crate::auth::EnvObsAuth;
 use crate::changelog::files::needs_no_source_line;
-use crate::changelog::spec::{parse_spec, resolves_via_obscpio, source_value_matches_expanded};
+use crate::changelog::spec::parse_spec;
 use crate::cli_arms::obs_endpoint;
 use crate::debug::Debug;
 use crate::download::contained_dest;
@@ -70,7 +70,7 @@ use crate::rpm::{
 use crate::text::has_suffix_ci;
 use crate::validators::{
     DirCommitted, ListingCommitted, SourceEntry, UrlSourceReport, UrlSourceStatus,
-    check_url_sources, invalid_filename,
+    check_url_sources, invalid_filename, source_entry_matches,
 };
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -497,21 +497,15 @@ fn source_files(
     // naming one version while another is committed fails. A Source:
     // naming the tarball a buildtime service generates from a
     // committed `.obscpio` resolves against that archive instead.
+    // Every committed source file is referenced by an entry, with
+    // the same pinning: a file carrying another version than the spec
+    // names is unreferenced, and its Source: is missing — the two
+    // findings describe one drift from both sides. Both directions
+    // mark in one indexed pass, the registry validator's own.
+    let has_service_file = files.iter().any(|file| file == "_service");
+    let (resolved, named) = source_entry_matches(&entries, &files, has_service_file);
     let mut missing: Vec<MissingSource> = Vec::new();
-    for entry in &entries {
-        let resolves = files.iter().any(|file| {
-            source_value_matches_expanded(
-                &entry.value,
-                file,
-                entry.name.as_deref(),
-                entry.version.as_deref(),
-            )
-        }) || resolves_via_obscpio(
-            &entry.value,
-            entry.name.as_deref(),
-            entry.version.as_deref(),
-            &files,
-        );
+    for (entry, resolves) in entries.iter().zip(&resolved) {
         if !resolves {
             missing.push(MissingSource {
                 spec: entry.spec.clone(),
@@ -520,25 +514,13 @@ fn source_files(
             });
         }
     }
-    // Every committed source file is referenced by an entry, with
-    // the same pinning: a file carrying another version than the spec
-    // names is unreferenced, and its Source: is missing — the two
-    // findings describe one drift from both sides.
     let mut unreferenced: Vec<String> = Vec::new();
-    for file in &files {
+    for (file, named) in files.iter().zip(&named) {
         if needs_no_source_line(file) || invalid_filename(file) {
             // An invalid name already refused above; the
             // unreferenced voice would only repeat it.
             continue;
         }
-        let named = entries.iter().any(|entry| {
-            source_value_matches_expanded(
-                &entry.value,
-                file,
-                entry.name.as_deref(),
-                entry.version.as_deref(),
-            )
-        });
         if !named {
             unreferenced.push(file.clone());
         }
