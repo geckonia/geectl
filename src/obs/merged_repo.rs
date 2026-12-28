@@ -448,10 +448,10 @@ fn parse_source_rpm(value: &str) -> Result<RepoSource, String> {
 }
 
 /// Whether a capability name is well-formed for the
-/// `name [operator EVR]` spelling: a valid component whose
-/// parentheses balance, with no whitespace anywhere in a
-/// non-rich name and no operator spelling at parenthesis
-/// depth zero. A rich dependency is the whole name
+/// `name [operator EVR]` spelling: a valid component with
+/// no whitespace anywhere in a non-rich name and no
+/// operator spelling at parenthesis depth zero. A rich
+/// dependency is the whole name
 /// parenthesised — `(bash or zsh)`, `(foo >= 1.0 or bar)` —
 /// and legitimately carries spaces and operators inside the
 /// parentheses. A parenthesised non-rich name
@@ -460,10 +460,23 @@ fn parse_source_rpm(value: &str) -> Result<RepoSource, String> {
 /// operator spelling inside the parentheses
 /// (`font(:lang=aa)`, as real Tumbleweed primary metadata
 /// provides): the parentheses delimit it, so the emitted
-/// string still parses as that one capability. Whitespace
-/// anywhere in a non-rich name, or an operator at depth
-/// zero, would make the emitted string parse as a different
-/// capability.
+/// string still parses as that one capability. Plain-name
+/// parentheses need not balance: real primary metadata
+/// provides fragments in both directions
+/// (`4-compute-module.txt)`,
+/// `firmware(brcm/brcmfmac43241b4-sdio.Intel`,
+/// `locale(texlive-asternote-doc:en`), and a plain name is
+/// one whitespace-free token either way, so balance does
+/// not affect the parse. The operator gate uses signed
+/// depth, though: an operator is inside a qualifier only
+/// at signed depth above zero, so a fragment that closes
+/// before it opens (`a)(=1`) does not reopen one and its
+/// operator stays refused, while one-direction fragments
+/// and an operator in a never-closed qualifier
+/// (`foo(bar=1`) stay accepted. Whitespace anywhere in a
+/// non-rich name, or an operator at signed depth zero or
+/// below, would make the emitted string parse as a
+/// different capability.
 fn valid_capability_name(name: &str) -> bool {
     if !valid_component(name) {
         return false;
@@ -489,22 +502,22 @@ fn valid_capability_name(name: &str) -> bool {
         }
         return depth == 0 && name.len() > 2;
     }
-    let mut depth = 0usize;
+    // Signed depth: unbalanced plain-name parentheses are
+    // real metadata, not ambiguity, and depth need not
+    // return to zero — but an unmatched close counts
+    // against a later open, so only an operator at signed
+    // depth above zero is inside a qualifier.
+    let mut depth = 0isize;
     for ch in name.chars() {
         match ch {
-            '(' => depth += 1,
-            ')' => {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-            }
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
             _ if ch.is_whitespace() => return false,
-            _ if depth == 0 && matches!(ch, '<' | '>' | '=') => return false,
+            _ if depth <= 0 && matches!(ch, '<' | '>' | '=') => return false,
             _ => {}
         }
     }
-    depth == 0
+    true
 }
 
 /// Whether an EVR string is well-formed: an optional numeric
@@ -3457,7 +3470,6 @@ mod tests {
         assert!(format_capability("foo<2", Some("EQ"), None, Some("1"), None).is_err());
         assert!(format_capability("perl(Foo Bar)", None, None, None, None).is_err());
         assert!(format_capability("(bash or zsh", None, None, None, None).is_err());
-        assert!(format_capability("bash)", None, None, None, None).is_err());
         // Parenthesised non-rich names, sonames, and file names
         // stay valid, as does a rich expression carrying
         // operators inside the parentheses.
@@ -3485,7 +3497,54 @@ mod tests {
         assert!(!valid_capability_string("font(:lang=aa)=1"));
         assert!(format_capability("foo(bar)=1", None, None, None, None).is_err());
         assert!(format_capability("foo(bar>=1)baz<2", None, None, None, None).is_err());
-        assert!(format_capability("foo(bar(baz=1)", None, None, None, None).is_err());
+        // Unbalanced plain-name parentheses are real
+        // Tumbleweed primary metadata, in both directions:
+        // firmware and locale provides fragments. The name
+        // stays one token, so it parses as that capability;
+        // an operator after an unbalanced close is still at
+        // depth zero and stays malformed.
+        for name in [
+            "4-compute-module.txt)",
+            "de)",
+            "firmware(brcm/brcmfmac43241b4-sdio.Intel",
+            "locale(texlive-asternote-doc:en",
+        ] {
+            assert_eq!(
+                format_capability(name, None, None, None, None).unwrap(),
+                name
+            );
+            assert!(valid_capability_string(name));
+            assert!(valid_capability_string(&format!("{name} = 1")));
+        }
+        assert!(format_capability("4-compute-module.txt)=1", None, None, None, None).is_err());
+        assert!(!valid_capability_string("4-compute-module.txt)=1"));
+        // The operator gate uses signed depth: a fragment
+        // that closes before it opens does not reopen a
+        // qualifier, so an operator after the reopening
+        // parenthesis is still at depth zero and refused.
+        // Real fragments are one-direction (only closes or
+        // only opens, as above) and stay accepted.
+        for name in ["a)(=1", "foo)bar(=1", "))foo((=1"] {
+            assert!(
+                format_capability(name, None, None, None, None).is_err(),
+                "{name}"
+            );
+            assert!(!valid_capability_string(name), "{name}");
+        }
+        // An operator inside a genuinely opened, never-closed
+        // qualifier is accepted deliberately: it is the
+        // `font(:lang=aa)` shape minus the closing
+        // parenthesis, the same one-direction fragment class
+        // as `firmware(brcm/...`, and signed depth is
+        // positive at the operator, so the name stays one
+        // unambiguous token.
+        for name in ["foo(bar=1", "foo(bar(baz=1)"] {
+            assert_eq!(
+                format_capability(name, None, None, None, None).unwrap(),
+                name
+            );
+            assert!(valid_capability_string(name), "{name}");
+        }
         assert_eq!(
             format_capability("libc.so.6()(64bit)", None, None, None, None).unwrap(),
             "libc.so.6()(64bit)"
