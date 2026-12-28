@@ -23,8 +23,10 @@
 
 use std::collections::HashMap;
 
+use crate::document::scan_line_openers;
 use crate::spec::{
-    SectionKind, parse_macro_definition, parse_macro_definition_argument, parse_macro_undefinition,
+    SectionKind, consume_macro_number, parse_macro_definition, parse_macro_definition_argument,
+    parse_macro_undefinition,
 };
 
 /// The first token of a spec tag value: whitespace ends
@@ -87,25 +89,46 @@ fn spec_keyword_name(line: &str, keyword: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// One `Tag:` spec line as present or not: `None` when the
-/// line does not carry the tag, `Some(None)` when the tag
-/// stands present but empty (a comment-only value is empty),
-/// `Some(Some(value))` for the first token after the tag.
-/// The tag matches ASCII-casefolded and a trailing comment
-/// is not part of the value. Present-empty must stay
-/// distinguishable from absent: an empty `Epoch:` is
-/// malformed, never an absent epoch 0.
-fn spec_tag_presence(line: &str, tag: &str) -> Option<Option<String>> {
-    let trimmed = line.trim_ascii_start();
-    let rest = strip_ascii_case_prefix(trimmed, tag)?;
-    let value = spec_value_token(rest);
-    Some((!value.is_empty()).then(|| value.to_string()))
+/// The text after one tag's colon: `None` when the line
+/// does not carry the tag, `Some(None)` when it carries it
+/// in a shape this reader refuses to judge (exotic
+/// whitespace before the colon, which rpm rejects as an
+/// unknown tag -- present, never absent), and
+/// `Some(Some(rest))` for the text after the colon. The
+/// tag name matches ASCII-casefolded and ASCII whitespace
+/// may stand before the colon (`Version : 1.0`), the same
+/// rule the spec tag reader uses; junk between the name
+/// and the colon (`Versions:`, `Version 1:`) is not the
+/// tag.
+fn tag_colon_rest<'a>(trimmed: &'a str, name: &str) -> Option<Option<&'a str>> {
+    let rest = strip_ascii_case_prefix(trimmed, name)?;
+    let after = rest.trim_ascii_start();
+    if let Some(value) = after.strip_prefix(':') {
+        return Some(Some(value));
+    }
+    let exotic = after.trim_start();
+    (exotic.len() != after.len() && exotic.starts_with(':')).then_some(None)
 }
 
-/// The value of one `Tag:` spec line, `None` when the line
-/// does not carry the tag or carries it empty.
-fn spec_tag_line(line: &str, tag: &str) -> Option<String> {
-    spec_tag_presence(line, tag).flatten()
+/// One `Tag:` spec line as present or not: `None` when the
+/// line does not carry the tag, `Some(None)` when the tag
+/// stands present but empty (a comment-only value is empty)
+/// or in a refused shape, `Some(Some(value))` for the
+/// first token after the tag. The tag matches
+/// ASCII-casefolded, whitespace may stand before the
+/// colon, and a trailing comment is not part of the
+/// value. Present-empty must stay distinguishable from
+/// absent: an empty `Epoch:` is malformed, never an
+/// absent epoch 0.
+fn spec_tag_presence(line: &str, tag: &str) -> Option<Option<String>> {
+    let trimmed = line.trim_ascii_start();
+    let name = tag.strip_suffix(':').unwrap_or(tag);
+    let rest = match tag_colon_rest(trimmed, name)? {
+        Some(rest) => rest,
+        None => return Some(None),
+    };
+    let value = spec_value_token(rest);
+    Some((!value.is_empty()).then(|| value.to_string()))
 }
 
 /// `value` with a trailing `#` comment stripped: a `#`
@@ -213,19 +236,19 @@ fn spec_section_header(content: &str) -> Option<bool> {
 /// `%elif` (glued or spaced) open nothing: the branch stays at the depth
 /// the `%if` opened, so they need no handling here.
 fn spec_if_directive(directive: &str) -> bool {
-    if ["%if", "%ifarch", "%ifnarch", "%ifos", "%ifnos"]
-        .iter()
-        .any(|candidate| directive.eq_ignore_ascii_case(candidate))
-    {
-        return true;
+    // Longest keyword first: `%ifarch%{?unknown}` is the
+    // arch guard with the expression glued to it, not the
+    // `%if` keyword followed by a longer macro name.
+    for candidate in ["%ifnarch", "%ifarch", "%ifnos", "%ifos", "%if"] {
+        if let Some(rest) = strip_ascii_case_prefix(directive, candidate) {
+            return rest.is_empty()
+                || rest
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| !ch.is_ascii_alphabetic() && ch != '_');
+        }
     }
-    match strip_ascii_case_prefix(directive, "%if") {
-        Some(rest) => rest
-            .chars()
-            .next()
-            .is_some_and(|ch| !ch.is_ascii_alphabetic() && ch != '_'),
-        None => false,
-    }
+    false
 }
 
 /// True when `line` ends in an odd run of backslashes, so
@@ -257,6 +280,28 @@ fn consuming_dnl(line: &str) -> bool {
                 .get(at + 4)
                 .is_none_or(|next| !next.is_ascii_alphanumeric() && *next != b'_')
     })
+}
+
+/// True when `line` opens a definition whose backslash
+/// continuation lines are its body: a plain definition at
+/// the line head, a brace definition spelled anywhere on
+/// the line, or the document model's first top-level
+/// opener standing as a definition -- a commented or
+/// embedded `%define` consumes its continuation exactly
+/// as a column-0 one does, so the tag spelled there is
+/// body text. A `%dnl` opener reached first discards the
+/// rest of the line, definition spellings included, and
+/// decides the line instead.
+fn definition_opens_continuation(line: &str) -> bool {
+    if spec_macro_definition_parts(line).is_some()
+        || line.contains("%{define:")
+        || line.contains("%{global:")
+    {
+        return true;
+    }
+    scan_line_openers(line)
+        .first()
+        .is_some_and(|opener| opener.definition)
 }
 
 /// The spec preamble: every line before the first section
@@ -291,11 +336,16 @@ pub fn spec_preamble_lines(spec_text: &str) -> Vec<(&str, bool)> {
         let directive = line.split_ascii_whitespace().next().unwrap_or("");
         if spec_if_directive(directive) {
             depth += 1;
-        } else if directive.eq_ignore_ascii_case("%endif") {
+        } else if directive == "%endif" {
+            // Only the exact lowercase closer closes: an
+            // opener may mark conservatively, but a
+            // case-insensitive closer would drop the depth
+            // inside an inactive branch and expose its
+            // facts as definite.
             depth = depth.saturating_sub(1);
         }
         if line_continues(line) {
-            if spec_macro_definition_parts(line).is_some() {
+            if definition_opens_continuation(line) {
                 continuation = Some(true);
             } else if consuming_dnl(line) {
                 continuation = Some(false);
@@ -354,6 +404,16 @@ fn spec_bcond_override(line: &str) -> Option<String> {
     spec_keyword_name(line, "%bcond_override_default")
 }
 
+/// One preamble tag line as the collect and the frozen
+/// lookup read it: a seed for its normalized macro key,
+/// or a macro-numbered `Source%{n}:` / `Patch%{n}:` whose
+/// number this reader cannot judge, so it may duplicate
+/// any numbered slot of its family.
+enum TagSeed {
+    Seed(String, Option<String>),
+    MacroNumbered(&'static str),
+}
+
 /// The macro a preamble tag line defines, with its value:
 /// the preamble tags define their macros (`%name`,
 /// `%version`, `%epoch`, `%summary`, `%SOURCE0`, ...) where
@@ -361,63 +421,118 @@ fn spec_bcond_override(line: &str) -> Option<String> {
 /// whole-line tags (`Summary:`, `License:`, `Group:`,
 /// `Vendor:`, `Distribution:`, `Packager:`), whose macro
 /// is the whole line. Numbered `Source<n>:` / `Patch<n>:`
-/// tags seed `SOURCE<n>` / `PATCH<n>`; the bare tags are
-/// number 0. The value is `None` for a tag standing
-/// empty, so the empty tag still takes its slot instead
-/// of a later duplicate silently winning.
-fn spec_tag_macro(line: &str) -> Option<(String, Option<String>)> {
+/// tags seed `SOURCE<n>` / `PATCH<n>` under the normalized
+/// number (bare and zero-padded spellings are number 0),
+/// whitespace may stand before the colon, and a
+/// macro-numbered spelling seeds nothing definite. The
+/// value is `None` for a tag standing empty or in a
+/// refused shape, so the tag still takes its slot instead
+/// of a later duplicate silently winning. This is the one
+/// reader the seed collect and the frozen occurrence
+/// count share, so a tag one of them sees is a tag both
+/// see under the same key.
+fn spec_tag_seed(line: &str) -> Option<TagSeed> {
     let trimmed = line.trim_ascii_start();
-    // The ASCII-casefolded head match the other tag readers
-    // use, without lowercasing the whole line: a non-ASCII
-    // character straddling a tag length cannot match and
-    // must not panic on the boundary.
     for (tag, macro_name) in [
-        ("summary:", "summary"),
-        ("license:", "license"),
-        ("group:", "group"),
-        ("vendor:", "vendor"),
-        ("distribution:", "distribution"),
-        ("packager:", "packager"),
+        ("summary", "summary"),
+        ("license", "license"),
+        ("group", "group"),
+        ("vendor", "vendor"),
+        ("distribution", "distribution"),
+        ("packager", "packager"),
     ] {
-        if let Some(rest) = strip_ascii_case_prefix(trimmed, tag) {
-            let value = strip_spec_comment(rest).trim_ascii();
-            return Some((
-                macro_name.to_string(),
-                (!value.is_empty()).then(|| value.to_string()),
-            ));
+        match tag_colon_rest(trimmed, tag) {
+            Some(Some(rest)) => {
+                let value = strip_spec_comment(rest).trim_ascii();
+                return Some(TagSeed::Seed(
+                    macro_name.to_string(),
+                    (!value.is_empty()).then(|| value.to_string()),
+                ));
+            }
+            Some(None) => return Some(TagSeed::Seed(macro_name.to_string(), None)),
+            None => {}
         }
     }
     for (tag, macro_name) in [
-        ("name:", "name"),
-        ("version:", "version"),
-        ("release:", "release"),
-        ("url:", "url"),
-        ("buildarch:", "buildarch"),
+        ("name", "name"),
+        ("version", "version"),
+        ("release", "release"),
+        ("url", "url"),
+        ("buildarch", "buildarch"),
+        ("epoch", "epoch"),
     ] {
-        if strip_ascii_case_prefix(trimmed, tag).is_some() {
-            return Some((macro_name.to_string(), spec_tag_line(line, tag)));
+        match tag_colon_rest(trimmed, tag) {
+            Some(Some(rest)) => {
+                let value = spec_value_token(rest);
+                return Some(TagSeed::Seed(
+                    macro_name.to_string(),
+                    (!value.is_empty()).then(|| value.to_string()),
+                ));
+            }
+            Some(None) => return Some(TagSeed::Seed(macro_name.to_string(), None)),
+            None => {}
         }
-    }
-    if strip_ascii_case_prefix(trimmed, "epoch:").is_some() {
-        return Some(("epoch".to_string(), spec_tag_line(line, "epoch:")));
     }
     for (prefix, macro_prefix) in [("source", "SOURCE"), ("patch", "PATCH")] {
         let Some(rest) = strip_ascii_case_prefix(trimmed, prefix) else {
             continue;
         };
         let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        if !rest[digits..].starts_with(':') {
-            continue;
-        }
+        let after = &rest[digits..];
+        // A macro number attaches to the tag or its digits
+        // (`Source%{n}:`, `Patch1%n:`): the number is
+        // unjudgeable, never invisible.
+        let after = if after.starts_with('%') {
+            match consume_macro_number(after) {
+                Some(after) => {
+                    let trimmed_after = after.trim_ascii_start();
+                    if trimmed_after.starts_with(':') {
+                        return Some(TagSeed::MacroNumbered(macro_prefix));
+                    }
+                    continue;
+                }
+                None => continue,
+            }
+        } else {
+            after
+        };
         let number = rest[..digits].trim_start_matches('0');
         let number = if number.is_empty() { "0" } else { number };
-        let value = spec_value_token(&rest[digits + 1..]);
-        return Some((
-            format!("{macro_prefix}{number}"),
-            (!value.is_empty()).then(|| value.to_string()),
-        ));
+        let key = format!("{macro_prefix}{number}");
+        let trimmed_after = after.trim_ascii_start();
+        if let Some(value_rest) = trimmed_after.strip_prefix(':') {
+            let value = spec_value_token(value_rest);
+            return Some(TagSeed::Seed(
+                key,
+                (!value.is_empty()).then(|| value.to_string()),
+            ));
+        }
+        let exotic = trimmed_after.trim_start();
+        if exotic.len() != trimmed_after.len() && exotic.starts_with(':') {
+            return Some(TagSeed::Seed(key, None));
+        }
     }
     None
+}
+
+/// The seed a preamble tag line defines, or `None` when
+/// the line is not a seedable tag (a macro-numbered
+/// spelling seeds nothing definite).
+#[cfg(test)]
+fn spec_tag_macro(line: &str) -> Option<(String, Option<String>)> {
+    match spec_tag_seed(line) {
+        Some(TagSeed::Seed(key, value)) => Some((key, value)),
+        _ => None,
+    }
+}
+
+/// The numbered family a normalized seed key belongs to
+/// (`SOURCE0` -> `SOURCE`), or `None` for a plain tag.
+fn numbered_family(key: &str) -> Option<&'static str> {
+    ["SOURCE", "PATCH"].into_iter().find(|prefix| {
+        key.strip_prefix(prefix)
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// How one macro stands while the preamble is collected.
@@ -468,6 +583,88 @@ const MAX_COLLECT_MACRO_EXPANSIONS: usize = MAX_MACRO_EXPANSIONS;
 /// every snapshot and seed together: a few large
 /// snapshots fit, a preamble of them does not.
 const MAX_COLLECT_RETAINED_BYTES: usize = 4 * MAX_EXPANDED_SPEC_VALUE_BYTES;
+
+/// One embedded directive's poison target: a macro an
+/// embedded definition or undefinition may have set, or a
+/// bcond name whose `with_<name>` it may have flipped.
+enum EmbeddedPoison {
+    Macro(String),
+    Bcond(String),
+}
+
+/// The directives spelled anywhere but the line head --
+/// commented, embedded in a tag value, after a conditional
+/// directive -- whose targets must not read definite. RPM
+/// expands macros in comments and mid-line, so a commented
+/// `%define` redefines, a commented `%undefine` removes,
+/// and a commented `%bcond_without` flips, exactly as the
+/// column-0 forms do; this reader does not model the
+/// value, so the target is unresolved instead of the
+/// stale definite reading. A `%dnl` reached first
+/// discards the rest of the line, directives included.
+/// The head directive itself is the collect's normal
+/// branch and is not reported here.
+fn embedded_directive_poisons(line: &str) -> Vec<EmbeddedPoison> {
+    let head = line.len() - line.trim_ascii_start().len();
+    let openers = scan_line_openers(line);
+    let cutoff = openers
+        .first()
+        .filter(|opener| !opener.definition)
+        .map(|opener| opener.at);
+    let live = |at: usize| cutoff.is_none_or(|cutoff| at < cutoff);
+    let mut poisons = Vec::new();
+    for opener in &openers {
+        if opener.definition
+            && opener.at > head
+            && live(opener.at)
+            && let Some((name, ..)) = spec_macro_definition_parts(&line[opener.at..])
+        {
+            poisons.push(EmbeddedPoison::Macro(name));
+        }
+    }
+    for keyword in ["%{define:", "%{global:"] {
+        for (at, _) in line.match_indices(keyword) {
+            if at > head
+                && live(at)
+                && let Some((name, ..)) = spec_macro_definition_parts(&line[at..])
+            {
+                poisons.push(EmbeddedPoison::Macro(name));
+            }
+        }
+    }
+    for keyword in [
+        "%bcond_override_default",
+        "%bcond_without",
+        "%bcond_with",
+        "%undefine",
+        "%bcond",
+    ] {
+        for (at, _) in line.match_indices(keyword) {
+            if at <= head || !live(at) {
+                continue;
+            }
+            // Escaped or glued spellings are literal text or
+            // a longer macro invocation, never the directive.
+            let before = &line[..at];
+            if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                || (before.len() - before.trim_end_matches('\\').len()) % 2 == 1
+            {
+                continue;
+            }
+            let Some(name) = spec_keyword_name(&line[at..], keyword) else {
+                continue;
+            };
+            if keyword == "%undefine" {
+                if let Some(name) = spec_macro_undefinition(&line[at..]) {
+                    poisons.push(EmbeddedPoison::Macro(name));
+                }
+            } else {
+                poisons.push(EmbeddedPoison::Bcond(name));
+            }
+        }
+    }
+    poisons
+}
 
 /// Collect the preamble's `%define` / `%global` definitions
 /// into the map the expander reads. An empty
@@ -589,6 +786,10 @@ pub fn collect_spec_macros_and_tags(
     // `%bcond_override_default` names whose `with_<name>`
     // stays unresolvable through a later bcond.
     let mut overridden_bconds: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Numbered families a macro-numbered tag may duplicate:
+    // no slot of the family reads definite while one stands.
+    let mut macro_numbered_families: std::collections::HashSet<&'static str> =
+        std::collections::HashSet::new();
     // One budget for the whole collect: every `%global`
     // snapshot and tag seed draws on it, so neither the
     // expansion work nor the retained snapshot bytes scale
@@ -596,6 +797,20 @@ pub fn collect_spec_macros_and_tags(
     let mut budget = CollectBudget::default();
     let mut tag_values: HashMap<String, String> = HashMap::new();
     for (line, guarded) in lines {
+        for poison in embedded_directive_poisons(line) {
+            let key = match poison {
+                EmbeddedPoison::Macro(name) => name,
+                EmbeddedPoison::Bcond(name) => {
+                    overridden_bconds.insert(name.clone());
+                    format!("with_{name}")
+                }
+            };
+            seeded_tags.remove(&key);
+            if !matches!(defs.get(&key), Some(State::Ambiguous)) {
+                defs.insert(key.clone(), State::Guarded);
+                sync(&mut snapshot, &key, Some(&State::Guarded));
+            }
+        }
         if let Some(name) = spec_macro_undefinition(line) {
             seeded_tags.remove(&name);
             if !*guarded && let Some(bcond) = name.strip_prefix("with_") {
@@ -608,6 +823,11 @@ pub fn collect_spec_macros_and_tags(
             }
             apply_undefine(&mut defs, &mut snapshot, &name, *guarded);
         } else if let Some((name, value, global, poison)) = spec_macro_definition_parts(line) {
+            // A definition whose body continues on the next
+            // line is unresolved until its full body can be
+            // modeled: storing the first line alone would
+            // expand to truncated text.
+            let poison = poison || line_continues(line);
             if !*guarded && let Some(bcond) = name.strip_prefix("with_") {
                 overridden_bconds.remove(bcond);
             }
@@ -744,7 +964,29 @@ pub fn collect_spec_macros_and_tags(
                 defs.insert(key.clone(), State::Guarded);
                 sync(&mut snapshot, &key, Some(&State::Guarded));
             }
-        } else if let Some((macro_name, token)) = spec_tag_macro(line) {
+        } else if let Some(seed) = spec_tag_seed(line) {
+            let (macro_name, token) = match seed {
+                TagSeed::MacroNumbered(prefix) => {
+                    // The macro number may duplicate any slot
+                    // of the family: poison the slots already
+                    // seeded and refuse later ones definite.
+                    macro_numbered_families.insert(prefix);
+                    let poisoned: Vec<String> = defs
+                        .keys()
+                        .filter(|key| numbered_family(key) == Some(prefix))
+                        .cloned()
+                        .collect();
+                    for key in poisoned {
+                        tag_values.remove(&key);
+                        if !matches!(defs.get(&key), Some(State::Ambiguous)) {
+                            defs.insert(key.clone(), State::Guarded);
+                            sync(&mut snapshot, &key, Some(&State::Guarded));
+                        }
+                    }
+                    continue;
+                }
+                TagSeed::Seed(macro_name, token) => (macro_name, token),
+            };
             // The preamble tags define their macros where
             // they stand, so a `%global` after them snapshots
             // the tag value and `%{defined version}` sees the
@@ -810,7 +1052,8 @@ pub fn collect_spec_macros_and_tags(
                     Some(Some(guarded_value)) => guarded_value != &expanded,
                     Some(None) => true,
                     None => false,
-                };
+                } || numbered_family(&macro_name)
+                    .is_some_and(|family| macro_numbered_families.contains(family));
                 match expanded {
                     Some(value) if !guarded_conflict => {
                         tag_values.insert(macro_name.clone(), value.clone());
@@ -845,7 +1088,8 @@ const MAX_MACRO_EXPANSION_DEPTH: usize = 32;
 
 /// Expand the spec's own `%define` / `%global` macros in
 /// `value`: `%{name}` and `%name` from the definitions,
-/// `%{?name}` empty when undefined, `%{?name:value}` the
+/// `%{?name}` and the bare `%?name` empty when undefined,
+/// `%!?name` empty either way, `%{?name:value}` the
 /// value when defined and empty when not, `%{!?name:value}`
 /// the inverse, the bare `%{!?name}` empty either way, an
 /// empty conditional value reading as the bare form, and
@@ -1109,6 +1353,52 @@ impl<'a> Expander<'a> {
                 i = close + 1;
                 continue;
             }
+            if bytes[i + 1] == b'?' || bytes[i + 1] == b'!' {
+                // Bare conditional prefixes: `%?name` is the
+                // definition when defined and empty when not,
+                // `%!?name` empty either way -- the braced
+                // bare forms without braces. A `%!` with no
+                // `?` is no form this reader expands, so a
+                // name after it stays unresolved instead of
+                // reading as a definite literal.
+                let negated = bytes[i + 1] == b'!';
+                if negated && bytes.get(i + 2) != Some(&b'?') {
+                    if bytes.get(i + 2).is_some_and(|next| {
+                        next.is_ascii_alphanumeric() || *next == b'_' || *next == b'{'
+                    }) {
+                        self.unresolved = true;
+                    }
+                    if !self.append(out, b"%") {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let prefix_len = if negated { 3 } else { 2 };
+                let rest = &input[i + prefix_len..];
+                let len = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+                if len == 0 {
+                    self.unresolved = true;
+                    if !self.append(out, &bytes[i..i + prefix_len]) {
+                        return false;
+                    }
+                    i += prefix_len;
+                    continue;
+                }
+                let name = &rest[..len];
+                let literal = &input[i..i + prefix_len + len];
+                if !self.count_expansion()
+                    || !self.expand_bare_conditional(name, negated, literal, depth, out)
+                {
+                    return false;
+                }
+                i += prefix_len + len;
+                continue;
+            }
             // Bare `%name`.
             let rest = &input[i + 1..];
             let len = rest
@@ -1163,6 +1453,44 @@ impl<'a> Expander<'a> {
                 self.append(out, literal.as_bytes())
             }
             None => self.append(out, literal.as_bytes()),
+        }
+    }
+
+    /// Expand one bare conditional use (`%?name` /
+    /// `%!?name`): the definition when defined, empty when
+    /// not, and the negated form empty either way. A
+    /// guarded or ambiguous definition is unresolved for
+    /// the positive form, exactly as the braced bare form;
+    /// `%{nil}` counts as defined (empty).
+    fn expand_bare_conditional(
+        &mut self,
+        name: &str,
+        negated: bool,
+        literal: &str,
+        depth: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if self.preserve_version && name.eq_ignore_ascii_case("version") {
+            return self.append(out, literal.as_bytes());
+        }
+        if negated {
+            return true;
+        }
+        let defs = self.defs;
+        match defs.get(name) {
+            Some(Some(def)) if depth < MAX_MACRO_EXPANSION_DEPTH => {
+                if self.def_is_rpm_evaluated(name) != Some(false) {
+                    self.unresolved = true;
+                    self.append(out, literal.as_bytes())
+                } else {
+                    self.expand(def, depth + 1, out)
+                }
+            }
+            None => true,
+            Some(_) => {
+                self.unresolved = true;
+                self.append(out, literal.as_bytes())
+            }
         }
     }
 
@@ -1352,20 +1680,88 @@ pub enum FrozenTag {
     Ambiguous,
 }
 
+/// The normalized seed key a frozen lookup counts
+/// occurrences by: a numbered family spelling (`SOURCE`,
+/// `source00`, `Patch0`) normalizes to its slot key, a
+/// plain seed tag to its lowercase macro name, and any
+/// other name stands as written for the generic tag
+/// reader.
+fn frozen_tag_key(macro_name: &str) -> String {
+    for prefix in ["SOURCE", "PATCH"] {
+        if let Some(rest) = strip_ascii_case_prefix(macro_name, prefix)
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            let number = rest.trim_start_matches('0');
+            let number = if number.is_empty() { "0" } else { number };
+            return format!("{prefix}{number}");
+        }
+    }
+    let lower = macro_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "summary"
+            | "license"
+            | "group"
+            | "vendor"
+            | "distribution"
+            | "packager"
+            | "name"
+            | "version"
+            | "release"
+            | "url"
+            | "buildarch"
+            | "epoch"
+    ) {
+        lower
+    } else {
+        macro_name.to_string()
+    }
+}
+
 /// The frozen reading of one preamble tag (`macro_name`
-/// without the colon, e.g. `version`): exactly one
-/// unguarded, non-empty occurrence reads as its frozen
-/// value, no occurrence is absent, and a guarded,
-/// present-but-empty, or duplicated tag is ambiguous.
+/// without the colon, e.g. `version` or `SOURCE0`):
+/// exactly one unguarded, non-empty occurrence reads as
+/// its frozen value, no occurrence is absent, and a
+/// guarded, present-but-empty, or duplicated tag is
+/// ambiguous. Occurrences count by the seed parser's
+/// normalized key, so bare and zero-padded numbered
+/// spellings, whitespace before the colon, and a
+/// macro-numbered spelling that may take the slot all
+/// count against it instead of reading absent or unique.
 pub fn frozen_spec_tag(
     lines: &[(&str, bool)],
     tag_values: &HashMap<String, String>,
     macro_name: &str,
 ) -> FrozenTag {
-    let tag = format!("{macro_name}:");
+    let key = frozen_tag_key(macro_name);
+    let seedable = numbered_family(&key).is_some()
+        || matches!(
+            key.as_str(),
+            "summary"
+                | "license"
+                | "group"
+                | "vendor"
+                | "distribution"
+                | "packager"
+                | "name"
+                | "version"
+                | "release"
+                | "url"
+                | "buildarch"
+                | "epoch"
+        );
     let mut occurrences = lines
         .iter()
-        .filter_map(|(line, guarded)| spec_tag_presence(line, &tag).map(|value| (*guarded, value)));
+        .filter_map(|(line, guarded)| match spec_tag_seed(line) {
+            Some(TagSeed::Seed(seed_key, value)) if seed_key == key => Some((*guarded, value)),
+            Some(TagSeed::MacroNumbered(prefix)) if numbered_family(&key) == Some(prefix) => {
+                Some((true, None))
+            }
+            _ if !seedable => {
+                spec_tag_presence(line, &format!("{macro_name}:")).map(|value| (*guarded, value))
+            }
+            _ => None,
+        });
     // Exactly one unguarded, non-empty occurrence reads as a
     // value; no occurrence is absent, and a guarded,
     // present-but-empty, or duplicated tag is ambiguous.
@@ -1374,7 +1770,7 @@ pub fn frozen_spec_tag(
         (Some((false, Some(raw))), None) => raw,
         _ => return FrozenTag::Ambiguous,
     };
-    match tag_values.get(macro_name) {
+    match tag_values.get(&key) {
         Some(expanded) => FrozenTag::Value(expanded.clone()),
         // No frozen value: the tag spelling itself is the
         // reading. Every consumer validates it (version and
@@ -1436,13 +1832,25 @@ mod tests {
                 "{section}"
             );
         }
+        // Openers mark conservatively (`%IF` guards), but
+        // only the exact lowercase `%endif` closes: a
+        // case-insensitive closer would expose the inactive
+        // branch's facts as definite.
         let lines = spec_preamble_lines("%IF 1\nVersion: 1.0\n%ENDIF\nRelease: 1\n");
         assert_eq!(
             lines
                 .iter()
                 .map(|(_, guarded)| *guarded)
                 .collect::<Vec<_>>(),
-            vec![false, true, true, false]
+            vec![false, true, true, true]
+        );
+        assert_eq!(
+            frozen(
+                "%if 0\n%ENDIF\nVersion: 9\n%else\nVersion: 1\n%endif\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Ambiguous
         );
     }
 
@@ -1454,7 +1862,6 @@ mod tests {
         // a glued `%elif0...` branch stays guarded too.
         for spec in [
             "%if0%{?fedora}\nVersion: 2.0\n%else\nVersion: 1.0\n%endif\nRelease: 1\n",
-            "%IF0%{?fedora}\nVersion: 2.0\n%ELIF0%{?suse}\nVersion: 3.0\n%ELSE\nVersion: 1.0\n%ENDIF\nRelease: 1\n",
             "%if0\nVersion: 2.0\n%endif\nRelease: 1\n",
             "%if1%{?fedora}\nVersion: 2.0\n%endif\nRelease: 1\n",
         ] {
@@ -1478,6 +1885,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![false, true, true, true, true, true, false]
         );
+        // The longer opener keywords glue the same way:
+        // `%ifarch%{?unknown}` guards once the optional
+        // macro disappears, so both arms stay guarded.
+        for spec in [
+            "%ifarch%{?unknown} x86_64\nVersion: 9\n%else\nVersion: 1\n%endif\nRelease: 1\n",
+            "%ifnarch%{?unknown} x86_64\nVersion: 9\n%else\nVersion: 1\n%endif\nRelease: 1\n",
+            "%ifos%{?unknown} linux\nVersion: 9\n%else\nVersion: 1\n%endif\nRelease: 1\n",
+            "%ifnos%{?unknown} linux\nVersion: 9\n%else\nVersion: 1\n%endif\nRelease: 1\n",
+        ] {
+            let lines = spec_preamble_lines(spec);
+            assert!(
+                lines[1..lines.len() - 1]
+                    .iter()
+                    .all(|(_, guarded)| *guarded),
+                "glued arch/os guard must cover its branch: {spec:?} -> {lines:?}"
+            );
+            assert!(!lines[lines.len() - 1].1, "release after endif: {spec:?}");
+        }
         // A longer macro name is an invocation, not a guard.
         let lines = spec_preamble_lines("%iffoo\nVersion: 1.0\n");
         assert_eq!(
@@ -1702,6 +2127,80 @@ mod tests {
     }
 
     #[test]
+    fn tag_whitespace_and_numbered_keys_align_seed_and_frozen() {
+        // Whitespace may stand before the colon, in the
+        // seed parser and the frozen lookup alike.
+        assert_eq!(
+            frozen(
+                "Name: foo\nVersion : 1.0\nRelease\t: 2\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Value("1.0".to_string())
+        );
+        assert_eq!(
+            frozen(
+                "Name: foo\nVersion : 1.0\nRelease\t: 2\n",
+                MacroDuplicatePolicy::LastWins,
+                "release"
+            ),
+            FrozenTag::Value("2".to_string())
+        );
+        assert_eq!(
+            spec_tag_macro("Summary : Café Tool"),
+            Some(("summary".to_string(), Some("Café Tool".to_string())))
+        );
+        // Bare and zero-padded Source/Patch spellings are
+        // number 0 in both readers: a bare source reads as
+        // its value, and a mixed duplicate is ambiguous,
+        // never unique.
+        for (spec, want) in [
+            (
+                "Source: foo.tar.gz\n",
+                FrozenTag::Value("foo.tar.gz".to_string()),
+            ),
+            (
+                "Source00: foo.tar.gz\n",
+                FrozenTag::Value("foo.tar.gz".to_string()),
+            ),
+            (
+                "Source0 : foo.tar.gz\n",
+                FrozenTag::Value("foo.tar.gz".to_string()),
+            ),
+            (
+                "Source: a.tar.gz\nSource00: b.tar.gz\n",
+                FrozenTag::Ambiguous,
+            ),
+            (
+                "Source0: a.tar.gz\nSource: b.tar.gz\n",
+                FrozenTag::Ambiguous,
+            ),
+            ("Patch: a.patch\nPatch0: b.patch\n", FrozenTag::Ambiguous),
+        ] {
+            let key = if spec.starts_with("Patch") {
+                "PATCH0"
+            } else {
+                "SOURCE0"
+            };
+            assert_eq!(
+                frozen(spec, MacroDuplicatePolicy::LastWins, key),
+                want,
+                "{spec:?}"
+            );
+        }
+        // A macro-numbered source may be number 0: it makes
+        // the frozen slot ambiguous instead of invisible.
+        assert_eq!(
+            frozen(
+                "Source0: a.tar.gz\nSource%{n}: b.tar.gz\n",
+                MacroDuplicatePolicy::LastWins,
+                "SOURCE0"
+            ),
+            FrozenTag::Ambiguous
+        );
+    }
+
+    #[test]
     fn global_snapshots_define_expands_lazily() {
         // RPM timing: a `%global` body expands when defined,
         // a `%define` body when used.
@@ -1808,6 +2307,26 @@ mod tests {
         let (_defs, tag_values) =
             collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::Ambiguous);
         assert_eq!(tag_values.get("SOURCE0"), None);
+        // Bare conditional prefixes expand like the braced
+        // bare form, including for a guarded definition:
+        // `%?name` is the definition when defined and empty
+        // when not, `%!?name` empty either way.
+        let lines = spec_preamble_lines("%define mysuffix abc\n%if 1\n%define g 2\n%endif\n");
+        let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert_eq!(
+            expand_spec_macros("1.0%?mysuffix", &defs, false).as_deref(),
+            Some("1.0abc")
+        );
+        assert_eq!(
+            expand_spec_macros("[%!?mysuffix][%?unknown][%!?unknown][%!?g]", &defs, false)
+                .as_deref(),
+            Some("[][][][]")
+        );
+        assert_eq!(expand_spec_macros("%?g", &defs, false), None);
+        assert_eq!(
+            expand_spec_macros("%?version", &defs, true).as_deref(),
+            Some("%?version")
+        );
         // Version preservation covers the case spellings of
         // the reference, not only the lowercase one.
         assert_eq!(
@@ -1865,6 +2384,64 @@ mod tests {
             ),
             FrozenTag::Value("1.0".to_string())
         );
+        // A commented or embedded definition opener consumes
+        // its continuation the same way: the tag spelled
+        // there is body text, never a preamble fact, and
+        // the chain runs while lines continue.
+        for spec in [
+            "# %define foo bar \\\nVersion: 9.9\n",
+            "# %define foo bar \\\nVersion: 9.9 \\\nRelease: 9\nVersion: 1.0\n",
+            "Summary: %define foo bar \\\nVersion: 9.9\n",
+            "# %{define:foo bar \\\nVersion: 9.9\n",
+        ] {
+            assert_eq!(
+                frozen(spec, MacroDuplicatePolicy::LastWins, "version"),
+                FrozenTag::Ambiguous,
+                "{spec:?}"
+            );
+        }
+        // A commented or embedded directive acts in rpm
+        // exactly as the column-0 form does, so its target
+        // is unresolved instead of the stale definite
+        // reading; the line's own tag still reads.
+        for (spec, key) in [
+            ("%define foo 1\n# %define foo 2\n", "foo"),
+            ("%define foo 1\n# %undefine foo\n", "foo"),
+            ("# %bcond_without foo\n", "with_foo"),
+            ("Version: 1.0 %define foo 2\n", "foo"),
+            ("Version: 1%{define:foo 2}\n", "foo"),
+        ] {
+            let lines = spec_preamble_lines(spec);
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            assert_eq!(defs.get(key), Some(&None), "{spec:?}");
+        }
+        assert_eq!(
+            frozen(
+                "Version: 1.0 %define foo 2\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Value("1.0".to_string())
+        );
+        // The continued definition itself is unresolved
+        // until its full body can be modeled: storing the
+        // first line alone would expand to truncated text.
+        for spec in [
+            "%define mytail foo\\\nbar\n",
+            "%global mytail foo\\\nbar\n",
+            "%define mytail foo \\\nbar\n",
+        ] {
+            let lines = spec_preamble_lines(spec);
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            assert_eq!(defs.get("mytail"), Some(&None), "{spec:?}");
+            assert_eq!(
+                expand_spec_macros("%{mytail}", &defs, false),
+                None,
+                "{spec:?}"
+            );
+        }
     }
 
     #[test]
