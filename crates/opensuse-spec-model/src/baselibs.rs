@@ -17,21 +17,43 @@
 //!   consumer refusal layer is not weakened by the shared
 //!   grammar.
 //! - [`baselibs_package_references`]: the package-reference
-//!   grammar the source check judges — unindented package
-//!   names and `package <name>` segments of configuration
-//!   directives, with lines that name no plain package
-//!   reported unjudged with their reason instead of passing
-//!   silently. Whether a reference is stale, and what an
-//!   unjudged line means for a submission, is consumer
-//!   policy.
+//!   grammar the source check judges — every naming form
+//!   the directive grammar models (bare, `package <name>`,
+//!   prefixed, indented) and every `package <name>`
+//!   segment of a configuration directive, with lines
+//!   that name no plain package reported unjudged with
+//!   their reason instead of passing silently. Whether a
+//!   reference is stale, and what an unjudged line means
+//!   for a submission, is consumer policy.
 //!
 //! The surfaces deliberately differ where the tools they
-//! model differ: `mkbaselibs` trims indentation and, for
-//! rpm, collects dotted names into an inert section (the
-//! deb collection charset names them), while the
-//! reference grammar treats indented lines as directives
-//! for the package above them and judges dotted names as
-//! references. No surface is an approximation of another.
+//! model differ, and only there:
+//!
+//! - For rpm, `mkbaselibs` collects dotted names into an
+//!   inert section (the deb collection charset names
+//!   them); the reference grammar judges dotted names as
+//!   references.
+//! - Header configuration naming no package — prefixes
+//!   alone, the `arch <src> <dst>` pair for a known target
+//!   architecture, a `targetname` template — is silent in
+//!   the reference grammar, where nothing can be stale.
+//!   The directive grammar records prefixes alone as
+//!   unrecognised (they narrow nothing, so the following
+//!   naming must not apply unnarrowed in silence) and
+//!   reads the `arch` pair's second architecture as a
+//!   bare naming, as stock collection does.
+//! - Indented or prefixed directive, filter, and `block!`
+//!   lines name no built package and are silent in the
+//!   reference grammar; indented naming is judged like
+//!   unindented naming, as `mkbaselibs` trims indentation.
+//!
+//! Both surfaces strip one leading UTF-8 BOM and a
+//! trailing comment (a `#` after whitespace outside a
+//! quoted value), and both read a directive or shaping
+//! word alone, with no value, as a bare naming: name
+//! collection runs before directive reading, in the deb
+//! grammar as in the rpm one. No surface is an
+//! approximation of another.
 
 /// The `arch`/`targettype`/`targetarch` prefixes narrowing
 /// one config line, stripped once each in that order with
@@ -382,6 +404,9 @@ pub fn parse_baselibs_deb_conf(text: &str) -> BaselibsConf {
 }
 
 fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
+    // A single initial UTF-8 BOM is an encoding marker,
+    // not part of the first line.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut conf = BaselibsConf::default();
     // The package section a line sits in: the last naming
     // line seen, as stock tracks the current package.
@@ -390,7 +415,7 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
     let mut order = 0usize;
     let mut regex_seen = false;
     for line in text.lines() {
-        let line = line.trim();
+        let line = strip_trailing_comment(line.trim());
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -463,7 +488,10 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
         // unrecognised below instead of narrowing by a
         // grammar stock does not have. A substitution value
         // (`<targettype>`) is likewise unmodelled. A line of
-        // prefixes alone names nothing.
+        // prefixes alone names and narrows nothing: it is
+        // recorded unrecognised below, never dropped, so
+        // the following naming cannot apply unnarrowed in
+        // silence behind a consumer refusal layer.
         let mut prefixes = BaselibsPrefixes::default();
         let mut unmodelled_prefix = false;
         for kind in ["arch", "targettype", "targetarch"] {
@@ -489,6 +517,10 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
             continue;
         }
         if tokens.is_empty() {
+            conf.unrecognised.push(BaselibsUnrecognised {
+                section: section.clone(),
+                line: line.to_owned(),
+            });
             continue;
         }
         // Naming: `package <name>`, or the bare name stock
@@ -616,6 +648,22 @@ fn parse_conf(text: &str, deb: bool) -> BaselibsConf {
     conf
 }
 
+/// The line without a trailing comment: a `#` after
+/// whitespace, outside a quoted value. A `#` inside
+/// quotes is directive value, and a comment after a
+/// quoted value stays part of the line for the consumer
+/// refusal layer to judge, never silently truncated.
+fn strip_trailing_comment(line: &str) -> &str {
+    let at = [" #", "\t#"]
+        .into_iter()
+        .filter_map(|marker| line.find(marker))
+        .min();
+    match at {
+        Some(at) if !line[..at].contains('"') => line[..at].trim_end(),
+        _ => line,
+    }
+}
+
 /// The package-name charset `mkbaselibs` collects rpm
 /// names in (`get_pkgnames`): `[-+_a-zA-Z0-9]+`, no dot
 /// and no first-character restriction — the dotted charset
@@ -667,9 +715,8 @@ pub enum BaselibsUnjudgedReason {
     /// A single-token line is not a plain package name,
     /// carrying the token as written.
     NotPlainPackageName(String),
-    /// A multi-token line outside the
-    /// `arch`/`targettype`/`targetarch`/`targetname`
-    /// directives.
+    /// A multi-token line that names no plain package
+    /// the grammar can judge.
     MultiTokenLine,
 }
 
@@ -696,17 +743,22 @@ pub enum BaselibsReferenceLine {
 
 /// The package references of a `baselibs.conf` text, in
 /// file order, with the lines that name no plain package
-/// reported unjudged. The judged shapes are the plausible
-/// ones: an unindented package name (a leading `+`
-/// allowed), and every `package <name>` segment of an
-/// `arch`/`targetarch`/`targettype`/`targetname`
-/// directive. Comments and blank lines are ignored;
-/// indented lines are directives for the package above
-/// them and name no built package; the configuration
-/// directives themselves are not references. Anything
-/// else unindented — a multi-token line, a placeholder or
-/// macro name — is unjudged with its line, never silently
-/// passed and never guessed at.
+/// reported unjudged. Every naming form the directive
+/// grammar models is judged: a bare name (a leading `+`
+/// allowed unindented), the `package <name>` form,
+/// prefixed bare and `package` forms, and indented
+/// naming, plus every `package <name>` segment of a
+/// configuration directive. Header configuration naming
+/// no package — prefixes alone, the `arch <src> <dst>`
+/// pair for a known target architecture, a `targetname`
+/// template, an `arch` target declaration — and indented
+/// or prefixed directive, filter, and `block!` lines are
+/// silent: nothing they name can be stale. Comments and
+/// blank lines are ignored. Anything else — a multi-token
+/// line naming no plain package, a placeholder or macro
+/// name, out-of-order or repeated prefixes — is unjudged
+/// with its line, never silently passed and never guessed
+/// at.
 pub fn baselibs_package_references(text: &str) -> Vec<BaselibsReferenceLine> {
     // A single initial UTF-8 BOM is an encoding marker,
     // not part of the first line.
@@ -714,92 +766,257 @@ pub fn baselibs_package_references(text: &str) -> Vec<BaselibsReferenceLine> {
     let mut lines = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let line_no = index + 1;
-        // An indented line is a directive for the package
-        // named above it; it references no built package
-        // itself.
-        if line.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let trimmed = line.trim();
+        let indented = line.starts_with(char::is_whitespace);
+        let trimmed = strip_trailing_comment(line.trim());
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        // A trailing comment is not part of the reference:
-        // a package name carries no `#`.
-        let code = match trimmed.find(" #") {
-            Some(at) => trimmed[..at].trim_end(),
-            None => trimmed,
-        };
-        let tokens: Vec<&str> = code.split_whitespace().collect();
-        let Some(first) = tokens.first() else {
-            continue;
-        };
-        if matches!(*first, "arch" | "targettype" | "targetarch" | "targetname") {
-            // Configuration, not a reference — except every
-            // `package <name>` segment, each naming a
-            // package the directive configures; a second
-            // segment is judged like the first, never
-            // silently passed behind it.
-            let mut covered = vec![false; tokens.len()];
-            let mut first_segment = None;
-            for (at, token) in tokens.iter().enumerate() {
-                if *token != "package" {
-                    continue;
-                }
-                first_segment.get_or_insert(at);
-                covered[at] = true;
-                if at + 1 < tokens.len() {
-                    covered[at + 1] = true;
-                }
-                match tokens.get(at + 1) {
-                    Some(name) if is_package_name_shape(name) => {
-                        lines.push(BaselibsReferenceLine::Reference(BaselibsPackageReference {
-                            line: line_no,
-                            name: (*name).to_string(),
-                        }));
-                    }
-                    _ => lines.push(BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
-                        line: line_no,
-                        reason: BaselibsUnjudgedReason::PackageSegmentNamesNoPlainPackage,
-                    })),
-                }
-            }
-            // A bare token after the first segment belongs
-            // to no segment and is no configuration this
-            // grammar judges: report the line unjudged
-            // rather than pass the tail silently; the
-            // segments above are still judged.
-            if let Some(first) = first_segment
-                && covered[first..].iter().any(|covered| !covered)
-            {
-                lines.push(BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
-                    line: line_no,
-                    reason: BaselibsUnjudgedReason::TokensAfterPackageSegment,
-                }));
-            }
-            continue;
-        }
-        if tokens.len() == 1 {
-            let name = first.strip_prefix('+').unwrap_or(first);
-            if is_package_name_shape(name) {
-                lines.push(BaselibsReferenceLine::Reference(BaselibsPackageReference {
-                    line: line_no,
-                    name: name.to_string(),
-                }));
-            } else {
-                lines.push(BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
-                    line: line_no,
-                    reason: BaselibsUnjudgedReason::NotPlainPackageName((*first).to_string()),
-                }));
-            }
-        } else {
-            lines.push(BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
-                line: line_no,
-                reason: BaselibsUnjudgedReason::MultiTokenLine,
-            }));
-        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        judge_reference_line(&tokens, indented, line_no, &mut lines);
     }
     lines
+}
+
+/// Judge one non-comment line of the reference grammar.
+fn judge_reference_line(
+    tokens: &[&str],
+    indented: bool,
+    line_no: usize,
+    lines: &mut Vec<BaselibsReferenceLine>,
+) {
+    let first = tokens[0];
+    // An indented filter rule or `block!` is a directive
+    // for the package above it; it names no built package.
+    if indented && first.starts_with(['+', '-', '"']) {
+        return;
+    }
+    if indented && first == "block!" {
+        if tokens.len() > 1 {
+            push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
+        }
+        return;
+    }
+    if first == "targetname" {
+        // A `targetname` template is configuration, except
+        // every `package <name>` segment it carries; the
+        // word alone is a bare naming, as in the directive
+        // grammar.
+        if tokens.len() == 1 {
+            push_bare_reference(lines, line_no, first);
+        } else if tokens.contains(&"package") {
+            judge_package_segments(tokens, 1, line_no, lines);
+        } else if tokens.len() > 2 {
+            push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
+        }
+        return;
+    }
+    // Prefixes as the directive grammar strips them:
+    // `arch` once, then `targettype` once, then
+    // `targetarch` once, each one exact value. A repeated
+    // or out-of-order prefix stays in the remainder and
+    // makes the line unjudged below instead of narrowing
+    // by a grammar stock does not have.
+    let mut at = 0;
+    let mut arch_only = false;
+    for kind in ["arch", "targettype", "targetarch"] {
+        if tokens.get(at) == Some(&kind)
+            && tokens.get(at + 1).is_some_and(|value| !value.contains('<'))
+        {
+            arch_only = at == 0 && kind == "arch";
+            at += 2;
+        }
+    }
+    if at > 0 {
+        let remainder = &tokens[at..];
+        // Prefixes alone are header configuration naming
+        // no package; the `arch <src> <dst>` pair is the
+        // same, where the second token is a known target
+        // architecture rather than a bare naming.
+        if remainder.is_empty()
+            || (arch_only && remainder.len() == 1 && is_known_arch(remainder[0]))
+        {
+            return;
+        }
+        judge_reference_remainder(remainder, true, indented, line_no, lines);
+        return;
+    }
+    if matches!(first, "arch" | "targettype" | "targetarch") {
+        // The keyword alone is a bare naming; a
+        // substitution value (`arch <arch> ...`) is
+        // unmodelled, with any package segment still
+        // judged.
+        if tokens.len() == 1 {
+            push_bare_reference(lines, line_no, first);
+        } else if tokens.contains(&"package") {
+            judge_package_segments(tokens, 0, line_no, lines);
+        } else {
+            push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
+        }
+        return;
+    }
+    judge_reference_remainder(tokens, false, indented, line_no, lines);
+}
+
+/// Judge the tokens after any prefixes: a naming form, a
+/// directive for the package above, or an unjudged line.
+fn judge_reference_remainder(
+    tokens: &[&str],
+    prefixed: bool,
+    indented: bool,
+    line_no: usize,
+    lines: &mut Vec<BaselibsReferenceLine>,
+) {
+    let first = tokens[0];
+    if tokens.len() == 1 {
+        // A prefixed `block!` or filter rule names no
+        // built package; any other single token is a bare
+        // naming, a directive or shaping word alone
+        // included.
+        if !(prefixed && (first == "block!" || first.starts_with(['+', '-', '"']))) {
+            push_bare_reference(lines, line_no, first);
+        }
+        return;
+    }
+    if first == "package" {
+        judge_package_segments(tokens, 0, line_no, lines);
+        return;
+    }
+    // A directive, shaping, or filter line with a value
+    // names no built package itself. Unindented and
+    // unprefixed it is outside the judged shapes and
+    // reported unjudged, as before; indented or prefixed
+    // it belongs to the package above it and is silent.
+    // An `arch` target declaration is configuration.
+    if BaselibsDirectiveKind::from_word(first).is_some()
+        || BaselibsShapingKind::from_word(first).is_some()
+        || first.starts_with(['+', '-', '"'])
+        || (prefixed && first == "targets")
+    {
+        if !prefixed && !indented {
+            push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
+        }
+        return;
+    }
+    if tokens.contains(&"package") {
+        judge_package_segments(tokens, 0, line_no, lines);
+        return;
+    }
+    push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
+}
+
+/// Judge every `package <name>` segment in `tokens`; the
+/// first `accounted` tokens are configuration the caller
+/// already read. A second segment is judged like the
+/// first, never silently passed behind it; tokens before
+/// the first segment that nobody accounted for, and bare
+/// tokens after a segment, are reported unjudged while
+/// the segments themselves are still judged.
+fn judge_package_segments(
+    tokens: &[&str],
+    accounted: usize,
+    line_no: usize,
+    lines: &mut Vec<BaselibsReferenceLine>,
+) {
+    let mut covered = vec![false; tokens.len()];
+    let mut first_segment = None;
+    for (at, token) in tokens.iter().enumerate() {
+        if *token != "package" {
+            continue;
+        }
+        first_segment.get_or_insert(at);
+        covered[at] = true;
+        if at + 1 < tokens.len() {
+            covered[at + 1] = true;
+        }
+        match tokens.get(at + 1) {
+            Some(name) if is_package_name_shape(name) => {
+                lines.push(BaselibsReferenceLine::Reference(BaselibsPackageReference {
+                    line: line_no,
+                    name: (*name).to_string(),
+                }));
+            }
+            _ => push_unjudged(
+                lines,
+                line_no,
+                BaselibsUnjudgedReason::PackageSegmentNamesNoPlainPackage,
+            ),
+        }
+    }
+    let Some(first) = first_segment else {
+        return;
+    };
+    if covered[first..].iter().any(|covered| !covered) {
+        push_unjudged(
+            lines,
+            line_no,
+            BaselibsUnjudgedReason::TokensAfterPackageSegment,
+        );
+    }
+    if first > accounted {
+        push_unjudged(lines, line_no, BaselibsUnjudgedReason::MultiTokenLine);
+    }
+}
+
+/// Judge a single bare token as a package reference, a
+/// leading `+` allowed.
+fn push_bare_reference(lines: &mut Vec<BaselibsReferenceLine>, line_no: usize, token: &str) {
+    let name = token.strip_prefix('+').unwrap_or(token);
+    if is_package_name_shape(name) {
+        lines.push(BaselibsReferenceLine::Reference(BaselibsPackageReference {
+            line: line_no,
+            name: name.to_string(),
+        }));
+    } else {
+        push_unjudged(
+            lines,
+            line_no,
+            BaselibsUnjudgedReason::NotPlainPackageName(token.to_string()),
+        );
+    }
+}
+
+fn push_unjudged(
+    lines: &mut Vec<BaselibsReferenceLine>,
+    line_no: usize,
+    reason: BaselibsUnjudgedReason,
+) {
+    lines.push(BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine {
+        line: line_no,
+        reason,
+    }));
+}
+
+/// Whether a token is a known target architecture, for
+/// reading `arch <src> <dst>` as header configuration
+/// rather than a bare naming of the destination. An
+/// unknown architecture is judged as a naming, so a new
+/// architecture fails closed as an unjudged-looking
+/// reference instead of passing silently.
+fn is_known_arch(value: &str) -> bool {
+    matches!(
+        value,
+        "x86_64"
+            | "i386"
+            | "i486"
+            | "i586"
+            | "i686"
+            | "aarch64"
+            | "armv6l"
+            | "armv7l"
+            | "ppc"
+            | "ppc64"
+            | "ppc64le"
+            | "s390"
+            | "s390x"
+            | "riscv64"
+            | "loongarch64"
+            | "sparc64"
+            | "alpha"
+            | "ia64"
+            | "hppa"
+            | "m68k"
+            | "sh4"
+    )
 }
 
 /// Whether a token is shaped like a plain package name:
@@ -854,12 +1071,14 @@ mod tests {
     fn prefixes_strip_once_in_stock_order() {
         // Repeated and out-of-order prefixes stay in the
         // line and make it unrecognised; a substitution
-        // value is unmodelled; prefixes alone name nothing.
+        // value is unmodelled; prefixes alone name nothing
+        // and are recorded unrecognised, never dropped.
         let conf = parse_baselibs_conf(
             "arch i586 arch ppc package libfoo1\ntargettype 32bit arch i586 package libbar2\narch <targettype> package libbaz3\narch i586\n",
         );
         assert!(conf.named.is_empty(), "{conf:?}");
-        assert_eq!(conf.unrecognised.len(), 3, "{conf:?}");
+        assert_eq!(conf.unrecognised.len(), 4, "{conf:?}");
+        assert_eq!(conf.unrecognised[3].line, "arch i586");
         assert!(
             conf.unrecognised
                 .iter()
@@ -1065,6 +1284,130 @@ mod tests {
         assert_eq!(
             references("\u{feff}libgone\nlibfoo1\n"),
             [reference(1, "libgone"), reference(2, "libfoo1")]
+        );
+    }
+
+    #[test]
+    fn prefixes_alone_unrecognised_in_both_entry_points() {
+        // A prefixes-alone line names nothing and narrows
+        // nothing: recorded unrecognised with its section in
+        // both grammars, so a consumer refusal layer sees it
+        // instead of the following naming applying unnarrowed
+        // in silence.
+        let text = "arch i586\ntargettype 32bit\ntargetarch x86_64\narch i586 targettype 32bit targetarch x86_64\nlibfoo1\narch ppc\n";
+        for conf in [parse_baselibs_conf(text), parse_baselibs_deb_conf(text)] {
+            assert_eq!(named_names(&conf), ["libfoo1"], "{conf:?}");
+            assert_eq!(conf.unrecognised.len(), 5, "{conf:?}");
+            assert!(
+                conf.unrecognised[..4]
+                    .iter()
+                    .all(|line| line.section == BaselibsSection::All),
+                "{conf:?}"
+            );
+            assert_eq!(
+                conf.unrecognised[4].section,
+                BaselibsSection::Named("libfoo1".to_string())
+            );
+            assert_eq!(conf.unrecognised[4].line, "arch ppc");
+        }
+    }
+
+    #[test]
+    fn directive_word_alone_is_a_naming_in_both_entry_points() {
+        // Bare-name collection runs before directive
+        // reading in both grammars, as in the parsers this
+        // module lifts: a directive or shaping word alone
+        // (no value) is a naming and switches the section,
+        // deb included; the word only directs with a value.
+        let text = "requires\nconfig\nautoreqprov\nextension\narch i586 requires\nblock!\n";
+        for conf in [parse_baselibs_conf(text), parse_baselibs_deb_conf(text)] {
+            assert_eq!(
+                named_names(&conf),
+                ["requires", "config", "autoreqprov", "extension", "requires"],
+                "{conf:?}"
+            );
+            assert_eq!(
+                conf.blocked[0].section,
+                BaselibsSection::Named("requires".to_string())
+            );
+            assert!(conf.directives.is_empty(), "{conf:?}");
+            assert!(conf.shaping.is_empty(), "{conf:?}");
+            assert!(conf.unrecognised.is_empty(), "{conf:?}");
+        }
+    }
+
+    #[test]
+    fn bom_and_trailing_comment_are_canonicalised() {
+        // Both surfaces strip one leading BOM and a
+        // trailing comment, so an annotated naming names
+        // instead of refusing; a `#` inside a quoted
+        // directive value is value, not comment.
+        let conf = parse_baselibs_conf(
+            "\u{feff}libfoo1\nlibbar2 # note\narch i586 libbaz3 # note\npost \"echo # hi\"\n",
+        );
+        assert_eq!(named_names(&conf), ["libfoo1", "libbar2", "libbaz3"]);
+        assert_eq!(conf.directives[0].value, "\"echo # hi\"");
+        assert!(conf.unrecognised.is_empty(), "{conf:?}");
+        let conf = parse_baselibs_deb_conf("\u{feff}libfoo1.2 # note\n");
+        assert_eq!(named_names(&conf), ["libfoo1.2"]);
+    }
+
+    #[test]
+    fn references_prefixed_bare_package_and_indented_naming() {
+        // Every naming form the directive grammar models is
+        // judged: prefixed bare, the `package` form, and
+        // indented naming. Header configuration naming no
+        // package stays silent: prefixes alone, the
+        // `arch <src> <dst>` pair, and the `targetname`
+        // template. Indented directives, filters, and
+        // `block!` name no built package and stay silent.
+        assert_eq!(
+            references(
+                "arch i586 libgone1\ntargettype 32bit libgone2\ntargetarch x86_64 libgone3\narch i586 targettype 32bit targetarch x86_64 libgone4\narch i586 x86_64\ntargettype 32bit\narch i586\ntargetname <name>-<targettype>\npackage libgone5\n  libgone6\n  package libgone7\n  arch i586 libgone8\n\trequires \"libfoo1 = <version>\"\n\t+/etc/foo.conf\n  block!\narch i586 requires \"libfoo1 = <version>\"\narch i586 block!\narch i586 targets x86_64:32bit\narch i586 +/etc/foo.conf\ntargettype 32bit -/usr/lib/libfoo.so.*\n"
+            ),
+            [
+                reference(1, "libgone1"),
+                reference(2, "libgone2"),
+                reference(3, "libgone3"),
+                reference(4, "libgone4"),
+                reference(9, "libgone5"),
+                reference(10, "libgone6"),
+                reference(11, "libgone7"),
+                reference(12, "libgone8"),
+            ]
+        );
+    }
+
+    #[test]
+    fn references_unjudged_prefix_and_indented_shapes() {
+        // Shapes around the prefixes that name no plain
+        // package are unjudged, never silently passed: a
+        // bare name with a tail, out-of-order or repeated
+        // prefixes (the package segment is still judged), a
+        // regex package form, indented junk, and a prefix
+        // keyword alone, which the directive grammar reads
+        // as a naming and this grammar judges as one.
+        fn unjudged(line: usize, reason: BaselibsUnjudgedReason) -> BaselibsReferenceLine {
+            BaselibsReferenceLine::Unjudged(BaselibsUnjudgedLine { line, reason })
+        }
+        assert_eq!(
+            references(
+                "arch i586 libgone tail\ntargettype 32bit arch i586 libgone\narch i586 arch ppc package libfoo1\npackage /lib.*/\n  frobnicate the thing\n  libfoo-<targettype>\narch\narch <arch> libgone\n"
+            ),
+            [
+                unjudged(1, BaselibsUnjudgedReason::MultiTokenLine),
+                unjudged(2, BaselibsUnjudgedReason::MultiTokenLine),
+                reference(3, "libfoo1"),
+                unjudged(3, BaselibsUnjudgedReason::MultiTokenLine),
+                unjudged(4, BaselibsUnjudgedReason::PackageSegmentNamesNoPlainPackage),
+                unjudged(5, BaselibsUnjudgedReason::MultiTokenLine),
+                unjudged(
+                    6,
+                    BaselibsUnjudgedReason::NotPlainPackageName("libfoo-<targettype>".to_string())
+                ),
+                reference(7, "arch"),
+                unjudged(8, BaselibsUnjudgedReason::MultiTokenLine),
+            ]
         );
     }
 
