@@ -1669,9 +1669,9 @@ fn line_continues(physical: &str) -> bool {
 /// covers it and, for a `%dnl`, what kind it stands as.
 /// The scan judges no kind itself: text a counted span
 /// covers on the line would otherwise decide it.
-struct LineOpener {
-    at: usize,
-    definition: bool,
+pub(crate) struct LineOpener {
+    pub(crate) at: usize,
+    pub(crate) definition: bool,
 }
 
 enum LineOpenerKind {
@@ -1710,7 +1710,7 @@ enum LineOpenerKind {
 /// reached first makes a later `%dnl` body text, a
 /// `%dnl` reached first discards the rest of the line,
 /// definition spellings included.
-fn scan_line_openers(line: &str) -> Vec<LineOpener> {
+pub(crate) fn scan_line_openers(line: &str) -> Vec<LineOpener> {
     let trimmed = line.trim_start_matches(is_rpm_whitespace);
     let indent = line.len() - trimmed.len();
     let mut openers = Vec::new();
