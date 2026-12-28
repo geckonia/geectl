@@ -448,21 +448,27 @@ fn parse_source_rpm(value: &str) -> Result<RepoSource, String> {
 }
 
 /// Whether a capability name is well-formed for the
-/// `name [operator EVR]` spelling: a valid component whose
-/// parentheses balance, with no whitespace anywhere in a
-/// non-rich name and no operator spelling at parenthesis
-/// depth zero. A rich dependency is the whole name
-/// parenthesised — `(bash or zsh)`, `(foo >= 1.0 or bar)` —
-/// and legitimately carries spaces and operators inside the
-/// parentheses. A parenthesised non-rich name
-/// (`perl(Foo::Bar)`, `libc.so.6()(64bit)`) carries no
-/// whitespace, but a parenthesised qualifier may carry an
-/// operator spelling inside the parentheses
-/// (`font(:lang=aa)`, as real Tumbleweed primary metadata
-/// provides): the parentheses delimit it, so the emitted
-/// string still parses as that one capability. Whitespace
-/// anywhere in a non-rich name, or an operator at depth
-/// zero, would make the emitted string parse as a different
+/// `name [operator EVR]` spelling: a valid component with
+/// no whitespace anywhere in a non-rich name and no
+/// operator spelling at parenthesis depth zero. A rich
+/// dependency is the whole name parenthesised —
+/// `(bash or zsh)`, `(foo >= 1.0 or bar)` — and
+/// legitimately carries spaces and operators inside the
+/// parentheses, so a name opening with `(` must balance
+/// and close at the final character. A plain name is one
+/// whitespace-free token, so its parentheses need not
+/// balance: real Tumbleweed primary metadata provides
+/// fragments closing without opening
+/// (`4-compute-module.txt)`, `de)`) and opening without
+/// closing (`firmware(brcm/brcmfmac43241b4-sdio.Intel`),
+/// and the emitted string still parses as that one
+/// capability. Depth saturates at zero, so an operator
+/// after a stray closing parenthesis stays at depth zero.
+/// A parenthesised qualifier may carry an operator
+/// spelling inside the parentheses (`font(:lang=aa)`):
+/// the parentheses delimit it. Whitespace anywhere in a
+/// non-rich name, or an operator at depth zero, would
+/// make the emitted string parse as a different
 /// capability.
 fn valid_capability_name(name: &str) -> bool {
     if !valid_component(name) {
@@ -489,22 +495,21 @@ fn valid_capability_name(name: &str) -> bool {
         }
         return depth == 0 && name.len() > 2;
     }
+    // A plain name: parenthesis balance is not required,
+    // and depth saturates at zero so a stray closing
+    // parenthesis cannot hide a following operator inside
+    // a parenthesised part.
     let mut depth = 0usize;
     for ch in name.chars() {
         match ch {
             '(' => depth += 1,
-            ')' => {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-            }
+            ')' => depth = depth.saturating_sub(1),
             _ if ch.is_whitespace() => return false,
             _ if depth == 0 && matches!(ch, '<' | '>' | '=') => return false,
             _ => {}
         }
     }
-    depth == 0
+    true
 }
 
 /// Whether an EVR string is well-formed: an optional numeric
@@ -3457,7 +3462,8 @@ mod tests {
         assert!(format_capability("foo<2", Some("EQ"), None, Some("1"), None).is_err());
         assert!(format_capability("perl(Foo Bar)", None, None, None, None).is_err());
         assert!(format_capability("(bash or zsh", None, None, None, None).is_err());
-        assert!(format_capability("bash)", None, None, None, None).is_err());
+        assert!(format_capability("(bash or zsh))", None, None, None, None).is_err());
+        assert!(format_capability("(bash)foo", None, None, None, None).is_err());
         // Parenthesised non-rich names, sonames, and file names
         // stay valid, as does a rich expression carrying
         // operators inside the parentheses.
@@ -3485,7 +3491,42 @@ mod tests {
         assert!(!valid_capability_string("font(:lang=aa)=1"));
         assert!(format_capability("foo(bar)=1", None, None, None, None).is_err());
         assert!(format_capability("foo(bar>=1)baz<2", None, None, None, None).is_err());
-        assert!(format_capability("foo(bar(baz=1)", None, None, None, None).is_err());
+        // Real Tumbleweed primary metadata carries plain
+        // provides whose parentheses do not balance, in both
+        // directions. A plain name is one whitespace-free
+        // token in the `name [operator EVR]` spelling, so
+        // parenthesis balance does not affect that parse and
+        // these stay valid, with or without a version. Depth
+        // saturates at zero, so an operator after a stray
+        // closing parenthesis is still at depth zero and
+        // stays refused, as does whitespace anywhere in the
+        // plain name.
+        for name in [
+            "4-compute-module.txt)",
+            "400.txt)",
+            "de)",
+            "fr;fr-ca)",
+            "firmware(brcm/brcmfmac43241b4-sdio.Intel",
+            "locale(texlive-asternote-doc:en",
+            "foo(bar(baz=1)",
+        ] {
+            assert_eq!(
+                format_capability(name, None, None, None, None).unwrap(),
+                name
+            );
+            assert_eq!(
+                format_capability(name, Some("EQ"), None, Some("1"), None).unwrap(),
+                format!("{name} = 1")
+            );
+            assert!(valid_capability_string(name), "{name}");
+            assert!(valid_capability_string(&format!("{name} = 1")), "{name}");
+        }
+        assert!(format_capability("de)=1", None, None, None, None).is_err());
+        assert!(format_capability("4-compute-module.txt)<2", None, None, None, None).is_err());
+        assert!(format_capability("firmware(brcm/foo bar", None, None, None, None).is_err());
+        assert!(format_capability("4-compute module.txt)", None, None, None, None).is_err());
+        assert!(!valid_capability_string("de)=1"));
+        assert!(!valid_capability_string("firmware(brcm/foo bar"));
         assert_eq!(
             format_capability("libc.so.6()(64bit)", None, None, None, None).unwrap(),
             "libc.so.6()(64bit)"
@@ -3497,6 +3538,30 @@ mod tests {
         assert_eq!(
             format_capability("(foo >= 1.0 or bar)", None, None, None, None).unwrap(),
             "(foo >= 1.0 or bar)"
+        );
+    }
+
+    #[test]
+    fn primary_provides_carry_unbalanced_parenthesis_names() {
+        // The unbalanced-parenthesis provides real primary
+        // metadata carries, in both directions, survive the
+        // primary parse instead of failing the whole
+        // snapshot.
+        let xml = primary_fixture().replace(
+            "<rpm:entry name=\"/bin/bash\"/>",
+            concat!(
+                "<rpm:entry name=\"4-compute-module.txt)\"/>",
+                "<rpm:entry name=\"firmware(brcm/brcmfmac43241b4-sdio.Intel\"/>",
+            ),
+        );
+        let packages = parse_primary(&xml).unwrap();
+        assert_eq!(
+            packages[0].binary.provides,
+            vec![
+                "bash = 5.3.20-11.1",
+                "4-compute-module.txt)",
+                "firmware(brcm/brcmfmac43241b4-sdio.Intel",
+            ]
         );
     }
 
