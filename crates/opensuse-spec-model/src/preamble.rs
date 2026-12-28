@@ -210,26 +210,78 @@ fn spec_if_directive(directive: &str) -> bool {
     }
 }
 
+/// True when `line` ends in an odd run of backslashes, so
+/// the next physical line continues it.
+fn line_continues(line: &str) -> bool {
+    (line.len() - line.trim_end_matches('\\').len()) % 2 == 1
+}
+
+/// True for a consuming `%dnl` on `line`: reached indented
+/// or mid-text, it swallows its one backslash continuation
+/// line. A column-0 `%dnl` consumes nothing. A `%dnl`
+/// glued to a preceding construct consumes only when that
+/// construct expands to text, which this reader does not
+/// judge, so it counts as consuming here and the
+/// continuation line's facts are refused either way.
+fn consuming_dnl(line: &str) -> bool {
+    if strip_ascii_case_prefix(line, "%dnl")
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+    {
+        // Column-0: the rest of the line is discard text,
+        // a `%dnl` spelled in it decides nothing.
+        return false;
+    }
+    let bytes = line.as_bytes();
+    bytes.windows(4).enumerate().any(|(at, window)| {
+        at > 0
+            && window.eq_ignore_ascii_case(b"%dnl")
+            && bytes
+                .get(at + 4)
+                .is_none_or(|next| !next.is_ascii_alphanumeric() && *next != b'_')
+    })
+}
+
 /// The spec preamble: every line before the first section
 /// header, each paired with whether an `%if` guard covers it.
 /// Defines and tags in a section body (`%build`, `%description`,
 /// a subpackage's `%package` preamble, the `%changelog`) are
 /// not preamble facts and never reach the readers; a guarded
 /// line is marked so the readers can refuse to trust it
-/// instead of evaluating the condition.
+/// instead of evaluating the condition. The backslash
+/// continuation lines of a definition (its body, chaining)
+/// and the one line a consuming `%dnl` swallows are marked
+/// guarded the same way: a tag spelled there is body or
+/// comment text, never a preamble fact.
 pub fn spec_preamble_lines(spec_text: &str) -> Vec<(&str, bool)> {
     let mut lines = Vec::new();
     let mut depth = 0usize;
+    // The continuation the next line stands in, when one is
+    // open: `Some(true)` a definition body, which chains
+    // while each line ends in an odd backslash run;
+    // `Some(false)` the one line a consuming `%dnl`
+    // swallows, which never chains.
+    let mut continuation: Option<bool> = None;
     for line in spec_text.lines() {
-        if spec_section_header(line).is_some() {
+        if continuation.is_none() && spec_section_header(line).is_some() {
             break;
         }
-        lines.push((line, depth > 0));
+        lines.push((line, depth > 0 || continuation.is_some()));
+        if let Some(definition) = continuation {
+            continuation = (definition && line_continues(line)).then_some(true);
+            continue;
+        }
         let directive = line.split_ascii_whitespace().next().unwrap_or("");
         if spec_if_directive(directive) {
             depth += 1;
         } else if directive.eq_ignore_ascii_case("%endif") {
             depth = depth.saturating_sub(1);
+        }
+        if line_continues(line) {
+            if spec_macro_definition_parts(line).is_some() {
+                continuation = Some(true);
+            } else if consuming_dnl(line) {
+                continuation = Some(false);
+            }
         }
     }
     lines
@@ -555,7 +607,7 @@ pub fn collect_spec_macros_and_tags(
             // even through another define — is unresolvable
             // like a guarded definition, never laundered into
             // a plausible value by a later redefinition. The
-            // The ambiguous policy keeps `%{version}` literal
+            // ambiguous policy keeps `%{version}` literal
             // through the snapshot, as it does at use.
             let (value, guarded) = if global && !guarded {
                 match expand_spec_macros_checked(
@@ -763,12 +815,12 @@ const MAX_MACRO_EXPANSION_DEPTH: usize = 32;
 /// the `%{defined name}` / `%{undefined name}` /
 /// `%{with name}` / `%{without name}` builtins answering
 /// 1/0. A conditional value may itself carry macros. An
-/// unknown plain macro, a definition recorded as `None`
-/// (an ambiguous duplicate or a guarded definition), and
-/// one rpm evaluates (`%(...)`, `%{lua`) stay literal, so
-/// the caller fails closed instead of reading a
-/// wrong-but-plausible value. `%%` is the escape for a
-/// literal `%` and is never re-expanded. Expansion is
+/// unknown plain macro stays literal, and a definition
+/// recorded as `None` (an ambiguous duplicate or a guarded
+/// definition) or one rpm evaluates (`%(...)`, `%{lua`)
+/// is unresolvable, so the caller fails closed instead of
+/// reading a wrong-but-plausible value. `%%` is the escape
+/// for a literal `%` and is never re-expanded. Expansion is
 /// recursive, as RPM's is: a macro body expands in place
 /// and the result is never rescanned, so a `%` an expansion
 /// produces does not form a macro with the text after it
@@ -984,6 +1036,19 @@ impl<'a> Expander<'a> {
                 i += 2;
                 continue;
             }
+            if bytes[i + 1] == b'(' {
+                // `%(...)` is rpm-evaluated shell, written
+                // directly in the value or reached through a
+                // conditional branch taken here: captured
+                // unknown, never a concrete literal. The
+                // escaped `%%(` above stays a literal percent.
+                self.unresolved = true;
+                if !self.append(out, b"%") {
+                    return false;
+                }
+                i += 1;
+                continue;
+            }
             if bytes[i + 1] == b'{' {
                 // The matching close, counting nested braces
                 // so a conditional value carrying a macro
@@ -1034,7 +1099,7 @@ impl<'a> Expander<'a> {
     /// rpm-evaluated, preserved, or nested past the depth
     /// bound. `%{nil}` is RPM's empty macro.
     fn expand_plain(&mut self, name: &str, literal: &str, depth: usize, out: &mut Vec<u8>) -> bool {
-        if self.preserve_version && name == "version" {
+        if self.preserve_version && name.eq_ignore_ascii_case("version") {
             return self.append(out, literal.as_bytes());
         }
         // The definition borrows for `'a`, not for the
@@ -1143,7 +1208,7 @@ impl<'a> Expander<'a> {
         if !conditional {
             return self.expand_plain(name, literal, depth, out);
         }
-        if self.preserve_version && name == "version" {
+        if self.preserve_version && name.eq_ignore_ascii_case("version") {
             return self.append(out, literal.as_bytes());
         }
         // `%{nil}` counts as defined (empty), so its
@@ -1625,6 +1690,82 @@ mod tests {
         let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
         assert_eq!(expand_spec_macros("%{sh}", &defs, false), None);
         assert_eq!(expand_spec_macros("%{lua:print(1)}", &defs, false), None);
+        // A shell form written directly in the value is
+        // rpm-evaluated too: unresolvable, never a concrete
+        // literal a seed or snapshot retains. The escaped
+        // spelling is a literal percent, and a shell form in
+        // a discarded conditional branch is never evaluated.
+        assert_eq!(expand_spec_macros("%(echo-1)", &defs, false), None);
+        assert_eq!(expand_spec_macros("%{?sh:%(echo-1)}", &defs, false), None);
+        assert_eq!(
+            expand_spec_macros("%%(echo-1)", &defs, false).as_deref(),
+            Some("%(echo-1)")
+        );
+        assert_eq!(
+            expand_spec_macros("%{?missing:%(echo-1)}", &defs, false).as_deref(),
+            Some("")
+        );
+        let lines = spec_preamble_lines("Name: foo\nVersion: 1.0\nSource0: %(echo-foo).tar.gz\n");
+        let (_defs, tag_values) =
+            collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::Ambiguous);
+        assert_eq!(tag_values.get("SOURCE0"), None);
+        // Version preservation covers the case spellings of
+        // the reference, not only the lowercase one.
+        assert_eq!(
+            expand_spec_macros("%{Version} %VERSION %{?Version}", &defs, true).as_deref(),
+            Some("%{Version} %VERSION %{?Version}")
+        );
+    }
+
+    #[test]
+    fn continuation_lines_are_not_preamble_facts() {
+        // A definition body chains its backslash continuation
+        // lines: a tag spelled there is body text, refused
+        // like a guarded line, and the chain ends at the
+        // first line without a trailing backslash.
+        assert_eq!(
+            frozen(
+                "%define foo bar \\\nVersion: 9.9\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Ambiguous
+        );
+        assert_eq!(
+            frozen(
+                "%define foo bar \\\n  baz\nVersion: 1.0\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Value("1.0".to_string())
+        );
+        // A consuming `%dnl` (indented or mid-text) swallows
+        // exactly one continuation line; a column-0 `%dnl`
+        // consumes nothing and the next line stands live.
+        assert_eq!(
+            frozen(
+                "  %dnl comment \\\nVersion: 9.9\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Ambiguous
+        );
+        assert_eq!(
+            frozen(
+                "  %dnl comment \\\nVersion: 9.9 \\\nRelease: 1\n",
+                MacroDuplicatePolicy::LastWins,
+                "release"
+            ),
+            FrozenTag::Value("1".to_string())
+        );
+        assert_eq!(
+            frozen(
+                "%dnl comment \\\nVersion: 1.0\n",
+                MacroDuplicatePolicy::LastWins,
+                "version"
+            ),
+            FrozenTag::Value("1.0".to_string())
+        );
     }
 
     #[test]
