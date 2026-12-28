@@ -901,8 +901,12 @@ fn judge_reference_remainder(
         // A target declaration, bare, indented, or
         // arch-prefixed, is header configuration naming
         // no package, as the directive grammar models
-        // it. The word alone is a bare naming, handled
-        // above.
+        // it; any `package` segment it carries is still
+        // judged. The word alone is a bare naming,
+        // handled above.
+        if let Some(at) = tokens.iter().position(|token| *token == "package") {
+            judge_package_segments(tokens, at, line_no, lines);
+        }
         return;
     }
     // A directive, shaping, or filter line with a value
@@ -910,16 +914,6 @@ fn judge_reference_remainder(
     // unprefixed it is outside the judged shapes and
     // reported unjudged, as before; indented or prefixed
     // it belongs to the package above it and is silent.
-    // An `arch` target declaration is configuration.
-    if prefixed && first == "targets" {
-        // A prefixed `targets` declaration is header
-        // configuration; any `package` segment it carries
-        // is still judged.
-        if let Some(at) = tokens.iter().position(|token| *token == "package") {
-            judge_package_segments(tokens, at, line_no, lines);
-        }
-        return;
-    }
     if BaselibsDirectiveKind::from_word(first).is_some()
         || BaselibsShapingKind::from_word(first).is_some()
         || first.starts_with(['+', '-', '"'])
