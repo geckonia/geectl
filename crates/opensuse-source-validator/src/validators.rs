@@ -91,8 +91,9 @@ use crate::error::{Error, ErrorKind};
 use crate::spec::{
     MacroClosers, ParserDirectiveKind, ScanStep, ScannerState, SectionKind, ShellKind, TagNumber,
     colon_value, extract_spec_version, is_conditional_directive, is_parser_directive,
-    macro_definition_may_set_name, numbered_tag_definition, parse_macro_definition,
-    parse_macro_definition_argument, parse_macro_undefinition,
+    is_separator_whitespace, macro_definition_argument_may_set_name, macro_definition_may_set_name,
+    numbered_tag_definition, parse_macro_definition, parse_macro_definition_argument,
+    parse_macro_undefinition,
 };
 use crate::support::{MAX_MD5_FILE_BYTES, md5_of_file_capped};
 use crate::text::has_suffix_ci;
@@ -8592,18 +8593,25 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
                     definitions.record_undefinition(name);
                 }
             } else if rest.starts_with("%define") || rest.starts_with("%global") {
-                // The retry owns its text, so the definition
-                // borrows from whichever string parsed.
-                let retried;
+                // A `%global` carrying options retries
+                // through the `%define` reading of its tail
+                // in place, under the same keyword boundary
+                // the plain reader judges (a separator or a
+                // glued option dash): copying the remaining
+                // suffix to respell the keyword instead
+                // reads the whole suffix per spelling,
+                // quadratic on repeated spellings whose
+                // body truncates at an early unmatched
+                // brace, and charges a cheap failed head
+                // for a suffix it never read.
+                let retry_tail = rest.strip_prefix("%global").filter(|tail| {
+                    tail.starts_with(is_separator_whitespace) || tail.starts_with('-')
+                });
                 let definition = match parse_macro_definition(rest) {
                     Some(definition) => Some(definition),
-                    None => match rest.strip_prefix("%global") {
-                        Some(tail) => {
-                            retried = format!("%define{tail}");
-                            parse_macro_definition(&retried)
-                        }
-                        None => None,
-                    },
+                    None => {
+                        retry_tail.and_then(|tail| parse_macro_definition_argument(tail, false))
+                    }
                 };
                 match definition {
                     Some(definition) => {
@@ -8625,31 +8633,29 @@ fn scan_forbidden_files(content: &str) -> ForbiddenFilesScan {
                         );
                     }
                     None => {
-                        charge = if macro_definition_may_set_name(rest).is_some() {
-                            // A valid head whose parse failed
-                            // scanned the whole remaining
-                            // suffix for its parametric
-                            // closer, the retry copying and
-                            // rescanning it.
-                            if rest.starts_with("%global") {
-                                2 * rest.len()
-                            } else {
-                                rest.len()
-                            }
-                        } else {
-                            // A cheap failed head read only
-                            // its keyword and first words;
-                            // the `%global` retry still
-                            // copied the whole suffix.
-                            let mut words = rest.split_ascii_whitespace();
-                            let head = words.next().map_or(0, str::len)
-                                + words.next().map_or(0, str::len)
-                                + 2;
-                            if rest.starts_with("%global") {
-                                rest.len() + head
-                            } else {
-                                head
-                            }
+                        // A valid head whose parse failed
+                        // scanned the whole remaining suffix
+                        // for its parametric closer, once per
+                        // reading that reached it: the plain
+                        // reading, and the `%global` retry
+                        // whose head the plain reading
+                        // refused for its options
+                        // (`%global -e foo( ` names nothing
+                        // plainly, so the retry head is
+                        // judged on the tail). A cheap failed
+                        // head under both readings read only
+                        // its keyword and first words.
+                        let mut words = rest.split_ascii_whitespace();
+                        let head =
+                            words.next().map_or(0, str::len) + words.next().map_or(0, str::len) + 2;
+                        let plain_may_set = macro_definition_may_set_name(rest).is_some();
+                        let retry_may_set = retry_tail.is_some_and(|tail| {
+                            macro_definition_argument_may_set_name(tail, false).is_some()
+                        });
+                        charge = match (plain_may_set, retry_may_set) {
+                            (true, true) => 2 * rest.len(),
+                            (true, false) | (false, true) => rest.len() + head,
+                            (false, false) => head,
                         };
                     }
                 }
@@ -18040,6 +18046,65 @@ mod tests {
             "%define 1 ".repeat(2_000)
         );
         assert!(scan_forbidden_files(&spec).unjudgeable.is_empty());
+        // A `%global` spelling carrying options retries
+        // through the `%define` reading in place, without
+        // copying the remaining suffix per spelling: a
+        // retry that succeeds at an early unmatched brace
+        // and a cheap failed retry both stay judged and
+        // linear, plain and parametric alike.
+        for spelling in ["%global -e foo } ", "%global -e foo(x) } "] {
+            let spec = format!(
+                "# {}\n{FILES_SPEC_HEAD}%files\n%{{_bindir}}/foo\n",
+                spelling.repeat(64_000)
+            );
+            let started = std::time::Instant::now();
+            assert!(
+                scan_forbidden_files(&spec).unjudgeable.is_empty(),
+                "{spelling}"
+            );
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "global retry scan {spelling} took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
+        }
+        for spelling in ["%global 1 ", "%global -e 1 "] {
+            let spec = format!(
+                "# {}\n{FILES_SPEC_HEAD}%files\n%{{_bindir}}/foo\n",
+                spelling.repeat(2_000)
+            );
+            assert!(
+                scan_forbidden_files(&spec).unjudgeable.is_empty(),
+                "{spelling}"
+            );
+        }
+        // A retry whose parametric list never closes still
+        // scans the suffix for its closer, so that work
+        // charges the budget and the scan is unjudgeable
+        // instead of running quadratically, glued option
+        // spelling included.
+        for spelling in ["%global -e foo( ", "%global-e foo( "] {
+            let spec = format!(
+                "# {}\n{FILES_SPEC_HEAD}%files\n%{{_bindir}}/foo\n",
+                spelling.repeat(32_000)
+            );
+            let started = std::time::Instant::now();
+            assert!(
+                !scan_forbidden_files(&spec).unjudgeable.is_empty(),
+                "{spelling}"
+            );
+            #[cfg(not(debug_assertions))]
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "global parametric retry scan {spelling} took {:?}",
+                started.elapsed()
+            );
+            #[cfg(debug_assertions)]
+            let _ = started;
+        }
     }
 
     #[test]

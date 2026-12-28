@@ -376,6 +376,26 @@ fn macro_name_run(rest: &str) -> Option<(&str, &str)> {
 /// context, exactly as a span spelled in a comment is
 /// recorded raw by [`macro_spans`].
 pub fn parse_macro_construct(text: &str, start: usize) -> Option<MacroConstruct<'_>> {
+    parse_macro_construct_shared(text, start, None)
+}
+
+/// [`parse_macro_construct`] under a caller-shared
+/// quote-simulation budget, for a walk over adjacent
+/// constructs on one line: see
+/// [`first_macro_span_with_budget`].
+pub fn parse_macro_construct_with_budget<'a>(
+    text: &'a str,
+    start: usize,
+    budget: &mut usize,
+) -> Option<MacroConstruct<'a>> {
+    parse_macro_construct_shared(text, start, Some(budget))
+}
+
+fn parse_macro_construct_shared<'a>(
+    text: &'a str,
+    start: usize,
+    budget: Option<&mut usize>,
+) -> Option<MacroConstruct<'a>> {
     if text.get(start..)?.as_bytes().first() != Some(&b'%') {
         return None;
     }
@@ -394,7 +414,9 @@ pub fn parse_macro_construct(text: &str, start: usize) -> Option<MacroConstruct<
         b'-' => other(start + 2),
         b'%' => construct(start + 2, true, true, MacroConstructKind::Escaped),
         b'(' => {
-            let span = first_macro_span(&text[start..]).expect("a %( opener is a span");
+            let span = first_span(&text[start..], budget)
+                .0
+                .expect("a %( opener is a span");
             construct(
                 start + span.span.end,
                 span.closed,
@@ -427,7 +449,9 @@ pub fn parse_macro_construct(text: &str, start: usize) -> Option<MacroConstruct<
             construct(index, depth == 0, true, MacroConstructKind::Expression)
         }
         b'{' => {
-            let span = first_macro_span(&text[start..]).expect("a %{ opener is a span");
+            let span = first_span(&text[start..], budget)
+                .0
+                .expect("a %{ opener is a span");
             let end = start + span.span.end;
             if !span.exact {
                 // The fallback boundary is not an exact
@@ -603,26 +627,69 @@ fn brace_parameter<'a>(
 /// Every macro span in `text`, under the [`MacroSpan`]
 /// contract, sorted by start offset.
 pub fn macro_spans(text: &str) -> Vec<MacroSpan> {
-    scan_macro_spans(text, false)
+    scan_macro_spans(text, false, None).0
+}
+
+/// The first span in `text`, under a caller-shared
+/// quote-simulation budget when one stands, with the
+/// quote-decision work the scan spent.
+fn first_span(text: &str, budget: Option<&mut usize>) -> (Option<MacroSpan>, usize) {
+    let (spans, work) = scan_macro_spans(text, true, budget);
+    (spans.into_iter().next(), work)
 }
 
 /// The first macro span in `text` under the [`MacroSpan`]
 /// contract — the span [`macro_spans`] would sort first —
-/// scanning only as far as that span's closer. A consumer
-/// walking adjacent macros one at a time (expanding or
-/// wildcarding each) reads each span once; taking
+/// scanning only as far as that span's closer. Taking
 /// `macro_spans(rest).next()` per macro instead rescans the
 /// whole remaining suffix per macro, quadratic in adjacent
-/// references. An unterminated first span runs to the end
-/// of the text with [`MacroSpan::closed`] false, as in
+/// references. A consumer walking adjacent macros one at
+/// a time (expanding or wildcarding each) shares one
+/// quote-simulation budget over the walk through
+/// [`first_macro_span_with_budget`]: a quoted closer's
+/// simulation budget otherwise resets per span and
+/// rescans the quote-bearing suffix per span. An
+/// unterminated first span runs to the end of the text
+/// with [`MacroSpan::closed`] false, as in
 /// [`macro_spans`]; a first span read under the exotic
 /// fallback carries [`MacroSpan::exact`] false, as in
 /// [`macro_spans`].
 pub fn first_macro_span(text: &str) -> Option<MacroSpan> {
-    scan_macro_spans(text, true).into_iter().next()
+    first_span(text, None).0
 }
 
-fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
+/// [`first_macro_span`] under a quote-simulation budget
+/// the caller shares over a walk of adjacent spans:
+/// initialise `budget` once from the walked text's
+/// length (`8 * len + 4096`, the budget a whole-line
+/// scan sizes for itself) and pass the same budget to
+/// every span in the walk. Each span's quote simulation
+/// draws the budget down instead of resetting it and
+/// rescanning the remaining suffix to size a fresh one,
+/// so the walk's simulation work stays linear in the
+/// text; a span whose simulation the shared budget
+/// cannot cover reads inexact
+/// ([`MacroSpan::exact`] false), the same fail-closed
+/// fallback a whole-line scan reports past its budget.
+pub fn first_macro_span_with_budget(text: &str, budget: &mut usize) -> Option<MacroSpan> {
+    first_span(text, Some(budget)).0
+}
+
+/// [`first_macro_span_with_budget`] with the
+/// quote-decision work the scan spent, for a caller
+/// charging that work against its own scan budget.
+pub(crate) fn first_macro_span_budgeted(
+    text: &str,
+    budget: &mut usize,
+) -> (Option<MacroSpan>, usize) {
+    first_span(text, Some(budget))
+}
+
+fn scan_macro_spans(
+    text: &str,
+    first_only: bool,
+    mut budget: Option<&mut usize>,
+) -> (Vec<MacroSpan>, usize) {
     // Drive the shared scanner state line by line, the way
     // the validator's macro-body scan does: the quote
     // judgement is line-scoped, shell frames inside a body
@@ -659,10 +726,22 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
     // macros on one line quadratic. The quote judgement
     // bounds its own suffix reads at the line end.
     let mut scanner = ScannerState::document(MacroClosers::default());
+    if let Some(budget) = budget.as_deref() {
+        scanner.seed_quote_sim_budget(*budget);
+    }
+    let mut sim_work = 0usize;
     let mut chars = text.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         if c == '\n' {
+            // A shared budget carries over the line
+            // boundary instead of resetting per line: it
+            // bounds the whole walk, not one line of it.
+            sim_work = sim_work.saturating_add(scanner.quote_sim_work());
+            let remaining = scanner.quote_sim_budget_remaining();
             scanner = ScannerState::document(scanner.into_closers());
+            if budget.is_some() {
+                scanner.seed_quote_sim_budget(remaining.unwrap_or(0));
+            }
             line_tainted = false;
             continue;
         }
@@ -731,7 +810,10 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
                     .then(b.span.end.cmp(&a.span.end))
             });
             spans.truncate(1);
-            return spans;
+            if let Some(budget) = budget.as_mut() {
+                **budget = scanner.quote_sim_budget_remaining().unwrap_or(0);
+            }
+            return (spans, sim_work.saturating_add(scanner.quote_sim_work()));
         }
     }
     // Unterminated spans run to the end of the text, visibly
@@ -748,7 +830,10 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
             .cmp(&b.span.start)
             .then(b.span.end.cmp(&a.span.end))
     });
-    spans
+    if let Some(budget) = budget.as_mut() {
+        **budget = scanner.quote_sim_budget_remaining().unwrap_or(0);
+    }
+    (spans, sim_work.saturating_add(scanner.quote_sim_work()))
 }
 
 /// A tag-shaped line: `Name: value`, `Source0: file`,
@@ -1719,6 +1804,13 @@ pub(crate) fn scan_line_openers(line: &str) -> Vec<LineOpener> {
     // the last one decides without rescanning the
     // suffix to a distant closer per candidate.
     let last_close_paren = trimmed.rfind(')');
+    // One quote-simulation budget over every construct
+    // on the line: a quoted closer in each otherwise
+    // resets the budget per construct and rescans the
+    // remaining suffix for its line end, quadratic on a
+    // comment or tag value carrying a quoted-closer
+    // chain.
+    let mut budget = trimmed.len().saturating_mul(8).saturating_add(4096);
     let mut openers = Vec::new();
     let mut index = 0;
     while index < trimmed.len() {
@@ -1736,7 +1828,7 @@ pub(crate) fn scan_line_openers(line: &str) -> Vec<LineOpener> {
             index += c.len_utf8();
             continue;
         }
-        let Some(construct) = parse_macro_construct(trimmed, index) else {
+        let Some(construct) = parse_macro_construct_with_budget(trimmed, index, &mut budget) else {
             break;
         };
         if let MacroConstructKind::Plain {
@@ -1790,6 +1882,9 @@ fn dnl_opener_kind(segment: &str, at_line_start: bool) -> LineOpenerKind {
         };
     }
     let mut index = 0;
+    // One shared quote-simulation budget over the
+    // segment's constructs, as in `scan_line_openers`.
+    let mut budget = segment.len().saturating_mul(8).saturating_add(4096);
     while index < segment.len() {
         let c = segment[index..].chars().next().expect("index in bounds");
         if c != '%' {
@@ -1797,7 +1892,7 @@ fn dnl_opener_kind(segment: &str, at_line_start: bool) -> LineOpenerKind {
             // `%dnl` is reached mid-text.
             return LineOpenerKind::Dnl;
         }
-        let Some(construct) = parse_macro_construct(segment, index) else {
+        let Some(construct) = parse_macro_construct_with_budget(segment, index, &mut budget) else {
             break;
         };
         if let MacroConstructKind::Escaped = construct.kind {
@@ -2631,6 +2726,32 @@ Prose Name: not a tag read
         }
         assert_eq!(count, 1_000);
         assert!(rest.is_empty());
+        // Adjacent quoted-closer references under one
+        // shared budget: each span reads exact and the
+        // walk stays linear instead of rescanning the
+        // quote-bearing suffix per span to size a fresh
+        // simulation budget.
+        let text = "%{?x:\"}\"}".repeat(32_000);
+        let mut budget = text.len().saturating_mul(8).saturating_add(4096);
+        let mut rest = text.as_str();
+        let mut count = 0;
+        let started = std::time::Instant::now();
+        while let Some(span) = first_macro_span_with_budget(rest, &mut budget) {
+            assert_eq!(span.span.start, 0);
+            assert!(span.closed && span.exact, "{span:?}");
+            rest = &rest[span.span.end..];
+            count += 1;
+        }
+        assert_eq!(count, 32_000);
+        assert!(rest.is_empty());
+        #[cfg(not(debug_assertions))]
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "quoted-closer span walk took {:?}",
+            started.elapsed()
+        );
+        #[cfg(debug_assertions)]
+        let _ = started;
     }
 
     #[test]
