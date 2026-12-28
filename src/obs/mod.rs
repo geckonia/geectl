@@ -250,6 +250,7 @@ pub use self::merged_repo::RepoSnapshot;
 pub use self::merged_repo::RepoSnapshotChecksum;
 pub use self::merged_repo::RepoSnapshotIdentity;
 pub use self::merged_repo::RepoSnapshotSource;
+pub use self::merged_repo::RepoSource;
 pub(crate) use self::meta::validate_maintainer_change;
 pub(crate) use self::meta::validate_meta_devel_package;
 pub(crate) use self::meta::validate_meta_devel_project;

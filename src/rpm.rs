@@ -69,6 +69,7 @@ const TAG_VERSION: u32 = 1001;
 const TAG_RELEASE: u32 = 1002;
 const TAG_EPOCH: u32 = 1003;
 const TAG_ARCH: u32 = 1022;
+const TAG_SOURCERPM: u32 = 1044;
 const TAG_FILEDIGESTS: u32 = 1035;
 const TAG_PROVIDENAME: u32 = 1047;
 const TAG_BASENAMES: u32 = 1117;
@@ -148,6 +149,10 @@ pub struct RpmPackage {
     /// The package release (`%{RELEASE}`), when the header
     /// carries it.
     pub release: Option<String>,
+    /// The source RPM filename (`%{SOURCERPM}`), when the
+    /// header carries it: `name-version-release.src.rpm` as
+    /// recorded, unparsed.
+    pub source_rpm: Option<String>,
     /// The file it was read from.
     pub path: PathBuf,
     /// The SONAMEs rpm recorded, sorted and deduplicated.
@@ -557,6 +562,7 @@ fn scan_index(
                 TAG_RELEASE,
                 TAG_EPOCH,
                 TAG_ARCH,
+                TAG_SOURCERPM,
                 TAG_FILEDIGESTS,
                 TAG_PROVIDENAME,
                 TAG_BASENAMES,
@@ -773,6 +779,7 @@ fn file_list_tag_name(tag: u32) -> &'static str {
         TAG_RELEASE => "release",
         TAG_EPOCH => "epoch",
         TAG_ARCH => "arch",
+        TAG_SOURCERPM => "sourcerpm",
         _ => "file list",
     }
 }
@@ -1112,6 +1119,11 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
             .get_entry_data_as_string(IndexTag::RPMTAG_RELEASE)
             .map(str::to_owned)
     })?;
+    let source_rpm = read_string_tag(path, "SOURCERPM", TAG_SOURCERPM, || {
+        meta.header
+            .get_entry_data_as_string(IndexTag::RPMTAG_SOURCERPM)
+            .map(str::to_owned)
+    })?;
     let epoch = match meta.header.get_entry_data_as_u32(IndexTag::RPMTAG_EPOCH) {
         Ok(epoch) => Some(epoch.to_string()),
         Err(rpm::Error::TagNotFound(_)) => None,
@@ -1222,6 +1234,7 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
         epoch,
         version,
         release,
+        source_rpm,
         path: path.to_path_buf(),
         sonames: sonames_from_provides(&provides),
         files,
@@ -2127,20 +2140,32 @@ pub(crate) fn build_rpm_with_flags(
     build_rpm_impl(name, provides, &full, false, true, None, None)
 }
 
-/// Build a minimal RPM carrying the identity tags (arch, epoch,
-/// version, release) and per-file digests beside the file list:
-/// the merged-repo candidate cross-check reads those. The file
-/// tuple is path, mode, flags, link target, digest.
+/// The identity tags a test RPM header carries beside the
+/// name: arch, epoch, version, release, and the sourcerpm
+/// filename, each optional the way a real header's are.
+///
+/// Test-only: the merged-repo tests reuse it for candidate
+/// fixtures.
+#[cfg(test)]
+pub(crate) struct RpmIdentity<'a> {
+    pub arch: &'a str,
+    pub epoch: Option<u32>,
+    pub version: &'a str,
+    pub release: &'a str,
+    pub source_rpm: Option<&'a str>,
+}
+
+/// Build a minimal RPM carrying the identity tags and per-file
+/// digests beside the file list: the merged-repo candidate
+/// cross-check reads those. The file tuple is path, mode,
+/// flags, link target, digest.
 ///
 /// Test-only: the merged-repo tests reuse it for candidate
 /// fixtures.
 #[cfg(test)]
 pub(crate) fn build_rpm_with_identity(
     name: &str,
-    arch: &str,
-    epoch: Option<u32>,
-    version: &str,
-    release: &str,
+    identity: &RpmIdentity<'_>,
     provides: &[&str],
     files: &[(&str, u16, u32, &str, &str)],
 ) -> Vec<u8> {
@@ -2158,7 +2183,7 @@ pub(crate) fn build_rpm_with_identity(
         &full,
         false,
         true,
-        Some((arch, epoch, version, release)),
+        Some(identity),
         Some(digests),
     )
 }
@@ -2178,7 +2203,7 @@ fn build_rpm_impl(
     files: &[(&str, u16, u32, &str, &str, &str)],
     signed: bool,
     file_tags: bool,
-    identity: Option<(&str, Option<u32>, &str, &str)>,
+    identity: Option<&RpmIdentity<'_>>,
     digests: Option<Vec<String>>,
 ) -> Vec<u8> {
     let mut dirnames: Vec<String> = Vec::new();
@@ -2290,11 +2315,14 @@ fn build_rpm_impl(
             put_string_array(&mut store, &mut entries, TAG_FILEDIGESTS, digests);
         }
     }
-    if let Some((arch, epoch, version, release)) = identity {
-        put_string(&mut store, &mut entries, TAG_ARCH, arch);
-        put_string(&mut store, &mut entries, TAG_VERSION, version);
-        put_string(&mut store, &mut entries, TAG_RELEASE, release);
-        if let Some(epoch) = epoch {
+    if let Some(identity) = identity {
+        put_string(&mut store, &mut entries, TAG_ARCH, identity.arch);
+        put_string(&mut store, &mut entries, TAG_VERSION, identity.version);
+        put_string(&mut store, &mut entries, TAG_RELEASE, identity.release);
+        if let Some(source_rpm) = identity.source_rpm {
+            put_string(&mut store, &mut entries, TAG_SOURCERPM, source_rpm);
+        }
+        if let Some(epoch) = identity.epoch {
             put_i32_array(&mut store, &mut entries, TAG_EPOCH, &[epoch as i32]);
         }
     }
@@ -2447,10 +2475,13 @@ mod tests {
     fn rpm_round_trip_reads_identity_and_digests() {
         let bytes = build_rpm_with_identity(
             "bash",
-            "x86_64",
-            Some(2),
-            "5.3.21",
-            "1.1",
+            &RpmIdentity {
+                arch: "x86_64",
+                epoch: Some(2),
+                version: "5.3.21",
+                release: "1.1",
+                source_rpm: Some("bash-5.3.21-1.1.src.rpm"),
+            },
             &["bash = 5.3.21-1.1"],
             &[
                 ("/bin/bash", REGULAR, 0, "", "abc123"),
@@ -2462,6 +2493,10 @@ mod tests {
         assert_eq!(package.epoch.as_deref(), Some("2"));
         assert_eq!(package.version.as_deref(), Some("5.3.21"));
         assert_eq!(package.release.as_deref(), Some("1.1"));
+        assert_eq!(
+            package.source_rpm.as_deref(),
+            Some("bash-5.3.21-1.1.src.rpm")
+        );
         assert_eq!(package.files[0].digest.as_deref(), Some("abc123"));
         // An empty recorded digest (directories, symlinks) is
         // no digest, never an empty-string digest.
@@ -2472,6 +2507,7 @@ mod tests {
         assert_eq!(plain.epoch, None);
         assert_eq!(plain.version, None);
         assert_eq!(plain.release, None);
+        assert_eq!(plain.source_rpm, None);
         assert_eq!(plain.files[0].digest, None);
     }
 
