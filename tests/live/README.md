@@ -53,8 +53,8 @@ there instead (version + sha256, bumped by the generic pin-bump
 workflow when a newer dated release appears).
 
 In CI the frontend build reuses a BuildKit GitHub Actions cache
-(`docker-compose.cache.yml`, loaded only when `LIVE_CACHE` is
-set), so repeat runs skip the gem install when the OBS source has
+(`docker-compose.cache.yml`, loaded only when `LIVE_CACHE=1`), so
+repeat runs skip the gem install when the OBS source has
 not changed. The cache is content-addressed, so drift detection is
 unaffected. Only the frontend is cached: db, cache and backend are
 published images pulled in seconds, and caching them would pin a

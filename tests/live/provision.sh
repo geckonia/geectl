@@ -2009,15 +2009,13 @@ done
 echo "Backend is up."
 
 # The development backend does not start the download-on-demand
-# daemon: with LIVE_ENABLE_DOD=1 the scheduler writes doddata entries,
-# but nothing fetches the repository metadata or base RPMs until
-# bs_dodup runs. Start it here (the local-build workflow used to
-# start it by hand after provisioning) and fail closed when it does
-# not stay up: exec -d returns once spawned, so a daemon dying at
-# once would otherwise surface only as a build timeout minutes
-# later. The lock file proves option parsing, log open and lock
-# acquisition; it survives a dead daemon, so the process is
-# checked too.
+# daemon: with LIVE_ENABLE_DOD=1 the scheduler writes doddata
+# entries, and bs_dodup fetches the repository metadata and base
+# RPMs. Fail closed when it does not stay up: exec -d returns once
+# spawned, so a daemon dying at once would otherwise surface only
+# as a build timeout minutes later. The lock file proves option
+# parsing, log open and lock acquisition; it survives a dead
+# daemon, so the process is checked too.
 if [ "${LIVE_ENABLE_DOD:-}" = "1" ]; then
     echo "Starting download-on-demand daemon ..."
     $COMPOSE "${COMPOSE_FILES[@]}" exec -d backend \
