@@ -17,7 +17,7 @@ priorize = "priorize"
 
 # Verbatim upstream files are excluded: their text is not ours to fix.
 [files]
-extend-exclude = ["tests/local_build_e2e/tumbleweed.conf"]
+extend-exclude = ["tests/local_build_e2e/tumbleweed.conf", "crates/opensuse-spec-model/tests/corpus/*.spec"]
 
 # `ba` is a hex fragment, not a word: the EUC-JP transcoding test in
 # changes.rs spells a CJK code point as `\u{78ba}`, and typos tokenizes
