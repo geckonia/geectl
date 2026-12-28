@@ -23,7 +23,9 @@
 
 use std::collections::HashMap;
 
-use crate::spec::SectionKind;
+use crate::spec::{
+    SectionKind, parse_macro_definition, parse_macro_definition_argument, parse_macro_undefinition,
+};
 
 /// The first token of a spec tag value: whitespace ends
 /// it, except inside a `%{...}` macro, whose body may
@@ -69,7 +71,7 @@ fn strip_ascii_case_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 /// keyword match at all: it is a macro invocation, and yields
 /// `None`, as does a line that does not carry the keyword.
 fn strip_spec_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
-    let after_keyword = strip_ascii_case_prefix(line.trim_ascii_start(), keyword)?;
+    let after_keyword = line.trim_ascii_start().strip_prefix(keyword)?;
     (after_keyword.is_empty() || after_keyword.starts_with(|c: char| c.is_ascii_whitespace()))
         .then_some(after_keyword)
 }
@@ -129,33 +131,49 @@ fn strip_spec_comment(value: &str) -> &str {
     value
 }
 
-/// One `%define` / `%global` line: `(name, value, global)`,
-/// the value `None` when the definition carries none, or
-/// `None` when the line is not a definition. The keyword matches
-/// ASCII-casefolded with whitespace or the end of the line after
-/// it (`%defineversion` is a macro invocation, not a definition,
-/// and a bare `%define` matches the keyword but names nothing,
-/// so it defines nothing either);
-/// the name is one word and the value is the rest of the line
-/// with a trailing comment stripped. This is the one macro
-/// definition reader: the `Version:` expansion below and the
-/// Source0 resolution both read definitions through it.
-fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bool)> {
-    let (after_keyword, global) = match strip_spec_keyword(line, "%define") {
-        Some(rest) => (rest, false),
-        None => (strip_spec_keyword(line, "%global")?, true),
+/// One definition line: `(name, value, expand_at_definition,
+/// poison)`, or `None` when the line is not a definition.
+/// Exact-case like rpm (`%DEFINE` defines nothing), judged by
+/// the crate's one definition grammar
+/// ([`parse_macro_definition`]): `-e`/`-g` options expand at
+/// definition time, a parametric definition poisons its name
+/// (its body is a function, not a value), and the brace forms
+/// (`%{define:name body}` / `%{global:name body}`) read
+/// through the same grammar. The value is the body with a
+/// trailing comment stripped, `None` when it carries none.
+fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bool, bool)> {
+    let trimmed = line.trim_ascii_start();
+    let definition = match parse_macro_definition(line) {
+        Some(definition) => definition,
+        None => {
+            let (argument, global) = match trimmed.strip_prefix("%{define:") {
+                Some(rest) => (rest, false),
+                None => (trimmed.strip_prefix("%{global:")?, true),
+            };
+            // The brace close is matched, not the last `}`:
+            // trailing text past it is no plain definition,
+            // so parse for the name and poison it.
+            let close = matching_braces(format!("%{{{argument}").as_bytes())
+                .get(&1)
+                .map(|at| at - 2);
+            let (inner, trailing) = match close {
+                Some(at) => (&argument[..at], &argument[at + 1..]),
+                None => (argument, ""),
+            };
+            let definition = parse_macro_definition_argument(inner, global)?;
+            if close.is_none() || !strip_spec_comment(trailing).trim_ascii().is_empty() {
+                return Some((definition.name.to_string(), None, false, true));
+            }
+            definition
+        }
     };
-    let mut parts = after_keyword.split_ascii_whitespace();
-    let name = parts.next()?;
-    let rest = after_keyword.trim_ascii_start();
-    let rest = rest[name.len()..].trim_ascii_start();
-    let value = strip_spec_comment(rest).trim_ascii();
-    let value = if value.is_empty() {
-        None
-    } else {
-        Some(value.to_string())
-    };
-    Some((name.to_string(), value, global))
+    let value = strip_spec_comment(definition.body).trim_ascii();
+    Some((
+        definition.name.to_string(),
+        (!value.is_empty()).then(|| value.to_string()),
+        definition.expand_at_definition,
+        definition.options.is_some(),
+    ))
 }
 
 /// The macro name of one `%undefine` line, or `None` when the
@@ -163,7 +181,7 @@ fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bo
 /// definition reader's: a bare `%undefine` matches but names
 /// nothing, a glued `%undefineversion` does not match.
 fn spec_macro_undefinition(line: &str) -> Option<String> {
-    spec_keyword_name(line, "%undefine")
+    parse_macro_undefinition(line).map(str::to_string)
 }
 
 /// A spec section header line (`%description`, `%changelog`,
@@ -589,7 +607,7 @@ pub fn collect_spec_macros_and_tags(
                 apply_undefine(&mut defs, &mut snapshot, "version", *guarded);
             }
             apply_undefine(&mut defs, &mut snapshot, &name, *guarded);
-        } else if let Some((name, value, global)) = spec_macro_definition_parts(line) {
+        } else if let Some((name, value, global, poison)) = spec_macro_definition_parts(line) {
             if !*guarded && let Some(bcond) = name.strip_prefix("with_") {
                 overridden_bconds.remove(bcond);
             }
@@ -609,7 +627,9 @@ pub fn collect_spec_macros_and_tags(
             // a plausible value by a later redefinition. The
             // ambiguous policy keeps `%{version}` literal
             // through the snapshot, as it does at use.
-            let (value, guarded) = if global && !guarded {
+            let (value, guarded) = if poison {
+                (value, true)
+            } else if global && !guarded {
                 match expand_spec_macros_checked(
                     &value,
                     &snapshot,
@@ -648,7 +668,24 @@ pub fn collect_spec_macros_and_tags(
                     policy,
                 );
             }
-            apply_define(&mut defs, &mut snapshot, name, &value, guarded, policy);
+            if poison {
+                if !matches!(defs.get(&name), Some(State::Ambiguous)) {
+                    defs.insert(name.clone(), State::Guarded);
+                    sync(&mut snapshot, &name, Some(&State::Guarded));
+                }
+            } else {
+                apply_define(&mut defs, &mut snapshot, name, &value, guarded, policy);
+            }
+        } else if let Some(name) = spec_keyword_name(line, "%bcond") {
+            // Plain `%bcond name default`: the default this
+            // reader does not evaluate, so `with_<name>` is
+            // unresolvable instead of guessed.
+            overridden_bconds.insert(name.clone());
+            let key = format!("with_{name}");
+            if !matches!(defs.get(&key), Some(State::Ambiguous)) {
+                defs.insert(key.clone(), State::Guarded);
+                sync(&mut snapshot, &key, Some(&State::Guarded));
+            }
         } else if let Some((name, with)) = spec_bcond(line) {
             if overridden_bconds.contains(&name) {
                 // An override already flipped this default
@@ -967,11 +1004,14 @@ impl<'a> Expander<'a> {
             return Some(evaluated);
         }
         let (evaluated, scanned) = match self.defs.get(name) {
-            Some(Some(def)) => (def.contains("%(") || def.contains("%{lua"), def.len()),
+            Some(Some(def)) => (
+                def.contains("%(") || def.contains("%[") || def.contains("%{lua"),
+                def.len(),
+            ),
             _ => (false, 0),
         };
         self.rpm_evaluated.insert(name.to_string(), evaluated);
-        // Two `contains` scans of the definition.
+        // Three `contains` scans of the definition.
         self.expansions += scanned / 32;
         if self.expansions > self.max_expansions {
             self.unresolved = true;
@@ -1036,8 +1076,8 @@ impl<'a> Expander<'a> {
                 i += 2;
                 continue;
             }
-            if bytes[i + 1] == b'(' {
-                // `%(...)` is rpm-evaluated shell, written
+            if bytes[i + 1] == b'(' || bytes[i + 1] == b'[' {
+                // `%(...)` / `%[...]` is rpm-evaluated, written
                 // directly in the value or reached through a
                 // conditional branch taken here: captured
                 // unknown, never a concrete literal. The
@@ -1474,10 +1514,8 @@ mod tests {
             spec_bcond("%bcond_with dist"),
             Some(("dist".to_string(), true))
         );
-        assert_eq!(
-            spec_bcond("  %BCOND_WITHOUT dist"),
-            Some(("dist".to_string(), false))
-        );
+        // Exact-case like rpm: `%BCOND_WITHOUT` defines nothing.
+        assert_eq!(spec_bcond("  %BCOND_WITHOUT dist"), None);
         // A glued spelling is a macro invocation, not a bcond,
         // and the override line is not a bcond either.
         assert_eq!(spec_bcond("%bcond_withdist"), None);
@@ -1489,6 +1527,67 @@ mod tests {
         );
         assert_eq!(spec_bcond_override("%bcond_override_defaultdist"), None);
         assert_eq!(spec_bcond("%bcond_with"), None);
+    }
+
+    #[test]
+    fn definition_keywords_exact_case_and_forms_fail_closed() {
+        // Exact-case like rpm: uppercase keywords define,
+        // remove, and flip nothing.
+        for spec in [
+            "%DEFINE x 1.0\nVersion: %{x}\n",
+            "%GLOBAL x 1.0\nVersion: %{x}\n",
+            "%define x 1.0\n%UNDEFINE x\nVersion: %{x}\n",
+            "%BCOND_WITHOUT opt\nVersion: %{with opt}\n",
+        ] {
+            let lines = spec_preamble_lines(spec);
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            if spec.contains("UNDEFINE") {
+                assert_eq!(defs.get("x"), Some(&Some("1.0".to_string())), "{spec}");
+            } else {
+                assert_ne!(defs.get("x"), Some(&Some("1.0".to_string())), "{spec}");
+            }
+            assert!(!defs.contains_key("with_opt"), "{spec}");
+        }
+        // `%define -e` expands at definition time, like
+        // `%global`; plain `%define` stays lazy.
+        let lines = spec_preamble_lines(
+            "%define a 1\n%define -e snap %{a}\n%define lazy %{a}\n%define a 2\n",
+        );
+        let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert_eq!(
+            expand_spec_macros("%{snap} %{lazy}", &defs, false).as_deref(),
+            Some("1 2")
+        );
+        // Parametric and brace definitions: parametric poisons
+        // its name, brace plain reads through the same grammar.
+        for (spec, want) in [
+            ("%define greet(n:) hello\n", None),
+            ("%{define:x 1.0}\n", Some("1.0")),
+            ("%{global:x 1.0}\n", Some("1.0")),
+        ] {
+            let lines = spec_preamble_lines(spec);
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            let key = if spec.contains("greet") { "greet" } else { "x" };
+            assert_eq!(defs.get(key), Some(&want.map(str::to_string)), "{spec}");
+        }
+        // Trailing text past a brace close poisons the name.
+        for spec in ["%{define:x 1}%{?foo}\n", "%{define:x 1}2}\n"] {
+            let lines = spec_preamble_lines(spec);
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+            assert_eq!(defs.get("x"), Some(&None), "{spec}");
+        }
+        // Plain `%bcond` poisons `with_<name>`.
+        let lines = spec_preamble_lines("%bcond opt 1\n");
+        let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert_eq!(defs.get("with_opt"), Some(&None));
+        // `%[...]` is rpm-evaluated, direct or via a definition.
+        assert_eq!(expand_spec_macros("%[1+1]", &defs, false), None);
+        let lines = spec_preamble_lines("%define x %[1+1]\n");
+        let (defs, _tags) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+        assert_eq!(expand_spec_macros("%{x}", &defs, false), None);
     }
 
     #[test]
