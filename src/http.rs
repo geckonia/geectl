@@ -778,7 +778,7 @@ fn classify_send_error_in_phase(
                 // only repeats the refusal — and masks it behind
                 // whatever the retry hits.
                 retry: if ureq_error_is_deterministic_pre_send(other)
-                    || matches!(other, ureq::Error::Protocol(_))
+                    || (!pre_send && matches!(other, ureq::Error::Protocol(_)))
                 {
                     SendRetry::Immediate
                 } else {
@@ -840,15 +840,33 @@ fn is_read_timeout(e: &std::io::Error) -> bool {
         .is_some_and(|error| matches!(error, ureq::Error::Timeout(_)))
 }
 
-/// Map a body-read I/O error: a timeout is a timeout, anything
-/// else a network error — so a stalled transfer is distinguishable
-/// from a severed one wherever a body is read.
+/// True when a body-read I/O error is the server speaking
+/// malformed HTTP: bad chunk framing or a corrupt coded body.
+/// ureq surfaces those as `Error::Protocol` / `Error::Decompress`
+/// wrapped by `into_io` as kind `Other`, so the wrapped error is
+/// checked, like the timeout in [`is_read_timeout`]; a bare
+/// `InvalidData` (a corrupt TLS record mid-body) is the same
+/// class.
+fn is_malformed_body_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::InvalidData
+        || e.get_ref()
+            .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+            .is_some_and(|error| {
+                matches!(
+                    error,
+                    ureq::Error::Protocol(_) | ureq::Error::Decompress(_, _)
+                )
+            })
+}
+
+/// Map a body-read I/O error: a timeout is a timeout, malformed
+/// framing is a server error, anything else a network error — so
+/// a stalled transfer is distinguishable from a severed one
+/// wherever a body is read.
 fn body_read_error(e: std::io::Error) -> GeectlError {
     let kind = if is_read_timeout(&e) {
         ErrorKind::Timeout
-    } else if e.kind() == std::io::ErrorKind::InvalidData {
-        // Malformed chunk framing or corrupt coded body: the
-        // server sent bytes that are not the representation.
+    } else if is_malformed_body_error(&e) {
         ErrorKind::ServerError
     } else {
         ErrorKind::NetworkError
@@ -886,7 +904,7 @@ fn download_io_error(phase: DownloadIoPhase, path: &Path, e: &std::io::Error) ->
         DownloadIoPhase::Read => {
             let kind = if is_read_timeout(e) {
                 ErrorKind::Timeout
-            } else if e.kind() == std::io::ErrorKind::InvalidData {
+            } else if is_malformed_body_error(e) {
                 ErrorKind::ServerError
             } else {
                 ErrorKind::NetworkError
@@ -1442,7 +1460,9 @@ fn proxy_from_env() -> Option<ureq::Proxy> {
         let Ok(proxy) = ureq::Proxy::new(&value) else {
             continue;
         };
-        return Some(with_no_proxy(proxy, no_proxy.as_deref()));
+        if let Some(proxy) = with_no_proxy(proxy, no_proxy.as_deref()) {
+            return Some(proxy);
+        }
     }
     None
 }
@@ -1471,20 +1491,17 @@ pub(crate) fn source_agent(total: Duration) -> ureq::Agent {
 /// decision at the call site.
 const SOURCE_MAX_REDIRECTS: u32 = 10;
 
-/// Attach the `NO_PROXY` list to a parsed proxy and force
-/// CONNECT tunnelling. `Proxy::new` carries no list, so the
-/// proxy is rebuilt through the builder from its parsed
-/// parts — protocol, host, port, credentials, resolve
-/// target — with each comma-separated entry added verbatim:
-/// surrounding spaces are not trimmed, matching ureq's
-/// environment read. Tunnelling is forced for every request:
-/// ureq 3.6.1 forwards plain HTTP through HTTP(S) proxies in
-/// absolute-form by default, which changes what the proxy
-/// sees, who resolves the target, and how proxy errors
-/// surface; geectl has always tunnelled with CONNECT, and
-/// the recording transport relies on the CONNECT response
-/// being consumed by the inner connector.
-fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> ureq::Proxy {
+/// Rebuild a parsed proxy through the builder from its parsed
+/// parts — protocol, host, port, credentials, resolve target —
+/// with the given tunnelling and `NO_PROXY` list. `None` when
+/// the builder rejects a part the URI parser accepted (an
+/// exotic host form): the caller keeps or skips the original
+/// rather than panicking on an environment value.
+fn rebuild_proxy(
+    proxy: &ureq::Proxy,
+    force_tunnel: bool,
+    no_proxy: Option<&str>,
+) -> Option<ureq::Proxy> {
     let host = if proxy.host().contains(':') && !proxy.host().starts_with('[') {
         format!("[{}]", proxy.host())
     } else {
@@ -1493,7 +1510,7 @@ fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> ureq::Proxy {
     let mut builder = ureq::Proxy::builder(proxy.protocol())
         .host(&host)
         .port(proxy.port())
-        .force_tunnel(true)
+        .force_tunnel(force_tunnel)
         .resolve_target(proxy.resolve_target());
     if let Some(username) = proxy.username() {
         builder = builder.username(username);
@@ -1502,15 +1519,46 @@ fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> ureq::Proxy {
         builder = builder.password(password);
     }
     if let Some(no_proxy) = no_proxy {
+        // Each comma-separated entry verbatim: surrounding
+        // spaces are not trimmed, matching ureq's environment
+        // read.
         for entry in no_proxy.split(',') {
             builder = builder.no_proxy(entry);
         }
     }
-    // The parts came from a parsed proxy, so the rebuild
-    // parses: a failure here is a ureq invariant break, and
-    // silently dropping the `NO_PROXY` list would route
-    // exempt hosts through the proxy instead.
-    builder.build().expect("proxy rebuilt from parsed parts")
+    builder.build().ok()
+}
+
+/// Attach the `NO_PROXY` list to an environment proxy and force
+/// CONNECT tunnelling. Tunnelling is forced for every request:
+/// ureq 3.6.1 forwards plain HTTP through HTTP(S) proxies in
+/// absolute-form by default, which changes what the proxy
+/// sees, who resolves the target, and how proxy errors
+/// surface; geectl has always tunnelled with CONNECT, and
+/// the recording transport relies on the CONNECT response
+/// being consumed by the inner connector. `None` when the
+/// rebuild rejects the parsed proxy: the environment read
+/// skips it like a malformed proxy URI.
+fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> Option<ureq::Proxy> {
+    rebuild_proxy(&proxy, true, no_proxy)
+}
+
+/// Force CONNECT tunnelling on an explicit proxy (see
+/// [`with_no_proxy`]) when that loses nothing: a proxy that
+/// already tunnels, or one the caller built with settings the
+/// rebuild cannot carry (a `NO_PROXY` list, which ureq exposes
+/// no accessor for, or a URI path), is kept as given — the
+/// equality check against a plain rebuild detects exactly
+/// those cases. A plain `Proxy::new` proxy, which cannot set
+/// tunnelling at all, always normalises.
+fn force_tunnel_if_plain(proxy: ureq::Proxy) -> ureq::Proxy {
+    if proxy.force_tunnel() {
+        return proxy;
+    }
+    match rebuild_proxy(&proxy, false, None) {
+        Some(plain) if plain == proxy => rebuild_proxy(&proxy, true, None).unwrap_or(proxy),
+        _ => proxy,
+    }
 }
 
 /// The shared agent config, from explicit timeouts: redirects
@@ -1731,6 +1779,7 @@ impl UreqClient {
         // here too: an invalid timeout would otherwise compile to an
         // immediate deadline at the first request.
         timeout.validate()?;
+        let proxy = proxy.map(force_tunnel_if_plain);
         let agent = build_agent(
             timeout.connect,
             timeout.read,
@@ -6057,6 +6106,23 @@ pub(crate) mod tests {
             &std::io::Error::from(std::io::ErrorKind::TimedOut),
         );
         assert_eq!(err.kind(), ErrorKind::Timeout);
+        // Malformed framing from the server is a server error
+        // in both body mappers, in the wrapped shape ureq
+        // actually delivers it.
+        let malformed = || {
+            ureq::Error::Decompress(
+                "gzip",
+                std::io::Error::from(std::io::ErrorKind::InvalidData),
+            )
+            .into_io()
+        };
+        let err = download_io_error(DownloadIoPhase::Read, path, &malformed());
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(body_read_error(malformed()).kind(), ErrorKind::ServerError);
+        assert_eq!(
+            body_read_error(std::io::Error::from(std::io::ErrorKind::ConnectionReset)).kind(),
+            ErrorKind::NetworkError
+        );
         let err = download_io_error(
             DownloadIoPhase::Read,
             path,
@@ -13841,7 +13907,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
+            Some(ureq::Proxy::new(&proxy_url).unwrap()),
         )
         .unwrap();
         assert_eq!(client.get("http://example.com/test").unwrap(), "proxied");
@@ -13873,7 +13939,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
+            Some(ureq::Proxy::new(&proxy_url).unwrap()),
         )
         .unwrap();
         let outcome = client.get_bytes_with_headers(
@@ -13915,7 +13981,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
+            Some(ureq::Proxy::new(&proxy_url).unwrap()),
         )
         .unwrap();
         let err = client
@@ -13941,6 +14007,27 @@ pub(crate) mod tests {
             tunneled.starts_with("GET /test "),
             "unexpected tunneled request: {tunneled}"
         );
+    }
+
+    #[test]
+    fn explicit_proxy_tunnels_plain_http() {
+        // A plain `Proxy::new` proxy cannot set tunnelling, so
+        // the client normalises it: plain HTTP goes through
+        // CONNECT, not absolute-form forwarding. A caller-built
+        // proxy carrying a `NO_PROXY` list is kept as given.
+        let proxy = ureq::Proxy::new("http://127.0.0.1:9").unwrap();
+        let client =
+            UreqClient::with_auth_and_proxy(Timeout::default(), None, Some(proxy)).unwrap();
+        assert!(client.agent.config().proxy().unwrap().force_tunnel());
+        let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+            .host("127.0.0.1")
+            .port(9)
+            .no_proxy("127.0.0.1")
+            .build()
+            .unwrap();
+        let client =
+            UreqClient::with_auth_and_proxy(Timeout::default(), None, Some(proxy)).unwrap();
+        assert!(!client.agent.config().proxy().unwrap().force_tunnel());
     }
 
     #[test]
@@ -14057,7 +14144,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
+            Some(ureq::Proxy::new(&proxy_url).unwrap()),
         )
         .unwrap();
         let target = LoopbackServer::serve("hello");
@@ -14193,7 +14280,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
+            Some(ureq::Proxy::new(&proxy_url).unwrap()),
         )
         .unwrap();
         assert_eq!(client.get("http://127.0.0.1:9/test").unwrap(), "proxied");
@@ -14292,7 +14379,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
+            Some(ureq::Proxy::new(&proxy_url).unwrap()),
         )
         .unwrap();
         assert_eq!(client.get("http://127.0.0.1:9/test").unwrap(), "proxied");
@@ -14314,7 +14401,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
+            Some(ureq::Proxy::new(&proxy_url).unwrap()),
         )
         .unwrap();
         assert_eq!(client.get("http://example.com/test").unwrap(), "proxied");
@@ -14335,7 +14422,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth_and_proxy(
             Timeout::default(),
             None,
-            Some(with_no_proxy(ureq::Proxy::new(&proxy_url).unwrap(), None)),
+            Some(ureq::Proxy::new(&proxy_url).unwrap()),
         )
         .unwrap();
         assert_eq!(client.get("http://[::1]:9/test").unwrap(), "proxied");
