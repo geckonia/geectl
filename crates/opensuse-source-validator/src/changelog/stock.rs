@@ -143,15 +143,30 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
         return None;
     }
     let line = line.strip_prefix("* ").unwrap_or(line);
-    let mut tokens = line.split_whitespace();
-    let weekday = tokens.next()?;
+    // Tokens are scanned with their byte offsets so the author
+    // can be sliced from the original line verbatim instead of
+    // re-joined from tokens.
+    let mut pos = 0usize;
+    fn next_token<'a>(line: &'a str, pos: &mut usize) -> Option<&'a str> {
+        let rest = &line[*pos..];
+        let skipped = rest.len() - rest.trim_start().len();
+        let rest = &rest[skipped..];
+        if rest.is_empty() {
+            *pos = line.len();
+            return None;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        *pos += skipped + end;
+        Some(&rest[..end])
+    }
+    let weekday = next_token(line, &mut pos)?;
     if !WEEKDAYS
         .iter()
         .any(|name| name.eq_ignore_ascii_case(weekday))
     {
         return None;
     }
-    let month_name = tokens.next()?;
+    let month_name = next_token(line, &mut pos)?;
     let Some(month_index) = MONTHS
         .iter()
         .position(|name| name.eq_ignore_ascii_case(month_name))
@@ -164,7 +179,7 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
     // fields after it is an incomplete heading, not body text.
     macro_rules! heading_field {
         () => {
-            match tokens.next() {
+            match next_token(line, &mut pos) {
                 Some(field) => field,
                 None => return Some(Err(StockHeadingError::Incomplete)),
             }
@@ -177,7 +192,9 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
     // Optional `HH:MM:SS TZ` between the day and the year. The
     // zone must have a modelled offset: ordering and any
     // rendered date follow the epoch, so an unknown zone is
-    // refused naming it rather than read as UTC.
+    // refused naming it rather than read as UTC. A year
+    // immediately after the time is a missing zone, not an
+    // unknown zone named by the year.
     let mut next = heading_field!();
     let mut time_of_day: Option<i64> = None;
     let mut zone_offset: Option<i64> = None;
@@ -187,9 +204,15 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
             return Some(Err(StockHeadingError::BadTime(next.to_owned())));
         };
         time_of_day = Some(seconds);
-        let Some(zone) = tokens.next() else {
+        let Some(zone) = next_token(line, &mut pos) else {
             return Some(Err(StockHeadingError::MissingZone));
         };
+        if zone
+            .parse::<i32>()
+            .is_ok_and(|year| (1900..=9999).contains(&year))
+        {
+            return Some(Err(StockHeadingError::MissingZone));
+        }
         let Some((offset, render)) = stock_zone_offset_seconds(zone) else {
             return Some(Err(StockHeadingError::UnknownZone(zone.to_owned())));
         };
@@ -203,14 +226,24 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
     if !(1900..=9999).contains(&year) {
         return Some(Err(StockHeadingError::YearOutOfRange(year)));
     }
-    let rest: Vec<&str> = tokens.collect();
-    let author = rest.join(" ");
-    let author = author
-        .strip_prefix("- ")
-        .unwrap_or(&author)
-        .trim()
-        .to_owned();
-    if !author.contains('@') || author.chars().any(|c| c.is_control()) {
+    // The author is the original text after the year, verbatim:
+    // repeated spaces and tabs inside it survive. Only the
+    // whitespace before it and an optional `- ` separator are
+    // stripped; a lone `-` with nothing after it stays the
+    // author text the refusal names.
+    let rest = line[pos..].trim_start();
+    let author = match rest.strip_prefix('-') {
+        Some(after_dash)
+            if after_dash.starts_with(char::is_whitespace)
+                && !after_dash.trim_start().is_empty() =>
+        {
+            after_dash.trim_start()
+        }
+        _ => rest,
+    }
+    .trim_end()
+    .to_owned();
+    if !author.contains('@') || author.chars().any(|c| c.is_control() && c != '\t') {
         return Some(Err(StockHeadingError::AuthorWithoutMail(author)));
     }
     // The date must exist; the written weekday is not trusted.
@@ -354,6 +387,16 @@ mod tests {
         // The written weekday is not trusted: 2025-12-01 is a
         // Monday, and a Sunday spelling still parses.
         assert_eq!(heading("Sun Dec  1 2025 - a@example.com").day, 1);
+        // The author text is verbatim: repeated spaces and a
+        // tab inside it survive, only the separator is stripped.
+        assert_eq!(
+            heading("Mon Dec  1 2025 - Name  <a@example.com>").author,
+            "Name  <a@example.com>"
+        );
+        assert_eq!(
+            heading("Mon Dec  1 2025 - Name\t<a@example.com>").author,
+            "Name\t<a@example.com>"
+        );
     }
 
     #[test]
@@ -394,6 +437,12 @@ mod tests {
         );
         assert_eq!(
             refusal("Mon Dec  1 12:00:00"),
+            StockHeadingError::MissingZone
+        );
+        // A year immediately after the time is a missing zone,
+        // not an unknown zone named by the year.
+        assert_eq!(
+            refusal("Mon Dec  1 12:00:00 2025 - a@example.com"),
             StockHeadingError::MissingZone
         );
         assert_eq!(

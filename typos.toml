@@ -55,3 +55,10 @@ extend-words = { nd = "nd", ist = "ist" }
 [type.validators-signature-fixture]
 extend-glob = ["**/validators.rs"]
 extend-words = { Ot = "Ot", VOR = "VOR", ba = "ba", ND = "ND", Nd = "Nd", Ue = "Ue", ser = "ser" }
+
+# `ist` is the IST timezone abbreviation in the stock heading
+# zone table, not a typo. Scoped to that file so the allow-list
+# does not silence a real "ist" typo repo-wide.
+[type.changelog-stock-zone]
+extend-glob = ["**/stock.rs"]
+extend-words = { ist = "ist" }
