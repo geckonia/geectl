@@ -4338,14 +4338,15 @@ fn framing_proves_identity(
 /// body to UTF-8, so valid framing and a matching byte count do
 /// not prove the bytes are unchanged. The capped read refuses
 /// these responses instead of returning transcoded bytes as the
-/// file. The trigger mirrors ureq 3.6.0's own parsing exactly
+/// file. The trigger mirrors ureq 3.6.1's own parsing exactly
 /// (`split_content_type` + `charset_decoder` in `body/mod.rs`):
-/// mime type starting `text/`, the last `charset=` parameter,
-/// resolved with `Encoding::for_label` — which defaults an
-/// unknown label to UTF-8. A quoted label
-/// (`charset="windows-1252"`) or a non-canonical UTF-8 alias
-/// (`unicode-1-1-utf-8`) therefore passes through unchanged in
-/// ureq and is not refused here. The check is conservative: any
+/// case-insensitive mime type starting `text/`, the last
+/// case-insensitive `charset=` parameter (a quoted value is the
+/// same label as the unquoted token), resolved with
+/// `Encoding::for_label` — which defaults an unknown label to
+/// UTF-8. A non-canonical UTF-8 alias (`unicode-1-1-utf-8`)
+/// therefore passes through unchanged in ureq and is not refused
+/// here. The check is conservative: any
 /// charset resolving to a non-UTF-8 encoding refuses, since the
 /// capped path cannot know whether the feature is enabled in the
 /// final build.
@@ -4354,23 +4355,32 @@ fn transcoding_charset(headers: &ureq::http::header::HeaderMap) -> Option<String
         .get("content-type")
         .and_then(|value| value.to_str().ok())?;
     let mut parts = content_type.split(';');
-    let mime = parts.next().unwrap_or("");
-    if !mime.starts_with("text/") {
+    let mime = parts.next().unwrap_or("").trim();
+    if !mime
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/"))
+    {
         return None;
     }
     // The last parameter wins, as in ureq: a later charset
-    // overrides an earlier one.
+    // overrides an earlier one. Parameter names are
+    // case-insensitive, and a quoted value is equivalent to the
+    // unquoted token.
     let mut charset = None;
     for segment in parts {
-        if let Some(label) = segment.trim().strip_prefix("charset=") {
-            charset = Some(label);
+        let Some((name, value)) = segment.trim().split_once('=') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("charset") {
+            charset = Some(
+                value
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                    .unwrap_or(value),
+            );
         }
     }
     let label = charset?;
-    // The label is resolved exactly as ureq resolves it: no quote
-    // stripping, no trimming — `for_label` misses a quoted label
-    // and defaults it to UTF-8, so such a response passes through
-    // unchanged and must not be refused.
     let encoding = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
     if encoding == encoding_rs::UTF_8 {
         return None;
@@ -7613,13 +7623,14 @@ pub(crate) mod tests {
 
     #[test]
     fn transcoding_charset_trigger_cases() {
-        // The trigger mirrors ureq 3.6.0's own parsing: text mime,
-        // the last `charset=` parameter, resolved with
-        // `Encoding::for_label` against UTF-8. Non-text bodies and
-        // UTF-8 charsets never transcode; any other resolved
-        // charset refuses. Labels ureq itself resolves to UTF-8 —
-        // quoted, unknown, or a non-canonical UTF-8 alias — pass
-        // through unchanged and are not refused.
+        // The trigger mirrors ureq 3.6.1's own parsing:
+        // case-insensitive text mime, the last case-insensitive
+        // `charset=` parameter (quoted values unquote), resolved
+        // with `Encoding::for_label` against UTF-8. Non-text
+        // bodies and UTF-8 charsets never transcode; any other
+        // resolved charset refuses. Labels ureq itself resolves
+        // to UTF-8 — unknown or a non-canonical UTF-8 alias —
+        // pass through unchanged and are not refused.
         use ureq::http::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
         let mut headers = HeaderMap::new();
         assert_eq!(transcoding_charset(&headers), None);
@@ -7660,12 +7671,27 @@ pub(crate) mod tests {
             HeaderValue::from_static("application/octet-stream; charset=iso-8859-1"),
         );
         assert_eq!(transcoding_charset(&headers), None);
-        // ureq keeps the quotes when it splits the parameter, so
-        // `for_label` misses and the label defaults to UTF-8: a
-        // quoted charset is not transcoded and not refused.
+        // A quoted charset value is the unquoted label: ureq
+        // transcodes it, so the guard refuses it.
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_static("text/html; charset=\"windows-1252\""),
+        );
+        assert_eq!(
+            transcoding_charset(&headers).as_deref(),
+            Some("windows-1252")
+        );
+        // Mime and parameter-name case do not hide transcoding.
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("TEXT/PLAIN ; CHARSET=iso-8859-1"),
+        );
+        assert_eq!(transcoding_charset(&headers).as_deref(), Some("iso-8859-1"));
+        // Whitespace before `=` is not a charset parameter in
+        // ureq's parser, so it does not transcode.
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset =iso-8859-1"),
         );
         assert_eq!(transcoding_charset(&headers), None);
         // The last charset parameter wins, as in ureq.
@@ -11851,10 +11877,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn get_bytes_returns_quoted_charset_bytes_unchanged() {
-        // A quoted charset label is not transcoded by ureq — its
-        // parser keeps the quotes, so the label resolves to UTF-8
-        // — and the raw-byte path returns the bytes unchanged.
+    fn get_bytes_returns_quoted_charset_bytes_or_transcoded_text() {
+        // A quoted charset label is the unquoted label to ureq:
+        // with its charset feature enabled the raw-byte path
+        // returns transcoded UTF-8, without it the original
+        // bytes.
         let body = b"d\xe9j\xe0";
         let response = raw_response(
             "200 OK",
@@ -11867,7 +11894,10 @@ pub(crate) mod tests {
         let server = LoopbackServer::serve_raw(response);
         let client = UreqClient::new(Timeout::default()).unwrap();
         let got = client.get_bytes(&server.url(), &Credentials::None).unwrap();
-        assert_eq!(got, body);
+        assert!(
+            got == body || got == "déjà".as_bytes(),
+            "the bytes are the original or the transcoded text: {got:?}"
+        );
         let _ = server.request();
     }
 
