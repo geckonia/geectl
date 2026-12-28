@@ -546,8 +546,24 @@ fn macro_split_tag_literal(trimmed: &str) -> Option<String> {
         if ch.is_ascii_alphanumeric() {
             literal.push(ch);
             rest = &rest[ch.len_utf8()..];
-        } else if ch.is_whitespace() && tag_colon_follows(rest) {
-            return (saw_macro && !literal.is_empty()).then_some(literal);
+        } else if ch.is_whitespace() {
+            let trimmed = rest.trim_start();
+            if tag_colon_follows(rest) {
+                return (saw_macro && !literal.is_empty()).then_some(literal);
+            }
+            // Whitespace before a macro suffix
+            // (`Version %{?y}:`) still spells the tag.
+            if trimmed.starts_with('%')
+                || (saw_macro
+                    && trimmed
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric()))
+            {
+                rest = trimmed;
+            } else {
+                return None;
+            }
         } else {
             return None;
         }
@@ -807,7 +823,31 @@ const MAX_COLLECT_RETAINED_BYTES: usize = 4 * MAX_EXPANDED_SPEC_VALUE_BYTES;
 /// boundary. Conditional tag emission is a spec idiom, so
 /// the emitted tag counts as an occurrence of its slot
 /// instead of leaving the first tag definite.
-fn emitted_tag_literals(line: &str) -> Vec<String> {
+enum EmittedTag {
+    Literal(String),
+    Family(&'static str),
+}
+
+/// The numbered family a macro-numbered tag spelling
+/// (`Source%{n}:`, `Patch1%{n}:`) may land in.
+fn macro_numbered_family(rest: &str) -> Option<&'static str> {
+    for (tag, prefix) in [("source", "SOURCE"), ("patch", "PATCH")] {
+        let Some(after) = strip_ascii_case_prefix(rest, tag) else {
+            continue;
+        };
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let after = &after[digits..];
+        if after.starts_with('%')
+            && after_macro_tokens(after)
+                .is_some_and(|tail| tail.starts_with(':') || tag_colon_follows(tail))
+        {
+            return Some(prefix);
+        }
+    }
+    None
+}
+
+fn emitted_tags(line: &str) -> Vec<EmittedTag> {
     let bytes = line.as_bytes();
     let mut literals = Vec::new();
     let mut depth = 0usize;
@@ -835,15 +875,17 @@ fn emitted_tag_literals(line: &str) -> Vec<String> {
                     .is_some_and(|ch| matches!(ch, ':' | '{' | '}') || ch.is_whitespace());
         if depth > 0 && boundary && (bytes[at].is_ascii_alphabetic() || bytes[at] == b'%') {
             let rest = &line[at..];
-            if let Some(literal) = macro_split_tag_literal(rest) {
-                literals.push(literal);
+            if let Some(prefix) = macro_numbered_family(rest) {
+                literals.push(EmittedTag::Family(prefix));
+            } else if let Some(literal) = macro_split_tag_literal(rest) {
+                literals.push(EmittedTag::Literal(literal));
             } else if bytes[at].is_ascii_alphabetic() {
                 let name_len = rest
                     .bytes()
                     .take_while(|byte| byte.is_ascii_alphanumeric())
                     .count();
                 if tag_colon_follows(&rest[name_len..]) {
-                    literals.push(rest[..name_len].to_string());
+                    literals.push(EmittedTag::Literal(rest[..name_len].to_string()));
                 }
             }
         }
@@ -854,9 +896,17 @@ fn emitted_tag_literals(line: &str) -> Vec<String> {
 
 /// The normalized seed keys `line` may emit from a brace
 /// construct, for the collect's slot poisoning.
-fn emitted_tag_keys(line: &str) -> Vec<String> {
+fn emitted_tag_keys(line: &str) -> (Vec<String>, Vec<&'static str>) {
     let mut keys = Vec::new();
-    for literal in emitted_tag_literals(line) {
+    let mut families = Vec::new();
+    for emitted in emitted_tags(line) {
+        let literal = match emitted {
+            EmittedTag::Family(prefix) => {
+                families.push(prefix);
+                continue;
+            }
+            EmittedTag::Literal(literal) => literal,
+        };
         let key = frozen_tag_key(&literal);
         if numbered_family(&key).is_some()
             || matches!(
@@ -878,7 +928,7 @@ fn emitted_tag_keys(line: &str) -> Vec<String> {
             keys.push(key);
         }
     }
-    keys
+    (keys, families)
 }
 
 /// One embedded directive's poison target: a macro an
@@ -1131,6 +1181,7 @@ pub fn collect_spec_macros_and_tags(
         std::collections::HashSet::new();
     // Plain tag keys a macro-named tag may duplicate.
     let mut macro_named_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    #[allow(clippy::too_many_arguments)]
     fn apply_embedded_poisons(
         line: &str,
         defs: &mut HashMap<String, State>,
@@ -1139,8 +1190,28 @@ pub fn collect_spec_macros_and_tags(
         overridden_bconds: &mut std::collections::HashSet<String>,
         macro_named_keys: &mut std::collections::HashSet<String>,
         tag_values: &mut HashMap<String, String>,
+        macro_numbered_families: &mut std::collections::HashSet<&'static str>,
     ) {
-        for key in emitted_tag_keys(line) {
+        let (emitted_keys, emitted_families) = emitted_tag_keys(line);
+        for prefix in emitted_families {
+            macro_numbered_families.insert(prefix);
+            let family_keys: Vec<String> = defs
+                .keys()
+                .chain(tag_values.keys())
+                .filter(|key| numbered_family(key) == Some(prefix))
+                .cloned()
+                .collect();
+            for key in family_keys {
+                macro_named_keys.insert(key.clone());
+                tag_values.remove(&key);
+                seeded_tags.remove(&key);
+                if !matches!(defs.get(&key), Some(State::Ambiguous)) {
+                    defs.insert(key.clone(), State::Guarded);
+                    sync(snapshot, &key, Some(&State::Guarded));
+                }
+            }
+        }
+        for key in emitted_keys {
             macro_named_keys.insert(key.clone());
             tag_values.remove(&key);
             seeded_tags.remove(&key);
@@ -1186,6 +1257,7 @@ pub fn collect_spec_macros_and_tags(
             &mut overridden_bconds,
             &mut macro_named_keys,
             &mut tag_values,
+            &mut macro_numbered_families,
         );
         if let Some(name) = spec_macro_undefinition(line) {
             seeded_tags.remove(&name);
@@ -1467,6 +1539,7 @@ pub fn collect_spec_macros_and_tags(
             &mut overridden_bconds,
             &mut macro_named_keys,
             &mut tag_values,
+            &mut macro_numbered_families,
         );
     }
     (snapshot, tag_values)
@@ -2149,8 +2222,11 @@ pub fn frozen_spec_tag(
                 | "epoch"
         );
     let mut occurrences = lines.iter().filter_map(|(line, guarded)| {
-        if emitted_tag_literals(line).iter().any(|literal| {
-            frozen_tag_key(literal) == key || literal.eq_ignore_ascii_case(macro_name)
+        if emitted_tags(line).iter().any(|emitted| match emitted {
+            EmittedTag::Family(prefix) => numbered_family(&key) == Some(*prefix),
+            EmittedTag::Literal(literal) => {
+                frozen_tag_key(literal) == key || literal.eq_ignore_ascii_case(macro_name)
+            }
         }) {
             return Some((true, None));
         }
@@ -2298,6 +2374,13 @@ mod tests {
             ("Version: 1\n%{?x:Version%{?y}: 9}\n", "version"),
             ("Version: 1\n%{?x:%{?y}Version: 9}\n", "version"),
             ("Source0: a.tar.gz\n%{?x:Source%{n}: b.tar.gz}\n", "SOURCE0"),
+            ("Source1: a.tar.gz\n%{?x:Source%{n}: b.tar.gz}\n", "SOURCE1"),
+            (
+                "Source10: a.tar.gz\n%{?x:Source1%{n}: b.tar.gz}\n",
+                "SOURCE10",
+            ),
+            ("Version: 1\n%{?x:Version %{?y}: 9}\n", "version"),
+            ("Version: 1\n%{?x:Ver%{?y}sion %{?z}: 9}\n", "version"),
         ] {
             assert_eq!(
                 frozen(spec, MacroDuplicatePolicy::LastWins, key),
