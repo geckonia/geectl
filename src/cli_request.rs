@@ -4730,6 +4730,7 @@ fn action_json(action: &RequestAction) -> Value {
             source_rev,
             target_project,
             target_package,
+            target_repository,
             target_release_project,
             sourceupdate,
             makeoriginolder,
@@ -4741,6 +4742,7 @@ fn action_json(action: &RequestAction) -> Value {
             "source_rev": source_rev,
             "target_project": target_project,
             "target_package": target_package,
+            "target_repository": target_repository,
             "target_release_project": target_release_project,
             "sourceupdate": sourceupdate.map(|update| update.as_str()),
             "makeoriginolder": makeoriginolder,
@@ -4752,6 +4754,8 @@ fn action_json(action: &RequestAction) -> Value {
             source_rev,
             target_project,
             target_package,
+            target_repository,
+            target_release_project,
             sourceupdate,
             makeoriginolder,
             acceptinfo,
@@ -4762,6 +4766,8 @@ fn action_json(action: &RequestAction) -> Value {
             "source_rev": source_rev,
             "target_project": target_project,
             "target_package": target_package,
+            "target_repository": target_repository,
+            "target_release_project": target_release_project,
             "sourceupdate": sourceupdate.map(|update| update.as_str()),
             "makeoriginolder": makeoriginolder,
             "acceptinfo": acceptinfo.as_ref().map(accept_info_json),
@@ -4772,6 +4778,8 @@ fn action_json(action: &RequestAction) -> Value {
             source_rev,
             target_project,
             target_package,
+            target_repository,
+            target_release_project,
             sourceupdate,
             makeoriginolder,
             acceptinfo,
@@ -4782,6 +4790,8 @@ fn action_json(action: &RequestAction) -> Value {
             "source_rev": source_rev,
             "target_project": target_project,
             "target_package": target_package,
+            "target_repository": target_repository,
+            "target_release_project": target_release_project,
             "sourceupdate": sourceupdate.map(|update| update.as_str()),
             "makeoriginolder": makeoriginolder,
             "acceptinfo": acceptinfo.as_ref().map(accept_info_json),
@@ -5114,6 +5124,7 @@ fn action_text(action: &RequestAction) -> String {
             source_rev,
             target_project,
             target_package,
+            target_repository,
             target_release_project,
             sourceupdate,
             makeoriginolder,
@@ -5124,6 +5135,9 @@ fn action_text(action: &RequestAction) -> String {
                 target_text(Some(source_project), source_package.as_deref()),
                 target_text(Some(target_project), target_package.as_deref())
             );
+            if let Some(repository) = target_repository {
+                line.push_str(&format!(" (repository {repository})"));
+            }
             if let Some(release_project) = target_release_project {
                 line.push_str(&format!(" (release project {release_project})"));
             }
@@ -5147,6 +5161,8 @@ fn action_text(action: &RequestAction) -> String {
             source_rev,
             target_project,
             target_package,
+            target_repository,
+            target_release_project,
             sourceupdate,
             makeoriginolder,
             acceptinfo,
@@ -5156,6 +5172,12 @@ fn action_text(action: &RequestAction) -> String {
                 target_text(Some(source_project), source_package.as_deref()),
                 target_text(Some(target_project), target_package.as_deref())
             );
+            if let Some(repository) = target_repository {
+                line.push_str(&format!(" (repository {repository})"));
+            }
+            if let Some(release_project) = target_release_project {
+                line.push_str(&format!(" (release project {release_project})"));
+            }
             if let Some(rev) = source_rev {
                 line.push_str(&format!(" (source rev {rev})"));
             }
@@ -5176,6 +5198,8 @@ fn action_text(action: &RequestAction) -> String {
             source_rev,
             target_project,
             target_package,
+            target_repository,
+            target_release_project,
             sourceupdate,
             makeoriginolder,
             acceptinfo,
@@ -5185,6 +5209,12 @@ fn action_text(action: &RequestAction) -> String {
                 target_text(Some(source_project), source_package.as_deref()),
                 target_text(Some(target_project), target_package.as_deref())
             );
+            if let Some(repository) = target_repository {
+                line.push_str(&format!(" (repository {repository})"));
+            }
+            if let Some(release_project) = target_release_project {
+                line.push_str(&format!(" (release project {release_project})"));
+            }
             if let Some(rev) = source_rev {
                 line.push_str(&format!(" (source rev {rev})"));
             }

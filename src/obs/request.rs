@@ -1031,6 +1031,9 @@ pub enum RequestAction {
         /// The package in the target project, when the action names
         /// one.
         target_package: Option<String>,
+        /// The repository in the target project, when the action
+        /// names one (`repository` on the target).
+        target_repository: Option<String>,
         /// The release project the update releases into, when the
         /// action names one explicitly (`releaseproject` on the
         /// target): the destination the server would otherwise
@@ -1059,6 +1062,14 @@ pub enum RequestAction {
         /// The package in the target project, when the action names
         /// one.
         target_package: Option<String>,
+        /// The repository in the target project, when the action
+        /// names one (`repository` on the target): a filed release
+        /// names the repository it releases into.
+        target_repository: Option<String>,
+        /// The release project the update releases into, when the
+        /// action names one explicitly (`releaseproject` on the
+        /// target).
+        target_release_project: Option<String>,
         /// What happens to the source branch on accept, when the
         /// request sets it.
         sourceupdate: Option<SourceUpdate>,
@@ -1081,6 +1092,14 @@ pub enum RequestAction {
         /// The package in the target project, when the action names
         /// one.
         target_package: Option<String>,
+        /// The repository in the target project, when the action
+        /// names one (`repository` on the target): a filed release
+        /// names the repository it releases into.
+        target_repository: Option<String>,
+        /// The release project the update releases into, when the
+        /// action names one explicitly (`releaseproject` on the
+        /// target).
+        target_release_project: Option<String>,
         /// What happens to the source branch on accept, when the
         /// request sets it.
         sourceupdate: Option<SourceUpdate>,
@@ -2328,18 +2347,18 @@ fn action_target(element: &Element<'_>) -> Option<Option<TargetRef>> {
     Some(target)
 }
 
-/// A target's release project belongs to a maintenance incident
-/// alone: an action of any other type carrying one names a
-/// destination this library does not model for it, so the
+/// A target's release project belongs to the source-target
+/// actions alone: an action of any other type carrying one names
+/// a destination this library does not model for it, so the
 /// document is refused instead of dropping the attribute.
 fn refuse_release_project(release_project: &Option<String>) -> Option<()> {
     release_project.is_none().then_some(())
 }
 
-/// A target repository belongs to a delete action alone: any
-/// other action carrying one names a destination this library
-/// does not model for it, so the document is refused instead of
-/// dropping the attribute.
+/// A target repository belongs to a delete action and the
+/// source-target actions alone: any other action carrying one
+/// names a destination this library does not model for it, so
+/// the document is refused instead of dropping the attribute.
 fn refuse_repository(repository: &Option<String>) -> Option<()> {
     repository.is_none().then_some(())
 }
@@ -2708,12 +2727,8 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
         }
     }
     let (source_project, source_package, source_rev) = action_source_opt_package(element)?;
-    let (target_project, target_package, repository, target_release_project) =
+    let (target_project, target_package, target_repository, target_release_project) =
         action_target(element)??;
-    refuse_repository(&repository)?;
-    if action_type != "maintenance_incident" {
-        refuse_release_project(&target_release_project)?;
-    }
     match action_type {
         "maintenance_incident" => Some(RequestAction::MaintenanceIncident {
             source_project,
@@ -2721,6 +2736,7 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
             source_rev,
             target_project,
             target_package,
+            target_repository,
             target_release_project,
             sourceupdate,
             makeoriginolder,
@@ -2732,6 +2748,8 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
             source_rev,
             target_project,
             target_package,
+            target_repository,
+            target_release_project,
             sourceupdate,
             makeoriginolder,
             acceptinfo,
@@ -2742,6 +2760,8 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
             source_rev,
             target_project,
             target_package,
+            target_repository,
+            target_release_project,
             sourceupdate,
             makeoriginolder,
             acceptinfo,
@@ -3192,6 +3212,7 @@ fn action_to_xml(action: &RequestAction) -> String {
             sourceupdate,
             makeoriginolder,
             acceptinfo,
+            ..
         }
         | RequestAction::Release {
             source_project,
@@ -3202,6 +3223,7 @@ fn action_to_xml(action: &RequestAction) -> String {
             sourceupdate,
             makeoriginolder,
             acceptinfo,
+            ..
         } => {
             out.push_str(&format!("  <action type=\"{}\">\n", action.type_name()));
             out.push_str(&source_to_xml(
@@ -3209,17 +3231,31 @@ fn action_to_xml(action: &RequestAction) -> String {
                 source_package.as_deref(),
                 source_rev.as_deref(),
             ));
-            let target_release_project = match action {
+            let (target_repository, target_release_project) = match action {
                 RequestAction::MaintenanceIncident {
+                    target_repository,
                     target_release_project,
                     ..
-                } => target_release_project.as_deref(),
-                _ => None,
+                }
+                | RequestAction::MaintenanceRelease {
+                    target_repository,
+                    target_release_project,
+                    ..
+                }
+                | RequestAction::Release {
+                    target_repository,
+                    target_release_project,
+                    ..
+                } => (
+                    target_repository.as_deref(),
+                    target_release_project.as_deref(),
+                ),
+                _ => (None, None),
             };
             out.push_str(&target_to_xml(
                 target_project,
                 target_package.as_deref(),
-                None,
+                target_repository,
                 target_release_project,
             ));
             if sourceupdate.is_some() || *makeoriginolder {
@@ -12928,6 +12964,7 @@ description</description>
                 // An incident target names a project (and release
                 // project), never a package.
                 target_package: None,
+                target_repository: None,
                 target_release_project: None,
                 sourceupdate: None,
                 makeoriginolder: false,
@@ -12939,6 +12976,8 @@ description</description>
                 source_rev,
                 target_project,
                 target_package,
+                target_repository: None,
+                target_release_project: None,
                 sourceupdate: None,
                 makeoriginolder: false,
                 acceptinfo: None,
@@ -12949,6 +12988,8 @@ description</description>
                 source_rev,
                 target_project,
                 target_package,
+                target_repository: None,
+                target_release_project: None,
                 sourceupdate: None,
                 makeoriginolder: false,
                 acceptinfo: None,
@@ -15188,6 +15229,7 @@ description</description>
                 source_rev: Some("abc123".to_string()),
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_repository: None,
                 target_release_project: Some("openSUSE:Backports:SLE-15-SP7:Update".to_string(),),
                 sourceupdate: Some(SourceUpdate::Cleanup),
                 makeoriginolder: false,
@@ -15217,16 +15259,77 @@ description</description>
     }
 
     #[test]
+    fn request_source_target_actions_carry_target_repository_and_release_project() {
+        // A filed release names the repository it releases into on
+        // the target; the same target attributes on the other
+        // source-target actions are part of the destination, so
+        // parsing preserves them and serialising writes them back
+        // instead of refusing or dropping them.
+        for (kind, repository, release_project) in [
+            (
+                "maintenance_incident",
+                Some("standard"),
+                Some("openSUSE:Leap:15.6:Update"),
+            ),
+            (
+                "maintenance_release",
+                Some("standard"),
+                Some("openSUSE:Leap:15.6:Update"),
+            ),
+            (
+                "release",
+                Some("standard"),
+                Some("openSUSE:Leap:15.6:Update"),
+            ),
+        ] {
+            let xml = request_document_with_action(&format!(
+                "<action type=\"{kind}\">\n  <source project=\"home:alice\" package=\"foo\" />\n  <target project=\"openSUSE:Maintenance\" package=\"foo\" repository=\"standard\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>"
+            ));
+            let request = parse_request(&xml)
+                .unwrap_or_else(|| panic!("{kind} with target repository parses"));
+            let (got_repository, got_release_project) = match &request.actions[0] {
+                RequestAction::MaintenanceIncident {
+                    target_repository,
+                    target_release_project,
+                    ..
+                }
+                | RequestAction::MaintenanceRelease {
+                    target_repository,
+                    target_release_project,
+                    ..
+                }
+                | RequestAction::Release {
+                    target_repository,
+                    target_release_project,
+                    ..
+                } => (
+                    target_repository.as_deref(),
+                    target_release_project.as_deref(),
+                ),
+                other => panic!("unexpected action: {other:?}"),
+            };
+            assert_eq!(got_repository, repository, "{kind} repository");
+            assert_eq!(
+                got_release_project, release_project,
+                "{kind} release project"
+            );
+            assert_eq!(
+                parse_request(&request.to_xml()),
+                Some(request),
+                "{kind} round trip"
+            );
+        }
+    }
+
+    #[test]
     fn request_parse_rejects_release_project_on_other_action_types() {
-        // A release project belongs to a maintenance incident
+        // A release project belongs to the source-target actions
         // alone: on any other action it names a destination the
         // model does not carry for that type, so the document is
         // refused instead of dropping the attribute. An empty
         // release project on an incident is malformed too.
         for action in [
             "<action type=\"submit\">\n  <source project=\"home:alice\" package=\"foo\" />\n  <target project=\"devel:example\" package=\"foo\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>",
-            "<action type=\"maintenance_release\">\n  <source project=\"home:alice\" package=\"foo\" />\n  <target project=\"openSUSE:Maintenance\" package=\"foo\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>",
-            "<action type=\"release\">\n  <source project=\"home:alice\" package=\"foo\" />\n  <target project=\"openSUSE:Maintenance\" package=\"foo\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>",
             "<action type=\"delete\">\n  <target project=\"devel:example\" package=\"foo\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>",
             "<action type=\"change_devel\">\n  <source project=\"devel:example\" package=\"foo\" />\n  <target project=\"openSUSE:Factory\" package=\"foo\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>",
             "<action type=\"maintenance_incident\">\n  <source project=\"home:alice\" package=\"foo\" />\n  <target project=\"openSUSE:Maintenance\" releaseproject=\"\" />\n</action>",
@@ -15254,6 +15357,7 @@ description</description>
                 source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_repository: None,
                 target_release_project: None,
                 sourceupdate: Some(SourceUpdate::Cleanup),
                 makeoriginolder: false,
@@ -15280,6 +15384,8 @@ description</description>
                 source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_release_project: None,
+                target_repository: None,
                 sourceupdate: None,
                 makeoriginolder: false,
                 acceptinfo: None,
@@ -15305,6 +15411,8 @@ description</description>
                 source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_release_project: None,
+                target_repository: None,
                 sourceupdate: None,
                 makeoriginolder: false,
                 acceptinfo: None,
@@ -15337,6 +15445,7 @@ description</description>
                 source_rev: Some("e11aab1e0b5b71331e16c00cb0c2eb34".to_string()),
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_repository: None,
                 target_release_project: Some("openSUSE:12.1:Update".to_string()),
                 sourceupdate: None,
                 makeoriginolder: false,
@@ -15360,6 +15469,8 @@ description</description>
                 source_rev: Some("def456".to_string()),
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: Some("foo".to_string()),
+                target_release_project: None,
+                target_repository: None,
                 sourceupdate: None,
                 makeoriginolder: true,
                 acceptinfo: None,
@@ -15384,6 +15495,7 @@ description</description>
                 source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_repository: None,
                 target_release_project: None,
                 sourceupdate: None,
                 makeoriginolder: false,
@@ -15418,6 +15530,8 @@ description</description>
                 source_rev: Some("789abc".to_string()),
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: Some("foo".to_string()),
+                target_release_project: None,
+                target_repository: None,
                 sourceupdate: Some(SourceUpdate::Cleanup),
                 makeoriginolder: true,
                 acceptinfo: Some(AcceptInfo {
@@ -18133,6 +18247,8 @@ description</description>
                 source_rev: Some("7".to_string()),
                 target_project: "devel:example".to_string(),
                 target_package: Some("bar".to_string()),
+                target_release_project: None,
+                target_repository: None,
                 sourceupdate: None,
                 makeoriginolder: false,
                 acceptinfo: None,
@@ -18143,6 +18259,8 @@ description</description>
                 source_rev: None,
                 target_project: "devel:example".to_string(),
                 target_package: Some("baz".to_string()),
+                target_release_project: None,
+                target_repository: None,
                 sourceupdate: None,
                 makeoriginolder: false,
                 acceptinfo: None,
@@ -19732,6 +19850,7 @@ description</description>
                 source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_repository: None,
                 target_release_project: None,
                 sourceupdate: Some(SourceUpdate::Cleanup),
                 makeoriginolder: false,
