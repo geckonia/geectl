@@ -2829,7 +2829,12 @@ fn parse_build_root_value(value: &str) -> Option<PathBuf> {
         return None;
     }
     let path = Path::new(value);
-    if !path.is_absolute()
+    // The declaration names a Linux build root, so a leading
+    // slash is absolute on every host: Path::is_absolute
+    // follows host semantics and a Windows host reads a
+    // slash-rooted value as relative. A native absolute
+    // spelling (drive or UNC on Windows) is judged the same.
+    if !(value.starts_with('/') || path.is_absolute())
         || path
             .components()
             .any(|component| component == std::path::Component::ParentDir)
