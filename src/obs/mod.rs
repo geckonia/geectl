@@ -408,6 +408,7 @@ pub use self::types::ExpandedLink;
 pub use self::types::ExpandedLinkLevel;
 pub use self::types::FilePatch;
 pub use self::types::FilePatchStatus;
+pub use self::types::GroupDefinition;
 pub use self::types::HistoryEntry;
 pub use self::types::LinkOptions;
 pub use self::types::LinkRevision;

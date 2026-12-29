@@ -20,6 +20,7 @@ use super::ExpandedLink;
 use super::ExpandedLinkLevel;
 use super::FilePatch;
 use super::FilePatchStatus;
+use super::GroupDefinition;
 use super::HistoryEntry;
 use super::NamedRole;
 use super::ObsClient;
@@ -359,6 +360,30 @@ fn create_title_description_suffix(title: &str, description: &str) -> String {
         ));
     }
     suffix
+}
+
+/// The plan suffix for a group write: the email and the member
+/// and maintainer lists the write carries, so a dry-run plan
+/// reads the whole replacement. An unset email and an empty
+/// list are named as such — the write clears them, and the
+/// plan must not read as preserving them.
+fn create_group_plan_suffix(group: &GroupDefinition) -> String {
+    let email = match &group.email {
+        Some(email) => format!("email: {}", truncate_plan_text(email)),
+        None => "email: none".to_string(),
+    };
+    let list = |logins: &[String]| {
+        if logins.is_empty() {
+            "none".to_string()
+        } else {
+            truncate_plan_text(&logins.join(", "))
+        }
+    };
+    format!(
+        " ({email}; members: {}; maintainers: {})",
+        list(&group.members),
+        list(&group.maintainers)
+    )
 }
 
 /// The option suffix for a package-creation plan line: the set
@@ -4020,6 +4045,111 @@ fn validate_login(login: &str) -> Result<(), GeectlError> {
     }
 }
 
+/// Validate a group definition before any request: the title
+/// against the server's format (2-100 characters from
+/// `[A-Za-z0-9_.-]`, never a dot segment the route would
+/// normalize away), the email as one plausible address, and
+/// every member and maintainer as a login, with no login named
+/// twice in one list — the server rewrites both lists from the
+/// document, so a duplicate is a caller error, never a second
+/// entry to guess at.
+fn validate_group_definition(group: &GroupDefinition) -> Result<(), GeectlError> {
+    let title = &group.title;
+    let title_len = title.chars().count();
+    if !(2..=100).contains(&title_len)
+        || title == ".."
+        || !title
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS group title: {title:?}"),
+        ));
+    }
+    if let Some(email) = &group.email
+        && !valid_group_email(email)
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS group email: {email:?}"),
+        ));
+    }
+    for (kind, logins) in [
+        ("member", &group.members),
+        ("maintainer", &group.maintainers),
+    ] {
+        let mut seen = std::collections::BTreeSet::new();
+        for login in logins {
+            validate_login(login)?;
+            // Trimmed: `alice` and `alice ` name one intended
+            // login, never two entries.
+            if !seen.insert(login.trim()) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("duplicate OBS group {kind}: {login:?}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True when `email` is one plausible address: a single `@`
+/// with a non-empty side each, no whitespace, control or
+/// markup character, and at most 255 characters. The server
+/// accepts a wider exotic set; a group email outside the
+/// plausible shape fails closed here instead of reaching a
+/// write the server would refuse or store verbatim.
+fn valid_group_email(email: &str) -> bool {
+    if email.chars().count() > 255
+        || email
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\\'))
+    {
+        return false;
+    }
+    let mut parts = email.split('@');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), Some(domain), None) => {
+            !local.is_empty()
+                && !local.starts_with('.')
+                && !local.ends_with('.')
+                && !local.contains("..")
+                && local.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(
+                            c,
+                            '-' | '.'
+                                | '_'
+                                | '#'
+                                | '$'
+                                | '%'
+                                | '&'
+                                | '!'
+                                | '?'
+                                | '*'
+                                | '\''
+                                | '+'
+                                | '='
+                                | '{'
+                                | '}'
+                                | '|'
+                                | '~'
+                        )
+                })
+                && !domain.is_empty()
+                && domain
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+                && domain.split('.').all(|label| {
+                    !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Refuse a revision no `?rev=` read can carry: a git SHA is not
 /// an OBS revision, and revision 0 names nothing. The one guard
 /// for every revision-carrying leaf, so the wording changes in
@@ -4694,6 +4824,82 @@ impl<'a> ObsClient<'a> {
             Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS create-project response for project {project}"),
+            ))
+        }
+    }
+
+    /// Validate a group write and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live write should run.
+    pub(crate) fn create_group_plan(
+        group: &GroupDefinition,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_group_definition(group)?;
+        // The dry-run guard: in dry-run the write is recorded in
+        // the plan and nothing is written. The plan itself reads
+        // no server.
+        Ok(dry_run.allow(&format!(
+            "create or update group {}{}",
+            group.title,
+            create_group_plan_suffix(group)
+        )))
+    }
+
+    /// Create or update the group `group.title` on OBS
+    /// (`PUT /group/<title>`) from the whole definition: the
+    /// server rewrites the group from the document, replacing
+    /// the email, the maintainer list and the member list
+    /// wholesale — a field left empty in the definition is
+    /// cleared on the server, never preserved. Requires
+    /// credentials (validated at client construction). In
+    /// dry-run the write is recorded in the plan and nothing is
+    /// written — the plan itself reads no server.
+    ///
+    /// A local-instance harness seeds groups such as
+    /// `factory-maintainers` before filing against the instance,
+    /// and the add-role remediation for a missing group fails
+    /// when the group does not exist, so group creation belongs
+    /// in the library next to [`ObsClient::create_project`]:
+    /// seeding completes through geectl alone, with no raw API
+    /// call in setup. Success is the `<status code="ok"/>`
+    /// body: any other body is a server error, never success.
+    pub fn create_group(
+        &self,
+        group: &GroupDefinition,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        if !Self::create_group_plan(group, dry_run)? {
+            return Ok(());
+        }
+        let mut document = format!("<group><title>{}</title>", xml_escape(&group.title));
+        if let Some(email) = &group.email {
+            document.push_str(&format!("<email>{}</email>", xml_escape(email)));
+        }
+        for maintainer in &group.maintainers {
+            document.push_str(&format!(
+                "<maintainer userid=\"{}\"/>",
+                xml_escape(maintainer)
+            ));
+        }
+        // The member list nests under a wrapper element, the
+        // shape the server accepts and returns.
+        document.push_str("<person>");
+        for member in &group.members {
+            document.push_str(&format!("<person userid=\"{}\"/>", xml_escape(member)));
+        }
+        document.push_str("</person></group>");
+        let url = build_url(&self.base, &["group", &group.title], &[]);
+        let body = self.http.put(&url, &document, &self.credentials)?;
+        if parse_status_ok(&body) {
+            Ok(())
+        } else {
+            Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS create-group response for group {}",
+                    group.title
+                ),
             ))
         }
     }
@@ -16926,6 +17132,179 @@ mod tests {
             vec![
                 "[dry-run] would: create project home:alice (title: Alice's branch) (description: Live test branch)"
             ]
+        );
+    }
+
+    fn factory_group() -> GroupDefinition {
+        GroupDefinition {
+            title: "factory-maintainers".to_string(),
+            email: Some("factory-maintainers@example.com".to_string()),
+            members: vec!["alice".to_string(), "bob".to_string()],
+            maintainers: vec!["alice".to_string()],
+        }
+    }
+
+    #[test]
+    fn create_group_puts_the_whole_definition_and_returns_ok() {
+        let http = FakeHttp::new().with_put(
+            "https://api.opensuse.org/group/factory-maintainers",
+            "<status code=\"ok\" />",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .create_group(&factory_group(), &DryRun::new(false))
+                .is_ok()
+        );
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0].0,
+            "https://api.opensuse.org/group/factory-maintainers"
+        );
+        assert_eq!(
+            puts[0].1,
+            "<group><title>factory-maintainers</title><email>factory-maintainers@example.com</email><maintainer userid=\"alice\"/><person><person userid=\"alice\"/><person userid=\"bob\"/></person></group>"
+        );
+        // The write PUT carried the credentials.
+        assert!(puts[0].2);
+    }
+
+    #[test]
+    fn create_group_without_email_or_lists_writes_them_empty() {
+        // The server rewrites the group from the document: an
+        // unset email and empty lists are written as such, so
+        // the write clears them instead of preserving them.
+        let http = FakeHttp::new().with_put(
+            "https://api.opensuse.org/group/reviewers",
+            "<status code=\"ok\" />",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let group = GroupDefinition {
+            title: "reviewers".to_string(),
+            ..GroupDefinition::default()
+        };
+        assert!(client.create_group(&group, &DryRun::new(false)).is_ok());
+        assert_eq!(
+            http.put_calls()[0].1,
+            "<group><title>reviewers</title><person></person></group>"
+        );
+    }
+
+    #[test]
+    fn create_group_dry_run_records_plan_and_writes_nothing() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        assert!(client.create_group(&factory_group(), &dry).is_ok());
+        assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: create or update group factory-maintainers (email: factory-maintainers@example.com; members: alice, bob; maintainers: alice)"
+            ]
+        );
+    }
+
+    #[test]
+    fn create_group_rejects_invalid_definitions_without_http() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let invalid = [
+            // A title outside the server format, a dot segment,
+            // and a one-character title.
+            GroupDefinition {
+                title: "factory maintainers".to_string(),
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "..".to_string(),
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "a".to_string(),
+                ..GroupDefinition::default()
+            },
+            // An email that is not one address.
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                email: Some("not an address".to_string()),
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                email: Some("alice@@example.com".to_string()),
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                email: Some("a/b@example.com".to_string()),
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                email: Some(".alice@example.com".to_string()),
+                ..GroupDefinition::default()
+            },
+            // A member that is not a login, and a duplicated
+            // maintainer.
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                members: vec!["a/b".to_string()],
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                maintainers: vec!["alice".to_string(), "alice".to_string()],
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                members: vec!["alice".to_string(), "alice ".to_string()],
+                ..GroupDefinition::default()
+            },
+        ];
+        for group in &invalid {
+            let err = client.create_group(group, &DryRun::new(false)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{group:?}");
+        }
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn create_group_non_ok_body_is_error_not_success() {
+        let http = FakeHttp::new().with_put(
+            "https://api.opensuse.org/group/factory-maintainers",
+            "<status code=\"not_found\"><summary>no such user</summary></status>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .create_group(&factory_group(), &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn create_group_escapes_login_attributes() {
+        // A login may carry a quote: it goes into a userid
+        // attribute, so it must be escaped, not interpolated raw.
+        let http = FakeHttp::new().with_put(
+            "https://api.opensuse.org/group/reviewers",
+            "<status code=\"ok\" />",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let group = GroupDefinition {
+            title: "reviewers".to_string(),
+            members: vec!["a\"b".to_string()],
+            ..GroupDefinition::default()
+        };
+        assert!(client.create_group(&group, &DryRun::new(false)).is_ok());
+        assert!(
+            http.put_calls()[0]
+                .1
+                .contains("<person userid=\"a&quot;b\"/>"),
+            "login must be escaped in the group XML; got {}",
+            http.put_calls()[0].1
         );
     }
 
