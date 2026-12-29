@@ -10,6 +10,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -33,6 +34,11 @@ concurrency:
 
 jobs:
   lint:
+    # Draft pull requests skip without reporting the required
+    # check name, and ready_for_review runs it again; the name
+    # override keeps the skipped job distinct.
+    name: ${{ github.event.pull_request.draft && 'lint (draft)' || 'lint' }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

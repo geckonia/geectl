@@ -6,12 +6,22 @@
 # enters the actual preserved root; a failing hello spec
 # against Leap 15.6 still preserves its root for chroot (15.6 is used
 # so its root does not collide with the green test's Leap 16.0 root).
-# Only the chroot tests run here: three of the file's service tests
-# need a host file server the nested container cannot reach on a
-# GitHub runner, so the service tests stay on the manual geectl-gate
-# runner. The tests run only when GEECTL_LOCAL_BUILD_LIVE=1 is set;
+# The chroot tests and the three service tests that need no host
+# file server (live_set_version_recompress, live_source_validator,
+# live_format_spec_file_and_spec_cleaner) run here: podman on the
+# runner mounts the fixture tree directly. The other three
+# service tests (live_mode_filter_with_download_url,
+# live_tar_scm_obs_scm_and_servicedata_advances,
+# live_precommit_runs_script_in_the_container) serve fixtures
+# over HTTP from the test process at the runner bridge IP, which
+# the nested container cannot reach on a GitHub runner; they stay
+# on the manual geectl-gate runner (the exact command is in
+# tests/local_build_live.rs). The guard step below names all
+# eight tests, so a renamed or removed service test fails here
+# instead of vanishing. The tests run only when
+# GEECTL_LOCAL_BUILD_LIVE=1 is set;
 # the REQUIRED marker makes a missing marker fail loudly instead of
-# silently skipping. The guard step below asserts the chroot tests
+# silently skipping. The guard step below asserts the named tests
 # exist before running them: a filter matching zero tests would
 # otherwise exit 0 with 0 passed and go green with nothing run.
 #
@@ -96,18 +106,34 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y podman
           podman --version
-      - name: Assert the chroot tests exist
-        # The `live_chroot` filter matches zero tests if the chroot
-        # tests are renamed or removed — cargo test exits 0 with
-        # 0 passed either way, so fail the job unless exactly the
-        # two chroot tests are listed;
-        # update the count when a chroot test is added or removed.
+      - name: Assert the live tests exist
+        # A filter matches zero tests if its tests are renamed or
+        # removed — cargo test exits 0 with 0 passed either way,
+        # so fail the job unless exactly the eight named live
+        # tests are listed: the two chroot tests and three
+        # no-file-server service tests this job runs, plus the
+        # three file-server service tests on the manual runner.
+        # Update the list when a live test is added or removed.
         run: |
           set -euo pipefail
-          cargo test --locked --test local_build_live live_chroot -- --list > "${RUNNER_TEMP:-/tmp}/chroot-tests.txt"
-          count=$(grep -c "live_chroot_after_" "${RUNNER_TEMP:-/tmp}/chroot-tests.txt" || true)
-          if [ "$count" -ne 2 ]; then
-            echo "expected 2 live_chroot_after_* tests, found $count" >&2
+          cargo test --locked --test local_build_live -- --list > "${RUNNER_TEMP:-/tmp}/live-tests.txt"
+          for name in \
+              live_chroot_after_rootless_build \
+              live_chroot_after_failed_build \
+              live_set_version_recompress \
+              live_source_validator \
+              live_format_spec_file_and_spec_cleaner \
+              live_mode_filter_with_download_url \
+              live_tar_scm_obs_scm_and_servicedata_advances \
+              live_precommit_runs_script_in_the_container; do
+            if ! grep -qx "$name: test" "${RUNNER_TEMP:-/tmp}/live-tests.txt"; then
+              echo "expected live test $name is not listed" >&2
+              exit 1
+            fi
+          done
+          count=$(grep -c ": test$" "${RUNNER_TEMP:-/tmp}/live-tests.txt" || true)
+          if [ "$count" -ne 8 ]; then
+            echo "expected 8 live tests, found $count; update the guard list" >&2
             exit 1
           fi
       - name: Write the CI OBS SSH key
@@ -117,7 +143,7 @@ jobs:
           set -euo pipefail
           umask 077
           printf '%s\n' "$GEECTL_OBS_SSH_KEY_CONTENT" > "${RUNNER_TEMP:-/tmp}/geectl-obs-ssh-key"
-      - name: Run the live chroot tests
+      - name: Run the live chroot and service tests
         env:
           # The tests skip without this marker: a missing marker here
           # would silently pass the job with no build run, so the
@@ -128,7 +154,12 @@ jobs:
           GEECTL_LOCAL_BUILD_LIVE_REQUIRED: "true"
           GEECTL_OBS_USERNAME: ${{ secrets.GEECTL_OBS_USERNAME }}
           GEECTL_OBS_SSH_KEY: ${{ runner.temp }}/geectl-obs-ssh-key
-        # Only the chroot tests: three of the file's service tests need
-        # a host file server the nested container cannot reach on a
-        # GitHub runner, so they stay on the manual geectl-gate runner.
-        run: cargo test --locked --test local_build_live live_chroot
+        # The chroot tests plus the three service tests that need
+        # no host file server; the three file-server service
+        # tests stay on the manual geectl-gate runner (see header).
+        run: >-
+          cargo test --locked --test local_build_live --
+          live_chroot
+          live_set_version_recompress
+          live_source_validator
+          live_format_spec_file_and_spec_cleaner

@@ -109,6 +109,14 @@ jobs:
       # other side (project ownership before down -v).
       - name: Run the teardown fixtures
         run: bash tests/live/test_teardown.sh
+      # The fixture/gitea provision guards refuse a non-loopback
+      # base, a non-numeric timeout, and an unshaped token file
+      # before any container side effect: shell fixtures, no
+      # containers.
+      - name: Run the provision guard fixtures
+        run: |
+          bash tests/local_build_e2e/test_provision_fixture.sh
+          bash tests/gitea/test_provision_guards.sh
       # Plain cache (no OS-release scoping): geectl is pure Rust
       # with no bindgen or system libraries, so the cache is not
       # tied to a distro release the way rpmcrab's is.
@@ -186,7 +194,10 @@ jobs:
       # The grammar-only validator surface (default-features
       # off) must not link the registry/signature tree back in:
       # a dependency creeping out of the `registry` feature
-      # fails here naming itself.
+      # fails here naming itself. The forbidden list is derived
+      # from the `registry` feature in the crate's Cargo.toml,
+      # so a new registry dependency is guarded the day it lands
+      # instead of when someone updates a hand-kept list.
       - name: Grammar-only validator tree stays registry-free
         run: |
           set -euo pipefail
@@ -194,10 +205,26 @@ jobs:
           tree="$tree
           $(cargo tree --locked -p opensuse-source-validator --no-default-features --edges normal --prefix none --target x86_64-pc-windows-msvc)"
           echo "$tree"
-          if grep -Eq '^(pgp|zip|quick-xml|md5|minisign-verify|serde|tempfile|percent-encoding|libc|winapi-util) ' <<<"$tree"; then
-            echo "registry dependency leaked into the grammar-only tree" >&2
-            exit 1
-          fi
+          TREE="$tree" python3 - <<'PYEOF'
+          import os, re, sys
+          manifest = open(
+              "crates/opensuse-source-validator/Cargo.toml").read()
+          registry = re.search(
+              r"^registry = \[(.*?)\]", manifest, re.M | re.S)
+          if not registry:
+              sys.exit("registry feature not found in validator Cargo.toml")
+          forbidden = set(re.findall(r'"dep:([^"]+)"', registry.group(1)))
+          if not forbidden:
+              sys.exit("registry feature lists no dep: entries")
+          leaked = sorted({
+              line.split()[0] for line in os.environ["TREE"].splitlines()
+              if line.split() and line.split()[0] in forbidden})
+          if leaked:
+              sys.exit(
+                  "registry dependency leaked into the grammar-only "
+                  f"tree: {', '.join(leaked)}")
+          print(f"ok: none of {sorted(forbidden)} in the grammar-only tree")
+          PYEOF
       # Dependency policy as a gate in this job: licenses,
       # advisories, sources. The shared rust-deny action installs
       # the pinned upstream prebuilt cargo-deny binary,
