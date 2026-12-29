@@ -8407,10 +8407,19 @@ pub(crate) mod tests {
                 assert!(!summary.contains(secret), "{body} -> {summary}");
             }
         }
-        // An ordinary diagnosis passes through unchanged.
+        // An ordinary diagnosis passes through unchanged,
+        // status prose naming a code beside a long word
+        // included.
         assert_eq!(
             status_summary("<status code=\"400\"><summary>bad input</summary></status>").as_deref(),
             Some("bad input")
+        );
+        assert_eq!(
+            status_summary(
+                "<status code=\"500\"><summary>status code 500 for repository foo</summary></status>"
+            )
+            .as_deref(),
+            Some("status code 500 for repository foo")
         );
     }
 

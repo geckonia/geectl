@@ -160,9 +160,9 @@ pub(crate) use opensuse_source_validator::support::value_may_carry_credentials;
 #[doc(hidden)]
 pub(crate) use opensuse_source_validator::support::{
     after_leading_scheme, authority_has_userinfo, decode_name_spelling, fold_name_chars,
-    is_credential_name, is_name_format_char, normalize_name, percent_decode,
-    raw_authority_has_ignored_characters, text_has_credential_assignment, url_has_credential_pair,
-    url_has_nested_credential_url, url_text_has_userinfo,
+    is_credential_name, is_name_format_char, is_short_credential_name, normalize_name,
+    percent_decode, raw_authority_has_ignored_characters, text_has_credential_assignment,
+    url_has_credential_pair, url_has_nested_credential_url, url_text_has_userinfo,
 };
 pub use opensuse_source_validator::support::{
     redact_credentials_in_text, sanitize_authority_for_error, sanitize_url_for_display,

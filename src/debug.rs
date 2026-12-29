@@ -1038,6 +1038,11 @@ fn is_credential_vocabulary_word(word: &str) -> bool {
             | "otp"
             | "sid"
             | "refresh"
+            | "pass"
+            | "sig"
+            | "code"
+            | "pin"
+            | "pat"
     )
 }
 
@@ -1053,31 +1058,60 @@ fn layer_carries_credential_with(text: &str, word_pair: bool) -> bool {
 /// carries a value-shaped word beside it (`password value`,
 /// `token is value`): prose spelling of the assignment, no
 /// separator needed. A detector only; over-matching masks
-/// the whole leaf.
+/// the whole leaf. A short credential name (`code`, `pass`,
+/// `key`) is ordinary prose as often as a credential name,
+/// so it counts only with its value beside it, directly or
+/// through a copula: `status code 500 for repository foo`
+/// names no pair, however long a word elsewhere in the
+/// leaf is, while `code <value>` does. A stem name keeps
+/// the anywhere test.
 fn text_has_credential_word_pair(text: &str) -> bool {
-    // Fold before splitting: a fullwidth or format-split
-    // credential name is one word, and splitting on ASCII
-    // first would shred it before the judge sees it.
+    // Fold before splitting: a fullwidth, format-split, or
+    // Unicode-case-spelled credential name is one word, and
+    // splitting first would shred it before the judge sees
+    // it. The split is on Unicode non-alphanumerics, so a
+    // word carrying a non-ASCII letter stays whole.
     let folded = crate::url::fold_name_chars(text);
     let words: Vec<&str> = folded
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
-    let named = words
-        .iter()
-        .position(|word| crate::url::is_credential_name(word));
-    let Some(named) = named else {
-        return false;
-    };
-    words.iter().enumerate().any(|(index, word)| {
-        index != named
-            && *word != "redacted"
+    let value_shaped = |word: &str| {
+        word != "redacted"
             && !is_credential_vocabulary_word(word)
             && word
                 .bytes()
                 .filter(|byte| is_credential_value_byte(*byte))
                 .count()
                 >= 8
+    };
+    words.iter().enumerate().any(|(index, word)| {
+        if !crate::url::is_credential_name(word) {
+            return false;
+        }
+        if crate::url::is_short_credential_name(word) {
+            // The value beside the name, allowing the words
+            // a compound name or a copula puts between them
+            // (`session id <value>`, `pass phrase <value>`,
+            // `code is <value>`), never a long word elsewhere
+            // in the leaf.
+            let mut next = index + 1;
+            for _ in 0..2 {
+                if words.get(next).is_some_and(|word| {
+                    matches!(*word, "is" | "was" | "equals" | "id" | "phrase" | "value")
+                }) {
+                    next += 1;
+                } else {
+                    break;
+                }
+            }
+            words.get(next).is_some_and(|word| value_shaped(word))
+        } else {
+            words
+                .iter()
+                .enumerate()
+                .any(|(at, word)| at != index && value_shaped(word))
+        }
     })
 }
 
@@ -1092,7 +1126,7 @@ fn text_has_credential_element(text: &str) -> bool {
         rest = &rest[open + 1..];
         let name_source = rest.strip_prefix('/').unwrap_or(rest);
         let name_end = name_source
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')))
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | ':')))
             .unwrap_or(name_source.len());
         let name = &name_source[..name_end];
         if !name.is_empty() && crate::url::is_credential_name(name) {
@@ -1820,7 +1854,8 @@ pub fn format_body_preview(body: &str) -> String {
 #[doc(hidden)]
 pub(crate) use opensuse_source_validator::support::is_terminal_safe;
 pub use opensuse_source_validator::support::{
-    STRIP_MARKER, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
+    STRIP_MARKER, escape_display_name, flatten_one_line, strip_terminal_controls,
+    strip_terminal_controls_marked,
 };
 
 #[cfg(test)]
@@ -1971,6 +2006,34 @@ mod tests {
             let redacted = redact_body(&body);
             assert!(!redacted.contains("MARKER"), "{note}: {redacted}");
             assert!(redacted.contains("suppressed"), "{note}: {redacted}");
+        }
+    }
+
+    #[test]
+    fn redact_text_leaf_keeps_status_prose_and_masks_short_name_pairs() {
+        // Ordinary status prose names a short credential word
+        // beside a status number, with a long word elsewhere
+        // in the leaf: no credential/value pair, so the
+        // diagnosis survives whole.
+        for text in [
+            "status code 500 for repository foo",
+            "error code 404 for package repository",
+            "repository code 500 unavailable",
+            "status code 500: repository foo",
+            "auth failed: repository unavailable",
+        ] {
+            assert_eq!(redact_text_leaf(text), text, "{text}");
+        }
+        // A short name beside its value still masks, directly
+        // or through a copula.
+        for text in [
+            "code MARKER123 refused",
+            "pass is MARKER123",
+            "status code MARKER123",
+            "session id MARKER123",
+            "pass phrase MARKER123",
+        ] {
+            assert!(!redact_text_leaf(text).contains("MARKER"), "{text}");
         }
     }
 

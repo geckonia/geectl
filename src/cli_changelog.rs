@@ -32,7 +32,7 @@ use crate::changelog::validate::{
     parse_expected_bug_ref, validate_prepared,
 };
 use crate::config::{Config, Identity, VC_MAILADDR_VAR, VC_REALNAME_VAR};
-use crate::debug::{Debug, strip_terminal_controls};
+use crate::debug::{Debug, escape_display_name, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::run_git;
 use crate::http::{HttpClient, Timeout, UreqClient};
@@ -432,7 +432,8 @@ fn load_from_git_ref(
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "git ls-tree names collide as {path}: distinct non-UTF-8 names decode to one name, so which file builds is unjudged"
+                    "git ls-tree names collide as {}: distinct non-UTF-8 names decode to one name, so which file builds is unjudged",
+                    escape_display_name(&path)
                 ),
             ));
         }
@@ -463,7 +464,8 @@ fn load_from_git_ref(
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "git ls-tree names collide as {name}: distinct non-UTF-8 names decode to one name, so which file builds is unjudged"
+                    "git ls-tree names collide as {}: distinct non-UTF-8 names decode to one name, so which file builds is unjudged",
+                    escape_display_name(&name)
                 ),
             ));
         }
@@ -3165,7 +3167,10 @@ mod tests {
         assert!(sha_out.status.success(), "git hash-object failed");
         let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
         let sha = sha.as_str();
-        for raw in [b"bad\xff.tar.gz".as_slice(), b"bad\xfe.tar.gz".as_slice()] {
+        for raw in [
+            b"bad\n\xff.tar.gz".as_slice(),
+            b"bad\n\xfe.tar.gz".as_slice(),
+        ] {
             let mut arg = format!("100644,{sha},").into_bytes();
             arg.extend_from_slice(raw);
             let status = crate::env::command("git")
@@ -3180,6 +3185,10 @@ mod tests {
         git(&["commit", "--quiet", "-m", "base"]);
         let err = load_from_git_ref(root, "HEAD").unwrap_err();
         assert!(err.to_string().contains("collide"), "{err}");
+        // The newline in the colliding name escapes in the
+        // diagnostic instead of breaking it across lines.
+        assert!(err.to_string().contains(r"bad\n"), "{err}");
+        assert!(!err.to_string().contains("bad\n"), "{err}");
     }
 
     #[test]

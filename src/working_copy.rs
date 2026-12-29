@@ -40,6 +40,7 @@ use crate::checkout_record::{
     parse_base_message, root_commit, root_message,
 };
 use crate::config::{Config, Identity};
+use crate::debug::escape_display_name;
 use crate::error::{ErrorKind, GeectlError};
 #[cfg(test)]
 use crate::git_runner::classify_git_failure;
@@ -3294,7 +3295,8 @@ fn decoded_git_name(
         Some(previous) if previous.as_slice() != raw => Err(GeectlError::new(
             ErrorKind::WorkingCopyInconsistent,
             format!(
-                "{what} names collide as {decoded}: distinct non-UTF-8 names decode to one name, so which file builds is unjudged"
+                "{what} names collide as {}: distinct non-UTF-8 names decode to one name, so which file builds is unjudged",
+                escape_display_name(&decoded)
             ),
         )),
         _ => {
@@ -3573,7 +3575,7 @@ fn ls_files_index(
                 ErrorKind::WorkingCopyInconsistent,
                 format!(
                     "git ls-files names collide as {}: duplicate index entries decode to one name",
-                    entry.name
+                    escape_display_name(&entry.name)
                 ),
             ));
         }
@@ -3584,7 +3586,11 @@ fn ls_files_index(
             ErrorKind::FileConflict,
             format!(
                 "the working copy has unresolved conflicts in: {}; resolve them and run the commit again",
-                conflicted.join(", ")
+                conflicted
+                    .iter()
+                    .map(|name| escape_display_name(name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         ));
     }
@@ -23721,6 +23727,16 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("collide"), "{err}");
+        // A newline in the colliding name escapes in the
+        // diagnostic instead of breaking it across lines.
+        let mut colliding = record(b"bad\n\xff.spec", b'0');
+        colliding.extend(record(b"bad\n\xfe.spec", b'0'));
+        let err = match parse_ls_files_debug_output(&colliding) {
+            Ok(_) => panic!("colliding names must refuse"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains(r"bad\n"), "{err}");
+        assert!(!err.to_string().contains("bad\n"), "{err}");
         let mut stages = record(b"bad\xff.spec", b'1');
         stages.extend(record(b"bad\xff.spec", b'2'));
         assert_eq!(parse_ls_files_debug_output(&stages).unwrap().len(), 2);
