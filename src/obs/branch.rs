@@ -578,6 +578,8 @@ pub(crate) enum BranchTargetProbe {
     Present,
     Partial,
     Unknown,
+    /// Probe answered 401/auth failure: stop, never POST/probe again.
+    AuthFailed,
 }
 
 /// The outcome of a branch POST under the 5xx retry: the
@@ -668,6 +670,9 @@ impl<'a> ObsClient<'a> {
                 _ => (BranchTargetProbe::Unknown, None),
             },
             Err(err) if err.status() == Some(404) => (BranchTargetProbe::Absent, None),
+            Err(err) if err.status() == Some(401) || err.kind() == ErrorKind::AuthFailed => {
+                (BranchTargetProbe::AuthFailed, None)
+            }
             Err(_) => (BranchTargetProbe::Unknown, None),
         }
     }
@@ -736,6 +741,9 @@ impl<'a> ObsClient<'a> {
                 }
                 Ok(_) => BranchTargetProbe::Partial,
                 Err(err) if err.status() == Some(404) => BranchTargetProbe::Absent,
+                Err(err) if err.status() == Some(401) || err.kind() == ErrorKind::AuthFailed => {
+                    BranchTargetProbe::AuthFailed
+                }
                 Err(_) => BranchTargetProbe::Unknown,
             };
         }
@@ -751,12 +759,17 @@ impl<'a> ObsClient<'a> {
             // A meta naming another project is the package
             // only inherited through a project link: the fork
             // target does not exist here yet.
-            Ok(meta) if meta.project != target_project || meta.name != target_package => {
-                BranchTargetProbe::Absent
-            }
+            Ok(meta) if meta.project != target_project => BranchTargetProbe::Absent,
+            // Same project, another package name: the target
+            // stands in some shape this fork cannot claim —
+            // partial, never absent (fail closed).
+            Ok(meta) if meta.name != target_package => BranchTargetProbe::Partial,
             Ok(meta) if meta.scmsync.as_deref() == Some(scmsync) => BranchTargetProbe::Present,
             Ok(_) => BranchTargetProbe::Partial,
             Err(err) if err.status() == Some(404) => BranchTargetProbe::Absent,
+            Err(err) if err.status() == Some(401) || err.kind() == ErrorKind::AuthFailed => {
+                BranchTargetProbe::AuthFailed
+            }
             Err(_) => BranchTargetProbe::Unknown,
         }
     }
@@ -820,8 +833,27 @@ impl<'a> ObsClient<'a> {
             match self.http.post(url, "", &self.credentials) {
                 Ok(body) => return Ok(BranchPostOutcome::Body(body)),
                 Err(err) => {
-                    let retryable =
-                        matches!(err.status(), Some(500..=599)) || err.may_have_applied();
+                    // Ambiguous transport failures (lost
+                    // response) carry no status/flag: classify
+                    // by kind like the changestate sibling.
+                    let retryable = matches!(err.status(), Some(500..=599))
+                        || err.may_have_applied()
+                        || matches!(
+                            err.kind(),
+                            ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
+                        );
+                    // Auth failure stops everything: no probe
+                    // (another credential presentation), no
+                    // re-POST. Uncertainty from an earlier
+                    // retryable POST is preserved.
+                    if err.status() == Some(401) {
+                        let err = if saw_retryable {
+                            err.with_may_have_applied()
+                        } else {
+                            err
+                        };
+                        return Err(map_err(err));
+                    }
                     if !eligible || (!retryable && !saw_retryable) {
                         return Err(map_err(err));
                     }
@@ -869,6 +901,9 @@ impl<'a> ObsClient<'a> {
                                 }
                                 BranchTargetProbe::Absent => "target absent, re-posting",
                                 BranchTargetProbe::Unknown => "target unknown, re-posting",
+                                BranchTargetProbe::AuthFailed => {
+                                    return Err(map_err(err.with_may_have_applied()));
+                                }
                             };
                             self.debug.emit(&format!(
                                 "retry: branch {what} {answered}, probe {probes} within {} budget: {verdict}",
@@ -888,7 +923,12 @@ impl<'a> ObsClient<'a> {
                             return Ok(BranchPostOutcome::Landed(landed()));
                         }
                         BranchTargetProbe::Partial => return Err(partial_err(err)),
-                        BranchTargetProbe::Absent | BranchTargetProbe::Unknown => {}
+                        BranchTargetProbe::Absent => {}
+                        // Unknown final probe: an earlier POST
+                        // may have landed — flag uncertainty.
+                        BranchTargetProbe::Unknown | BranchTargetProbe::AuthFailed => {
+                            return Err(map_err(err.with_may_have_applied()));
+                        }
                     }
                     return Err(map_err(err));
                 }
@@ -1285,10 +1325,19 @@ impl<'a> ObsClient<'a> {
         // eligible-shaped target, and only a proven absence
         // makes the POST eligible: a present target or an
         // unknown probe keeps the single-POST behaviour.
+        // Options the landed probe cannot verify (link only):
+        // add_repositories/noaccess/revision/linkrev/comment
+        // could be unapplied behind a landed link, so those
+        // shapes keep single-POST, never synthesized success.
         let retry_target: Option<(String, String)> = if options.force
             || options.extend_package_names
             || options.maintenance
             || options.new_package
+            || options.add_repositories
+            || options.noaccess
+            || options.revision.is_some()
+            || options.linkrev.is_some()
+            || options.comment.is_some()
         {
             None
         } else if let Some(target) = &options.target_project {
@@ -1303,8 +1352,17 @@ impl<'a> ObsClient<'a> {
         };
         let eligible = match &retry_target {
             Some((target_project, target_package)) => {
-                self.branch_target_probe(target_project, target_package)
-                    == BranchTargetProbe::Absent
+                match self.branch_target_probe(target_project, target_package) {
+                    BranchTargetProbe::Absent => true,
+                    BranchTargetProbe::AuthFailed => {
+                        return Err(GeectlError::new(
+                            ErrorKind::AuthFailed,
+                            "branch target probe authentication failed; not posting",
+                        )
+                        .with_status(401));
+                    }
+                    _ => false,
+                }
             }
             None => false,
         };
@@ -1473,8 +1531,17 @@ impl<'a> ObsClient<'a> {
         };
         let eligible = match &retry_target {
             Some((target_project, target_package)) => {
-                self.fork_target_probe(package, target_project, target_package, scmsync)
-                    == BranchTargetProbe::Absent
+                match self.fork_target_probe(package, target_project, target_package, scmsync) {
+                    BranchTargetProbe::Absent => true,
+                    BranchTargetProbe::AuthFailed => {
+                        return Err(GeectlError::new(
+                            ErrorKind::AuthFailed,
+                            "fork target probe authentication failed; not posting",
+                        )
+                        .with_status(401));
+                    }
+                    _ => false,
+                }
             }
             None => false,
         };
@@ -4142,6 +4209,55 @@ mod tests {
         assert_eq!(result.target_package, "test-pkgA");
         assert_eq!(http.post_calls().len(), 1);
         assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn branch_package_transport_timeout_probes_the_landed_target() {
+        // M1: lost-response Timeout carries no status/flag.
+        let http = branch_retry_http(&[
+            Err(ErrorKind::NotFound),
+            Ok(r#"<directory name="test-pkgA"><linkinfo project="test:factory" package="test-pkgA"/></directory>"#),
+        ])
+        .with_post_error(BRANCH_POST_URL, ErrorKind::Timeout);
+        let (client, _clock) = branch_retry_client(&http);
+        let result = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap()
+            .expect("landed");
+        assert_eq!(result.target_package, "test-pkgA");
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn branch_package_option_shapes_do_not_synthesize_success() {
+        // L3: add_repositories unverifiable by link probe.
+        let http = branch_retry_http(&[Err(ErrorKind::NotFound)]).with_post_error_status_sequence(
+            "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch&add_repositories=1",
+            &[(ErrorKind::ServerError, 500)],
+        );
+        let (client, clock) = branch_retry_client(&http);
+        let options = BranchOptions {
+            add_repositories: true,
+            ..BranchOptions::default()
+        };
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
     }
 
     /// The rpmcrab stanza, byte-identical to `home:scarabeus_iv`'s

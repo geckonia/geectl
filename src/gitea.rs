@@ -7558,7 +7558,13 @@ impl<'a> GiteaClient<'a> {
                 // deleted with the project: the project stays,
                 // named in the error, for the caller to inspect
                 // or clean up.
-                if created_target_project && let Some(target) = &target_project {
+                // Auth failure: no cleanup probe (another
+                // credential presentation); leave project.
+                if created_target_project
+                    && fork_err.status() != Some(401)
+                    && fork_err.kind() != crate::error::ErrorKind::AuthFailed
+                    && let Some(target) = &target_project
+                {
                     let target_package =
                         options.target_package.as_deref().unwrap_or(&source_package);
                     if obs.fork_target_probe(&source_package, target, target_package, &fork_scmsync)
@@ -23661,7 +23667,7 @@ mod tests {
             )
             .with_post_error(
                 "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master&target_project=home%3Afbui%3Atest%3Adescent3",
-                ErrorKind::ServerError,
+                ErrorKind::InvalidInput,
             )
             .with_get(
                 "https://api.opensuse.org/source/home:fbui:test:descent3",
@@ -23685,7 +23691,7 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // The failed fork's orphan is deleted: the empty-project
         // check read the directory, then the DELETE landed.
         assert_eq!(
@@ -23753,7 +23759,7 @@ mod tests {
             )
             .with_post_error(
                 "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master&target_project=home%3Afbui%3Atest%3Adescent3",
-                ErrorKind::ServerError,
+                ErrorKind::InvalidInput,
             )
             .with_get(
                 "https://api.opensuse.org/source/home:fbui:test:descent3",
@@ -23772,7 +23778,7 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains(
                 "and deleting the just-created test project home:fbui:test:descent3 failed"
