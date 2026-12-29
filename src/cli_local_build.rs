@@ -1283,11 +1283,12 @@ fn render_wipe(outcome: &WipeOutcome) -> String {
 }
 
 /// The eviction outcome lines the build record and the prune run
-/// share: the ran/plan line, the shortfall, and the failures. A
-/// shortfall only exists when the eviction ran — the only writes
-/// to it are the plan and apply paths — so it sits inside the ran
-/// arm; failures are reported either way, including the lock-skip
-/// run that never ran. Each caller keeps only its own extra lines:
+/// share: the ran/plan line, the shortfall, the failures, and the
+/// notices. A shortfall only exists when the eviction ran — the
+/// only writes to it are the plan and apply paths — so it sits
+/// inside the ran arm; failures and notices are reported either
+/// way, including the lock-skip and under-cap runs that never
+/// ran. Each caller keeps only its own extra lines:
 /// the build record's surrounding fields, the prune plan/item
 /// lines, and the prune not-ran line, which the build record does
 /// not render.
@@ -1317,6 +1318,9 @@ fn render_eviction_summary(report: &EvictionReport, applied: bool) -> Vec<String
     if !report.failures.is_empty() {
         lines.push(format!("eviction failures: {}", report.failures.join("; ")));
     }
+    if !report.notices.is_empty() {
+        lines.push(format!("eviction notices: {}", report.notices.join("; ")));
+    }
     lines
 }
 
@@ -1324,7 +1328,9 @@ fn render_eviction_summary(report: &EvictionReport, applied: bool) -> Vec<String
 /// plan lists what would be evicted, in order, with bytes; the
 /// applied run lists what was evicted. A run that evicts nothing
 /// says so, and a run skipped on the eviction lock says so — the
-/// lock failure is in the report either way.
+/// lock failure is in the report either way. A notice alone (an
+/// under-cap run whose current digest could not be read) is not
+/// a lock skip.
 fn render_prune(report: &EvictionReport, applied: bool) -> String {
     let mut lines = Vec::new();
     if !report.ran {
@@ -2269,6 +2275,7 @@ mod tests {
             freed_bytes: freed,
             evicted: items,
             failures,
+            notices: Vec::new(),
             protected_bytes: 0,
             shortfall_bytes: shortfall,
         }
@@ -2360,6 +2367,29 @@ mod tests {
             render_prune(&skipped, true),
             "eviction: skipped, another eviction holds the lock\n\
              eviction failures: eviction lock held by another build; eviction skipped"
+        );
+    }
+
+    #[test]
+    fn render_prune_reports_an_under_cap_notice_without_a_lock_skip() {
+        let mut under_cap = eviction_report(false, 0, vec![], 0, vec![]);
+        under_cap.notices.push(
+            "the current image digest could not be read: podman image inspect registry.opensuse.org/opensuse/tumbleweed:latest failed: Error: Cannot connect to Podman; every image is protected"
+                .to_string(),
+        );
+        assert_eq!(
+            render_prune(&under_cap, false),
+            "eviction: nothing to evict\n\
+             eviction notices: the current image digest could not be read: podman image inspect \
+             registry.opensuse.org/opensuse/tumbleweed:latest failed: Error: Cannot connect to Podman; \
+             every image is protected"
+        );
+        assert_eq!(
+            render_prune(&under_cap, true),
+            "eviction: nothing to evict\n\
+             eviction notices: the current image digest could not be read: podman image inspect \
+             registry.opensuse.org/opensuse/tumbleweed:latest failed: Error: Cannot connect to Podman; \
+             every image is protected"
         );
     }
 
