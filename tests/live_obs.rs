@@ -4353,49 +4353,6 @@ fn live_undelete_package() {
     );
 }
 
-/// Restore a deleted project, retrying while the server is still
-/// moving the packages to the deleted area after the delete: the
-/// restore can race it, and the server answers either NotFound or a
-/// transient 500 until the move finishes.
-fn restore_deleted_project(
-    attempt: impl FnMut() -> Result<(), GeectlError>,
-    deadline: std::time::Instant,
-    retry_delay: std::time::Duration,
-) -> Result<(), GeectlError> {
-    restore_deleted_project_with_clock(
-        attempt,
-        deadline,
-        retry_delay,
-        std::time::Instant::now,
-        std::thread::sleep,
-    )
-}
-
-/// The retry loop against an injected clock and sleep, so the
-/// deadline behaviour is testable without wall-clock scheduling:
-/// a real sleep can wake arbitrarily late, so the number of
-/// attempts before a deadline is not a fixed count.
-fn restore_deleted_project_with_clock(
-    mut attempt: impl FnMut() -> Result<(), GeectlError>,
-    deadline: std::time::Instant,
-    retry_delay: std::time::Duration,
-    mut now: impl FnMut() -> std::time::Instant,
-    mut sleep: impl FnMut(std::time::Duration),
-) -> Result<(), GeectlError> {
-    loop {
-        match attempt() {
-            Ok(()) => return Ok(()),
-            Err(err)
-                if (err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::ServerError)
-                    && now() < deadline =>
-            {
-                sleep(retry_delay);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
 #[test]
 fn live_undelete_project() {
     let Some(base) = live_url() else {
@@ -4411,14 +4368,13 @@ fn live_undelete_project() {
         .delete_project(&source_project, &options, &DryRun::new(false))
         .expect("delete the project recursively on the live instance");
     // The server moves the packages to the deleted area after
-    // replying to the delete, so the restore can race it: retry
-    // until the project is restorable.
-    restore_deleted_project(
-        || client.undelete_project(&source_project, &DryRun::new(false)),
-        std::time::Instant::now() + std::time::Duration::from_secs(60),
-        std::time::Duration::from_secs(2),
-    )
-    .unwrap_or_else(|err| panic!("restore the deleted project on the live instance: {err}"));
+    // replying to the delete, so the restore can race it: the
+    // library retries the transient not-found/server-error for a
+    // bounded 60 s, so the harness calls it once, like a
+    // sequential consumer.
+    client
+        .undelete_project(&source_project, &DryRun::new(false))
+        .unwrap_or_else(|err| panic!("restore the deleted project on the live instance: {err}"));
     let meta = read_meta(&base, &source_project, &package);
     assert!(
         meta.contains(&format!("name=\"{package}\"")),
@@ -5246,121 +5202,6 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), threads * per_thread);
-    }
-
-    /// Run the restore loop on a fake clock: each sleep advances
-    /// time by the requested delay plus the wake lateness,
-    /// modelling a scheduler that wakes the thread late.
-    fn restore_deleted_project_fake_clock(
-        attempt: impl FnMut() -> Result<(), GeectlError>,
-        budget: std::time::Duration,
-        retry_delay: std::time::Duration,
-        wake_lateness: std::time::Duration,
-    ) -> Result<(), GeectlError> {
-        let start = std::time::Instant::now();
-        let now = std::cell::Cell::new(start);
-        restore_deleted_project_with_clock(
-            attempt,
-            start + budget,
-            retry_delay,
-            || now.get(),
-            |delay| now.set(now.get() + delay + wake_lateness),
-        )
-    }
-
-    #[test]
-    fn restore_deleted_project_retries_a_transient_server_error() {
-        let attempts = std::cell::Cell::new(0);
-        let result = restore_deleted_project_fake_clock(
-            || {
-                attempts.set(attempts.get() + 1);
-                match attempts.get() {
-                    1 | 2 => Err(GeectlError::new(ErrorKind::ServerError, "transient 500")),
-                    _ => Ok(()),
-                }
-            },
-            std::time::Duration::from_secs(30),
-            std::time::Duration::from_millis(10),
-            std::time::Duration::ZERO,
-        );
-        assert!(result.is_ok());
-        assert_eq!(attempts.get(), 3);
-    }
-
-    #[test]
-    fn restore_deleted_project_still_retries_not_found() {
-        let attempts = std::cell::Cell::new(0);
-        let result = restore_deleted_project_fake_clock(
-            || {
-                attempts.set(attempts.get() + 1);
-                if attempts.get() == 1 {
-                    Err(GeectlError::new(ErrorKind::NotFound, "not there yet"))
-                } else {
-                    Ok(())
-                }
-            },
-            std::time::Duration::from_secs(30),
-            std::time::Duration::from_millis(10),
-            std::time::Duration::ZERO,
-        );
-        assert!(result.is_ok());
-        assert_eq!(attempts.get(), 2);
-    }
-
-    #[test]
-    fn restore_deleted_project_gives_up_on_a_non_transient_error() {
-        let attempts = std::cell::Cell::new(0);
-        let result = restore_deleted_project_fake_clock(
-            || {
-                attempts.set(attempts.get() + 1);
-                Err(GeectlError::new(ErrorKind::InvalidInput, "bad input"))
-            },
-            std::time::Duration::from_secs(30),
-            std::time::Duration::from_millis(10),
-            std::time::Duration::ZERO,
-        );
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
-        assert_eq!(attempts.get(), 1);
-    }
-
-    #[test]
-    fn restore_deleted_project_gives_up_after_the_deadline() {
-        let attempts = std::cell::Cell::new(0);
-        let result = restore_deleted_project_fake_clock(
-            || {
-                attempts.set(attempts.get() + 1);
-                Err(GeectlError::new(ErrorKind::ServerError, "still 500"))
-            },
-            std::time::Duration::from_millis(100),
-            std::time::Duration::from_millis(10),
-            std::time::Duration::ZERO,
-        );
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::ServerError);
-        // Attempts at 0, 10, ..., 100 ms; the attempt at the
-        // deadline itself is the last one.
-        assert_eq!(attempts.get(), 11);
-    }
-
-    #[test]
-    fn restore_deleted_project_gives_up_when_sleep_wakes_past_the_deadline() {
-        // A sleep that wakes past the deadline ends the retrying
-        // after the next attempt, however few attempts that is:
-        // the deadline bounds wall time, not the attempt count.
-        let attempts = std::cell::Cell::new(0);
-        let result = restore_deleted_project_fake_clock(
-            || {
-                attempts.set(attempts.get() + 1);
-                Err(GeectlError::new(ErrorKind::ServerError, "still 500"))
-            },
-            std::time::Duration::from_millis(100),
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_millis(95),
-        );
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::ServerError);
-        assert_eq!(attempts.get(), 2);
     }
 }
 
