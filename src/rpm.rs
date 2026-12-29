@@ -2767,23 +2767,64 @@ pub fn is_build_root(dir: &Path) -> Result<bool, GeectlError> {
     Ok(false)
 }
 
+/// A path with its `.` and `..` components resolved lexically:
+/// a `..` pops the component before it, a leading `..` on a
+/// relative path is kept, and a `..` at the filesystem root
+/// stays there. No filesystem access, so a component that does
+/// not exist resolves the same way the kernel would name it
+/// once created.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normalized.file_name().is_some() {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 /// True when the resolved RPMS directory sits inside the root
 /// tree the root scan covers, judging symlinks by their target:
 /// the nearest existing ancestor of the resolved path is
-/// canonicalised and the remaining components rejoined, so a
-/// resolved path that links out of the root is external even
-/// when its name sits inside, and the same root named through
-/// `..` components is still itself.
+/// canonicalised and the remaining components rejoined with
+/// their `..` segments resolved lexically, so a resolved path
+/// that links out of the root is external even when its name
+/// sits inside, the same root named through `..` components is
+/// still itself, and a `..` past a missing component cannot
+/// spell an external tree as an inside one.
 fn resolved_inside_root(root: &Path, dir: &Path) -> bool {
-    let Ok(root) = std::fs::canonicalize(root) else {
-        return dir.starts_with(root);
+    let Ok(canonical_root) = std::fs::canonicalize(root) else {
+        return normalize_lexical(dir).starts_with(normalize_lexical(root));
     };
     for ancestor in dir.ancestors() {
         if let Ok(canonical) = std::fs::canonicalize(ancestor) {
             let Ok(remainder) = dir.strip_prefix(ancestor) else {
                 return false;
             };
-            return canonical.join(remainder).starts_with(&root);
+            // Resolve the remainder against the canonical
+            // ancestor component by component, so the canonical
+            // prefix (a verbatim prefix on Windows) is carried
+            // through untouched.
+            let mut resolved = canonical;
+            for component in remainder.components() {
+                match component {
+                    std::path::Component::Normal(part) => resolved.push(part),
+                    std::path::Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    _ => return false,
+                }
+            }
+            return resolved.starts_with(&canonical_root);
         }
     }
     false
@@ -5412,6 +5453,41 @@ mod tests {
         .unwrap();
         let root_arg = dir.join("root").join("..").join("root");
         assert_eq!(rpmdir_of_or_root(&root_arg).unwrap(), root_arg);
+    }
+
+    #[test]
+    fn rpmdir_of_or_root_refuses_an_external_build_root_behind_a_missing_dotdot() {
+        // A BUILD_ROOT spelled through a missing component and
+        // `..` segments that land outside the root names an
+        // external absent RPMS dir: the `..` segments resolve
+        // against the missing component lexically, so the root
+        // scan fallback must not claim it.
+        for spelling in ["nope/../../outside", "a/b/../../../outside"] {
+            let dir = test_dir();
+            let root = dir.join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
+            std::fs::write(
+                root.join(".build.log"),
+                format!("Using BUILD_ROOT={}/{spelling}\n", root.display()),
+            )
+            .unwrap();
+            let err = rpmdir_of_or_root(&root).unwrap_err();
+            assert!(err.to_string().contains("unjudged"), "{spelling}: {err}");
+            assert!(rpms_in_build_root(&root).is_err(), "{spelling}");
+        }
+        // The same spelling landing back inside the root keeps
+        // the fallback: `..` past a missing component is
+        // normalised, not refused outright.
+        let dir = test_dir();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".build.log"),
+            format!("Using BUILD_ROOT={}/nope/..\n", root.display()),
+        )
+        .unwrap();
+        assert_eq!(rpmdir_of_or_root(&root).unwrap(), root);
     }
 
     #[test]

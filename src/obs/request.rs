@@ -2828,9 +2828,11 @@ fn parse_state(element: &Element<'_>) -> Option<RequestStateInfo> {
         return None;
     }
     let created = attr_value_opt(element.attrs, "created");
-    let superseded_by = match attr_value(element.attrs, "superseded_by") {
+    let superseded_by = match attr_value_opt(element.attrs, "superseded_by") {
         // The server writes 0 when no request superseded this one;
-        // that reads as absent, not as a malformed id.
+        // that reads as absent, not as a malformed id, and the
+        // empty spelling reads as absent like every other empty
+        // optional.
         Some(value) => {
             let id = value.parse::<u64>().ok()?;
             Some(id).filter(|id| *id > 0)
@@ -3992,9 +3994,12 @@ fn parse_comments_document(body: &str) -> Option<(Option<u64>, Vec<RequestCommen
     if !attrs_within(&root, &["request"]) {
         return None;
     }
-    let document_id = if let Some(request) = attr_value(root.attrs, "request") {
+    let document_id = if let Some(request) = attr_value_opt(root.attrs, "request") {
         Some(request.parse::<u64>().ok().filter(|id| *id > 0)?)
-    } else if find_attr_raw(root.attrs, "request").is_some() {
+    } else if find_attr_raw(root.attrs, "request").is_some_and(|raw| !raw.is_empty()) {
+        // Present but entity-malformed: unjudged, never unbound.
+        // The empty spelling reads as absent, like every other
+        // empty optional.
         return None;
     } else {
         None
@@ -4012,11 +4017,16 @@ fn parse_comments_document(body: &str) -> Option<(Option<u64>, Vec<RequestCommen
         if who.is_empty() || when.is_empty() {
             return None;
         }
-        let parent_id = match attr_value(child.attrs, "parent") {
+        let parent_id = match attr_value_opt(child.attrs, "parent") {
             Some(value) => Some(value.parse::<u64>().ok().filter(|id| *id > 0)?),
             None => None,
         };
-        if parent_id == Some(id) || !seen_ids.insert(id) {
+        // A reply threads onto an earlier comment in the same
+        // document: a parent naming no earlier comment — a
+        // dangling id, the comment itself, a cycle, or a comment
+        // that only appears later — is malformed, and duplicate
+        // ids are malformed the same way.
+        if parent_id.is_some_and(|parent| !seen_ids.contains(&parent)) || !seen_ids.insert(id) {
             return None;
         }
         let body = leaf_text(child.inner)?;
@@ -8843,6 +8853,16 @@ mod tests {
             other => panic!("unexpected action {other:?}"),
         }
         assert_eq!(request.reviews[0].by_user, None);
+        // An empty superseded_by reads as absent, like the
+        // server's 0 spelling and every other empty optional.
+        let doc = whole_c_request_doc().replace(
+            "<state name=\"new\"",
+            "<state superseded_by=\"\" approver=\"\" created=\"\" name=\"new\"",
+        );
+        let request = parse_request(&doc).unwrap();
+        assert_eq!(request.state.superseded_by, None);
+        assert_eq!(request.state.approver, None);
+        assert_eq!(request.state.created, None);
         // A bare ampersand in an attribute is malformed, never raw.
         let bad = whole_c_request_doc().replace("creator=\"alice\"", "creator=\"alice&ampx\"");
         assert_eq!(parse_request(&bad), None);
@@ -8909,6 +8929,27 @@ mod tests {
             ),
             None
         );
+        // A parent naming no comment in the document is
+        // malformed, as is a parent cycle and a parent that only
+        // appears later: a reply threads onto an earlier comment.
+        for doc in [
+            "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"99\">a</comment></comments>",
+            "<comments><comment id=\"1\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"2\">a</comment><comment id=\"2\" who=\"bob\" when=\"2026-12-19T00:00:00\" parent=\"1\">b</comment></comments>",
+            "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"6\">a</comment><comment id=\"6\" who=\"bob\" when=\"2026-12-19T00:00:00\">b</comment></comments>",
+        ] {
+            assert_eq!(parse_comments(doc), None, "{doc}");
+        }
+        // An empty parent reads as absent, like every other
+        // empty optional.
+        let comments = parse_comments(
+            "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"\">a</comment></comments>",
+        )
+        .unwrap();
+        assert_eq!(comments[0].parent_id, None);
+        // An empty document request id reads as unbound.
+        let (document_id, _) =
+            parse_comments_document("<comments request=\"\"></comments>").unwrap();
+        assert_eq!(document_id, None);
     }
 
     #[test]
