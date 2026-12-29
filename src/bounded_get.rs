@@ -36,15 +36,23 @@
 //! Error bodies are never read: classification is by
 //! status and transport kind alone, so an error answer
 //! cannot grow the caller or smuggle a diagnosis past a
-//! cap. A 429 classifies as rate-limited with its
-//! `Retry-After` delta-seconds when usable, saturated at
-//! a week; the richer
+//! cap. A 429 classifies as rate-limited carrying its
+//! `Retry-After` signal whole — absent, a named wait
+//! saturated at a week, or present but unusable — so a
+//! caller never retries sooner than the server asked by
+//! reading an unreadable header as no header; the richer
 //! rate-limit signals of an authenticated API client
 //! (corroborated 403s, body phrases) stay with that
 //! client, not this leaf.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+/// What a 429's `Retry-After` header says, the same
+/// tri-state the rest of geectl carries: absent, a named
+/// wait, or present but unusable. Re-exported so a
+/// consumer of this leaf names the field type from here.
+pub use crate::error::RetryAfterSignal;
 
 /// Where a bounded GET may connect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,14 +121,22 @@ pub enum BoundedGetFailure {
     EgressRefused,
     /// The server answered a non-200, non-429 status.
     HttpStatus(u16),
-    /// The server answered 429; `retry_after` is its
-    /// `Retry-After` delta-seconds when usable.
+    /// The server answered 429; `retry_after` is what its
+    /// `Retry-After` header said.
     RateLimited {
-        /// The named wait, delta-seconds form only: the
-        /// longest wait repeated fields name, saturated at
-        /// a week so caller arithmetic cannot overflow on
-        /// it. `None` when no usable field is present.
-        retry_after: Option<Duration>,
+        /// The full signal, delta-seconds form only:
+        /// [`RetryAfterSignal::Absent`] when no field is
+        /// present, [`RetryAfterSignal::Wait`] with the
+        /// longest wait repeated or comma-combined fields
+        /// name, saturated at a week so caller arithmetic
+        /// cannot overflow on it, and
+        /// [`RetryAfterSignal::Unusable`] when a field is
+        /// present but unreadable (the HTTP-date form,
+        /// malformed, or beside a usable field) — its
+        /// unread wait could exceed any named one, so it
+        /// is never collapsed to absent and a caller must
+        /// not retry on blind backoff against it.
+        retry_after: RetryAfterSignal,
     },
     /// A redirect could not be followed: past the
     /// redirect bound, no usable `Location`, or a 3xx
@@ -302,31 +318,6 @@ fn classify_call_error(err: &ureq::Error) -> BoundedGetFailure {
     }
 }
 
-/// The `Retry-After` wait a 429 names, delta-seconds form
-/// only: repeated fields name the longest wait, a present
-/// but unusable field (empty, non-digit, or not text) makes
-/// the signal unusable, and the wait saturates at a week —
-/// past every retry cap, without surfacing a duration a
-/// caller's deadline arithmetic can overflow on. An
-/// overflowing digit string saturates the same way, never
-/// wraps small.
-fn retry_after(headers: &ureq::http::HeaderMap) -> Option<Duration> {
-    let mut named: Option<Duration> = None;
-    for value in headers.get_all(ureq::http::header::RETRY_AFTER) {
-        let value = value.to_str().ok()?.trim();
-        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        let secs = value.parse::<u64>().unwrap_or(u64::MAX).min(7 * 86_400);
-        named = Some(
-            named.map_or(Duration::from_secs(secs), |previous: Duration| {
-                previous.max(Duration::from_secs(secs))
-            }),
-        );
-    }
-    named
-}
-
 /// Whether the declared content coding refuses the download:
 /// the wire recording decides when it landed, because ureq
 /// strips every `Content-Encoding` field after decoding a
@@ -476,7 +467,7 @@ pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
         }
         if status == ureq::http::StatusCode::TOO_MANY_REQUESTS {
             return unreachable(BoundedGetFailure::RateLimited {
-                retry_after: retry_after(response.headers()),
+                retry_after: crate::http::parse_retry_after(response.headers()),
             });
         }
         if status != ureq::http::StatusCode::OK {
@@ -1289,46 +1280,77 @@ mod tests {
             ),
             unreachable(BoundedGetFailure::HttpStatus(404))
         );
-        assert_eq!(
-            fetch("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()),
-            unreachable(BoundedGetFailure::RateLimited {
-                retry_after: Some(Duration::from_secs(60))
-            })
-        );
-        assert_eq!(
-            fetch("HTTP/1.1 429 Too Many Requests\r\nRetry-After: soon\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()),
-            unreachable(BoundedGetFailure::RateLimited { retry_after: None })
-        );
-        // A named wait saturates at a week, however large the
-        // digit string: the outcome never carries a duration a
-        // caller's deadline arithmetic can overflow on.
-        for value in ["18446744073709551615", "999999999999999999999999999999"] {
+        // A 429 carries the whole tri-state: no field is
+        // absent, a named wait is the longest repeated or
+        // comma-combined fields name (saturated at a week,
+        // however large the digit string, so caller
+        // arithmetic cannot overflow on it), and a present
+        // but unusable field — alone or beside a usable
+        // one, in either order — is unusable, never
+        // collapsed to absent.
+        for (fields, expected) in [
+            ("", RetryAfterSignal::Absent),
+            (
+                "Retry-After: 60\r\n",
+                RetryAfterSignal::Wait(Duration::from_secs(60)),
+            ),
+            ("Retry-After: soon\r\n", RetryAfterSignal::Unusable),
+            (
+                "Retry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
+                RetryAfterSignal::Unusable,
+            ),
+            (
+                "Retry-After: 18446744073709551615\r\n",
+                RetryAfterSignal::Wait(Duration::from_secs(7 * 86_400)),
+            ),
+            (
+                "Retry-After: 999999999999999999999999999999\r\n",
+                RetryAfterSignal::Wait(Duration::from_secs(7 * 86_400)),
+            ),
+            (
+                "Retry-After: 5\r\nRetry-After: 60\r\n",
+                RetryAfterSignal::Wait(Duration::from_secs(60)),
+            ),
+            (
+                "Retry-After: 60\r\nRetry-After: 5\r\n",
+                RetryAfterSignal::Wait(Duration::from_secs(60)),
+            ),
+            (
+                "Retry-After: 60\r\nRetry-After: soon\r\n",
+                RetryAfterSignal::Unusable,
+            ),
+            (
+                "Retry-After: soon\r\nRetry-After: 60\r\n",
+                RetryAfterSignal::Unusable,
+            ),
+            (
+                "Retry-After: 5,120\r\n",
+                RetryAfterSignal::Wait(Duration::from_secs(120)),
+            ),
+            (
+                "Retry-After: 5, 120\r\n",
+                RetryAfterSignal::Wait(Duration::from_secs(120)),
+            ),
+            ("Retry-After: 60,soon\r\n", RetryAfterSignal::Unusable),
+            ("Retry-After: soon,60\r\n", RetryAfterSignal::Unusable),
+            (
+                "Retry-After: 5,999999999999999999999999999999\r\n",
+                RetryAfterSignal::Wait(Duration::from_secs(7 * 86_400)),
+            ),
+        ] {
             assert_eq!(
                 fetch(
                     format!(
-                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {value}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 429 Too Many Requests\r\n{fields}Content-Length: 0\r\nConnection: close\r\n\r\n"
                     )
                     .into_bytes()
                 ),
                 unreachable(BoundedGetFailure::RateLimited {
-                    retry_after: Some(Duration::from_secs(7 * 86_400))
+                    retry_after: expected
                 }),
-                "Retry-After: {value}"
+                "fields: {fields:?}"
             );
         }
-        // Repeated fields name the longest wait; a present but
-        // unusable field makes the signal unusable rather than
-        // letting a shorter usable field understate the wait.
-        assert_eq!(
-            fetch("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()),
-            unreachable(BoundedGetFailure::RateLimited {
-                retry_after: Some(Duration::from_secs(60))
-            })
-        );
-        assert_eq!(
-            fetch("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nRetry-After: soon\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()),
-            unreachable(BoundedGetFailure::RateLimited { retry_after: None })
-        );
         assert_eq!(
             fetch("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".into()),
             unreachable(BoundedGetFailure::UnsupportedEncoding)
