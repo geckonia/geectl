@@ -48,7 +48,7 @@ Skip the root initialization: start the build immediately in the existing root. 
 Use the preinstall image when the buildinfo offers one. Off by default: extracting the image needs root. The engine always runs as container root, so the image is always selectable
 .TP
 \fB\-\-privileged\fR
-Run the build container privileged: the default is rootless, with a cap list only and the build root inside the disposable container
+Run the build container privileged. The default is rootless podman, but still container root with `SYS_ADMIN` and `MKNOD` added, the cache and source directories bind\-mounted read\-write at their host paths, and the network open; only the build root sits inside the disposable container. See `docs/local\-build\-design.md` for the container shape
 .TP
 \fB\-k\fR, \fB\-\-keep\-rpms\fR \fI<KEEP_RPMS>\fR
 Save the built RPMs into this directory (created when missing) on a green build
