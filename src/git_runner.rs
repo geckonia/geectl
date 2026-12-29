@@ -90,12 +90,19 @@ pub(crate) const GIT_ENV_SCRUB: &[&str] = &[
 /// credentials come from the environment or a secret file,
 /// never from a helper, and a helper would run with the token
 /// header (`GIT_CONFIG_VALUE_0`) in its environment — an empty
-/// `credential.helper` resets the configured helper list and
-/// an empty `core.askPass` leaves no askpass program. A
-/// per-URL `credential.<url>.helper` the user configured for
-/// one host still applies to that host; the geectl credential
-/// variables are already scrubbed from the child environment
-/// (see `crate::env::command`). `globals` are `git`-level
+/// `credential.helper` resets the configured helper list,
+/// per-URL `credential.<url>.helper` entries included, and an
+/// empty `core.askPass` leaves no askpass program. No
+/// fsmonitor hook: a planted `.git/config` in an adopted
+/// checkout must not get a configured command executed by an
+/// ordinary git operation. The bound: proxy settings
+/// (`http.proxy`, `remote.<name>.proxy`, `core.gitProxy`) and
+/// config-defined filter/diff drivers and merge tools are not
+/// neutralized — git offers no wildcard reset for the
+/// per-remote and per-driver forms, and a user proxy is a
+/// legitimate transport requirement — so a checkout's config
+/// stays trusted for transport routing and those drivers.
+/// `globals` are `git`-level
 /// options placed before the subcommand
 /// (`--literal-pathspecs`); `extra_env` is applied after the
 /// scrub.
@@ -129,6 +136,8 @@ pub(crate) fn git_command(
         .arg("credential.helper=")
         .arg("-c")
         .arg("core.askPass=")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .args(globals)
         .arg(subcommand)
         .args(args);
@@ -966,6 +975,7 @@ mod tests {
         // sign geectl's synthesized commits or pushes, or make a
         // fixture merge verify signatures.
         for pin in [
+            "core.fsmonitor=false",
             "core.precomposeunicode=false",
             "commit.gpgsign=false",
             "tag.gpgsign=false",
