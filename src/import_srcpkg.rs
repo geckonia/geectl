@@ -114,12 +114,12 @@ pub fn read_source_package(path: &Path) -> Result<SourcePackage, GeectlError> {
         .metadata
         .get_payload_compressor()
         .map_err(|e| invalid(format!("cannot read the source RPM payload: {e}")))?;
-    let payload_sizes = crate::rpm::rpm_payload_sizes(&package.metadata, &header_entries);
+    let payload_entries = crate::rpm::rpm_payload_entries(&package.metadata, &header_entries);
     let (_, payload_claims) = crate::rpm::validate_rpm_payload_claims(
         &package.payload,
         0,
         compressor,
-        &payload_sizes,
+        &payload_entries,
         &crate::rpm::RpmPayloadClaimBounds {
             max_payload_bytes: MAX_SRPM_BYTES,
             max_path_bytes: 4096,
