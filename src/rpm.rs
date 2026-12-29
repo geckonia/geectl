@@ -426,8 +426,10 @@ pub enum RpmClaimError {
     /// A cpio entry header does not parse.
     PayloadCpioHeaderDoesNotParse,
     /// A stripped cpio entry names a header index past the
-    /// header entries.
+    /// header entries, or one absent from the payload.
     PayloadEntryIndexPastHeader,
+    /// A stripped cpio entry repeats a header index.
+    PayloadDuplicateEntry,
     /// A cpio entry claims content past the payload end.
     PayloadEntryPastEnd,
     /// The payload carries more entries than the header file
@@ -486,6 +488,9 @@ impl std::fmt::Display for RpmClaimError {
             }
             Self::PayloadEntryIndexPastHeader => {
                 write!(f, "RPM payload entry index past the header entries")
+            }
+            Self::PayloadDuplicateEntry => {
+                write!(f, "RPM payload repeats a header entry index")
             }
             Self::PayloadEntryPastEnd => {
                 write!(f, "RPM payload entry extracts past the payload end")
@@ -706,15 +711,17 @@ pub fn validate_rpm_header_claims(
     Ok(offset)
 }
 
-/// Payload content size per header entry, for
-/// [`validate_rpm_payload_claims`]: hardlink non-content
-/// members and ghosts carry no payload bytes, so their header
-/// sizes do not size cpio content. The last member of a
-/// hardlink group (same device and inode) carries the bytes.
+/// Payload presence and content size per header entry, for
+/// [`validate_rpm_payload_claims`]: `None` is absent from the
+/// payload (ghosts), `Some(size)` is present with that many
+/// content bytes — hardlink non-content members present at
+/// zero, the last member of a hardlink group (same device and
+/// inode) carrying the bytes. Presence is what lets the scan
+/// refuse an early trailer instead of reading it as complete.
 pub fn rpm_payload_sizes(
     metadata: &rpm::PackageMetadata,
     header_entries: &[rpm::FileEntry<'_>],
-) -> Vec<u64> {
+) -> Vec<Option<u64>> {
     let devices = metadata
         .header
         .get_entry_data_as_u32_array(IndexTag::RPMTAG_FILEDEVICES)
@@ -723,13 +730,13 @@ pub fn rpm_payload_sizes(
         .header
         .get_entry_data_as_u32_array(IndexTag::RPMTAG_FILEINODES)
         .unwrap_or_default();
-    let mut payload_sizes: Vec<u64> = header_entries
+    let mut payload_sizes: Vec<Option<u64>> = header_entries
         .iter()
         .map(|entry| {
             if entry.flags().contains(rpm::FileFlags::GHOST) {
-                0
+                None
             } else {
-                entry.size() as u64
+                Some(entry.size() as u64)
             }
         })
         .collect();
@@ -748,7 +755,7 @@ pub fn rpm_payload_sizes(
     for indexes in groups.values() {
         if indexes.len() > 1 {
             for index in &indexes[..indexes.len() - 1] {
-                payload_sizes[*index] = 0;
+                payload_sizes[*index] = Some(0);
             }
         }
     }
@@ -763,16 +770,18 @@ pub fn rpm_payload_sizes(
 /// same bound. The payload is scanned entry by entry through
 /// the decompressor, name sizes and claimed content bytes
 /// bounded against `bounds` and the header's per-entry payload
-/// sizes (`payload_sizes`, hardlink non-content members at
-/// zero); claims only are judged, extraction stays with the
-/// crate. Returns the scanned decompressed bytes beside the
+/// sizes (`payload_sizes`: `None` absent, hardlink
+/// non-content members present at zero), and the trailer must
+/// follow every present entry — an early trailer is truncated,
+/// never complete; claims only are judged, extraction stays
+/// with the crate. Returns the scanned decompressed bytes beside the
 /// verdict, on every exit, so a caller charging an extraction
 /// budget charges the scan's work even when it refuses.
 pub fn validate_rpm_payload_claims(
     bytes: &[u8],
     payload_offset: usize,
     compressor: rpm::CompressionType,
-    payload_sizes: &[u64],
+    payload_sizes: &[Option<u64>],
     bounds: &RpmPayloadClaimBounds,
 ) -> (u64, Result<(), RpmClaimError>) {
     let payload = &bytes[payload_offset.min(bytes.len())..];
@@ -800,12 +809,15 @@ pub fn validate_rpm_payload_claims(
     let result = (|| -> Result<(), RpmClaimError> {
         let unreadable =
             |error: std::io::Error| RpmClaimError::PayloadUnreadable(error.to_string());
+        let expected = payload_sizes.iter().filter(|size| size.is_some()).count();
+        let mut seen = 0usize;
+        let mut seen_indexes = vec![false; payload_sizes.len()];
         let mut entries = 0usize;
         loop {
             entries += 1;
-            if entries > payload_sizes.len() + 1 {
+            if entries > expected + 1 {
                 return Err(RpmClaimError::PayloadEntriesOverBound {
-                    bound: payload_sizes.len() + 1,
+                    bound: expected + 1,
                 });
             }
             let mut magic = [0u8; 6];
@@ -831,12 +843,22 @@ pub fn validate_rpm_payload_claims(
                 )
                 .map_err(|_| RpmClaimError::PayloadCpioHeaderDoesNotParse)?;
                 if index == u64::from(u32::MAX) {
-                    return Ok(());
+                    return if seen == expected {
+                        Ok(())
+                    } else {
+                        Err(RpmClaimError::PayloadTruncated)
+                    };
                 }
                 let size = payload_sizes
                     .get(index as usize)
                     .copied()
+                    .flatten()
                     .ok_or(RpmClaimError::PayloadEntryIndexPastHeader)?;
+                if seen_indexes[index as usize] {
+                    return Err(RpmClaimError::PayloadDuplicateEntry);
+                }
+                seen_indexes[index as usize] = true;
+                seen += 1;
                 let skip = size.saturating_add(3) / 4 * 4;
                 scanned = scanned.saturating_add(skip);
                 if scanned > scanned_bound {
@@ -865,7 +887,7 @@ pub fn validate_rpm_payload_claims(
             // c_filesize is field 6, c_namesize field 11.
             let file_size = field(6)?;
             let name_size = field(11)?;
-            if name_size > bounds.max_path_bytes + 1 {
+            if name_size > bounds.max_path_bytes.saturating_add(1) {
                 return Err(RpmClaimError::PayloadNameOverBound {
                     claimed: name_size,
                     bound: bounds.max_path_bytes,
@@ -901,8 +923,13 @@ pub fn validate_rpm_payload_claims(
             }
             scanned = scanned.saturating_add(name_padded);
             if trailer {
-                return Ok(());
+                return if seen == expected {
+                    Ok(())
+                } else {
+                    Err(RpmClaimError::PayloadTruncated)
+                };
             }
+            seen += 1;
             let skip = file_size.saturating_add(3) / 4 * 4;
             scanned = scanned.saturating_add(skip);
             if scanned > scanned_bound {
@@ -3442,6 +3469,18 @@ mod tests {
         // aliased claim does not fit the aggregate bound.
         let error = read_bytes(&aliased).unwrap_err();
         assert!(error.to_string().contains("in aggregate"), "got: {error}");
+        // Aliased string entries claim a retained copy each
+        // too: 1000 entries over one 128 KiB string aggregate
+        // past the bound, where a slots-only weighting passes.
+        let mut header = claim_header(&vec![(1, 8, 0, 1); 1000], 128 * 1024);
+        let data_start = 16 + 1000 * 16;
+        for byte in &mut header[data_start..] {
+            *byte = b'x';
+        }
+        header[data_start + 128 * 1024 - 1] = 0;
+        let aliased_strings = claim_rpm_bytes(header);
+        let error = validate_rpm_header_claims(&aliased_strings, &bounds).unwrap_err();
+        assert!(error.to_string().contains("aggregate"), "{error}");
         // I18N string count past the data section.
         let i18n = claim_rpm_bytes(claim_header(&[(1, 9, 0, u32::MAX)], 16));
         assert!(validate_rpm_header_claims(&i18n, &bounds).is_err());
@@ -3476,7 +3515,20 @@ mod tests {
         let store = 4 * 1024 * 1024usize;
         let entries: Vec<(u32, u32, u32, u32)> =
             (0..35u32).map(|i| (2000 + i, 8, i * 100_000, 10)).collect();
-        let bytes = claim_rpm_bytes(claim_header(&entries, store));
+        let mut header = claim_header(&entries, store);
+        // Real strings, not a zeroed store: each entry's ten
+        // strings fill its 100,000-byte slice, so the aggregate
+        // is near the store size.
+        let data_start = 16 + entries.len() * 16;
+        for byte in &mut header[data_start..] {
+            *byte = b'x';
+        }
+        for i in 0..35usize {
+            for j in 0..10usize {
+                header[data_start + i * 100_000 + (j + 1) * 10_000 - 1] = 0;
+            }
+        }
+        let bytes = claim_rpm_bytes(header);
         validate_rpm_header_claims(&bytes, &bounds)
             .expect("legit large store fits the aggregate bound");
         // The streaming pre-pass judges the same header clean.
@@ -3531,8 +3583,13 @@ mod tests {
         };
         let mut payload = newc("TRAILER!!!evil", 0x4000_0000, b"hi");
         payload.extend(newc("TRAILER!!!", 0, &[]));
-        let (scanned, result) =
-            validate_rpm_payload_claims(&payload, 0, rpm::CompressionType::None, &[2], &bounds);
+        let (scanned, result) = validate_rpm_payload_claims(
+            &payload,
+            0,
+            rpm::CompressionType::None,
+            &[Some(2)],
+            &bounds,
+        );
         let error = result.unwrap_err();
         assert!(error.to_string().contains("scanned bytes"), "{error}");
         assert!(scanned > 0, "the refused scan still reports its work");
@@ -3540,8 +3597,13 @@ mod tests {
         // entry before it scans clean.
         let mut payload = newc("./usr/share/doc/readme", 2, b"hi");
         payload.extend(newc("TRAILER!!!", 0, &[]));
-        let (_, result) =
-            validate_rpm_payload_claims(&payload, 0, rpm::CompressionType::None, &[2], &bounds);
+        let (_, result) = validate_rpm_payload_claims(
+            &payload,
+            0,
+            rpm::CompressionType::None,
+            &[Some(2)],
+            &bounds,
+        );
         result.expect("exact trailer ends the scan");
     }
 
@@ -3560,22 +3622,32 @@ mod tests {
         stripped.extend_from_slice(&[0, 0]);
         stripped.extend_from_slice(b"07070Xffffffff");
         stripped.extend_from_slice(&[0, 0]);
-        let (_, result) =
-            validate_rpm_payload_claims(&stripped, 0, rpm::CompressionType::None, &[2], &bounds);
+        let (_, result) = validate_rpm_payload_claims(
+            &stripped,
+            0,
+            rpm::CompressionType::None,
+            &[Some(2)],
+            &bounds,
+        );
         result.expect("stripped payload scans clean");
         // A stripped index past the header entries refuses.
         let mut past = stripped.clone();
         past[6..14].copy_from_slice(b"00000005");
         let (_, result) =
-            validate_rpm_payload_claims(&past, 0, rpm::CompressionType::None, &[2], &bounds);
+            validate_rpm_payload_claims(&past, 0, rpm::CompressionType::None, &[Some(2)], &bounds);
         assert!(result.is_err());
         // Compressed payloads scan through the decompressor.
         use std::io::Write as _;
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(&stripped).unwrap();
         let gzipped = encoder.finish().unwrap();
-        let (_, result) =
-            validate_rpm_payload_claims(&gzipped, 0, rpm::CompressionType::Gzip, &[2], &bounds);
+        let (_, result) = validate_rpm_payload_claims(
+            &gzipped,
+            0,
+            rpm::CompressionType::Gzip,
+            &[Some(2)],
+            &bounds,
+        );
         result.expect("gzip payload scans clean");
         // EOF before the trailer is truncated, never a pass:
         // empty, partial magic, and entries without a trailer.
@@ -3584,7 +3656,7 @@ mod tests {
                 truncated,
                 0,
                 rpm::CompressionType::None,
-                &[2],
+                &[Some(2)],
                 &bounds,
             );
             let error = result.unwrap_err();
@@ -3593,6 +3665,69 @@ mod tests {
                 "{error}"
             );
         }
+        // An early trailer is truncated, never complete; a
+        // duplicate stripped index and a stripped index naming
+        // an absent (ghost) entry refuse.
+        let (_, result) = validate_rpm_payload_claims(
+            &stripped[20..],
+            0,
+            rpm::CompressionType::None,
+            &[Some(2), Some(2), Some(2)],
+            &bounds,
+        );
+        assert!(result.unwrap_err().to_string().contains("trailer"));
+        let mut duplicate = stripped[..20].to_vec();
+        duplicate.extend_from_slice(&stripped[..20]);
+        duplicate.extend_from_slice(&stripped[20..]);
+        let (_, result) = validate_rpm_payload_claims(
+            &duplicate,
+            0,
+            rpm::CompressionType::None,
+            &[Some(2), Some(2)],
+            &bounds,
+        );
+        assert!(result.unwrap_err().to_string().contains("repeats"));
+        let (_, result) =
+            validate_rpm_payload_claims(&stripped, 0, rpm::CompressionType::None, &[None], &bounds);
+        assert!(result.is_err());
+        // Every decompressor scans, not only gzip.
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bz.write_all(&stripped).unwrap();
+        let (_, result) = validate_rpm_payload_claims(
+            &bz.finish().unwrap(),
+            0,
+            rpm::CompressionType::Bzip2,
+            &[Some(2)],
+            &bounds,
+        );
+        result.expect("bzip2 payload scans clean");
+        let mut xz = liblzma::write::XzEncoder::new(Vec::new(), 1);
+        xz.write_all(&stripped).unwrap();
+        let (_, result) = validate_rpm_payload_claims(
+            &xz.finish().unwrap(),
+            0,
+            rpm::CompressionType::Xz,
+            &[Some(2)],
+            &bounds,
+        );
+        result.expect("xz payload scans clean");
+        let zstd = zstd::encode_all(&stripped[..], 1).unwrap();
+        let (_, result) =
+            validate_rpm_payload_claims(&zstd, 0, rpm::CompressionType::Zstd, &[Some(2)], &bounds);
+        result.expect("zstd payload scans clean");
+        // Absurd consumer bounds saturate, never overflow.
+        let absurd = RpmPayloadClaimBounds {
+            max_payload_bytes: u64::MAX,
+            max_path_bytes: u64::MAX,
+        };
+        let (_, result) = validate_rpm_payload_claims(
+            &stripped,
+            0,
+            rpm::CompressionType::None,
+            &[Some(2)],
+            &absurd,
+        );
+        result.expect("absurd bounds do not overflow");
         // Per-file tags beyond the classic file list carry the
         // payload-file bound too (FILENAMES 5000 here).
         let bounds = RpmClaimBounds {
@@ -3609,6 +3744,81 @@ mod tests {
         bytes.extend(claim_header(&[(5000, 8, 0, 8193)], 16_384));
         let error = validate_rpm_header_claims(&bytes, &bounds).unwrap_err();
         assert!(error.to_string().contains("8193 payload files"), "{error}");
+    }
+
+    #[test]
+    fn payload_sizes_exclude_ghosts_from_hardlink_groups() {
+        // Real, hardlink, ghost-last sharing device+inode: the
+        // ghost is absent and must not zero the real member
+        // that carries the content.
+        let mut store: Vec<u8> = Vec::new();
+        let mut entries: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut put_strings = |store: &mut Vec<u8>, tag: u32, values: &[&str]| {
+            let offset = store.len() as u32;
+            for value in values {
+                store.extend_from_slice(value.as_bytes());
+                store.push(0);
+            }
+            entries.push((tag, 8, offset, values.len() as u32));
+        };
+        put_strings(&mut store, 1000, &["pkg"]);
+        put_strings(&mut store, 1117, &["real", "link", "ghost"]);
+        put_strings(&mut store, 1118, &["/usr/"]);
+        put_strings(&mut store, 1036, &["", "", ""]);
+        put_strings(&mut store, 1039, &["root", "root", "root"]);
+        put_strings(&mut store, 1035, &["", "", ""]);
+        put_strings(&mut store, 1040, &["root", "root", "root"]);
+        let mut put_i32 = |store: &mut Vec<u8>, tag: u32, values: &[i32]| {
+            while !store.len().is_multiple_of(4) {
+                store.push(0);
+            }
+            let offset = store.len() as u32;
+            for value in values {
+                store.extend_from_slice(&value.to_be_bytes());
+            }
+            entries.push((tag, 4, offset, values.len() as u32));
+        };
+        put_i32(&mut store, 1116, &[0, 0, 0]);
+        put_i32(&mut store, 1037, &[0, 0, FLAG_GHOST as i32]);
+        put_i32(&mut store, 1028, &[5, 5, 5]);
+        put_i32(&mut store, 1095, &[1, 1, 1]);
+        put_i32(&mut store, 1034, &[0, 0, 0]);
+        put_i32(&mut store, 1096, &[7, 7, 7]);
+        while !store.len().is_multiple_of(2) {
+            store.push(0);
+        }
+        for (tag, values) in [(1030, [0o100644u16; 3]), (1033, [0u16; 3])] {
+            let offset = store.len() as u32;
+            for value in values {
+                store.extend_from_slice(&value.to_be_bytes());
+            }
+            entries.push((tag, 3, offset, 3));
+        }
+        let mut bytes = vec![0u8; 96];
+        bytes[..4].copy_from_slice(&RPM_LEAD_MAGIC);
+        bytes.extend(claim_header(&[], 0));
+        while !bytes.len().is_multiple_of(8) {
+            bytes.push(0);
+        }
+        let mut main = Vec::new();
+        main.extend_from_slice(&[0x8e, 0xad, 0xe8, 1, 0, 0, 0, 0]);
+        main.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        main.extend_from_slice(&(store.len() as u32).to_be_bytes());
+        for (tag, kind, offset, count) in &entries {
+            main.extend_from_slice(&tag.to_be_bytes());
+            main.extend_from_slice(&kind.to_be_bytes());
+            main.extend_from_slice(&offset.to_be_bytes());
+            main.extend_from_slice(&count.to_be_bytes());
+        }
+        main.extend_from_slice(&store);
+        bytes.extend(main);
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let metadata = rpm::PackageMetadata::parse(&mut cursor).unwrap();
+        let header_entries = metadata.get_file_entries().unwrap();
+        assert_eq!(
+            rpm_payload_sizes(&metadata, &header_entries),
+            vec![Some(0), Some(5), None]
+        );
     }
 
     #[test]
