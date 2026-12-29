@@ -6231,8 +6231,8 @@ mod tests {
         // A percent-escape is URL data, not a macro: `%40` is the
         // `@` of a credentialed authority, and eating it hands the
         // check layer a value whose `@` is gone, so the credential
-        // sanitizer cannot see the userinfo (plusky CR on #1255,
-        // OCR probe). Digit-first pairs cover the escapes that
+        // sanitizer cannot see the userinfo. Digit-first
+        // pairs cover the escapes that
         // matter in a URL; a letter-first pair stays a bare macro.
         assert_eq!(
             expand_source_value("https://user:MARKER%40example.org", None, None),
