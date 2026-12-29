@@ -6600,7 +6600,7 @@ impl<'a> ObsClient<'a> {
     /// search confirms for that arch, an empty list when the
     /// repository carries no such binary. An incomplete search
     /// response that confirms a row returns the confirmed rows;
-    /// the absence of another version is not proven by them, so
+    /// the absence of another version is not established by them, so
     /// a caller judging another version absent must not read
     /// this list as exhaustive.
     /// This is the read a caller polls while a dependent
@@ -7356,7 +7356,7 @@ impl<'a> ObsClient<'a> {
     ///
     /// The delete guards read this to refuse deleting a package
     /// that is the devel package of another package: the
-    /// devel-delete guard (#869) and the stricter delete guard,
+    /// devel-delete guard and the stricter delete guard,
     /// which refuses deleting a repo that is the scmsync source
     /// for a Factory devel source. The git index is unioned in
     /// like the devel-project search: a Factory package whose

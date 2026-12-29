@@ -13,7 +13,7 @@ The git vs OBS workflow as one flow.
 | `geectl --live request accept <id>` | Factory SR accepted; package lands in Factory | Home package deleted, and the test project when it holds no other package |
 | `geectl gitea cleanup-forks` | Home test projects of gone forks deleted (home package, then project when empty) | Gone forks listed with their home test projects |
 
-A package whose HEAD contains `_link` stays at its last synced revision: a HEAD with `_link` does not sync, and removing the `_link` restores the sync in ~10 s. Place the `_link` while scmsync is cleared, or before scmsync is first set, and never push it into a scmsync-managed HEAD. `service trigger` posts `cmd=runservice` for the package; the trigger alone is not proven to force the sync. A HEAD containing `_link` needs the `_link` removed first — the trigger does not fix that case.
+A package whose HEAD contains `_link` stays at its last synced revision: a HEAD with `_link` does not sync, and removing the `_link` restores the sync in ~10 s. Place the `_link` while scmsync is cleared, or before scmsync is first set, and never push it into a scmsync-managed HEAD. `service trigger` posts `cmd=runservice` for the package; the trigger alone is not shown to force the sync. A HEAD containing `_link` needs the `_link` removed first — the trigger does not fix that case.
 
 ## Maintenance
 

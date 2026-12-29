@@ -7,8 +7,8 @@ in the `PTF:` namespace links a snapshot of the maintained product's update
 repository, carries the fix, and builds the fixed package with a PTF release
 number.
 
-Source: the openSUSE wiki page [openSUSE:Build Service Concept Program
-Temporary Fix](https://en.opensuse.org/openSUSE:Build_Service_Concept_Program_Temporary_Fix),
+Source: the openSUSE wiki page [openSUSE:Build Service Concept
+PTF](https://en.opensuse.org/openSUSE:Build_Service_Concept_Program_Temporary_Fix),
 which defines the workflow and the release-numbering scheme. This page maps
 each step of that workflow to a geectl leaf.
 

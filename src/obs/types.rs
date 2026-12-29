@@ -920,7 +920,7 @@ pub struct PublishedBinarySearch {
     /// The published-binary rows that parsed.
     pub binaries: Vec<PublishedBinary>,
     /// True when the response was incomplete (see the type
-    /// documentation): absence of a row class is not proven.
+    /// documentation): absence of a row class is unproven.
     pub incomplete: bool,
 }
 

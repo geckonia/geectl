@@ -9537,7 +9537,7 @@ mod tests {
         // Filing without cleanup from the filer's own branch project
         // for the target must carry the explicit `update`: the
         // server backfills `cleanup` for an omitted value there,
-        // which would delete the branch on accept (#738). The test
+        // which would delete the branch on accept. The test
         // credentials log in as `scarabeus_iv`, the branch owner.
         let payload = SrPayload::new(
             "home:scarabeus_iv:branches:devel:languages:python",
@@ -9733,7 +9733,7 @@ mod tests {
         // not the filer's branch project for the target, so the
         // server stores no value and keeps the source on accept —
         // and no options element means the filing needs no
-        // source-package maintainership (#738).
+        // source-package maintainership.
         assert!(
             posted[0]
                 .1
@@ -10423,7 +10423,7 @@ mod tests {
     fn forward_request_dry_run_forwards_a_package_without_a_link_when_the_factory_devel_matches_without_a_maintenance_search()
      {
         // Factory is unmaintained, so the hop reads None and no
-        // maintenance search is issued for it (#445). The
+        // maintenance search is issued for it. The
         // foreign-forward guard search runs on the dry-run path too
         // and finds nothing open; no maintenance-search or sweep
         // search stub is registered: an unexpected GET fails the
@@ -11384,7 +11384,7 @@ mod tests {
         // not the filer's branch project for the target, so the
         // server stores no value and keeps the source on accept —
         // and no options element means the filing needs no
-        // source-package maintainership (#738).
+        // source-package maintainership.
         assert!(
             posted[0]
                 .1

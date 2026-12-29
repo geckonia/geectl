@@ -3992,7 +3992,7 @@ impl<'a> ObsClient<'a> {
     /// dropped instead (the expanded sources are already lost with
     /// the target, so there is nothing to keep) and the detach still
     /// succeeds. A target that may only be hidden from this caller
-    /// is not proven gone, so its link is never dropped on that
+    /// is not shown gone, so its link is never dropped on that
     /// reading. A package that is not a link at all is refused —
     /// there is nothing to detach — and any other copy failure
     /// propagates unchanged.
@@ -12513,7 +12513,7 @@ mod tests {
     fn detach_branch_copy_failure_broken_link_hidden_target_propagates() {
         // The target package meta 404s and its project meta 404s
         // too: the target may exist but be hidden from this
-        // caller, so its absence is not proven and the link is
+        // caller, so its absence is unproven and the link is
         // never dropped on that reading.
         let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"404 package 'srcprj/srcpkg' does not exist\"/></directory>";
         let http = FakeHttp::new().with_maintenance_search_empty("osctest")

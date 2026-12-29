@@ -543,7 +543,7 @@ fn rescue(sink: &mut StripSink, kept: &str) {
 }
 
 /// The most encoding layers a credential check peels. A value still
-/// carrying encoded layers past the cap is not proven benign, so
+/// carrying encoded layers past the cap is not shown benign, so
 /// every peeling check fails closed there — the value redacts, the
 /// name counts as credential-bearing, the authority strips whole —
 /// instead of peeling to a fixed point, which costs a full scan per
@@ -934,7 +934,7 @@ fn strip_scp_like_user(url: &str) -> String {
     // same way a literal one does.
     let (decoded, _, over_cap) = fully_decode_with_spans(head);
     if over_cap {
-        // Still encoded past the layer cap: the head is not proven
+        // Still encoded past the layer cap: the head is not shown
         // free of userinfo, so it redacts whole.
         return format!("[redacted]{}", &url[head_end..]);
     }
@@ -1017,7 +1017,7 @@ fn strip_single_slash_scheme_user(url: &str) -> String {
                 return url.to_string();
             }
         }
-        // Past the layer cap the segment is not proven free of a
+        // Past the layer cap the segment is not shown free of a
         // `user:pass@` spelling: fall through to the strip, which
         // empties an over-cap authority.
     }
@@ -1398,7 +1398,7 @@ fn find_bare_userinfo_span(text: &str) -> Option<(usize, usize)> {
         let (decoded, spans, over_cap) = fully_decode_with_spans(token);
         if over_cap {
             // Still encoded past the layer cap: the token is not
-            // proven free of a password colon, so the whole token
+            // shown free of a password colon, so the whole token
             // span redacts.
             let end = text[token_start..]
                 .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '<' || c == '>')
@@ -1765,7 +1765,7 @@ fn strip_passwords_from_segments_at(path: &str, depth: usize) -> String {
             out.push('/');
         }
         if depth >= MAX_ENCODED_LAYERS && percent_decode(segment) != segment {
-            // Still encoded past the layer cap: not proven benign,
+            // Still encoded past the layer cap: not shown benign,
             // so the segment redacts whole instead of recursing
             // one layer at a time to a fixed point.
             out.push_str("[redacted]");
@@ -2035,7 +2035,7 @@ fn split_pair_assignment(pair: &str) -> Option<(&str, &str, &str)> {
 /// the pair boundary from [`split_pairs`], so the decoded
 /// reading is split and judged, and the caller redacts the
 /// literal pair instead of guessing where the value ends.
-/// A pair still peelable past the layer cap is not proven
+/// A pair still peelable past the layer cap is not shown
 /// benign.
 fn pair_carries_decoded_credential_pair(pair: &str) -> bool {
     let decoded = decode_name_spelling(pair);
@@ -2266,7 +2266,7 @@ fn span_has_encoded_credential(span: &str, authority_end: usize) -> bool {
 /// to the layer cap — to a credentialed URL. A doubly encoded
 /// value decodes once to a still-encoded credentialed URL, so a
 /// single decode misses it; a value still peelable past the cap
-/// counts as a credential, since it is not proven benign.
+/// counts as a credential, since it is not shown benign.
 fn decodes_to_credential_url(segment: &str) -> bool {
     decodes_to_credential_url_at(segment, 0)
 }
@@ -2274,7 +2274,7 @@ fn decodes_to_credential_url(segment: &str) -> bool {
 fn decodes_to_credential_url_at(segment: &str, depth: usize) -> bool {
     if depth >= MAX_ENCODED_LAYERS {
         // Nested pair values recurse here; past the cap the value
-        // is not proven benign and counts as a credential.
+        // is not shown benign and counts as a credential.
         return percent_decode(segment) != segment;
     }
     let mut current = segment.to_string();

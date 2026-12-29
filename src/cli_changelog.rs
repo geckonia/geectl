@@ -168,8 +168,8 @@ pub enum ChangelogCommand {
     },
     /// Print the resolved `.changes` entry author in `Name <email>`
     /// form — the same value a bare `changelog generate` would
-    /// write. The author resolves through the identity chain
-    /// (#405): config `[identity]`, then `VC_REALNAME` /
+    /// write. The author resolves through the identity chain:
+    /// config `[identity]`, then `VC_REALNAME` /
     /// `VC_MAILADDR`, then the OBS account, then git identity; the
     /// command refuses when none yields an identity.
     Identity {
