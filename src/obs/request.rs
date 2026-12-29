@@ -56,6 +56,7 @@ use crate::xml::xml_element_span;
 use crate::xml::xml_escape;
 use crate::xml::xml_root_element;
 use crate::xml::xml_unescape;
+use std::collections::HashSet;
 use std::fmt;
 
 /// Validate an OBS request id: a non-empty run of ASCII digits that
@@ -219,15 +220,22 @@ fn child_elements(xml: &str) -> Option<Vec<Element<'_>>> {
 
 /// The value of the `name` attribute in an opening tag's attribute
 /// text, in either quote style, order-tolerant, read through the
-/// shared attribute scan. The value is returned raw: the attribute
-/// values this parser reads (ids, logins, project and package names,
-/// timestamps, state and role names) cannot carry XML entities, so
-/// there is nothing to unescape in them. The sourcediff attributes
-/// are the exception — a tracker url or label can carry an entity
-/// reference — and read through `sourcediff_attr`, which unescapes
-/// once. None when the attribute is absent or unterminated.
-fn attr_value<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    find_attr_raw(attrs, name)
+/// shared attribute scan, unescaped once: a creator rendered
+/// `home&#58;alice` is the login `home:alice`, and storing the raw
+/// spelling would double-escape it on the round-trip. A bare `&`
+/// or an unknown entity is malformed XML, not a server rendering,
+/// and reads as absent — every required-attribute caller then
+/// fails the document. None when the attribute is absent,
+/// unterminated, or entity-malformed.
+fn attr_value(attrs: &str, name: &str) -> Option<String> {
+    let raw = find_attr_raw(attrs, name)?;
+    valid_entity_refs(raw).then(|| xml_unescape(raw))
+}
+
+/// An optional attribute value with the empty spelling normalised
+/// to absent: `rev=""` names no revision, like a missing `rev`.
+fn attr_value_opt(attrs: &str, name: &str) -> Option<String> {
+    attr_value(attrs, name).filter(|value| !value.is_empty())
 }
 
 /// The text of a leaf element's inner XML, unescaped. The inner XML
@@ -235,7 +243,7 @@ fn attr_value<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
 /// the model does not expect, and the leaf fails. An empty element
 /// reads as the empty string.
 fn leaf_text(inner: &str) -> Option<String> {
-    if inner.contains('<') {
+    if inner.contains('<') || !valid_entity_refs(inner) {
         return None;
     }
     Some(xml_unescape(inner))
@@ -1588,6 +1596,14 @@ impl ForwardHop {
 pub fn parse_request(xml: &str) -> Option<Request> {
     let xml = xml.trim();
     let root = parse_root(xml, "request")?;
+    if !attrs_within(&root, &["id", "creator", "type"]) {
+        return None;
+    }
+    // The legacy root `type` is modelled only as `submit`; any
+    // other value names a shape this parser does not carry.
+    if attr_value(root.attrs, "type").is_some_and(|value| value != "submit") {
+        return None;
+    }
     let id = attr_value(root.attrs, "id")?;
     let id = id.parse::<u64>().ok().filter(|id| *id > 0)?;
     let creator = attr_value(root.attrs, "creator")?;
@@ -1628,6 +1644,9 @@ pub fn parse_request(xml: &str) -> Option<Request> {
             "review" => reviews.push(parse_review(&child)?),
             "history" => history.push(parse_request_history(&child)?),
             "title" => {
+                if !attrs_within(&child, &[]) {
+                    return None;
+                }
                 if title.is_some() {
                     return None;
                 }
@@ -1640,19 +1659,25 @@ pub fn parse_request(xml: &str) -> Option<Request> {
                 title = Some(strip_terminal_controls(&leaf_text(child.inner)?));
             }
             "description" => {
-                if seen_description {
+                if seen_description || !attrs_within(&child, &[]) {
                     return None;
                 }
                 seen_description = true;
                 description = leaf_text(child.inner)?;
             }
             "priority" => {
+                if !attrs_within(&child, &[]) {
+                    return None;
+                }
                 if priority.is_some() {
                     return None;
                 }
                 priority = Some(RequestPriority::parse(&leaf_text(child.inner)?)?);
             }
             "accept_at" => {
+                if !attrs_within(&child, &[]) {
+                    return None;
+                }
                 if accept_at.is_some() {
                     return None;
                 }
@@ -1672,7 +1697,7 @@ pub fn parse_request(xml: &str) -> Option<Request> {
     }
     Some(Request {
         id,
-        creator: creator.to_string(),
+        creator,
         title,
         description,
         actions,
@@ -1769,13 +1794,16 @@ fn parse_root<'a>(xml: &'a str, name: &'a str) -> Option<Element<'a>> {
 /// children the server renders for it — a missing required child, a
 /// duplicated singleton, or an unknown child fails the action.
 fn parse_action(element: &Element<'_>) -> Option<(RequestAction, Option<RequestActionDiff>)> {
+    if !attrs_within(element, &["type"]) {
+        return None;
+    }
     let action_type = attr_value(element.attrs, "type")?;
     // The sourcediff rides only the differ actions (submit,
     // delete, and the source/target maintenance and release
     // shapes): a sourcediff on any other action is a shape this
     // library does not model, so the document is refused rather
     // than the diff dropped or misattributed.
-    let diff = match action_type {
+    let diff = match action_type.as_str() {
         "submit" | "delete" | "maintenance_incident" | "maintenance_release" | "release" => {
             action_sourcediff(element)?
         }
@@ -1790,14 +1818,14 @@ fn parse_action(element: &Element<'_>) -> Option<(RequestAction, Option<RequestA
         }
         _ => return None,
     };
-    let action = match action_type {
+    let action = match action_type.as_str() {
         "submit" => parse_submit_action(element)?,
         "delete" => parse_delete_action(element)?,
         "add_role" => parse_add_role_action(element)?,
         "set_bugowner" => parse_set_bugowner_action(element)?,
         "change_devel" => parse_change_devel_action(element)?,
         "maintenance_incident" | "maintenance_release" | "release" => {
-            parse_source_target_action(element, action_type)?
+            parse_source_target_action(element, &action_type)?
         }
         _ => return None,
     };
@@ -1854,8 +1882,7 @@ fn unpadded(value: &str) -> bool {
 /// malformed XML, not a server rendering, and refuses rather
 /// than carrying fabricated text.
 fn sourcediff_attr(element: &Element<'_>, name: &str) -> Option<String> {
-    let raw = attr_value(element.attrs, name)?;
-    valid_entity_refs(raw).then(|| xml_unescape(raw))
+    attr_value(element.attrs, name)
 }
 
 /// A count as the server renders it: canonical decimal digits,
@@ -2146,7 +2173,7 @@ fn parse_sourcediff_file(element: &Element<'_>) -> Option<RequestActionDiffFile>
                 // from the server count, not by inference.
                 // Absent `shown` is fully shown; a present but
                 // malformed value refuses, never reads absent.
-                let shown = match attr_value(child.attrs, "shown") {
+                let shown = match find_attr_raw(child.attrs, "shown") {
                     Some(_) => {
                         let shown = canonical_count(&sourcediff_attr(&child, "shown")?)?;
                         if shown > lines {
@@ -2204,7 +2231,10 @@ fn action_source(element: &Element<'_>) -> Option<(String, String, Option<String
         if child.name != "source" {
             continue;
         }
-        if source.is_some() {
+        if source.is_some()
+            || !attrs_within(&child, &["project", "package", "rev"])
+            || !child.inner.trim().is_empty()
+        {
             return None;
         }
         let project = attr_value(child.attrs, "project")?;
@@ -2212,11 +2242,7 @@ fn action_source(element: &Element<'_>) -> Option<(String, String, Option<String
         if project.is_empty() || package.is_empty() {
             return None;
         }
-        source = Some((
-            project.to_string(),
-            package.to_string(),
-            attr_value(child.attrs, "rev").map(str::to_string),
-        ));
+        source = Some((project, package, attr_value_opt(child.attrs, "rev")));
     }
     source
 }
@@ -2235,18 +2261,20 @@ fn action_source_opt_package(
         if child.name != "source" {
             continue;
         }
-        if source.is_some() {
+        if source.is_some()
+            || !attrs_within(&child, &["project", "package", "rev"])
+            || !child.inner.trim().is_empty()
+        {
             return None;
         }
         let project = attr_value(child.attrs, "project")?;
         if project.is_empty() {
             return None;
         }
-        let package = attr_value(child.attrs, "package").filter(|package| !package.is_empty());
         source = Some((
-            project.to_string(),
-            package.map(str::to_string),
-            attr_value(child.attrs, "rev").map(str::to_string),
+            project,
+            attr_value_opt(child.attrs, "package"),
+            attr_value_opt(child.attrs, "rev"),
         ));
     }
     source
@@ -2268,7 +2296,13 @@ fn action_target(element: &Element<'_>) -> Option<Option<TargetRef>> {
         if child.name != "target" {
             continue;
         }
-        if target.is_some() {
+        if target.is_some()
+            || !attrs_within(
+                &child,
+                &["project", "package", "repository", "releaseproject"],
+            )
+            || !child.inner.trim().is_empty()
+        {
             return None;
         }
         let project = attr_value(child.attrs, "project")?;
@@ -2276,14 +2310,14 @@ fn action_target(element: &Element<'_>) -> Option<Option<TargetRef>> {
             return None;
         }
         let release_project = attr_value(child.attrs, "releaseproject");
-        if release_project == Some("") {
+        if release_project.as_deref() == Some("") {
             return None;
         }
         target = Some((
-            project.to_string(),
-            attr_value(child.attrs, "package").map(str::to_string),
-            attr_value(child.attrs, "repository").map(str::to_string),
-            release_project.map(str::to_string),
+            project,
+            attr_value_opt(child.attrs, "package"),
+            attr_value_opt(child.attrs, "repository"),
+            release_project,
         ));
     }
     Some(target)
@@ -2297,12 +2331,27 @@ fn refuse_release_project(release_project: &Option<String>) -> Option<()> {
     release_project.is_none().then_some(())
 }
 
+/// A target repository belongs to a delete action alone: any
+/// other action carrying one names a destination this library
+/// does not model for it, so the document is refused instead of
+/// dropping the attribute.
+fn refuse_repository(repository: &Option<String>) -> Option<()> {
+    repository.is_none().then_some(())
+}
+
 /// Parse an `<acceptinfo>` element: `rev` and `srcmd5` are required
 /// and non-empty; the origin attributes are optional. Each hash it
 /// carries (srcmd5 and the optional osrcmd5, xsrcmd5, oxsrcmd5) is
 /// exactly 32 hex digits. The element carries no text.
 fn parse_acceptinfo(element: &Element<'_>) -> Option<AcceptInfo> {
-    if !element.inner.trim().is_empty() {
+    if !element.inner.trim().is_empty()
+        || !attrs_within(
+            element,
+            &[
+                "rev", "srcmd5", "oproject", "opackage", "osrcmd5", "xsrcmd5", "oxsrcmd5",
+            ],
+        )
+    {
         return None;
     }
     let rev = attr_value(element.attrs, "rev")?;
@@ -2313,22 +2362,22 @@ fn parse_acceptinfo(element: &Element<'_>) -> Option<AcceptInfo> {
     // The hashes are checksums, not free text: a value that is
     // not exactly 32 hex digits is malformed, not a hash to carry
     // into the forward round-trip.
-    if !is_md5(srcmd5) {
+    if !is_md5(&srcmd5) {
         return None;
     }
-    let osrcmd5 = attr_value(element.attrs, "osrcmd5").map(str::to_string);
-    let xsrcmd5 = attr_value(element.attrs, "xsrcmd5").map(str::to_string);
-    let oxsrcmd5 = attr_value(element.attrs, "oxsrcmd5").map(str::to_string);
+    let osrcmd5 = attr_value(element.attrs, "osrcmd5");
+    let xsrcmd5 = attr_value(element.attrs, "xsrcmd5");
+    let oxsrcmd5 = attr_value(element.attrs, "oxsrcmd5");
     for value in [&osrcmd5, &xsrcmd5, &oxsrcmd5].into_iter().flatten() {
         if !is_md5(value) {
             return None;
         }
     }
     Some(AcceptInfo {
-        rev: rev.to_string(),
-        srcmd5: srcmd5.to_string(),
-        oproject: attr_value(element.attrs, "oproject").map(str::to_string),
-        opackage: attr_value(element.attrs, "opackage").map(str::to_string),
+        rev,
+        srcmd5,
+        oproject: attr_value_opt(element.attrs, "oproject"),
+        opackage: attr_value_opt(element.attrs, "opackage"),
         osrcmd5,
         xsrcmd5,
         oxsrcmd5,
@@ -2350,6 +2399,9 @@ fn parse_submit_action(element: &Element<'_>) -> Option<RequestAction> {
         match child.name {
             "source" | "target" | "sourcediff" => {}
             "options" => {
+                if !attrs_within(&child, &[]) {
+                    return None;
+                }
                 if seen_options {
                     return None;
                 }
@@ -2357,12 +2409,18 @@ fn parse_submit_action(element: &Element<'_>) -> Option<RequestAction> {
                 for option in child_elements(child.inner)? {
                     match option.name {
                         "sourceupdate" => {
+                            if !attrs_within(&option, &[]) {
+                                return None;
+                            }
                             if sourceupdate.is_some() {
                                 return None;
                             }
                             sourceupdate = Some(parse_sourceupdate(&leaf_text(option.inner)?)?);
                         }
                         "updatelink" => {
+                            if !attrs_within(&option, &[]) {
+                                return None;
+                            }
                             if seen_updatelink {
                                 return None;
                             }
@@ -2370,6 +2428,9 @@ fn parse_submit_action(element: &Element<'_>) -> Option<RequestAction> {
                             updatelink = parse_option_bool(&leaf_text(option.inner)?)?;
                         }
                         "makeoriginolder" => {
+                            if !attrs_within(&option, &[]) {
+                                return None;
+                            }
                             if seen_makeoriginolder {
                                 return None;
                             }
@@ -2392,8 +2453,9 @@ fn parse_submit_action(element: &Element<'_>) -> Option<RequestAction> {
     }
     let (source_project, source_package, source_rev) = action_source(element)?;
     let (target_project, target_package) = match action_target(element)? {
-        Some((project, package, _, release_project)) => {
+        Some((project, package, repository, release_project)) => {
             refuse_release_project(&release_project)?;
+            refuse_repository(&repository)?;
             (Some(project), package)
         }
         None => (None, None),
@@ -2462,7 +2524,10 @@ fn parse_add_role_action(element: &Element<'_>) -> Option<RequestAction> {
         match child.name {
             "target" => {}
             "person" => {
-                if person.is_some() {
+                if person.is_some()
+                    || !attrs_within(&child, &["name", "role"])
+                    || !child.inner.trim().is_empty()
+                {
                     return None;
                 }
                 let name = attr_value(child.attrs, "name")?;
@@ -2470,10 +2535,13 @@ fn parse_add_role_action(element: &Element<'_>) -> Option<RequestAction> {
                 if name.is_empty() || role.is_empty() {
                     return None;
                 }
-                person = Some((name.to_string(), role.to_string()));
+                person = Some((name, role));
             }
             "group" => {
-                if group.is_some() {
+                if group.is_some()
+                    || !attrs_within(&child, &["name", "role"])
+                    || !child.inner.trim().is_empty()
+                {
                     return None;
                 }
                 let name = attr_value(child.attrs, "name")?;
@@ -2481,7 +2549,7 @@ fn parse_add_role_action(element: &Element<'_>) -> Option<RequestAction> {
                 if name.is_empty() || role.is_empty() {
                     return None;
                 }
-                group = Some((name.to_string(), role.to_string()));
+                group = Some((name, role));
             }
             _ => return None,
         }
@@ -2489,8 +2557,9 @@ fn parse_add_role_action(element: &Element<'_>) -> Option<RequestAction> {
     if person.is_none() && group.is_none() {
         return None;
     }
-    let (target_project, target_package, _, release_project) = action_target(element)??;
+    let (target_project, target_package, repository, release_project) = action_target(element)??;
     refuse_release_project(&release_project)?;
+    refuse_repository(&repository)?;
     Some(RequestAction::AddRole {
         target_project,
         target_package,
@@ -2509,24 +2578,30 @@ fn parse_set_bugowner_action(element: &Element<'_>) -> Option<RequestAction> {
         match child.name {
             "target" => {}
             "person" => {
-                if person_name.is_some() {
+                if person_name.is_some()
+                    || !attrs_within(&child, &["name"])
+                    || !child.inner.trim().is_empty()
+                {
                     return None;
                 }
                 let name = attr_value(child.attrs, "name")?;
                 if name.is_empty() {
                     return None;
                 }
-                person_name = Some(name.to_string());
+                person_name = Some(name);
             }
             "group" => {
-                if group_name.is_some() {
+                if group_name.is_some()
+                    || !attrs_within(&child, &["name"])
+                    || !child.inner.trim().is_empty()
+                {
                     return None;
                 }
                 let name = attr_value(child.attrs, "name")?;
                 if name.is_empty() {
                     return None;
                 }
-                group_name = Some(name.to_string());
+                group_name = Some(name);
             }
             _ => return None,
         }
@@ -2534,8 +2609,9 @@ fn parse_set_bugowner_action(element: &Element<'_>) -> Option<RequestAction> {
     if person_name.is_none() && group_name.is_none() {
         return None;
     }
-    let (target_project, target_package, _, release_project) = action_target(element)??;
+    let (target_project, target_package, repository, release_project) = action_target(element)??;
     refuse_release_project(&release_project)?;
+    refuse_repository(&repository)?;
     Some(RequestAction::SetBugowner {
         target_project,
         target_package,
@@ -2552,9 +2628,13 @@ fn parse_change_devel_action(element: &Element<'_>) -> Option<RequestAction> {
             return None;
         }
     }
-    let (source_project, source_package, _) = action_source(element)?;
-    let (target_project, target_package, _, release_project) = action_target(element)??;
+    let (source_project, source_package, source_rev) = action_source(element)?;
+    if source_rev.is_some() {
+        return None;
+    }
+    let (target_project, target_package, repository, release_project) = action_target(element)??;
     refuse_release_project(&release_project)?;
+    refuse_repository(&repository)?;
     let target_package = target_package?;
     Some(RequestAction::ChangeDevel {
         source_project,
@@ -2580,6 +2660,9 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
         match child.name {
             "source" | "target" | "sourcediff" => {}
             "options" => {
+                if !attrs_within(&child, &[]) {
+                    return None;
+                }
                 if seen_options {
                     return None;
                 }
@@ -2587,12 +2670,18 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
                 for option in child_elements(child.inner)? {
                     match option.name {
                         "sourceupdate" => {
+                            if !attrs_within(&option, &[]) {
+                                return None;
+                            }
                             if sourceupdate.is_some() {
                                 return None;
                             }
                             sourceupdate = Some(parse_sourceupdate(&leaf_text(option.inner)?)?);
                         }
                         "makeoriginolder" => {
+                            if !attrs_within(&option, &[]) {
+                                return None;
+                            }
                             if seen_makeoriginolder {
                                 return None;
                             }
@@ -2614,7 +2703,9 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
         }
     }
     let (source_project, source_package, source_rev) = action_source_opt_package(element)?;
-    let (target_project, target_package, _, target_release_project) = action_target(element)??;
+    let (target_project, target_package, repository, target_release_project) =
+        action_target(element)??;
+    refuse_repository(&repository)?;
     if action_type != "maintenance_incident" {
         refuse_release_project(&target_release_project)?;
     }
@@ -2658,6 +2749,9 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
 /// a source and a target, no options. The caller lifts it into a
 /// modern submit action.
 fn parse_legacy_submit(element: &Element<'_>) -> Option<RequestAction> {
+    if !attrs_within(element, &[]) {
+        return None;
+    }
     for child in child_elements(element.inner)? {
         if child.name != "source" && child.name != "target" {
             return None;
@@ -2665,8 +2759,9 @@ fn parse_legacy_submit(element: &Element<'_>) -> Option<RequestAction> {
     }
     let (source_project, source_package, source_rev) = action_source(element)?;
     let (target_project, target_package) = match action_target(element)? {
-        Some((project, package, _, release_project)) => {
+        Some((project, package, repository, release_project)) => {
             refuse_release_project(&release_project)?;
+            refuse_repository(&repository)?;
             (Some(project), package)
         }
         None => (None, None),
@@ -2688,13 +2783,26 @@ fn parse_legacy_submit(element: &Element<'_>) -> Option<RequestAction> {
 /// `created`, `superseded_by`, and `approver` are optional. The
 /// comment child is optional and reads as empty when absent.
 fn parse_state(element: &Element<'_>) -> Option<RequestStateInfo> {
-    let name = RequestState::parse(attr_value(element.attrs, "name")?)?;
+    if !attrs_within(
+        element,
+        &[
+            "name",
+            "who",
+            "when",
+            "created",
+            "superseded_by",
+            "approver",
+        ],
+    ) {
+        return None;
+    }
+    let name = RequestState::parse(&attr_value(element.attrs, "name")?)?;
     let who = attr_value(element.attrs, "who")?;
     let when = attr_value(element.attrs, "when")?;
     if who.is_empty() || when.is_empty() {
         return None;
     }
-    let created = attr_value(element.attrs, "created").map(str::to_string);
+    let created = attr_value_opt(element.attrs, "created");
     let superseded_by = match attr_value(element.attrs, "superseded_by") {
         // The server writes 0 when no request superseded this one;
         // that reads as absent, not as a malformed id.
@@ -2704,14 +2812,14 @@ fn parse_state(element: &Element<'_>) -> Option<RequestStateInfo> {
         }
         None => None,
     };
-    let approver = attr_value(element.attrs, "approver").map(str::to_string);
+    let approver = attr_value_opt(element.attrs, "approver");
     let mut comment = String::new();
     let mut seen_comment = false;
     for child in child_elements(element.inner)? {
         if child.name != "comment" {
             return None;
         }
-        if seen_comment {
+        if seen_comment || !attrs_within(&child, &[]) {
             return None;
         }
         seen_comment = true;
@@ -2721,8 +2829,8 @@ fn parse_state(element: &Element<'_>) -> Option<RequestStateInfo> {
     }
     Some(RequestStateInfo {
         name,
-        who: who.to_string(),
-        when: when.to_string(),
+        who,
+        when,
         created,
         superseded_by,
         approver,
@@ -2736,20 +2844,34 @@ fn parse_state(element: &Element<'_>) -> Option<RequestStateInfo> {
 /// one `<history>` child per change, each with a description of what
 /// happened; they read like request history entries.
 fn parse_review(element: &Element<'_>) -> Option<RequestReview> {
-    let state = ReviewState::parse(attr_value(element.attrs, "state")?)?;
-    let when = attr_value(element.attrs, "when").map(str::to_string);
-    let who = attr_value(element.attrs, "who").map(str::to_string);
-    let by_user = attr_value(element.attrs, "by_user").map(str::to_string);
-    let by_group = attr_value(element.attrs, "by_group").map(str::to_string);
-    let by_project = attr_value(element.attrs, "by_project").map(str::to_string);
-    let by_package = attr_value(element.attrs, "by_package").map(str::to_string);
+    if !attrs_within(
+        element,
+        &[
+            "state",
+            "when",
+            "who",
+            "by_user",
+            "by_group",
+            "by_project",
+            "by_package",
+        ],
+    ) {
+        return None;
+    }
+    let state = ReviewState::parse(&attr_value(element.attrs, "state")?)?;
+    let when = attr_value_opt(element.attrs, "when");
+    let who = attr_value_opt(element.attrs, "who");
+    let by_user = attr_value_opt(element.attrs, "by_user");
+    let by_group = attr_value_opt(element.attrs, "by_group");
+    let by_project = attr_value_opt(element.attrs, "by_project");
+    let by_package = attr_value_opt(element.attrs, "by_package");
     let mut comment = String::new();
     let mut seen_comment = false;
     let mut history = Vec::new();
     for child in child_elements(element.inner)? {
         match child.name {
             "comment" => {
-                if seen_comment {
+                if seen_comment || !attrs_within(&child, &[]) {
                     return None;
                 }
                 seen_comment = true;
@@ -2784,6 +2906,9 @@ fn parse_review(element: &Element<'_>) -> Option<RequestReview> {
 /// description and comment children are optional and read as empty
 /// when absent.
 fn parse_request_history(element: &Element<'_>) -> Option<RequestHistory> {
+    if !attrs_within(element, &["who", "when"]) {
+        return None;
+    }
     let who = attr_value(element.attrs, "who")?;
     let when = attr_value(element.attrs, "when")?;
     if who.is_empty() || when.is_empty() {
@@ -2796,7 +2921,7 @@ fn parse_request_history(element: &Element<'_>) -> Option<RequestHistory> {
     for child in child_elements(element.inner)? {
         match child.name {
             "description" => {
-                if seen_description {
+                if seen_description || !attrs_within(&child, &[]) {
                     return None;
                 }
                 seen_description = true;
@@ -2806,7 +2931,7 @@ fn parse_request_history(element: &Element<'_>) -> Option<RequestHistory> {
                 description = strip_terminal_controls(&leaf_text(child.inner)?);
             }
             "comment" => {
-                if seen_comment {
+                if seen_comment || !attrs_within(&child, &[]) {
                     return None;
                 }
                 seen_comment = true;
@@ -2818,8 +2943,8 @@ fn parse_request_history(element: &Element<'_>) -> Option<RequestHistory> {
         }
     }
     Some(RequestHistory {
-        who: who.to_string(),
-        when: when.to_string(),
+        who,
+        when,
         description,
         comment,
     })
@@ -3768,6 +3893,9 @@ pub(crate) fn split_inline_comment(body: &str) -> (Option<DiffAnchor>, &str) {
     let Ok(line) = line.parse::<u64>() else {
         return (None, body);
     };
+    if line == 0 {
+        return (None, body);
+    }
     (
         Some(DiffAnchor {
             target: target.to_string(),
@@ -3813,9 +3941,18 @@ pub fn parse_comments(body: &str) -> Option<Vec<RequestComment>> {
         return None;
     }
     let root = parse_root(body.trim(), "comments")?;
+    if !attrs_within(&root, &["request"]) {
+        return None;
+    }
+    if let Some(request) = attr_value(root.attrs, "request") {
+        request.parse::<u64>().ok().filter(|id| *id > 0)?;
+    } else if find_attr_raw(root.attrs, "request").is_some() {
+        return None;
+    }
     let mut comments = Vec::new();
+    let mut seen_ids: HashSet<u64> = HashSet::new();
     for child in child_elements(root.inner)? {
-        if child.name != "comment" {
+        if child.name != "comment" || !attrs_within(&child, &["id", "who", "when", "parent"]) {
             return None;
         }
         let id = attr_value(child.attrs, "id")?;
@@ -3829,6 +3966,9 @@ pub fn parse_comments(body: &str) -> Option<Vec<RequestComment>> {
             Some(value) => Some(value.parse::<u64>().ok().filter(|id| *id > 0)?),
             None => None,
         };
+        if parent_id == Some(id) || !seen_ids.insert(id) {
+            return None;
+        }
         let body = leaf_text(child.inner)?;
         // A comment on a diff carries its anchor in the body the
         // server renders; the split recovers it, and the body keeps
@@ -3836,8 +3976,8 @@ pub fn parse_comments(body: &str) -> Option<Vec<RequestComment>> {
         let (diff, body) = split_inline_comment(&body);
         comments.push(RequestComment {
             id,
-            who: who.to_string(),
-            when: when.to_string(),
+            who,
+            when,
             parent_id,
             body: body.to_string(),
             diff,
@@ -3927,6 +4067,20 @@ impl ReviewTarget {
             by_project,
             by_package,
         })
+    }
+
+    /// Re-validate a target built field by field (the fields are
+    /// public): the same rules [`ReviewTarget::new`] enforces, so
+    /// a literal target cannot send a bare or malformed review
+    /// query the constructor would have refused.
+    pub fn validate(&self) -> Result<(), GeectlError> {
+        Self::new(
+            self.by_user.as_deref(),
+            self.by_group.as_deref(),
+            self.by_project.as_deref(),
+            self.by_package.as_deref(),
+        )
+        .map(|_| ())
     }
 }
 
@@ -4509,6 +4663,12 @@ impl RequestSearch {
                     ),
                 ));
             }
+        }
+        if self.request_ids.contains(&0) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a request search id must be at least 1",
+            ));
         }
         let mut clauses: Vec<XpathQuery> = Vec::new();
         if !self.request_ids.is_empty() {
@@ -6827,12 +6987,22 @@ impl<'a> ObsClient<'a> {
             &[("withhistory", "1")],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_request(&body).ok_or_else(|| {
+        let request = parse_request(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS request response for submit request {id}"),
             )
-        })
+        })?;
+        if request.id != id {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "OBS request document names request {} where {id} was asked",
+                    request.id
+                ),
+            ));
+        }
+        Ok(request)
     }
 
     /// Format a retry budget for a probe line: whole seconds as
@@ -7785,9 +7955,11 @@ impl<'a> ObsClient<'a> {
     /// Takes the caller's [`DryRun`]: in dry-run the review is recorded
     /// in the plan and nothing is asked.
     ///
-    /// The target is validated up front ([`ReviewTarget::new`]): at
-    /// least one of a user, a group, and a project must be named, and
-    /// a package review needs its project. Success is the `<status
+    /// The target is re-validated up front
+    /// ([`ReviewTarget::validate`]): at least one of a user, a
+    /// group, and a project must be named, and a package review
+    /// needs its project, however the target was built. Success
+    /// is the `<status
     /// code="ok"/>` body: any other body is a server error, never
     /// success.
     pub fn add_review(
@@ -7798,6 +7970,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
         let id = validate_request_id(id)?;
+        target.validate()?;
         if !has_visible_content(comment) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -7889,6 +8062,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
         let id = validate_request_id(id)?;
+        target.validate()?;
         let state_name = match new_state {
             ReviewState::New | ReviewState::Accepted | ReviewState::Declined => new_state.as_str(),
             ReviewState::Superseded => {
@@ -8176,7 +8350,7 @@ impl<'a> ObsClient<'a> {
         let states = search.resolved_states();
         if !search.who.is_empty() && states.len() > 1 {
             let mut merged: Vec<Request> = Vec::new();
-            let mut seen: Vec<u64> = Vec::new();
+            let mut seen: HashSet<u64> = HashSet::new();
             for state in states {
                 let mut narrowed = search.clone();
                 narrowed.states = Some(vec![state]);
@@ -8187,8 +8361,7 @@ impl<'a> ObsClient<'a> {
                 // the limit would read every state unbounded
                 // (up to the page cap) for a bounded ask.
                 for request in self.search_requests_single(&narrowed)? {
-                    if !seen.contains(&request.id) {
-                        seen.push(request.id);
+                    if seen.insert(request.id) {
                         merged.push(request);
                     }
                 }
@@ -8397,11 +8570,10 @@ impl<'a> ObsClient<'a> {
     pub fn incoming_requests(&self, login: &str) -> Result<IncomingRequests, GeectlError> {
         const CHUNK: usize = 50;
         fn dedupe_sorted(requests: Vec<Request>) -> Vec<Request> {
-            let mut seen: Vec<u64> = Vec::new();
+            let mut seen: HashSet<u64> = HashSet::new();
             let mut out: Vec<Request> = Vec::new();
             for request in requests {
-                if !seen.contains(&request.id) {
-                    seen.push(request.id);
+                if seen.insert(request.id) {
                     out.push(request);
                 }
             }
@@ -8510,6 +8682,148 @@ mod tests {
         FakeHttp, basic_credentials, history_search_url, payload, search_without_states,
         warnings_search_url, with_allowing_osrt_config, with_filing_spec_versions,
     };
+
+    fn whole_c_request_doc() -> String {
+        "<request id=\"42\" creator=\"alice\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" rev=\"1\"/><target project=\"devel:example\" package=\"foo\"/><options><sourceupdate>cleanup</sourceupdate></options><acceptinfo rev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"><comment>hi</comment></state><review state=\"new\" by_user=\"bob\"><comment>please</comment></review><history who=\"alice\" when=\"2026-12-19T00:00:00\"><description>created</description></history><title>Update foo</title><description>Update foo to 2.0</description></request>".to_string()
+    }
+
+    #[test]
+    fn show_request_refuses_a_document_naming_another_request() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/42?withhistory=1",
+            &whole_c_request_doc().replace("id=\"42\"", "id=\"43\""),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.show_request("42").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("43"), "{err}");
+    }
+
+    #[test]
+    fn parse_request_refuses_unmodelled_attributes_and_fields() {
+        let base = whole_c_request_doc();
+        assert!(parse_request(&base).is_some());
+        for (label, doc) in [
+            ("root attr", base.replace("creator=\"alice\"", "creator=\"alice\" foo=\"x\"")),
+            ("root type", base.replace("<request ", "<request type=\"delete\" ")),
+            ("action attr", base.replace("<action type=\"submit\"", "<action type=\"submit\" foo=\"x\"")),
+            ("submit target repository", base.replace("<target project=\"devel:example\" package=\"foo\"/>", "<target project=\"devel:example\" package=\"foo\" repository=\"standard\"/>")),
+            ("source attr", base.replace("<source project=", "<source foo=\"x\" project=")),
+            ("source child", base.replace("rev=\"1\"/>", "rev=\"1\"><x/></source>")),
+            ("options attr", base.replace("<options>", "<options foo=\"x\">")),
+            ("option leaf attr", base.replace("<sourceupdate>", "<sourceupdate foo=\"x\">")),
+            ("acceptinfo attr", base.replace("<acceptinfo ", "<acceptinfo foo=\"x\" ")),
+            ("state attr", base.replace("<state name=", "<state foo=\"x\" name=")),
+            ("state comment attr", base.replace("<comment>hi</comment>", "<comment foo=\"x\">hi</comment>")),
+            ("review attr", base.replace("<review state=", "<review foo=\"x\" state=")),
+            ("history attr", base.replace("<history who=", "<history foo=\"x\" who=")),
+            ("title attr", base.replace("<title>", "<title foo=\"x\">")),
+            ("change_devel source rev", "<request id=\"42\" creator=\"alice\"><action type=\"change_devel\"><source project=\"devel:example\" package=\"foo\" rev=\"42\"/><target project=\"devel:other\" package=\"foo\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string()),
+            ("change_devel target repository", "<request id=\"42\" creator=\"alice\"><action type=\"change_devel\"><source project=\"devel:example\" package=\"foo\"/><target project=\"devel:other\" package=\"foo\" repository=\"standard\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string()),
+            ("add_role person attr", "<request id=\"42\" creator=\"alice\"><action type=\"add_role\"><target project=\"devel:example\" package=\"foo\"/><person name=\"bob\" role=\"maintainer\" foo=\"x\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string()),
+            ("set_bugowner person role", "<request id=\"42\" creator=\"alice\"><action type=\"set_bugowner\"><target project=\"devel:example\" package=\"foo\"/><person name=\"bob\" role=\"bugowner\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string()),
+            ("legacy submit attr", "<request id=\"42\" creator=\"alice\" type=\"submit\"><submit foo=\"x\"><source project=\"home:alice\" package=\"foo\"/><target project=\"devel:example\" package=\"foo\"/></submit><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string()),
+        ] {
+            assert_eq!(parse_request(&doc), None, "{label}: {doc}");
+        }
+    }
+
+    #[test]
+    fn parse_request_unescapes_attributes_and_normalises_empty_optionals() {
+        let doc = whole_c_request_doc()
+            .replace("creator=\"alice\"", "creator=\"home&#58;alice\"")
+            .replace("rev=\"1\"", "rev=\"\"")
+            .replace(
+                "<target project=\"devel:example\" package=\"foo\"/>",
+                "<target project=\"devel:example\" package=\"\"/>",
+            )
+            .replace("by_user=\"bob\"", "by_user=\"\"");
+        let request = parse_request(&doc).unwrap();
+        assert_eq!(request.creator, "home:alice");
+        assert!(
+            request.to_xml().contains("creator=\"home:alice\""),
+            "{}",
+            request.to_xml()
+        );
+        match &request.actions[0] {
+            RequestAction::Submit {
+                source_rev,
+                target_package,
+                ..
+            } => {
+                assert_eq!(*source_rev, None);
+                assert_eq!(*target_package, None);
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+        assert_eq!(request.reviews[0].by_user, None);
+        // A bare ampersand in an attribute is malformed, never raw.
+        let bad = whole_c_request_doc().replace("creator=\"alice\"", "creator=\"alice&ampx\"");
+        assert_eq!(parse_request(&bad), None);
+    }
+
+    #[test]
+    fn review_leaves_revalidate_a_field_built_target() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let empty = ReviewTarget {
+            by_user: None,
+            by_group: None,
+            by_project: None,
+            by_package: None,
+        };
+        assert!(empty.validate().is_err());
+        let dry = DryRun::new(true);
+        assert!(client.add_review("42", &empty, "please", &dry).is_err());
+        assert!(dry.plan().is_empty());
+        let package_only = ReviewTarget {
+            by_user: None,
+            by_group: None,
+            by_project: None,
+            by_package: Some("foo".to_string()),
+        };
+        assert!(
+            client
+                .change_review_state("42", ReviewState::Accepted, &package_only, "ok", &dry)
+                .is_err()
+        );
+        assert!(dry.plan().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn request_search_refuses_request_id_zero() {
+        let search = RequestSearch::new().request_ids(vec![0]);
+        assert!(search.match_expr().is_err());
+    }
+
+    #[test]
+    fn parse_comments_refuses_self_parent_and_line_zero_anchor() {
+        assert_eq!(
+            parse_comments(
+                "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"5\">hi</comment></comments>"
+            ),
+            None
+        );
+        let comments = parse_comments("<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\">Inline comment for target: 'devel:example/foo', file: 'foo.spec', and line: 0:\n\nhi</comment></comments>").unwrap();
+        assert_eq!(comments[0].diff, None);
+        assert!(comments[0].body.contains("line: 0"));
+        // Unknown attributes are unmodelled content, refused.
+        assert_eq!(parse_comments("<comments foo=\"x\"></comments>"), None);
+        assert_eq!(
+            parse_comments(
+                "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" foo=\"x\">hi</comment></comments>"
+            ),
+            None
+        );
+        // A duplicate comment id is malformed.
+        assert_eq!(
+            parse_comments(
+                "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\">a</comment><comment id=\"5\" who=\"bob\" when=\"2026-12-19T00:00:00\">b</comment></comments>"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn has_open_sr_detects_request() {
@@ -19947,7 +20261,9 @@ description</description>
             )
             .with_get(
                 "https://api.opensuse.org/request/1398977?withhistory=1",
-                &REQUEST1_XML.replace("name=\"accepted\"", "name=\"new\""),
+                &REQUEST1_XML
+                    .replace("name=\"accepted\"", "name=\"new\"")
+                    .replace("id=\"42\"", "id=\"1398977\""),
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials())
             .unwrap()
