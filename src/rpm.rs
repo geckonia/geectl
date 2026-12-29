@@ -3715,6 +3715,51 @@ mod tests {
         let (_, result) =
             validate_rpm_payload_claims(&zstd, 0, rpm::CompressionType::Zstd, &[Some(2)], &bounds);
         result.expect("zstd payload scans clean");
+        // Legacy shape carries the same pins: an early legacy
+        // trailer refuses, and absurd bounds over a legacy
+        // payload saturate (the name-bound arithmetic lives in
+        // the legacy branch).
+        fn legacy(name: &str, content: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"070701");
+            for field in [
+                1,
+                0o100644,
+                0,
+                0,
+                1,
+                0,
+                content.len() as u32,
+                0,
+                0,
+                0,
+                0,
+                name.len() as u32 + 1,
+                0,
+            ] {
+                out.extend_from_slice(format!("{field:08x}").as_bytes());
+            }
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(content);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out
+        }
+        let mut legacy_payload = legacy("./usr/share/doc/readme", b"hi");
+        legacy_payload.extend(legacy("TRAILER!!!", &[]));
+        let (_, result) = validate_rpm_payload_claims(
+            &legacy_payload,
+            0,
+            rpm::CompressionType::None,
+            &[Some(2), Some(2)],
+            &bounds,
+        );
+        assert!(result.unwrap_err().to_string().contains("trailer"));
         // Absurd consumer bounds saturate, never overflow.
         let absurd = RpmPayloadClaimBounds {
             max_payload_bytes: u64::MAX,
@@ -3728,6 +3773,14 @@ mod tests {
             &absurd,
         );
         result.expect("absurd bounds do not overflow");
+        let (_, result) = validate_rpm_payload_claims(
+            &legacy_payload,
+            0,
+            rpm::CompressionType::None,
+            &[Some(2)],
+            &absurd,
+        );
+        result.expect("absurd bounds over legacy payload do not overflow");
         // Per-file tags beyond the classic file list carry the
         // payload-file bound too (FILENAMES 5000 here).
         let bounds = RpmClaimBounds {
