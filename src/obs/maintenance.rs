@@ -922,7 +922,12 @@ impl<'a> ObsClient<'a> {
         let expected_instances: Option<Vec<MaintainedInstance>> = match &retry_target {
             Some(target) if pre_probe == Some(BranchTargetProbe::Absent) => {
                 match self.maintained_instances(package, options) {
-                    Err(err) if err.status() == Some(401) => return Err(err),
+                    Err(err)
+                        if matches!(err.status(), Some(401 | 403))
+                            || (err.kind() == ErrorKind::AuthFailed && !err.may_have_applied()) =>
+                    {
+                        return Err(err);
+                    }
                     other => other.ok(),
                 }
                 .filter(|instances| {
@@ -1779,6 +1784,27 @@ mod tests {
         // The dry-run report plus the two live POSTs.
         assert_eq!(http.post_calls().len(), 3);
         assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn maintenance_branch_dry_run_403_stops_before_the_live_post() {
+        // A 403 from the maintained-instances dry run is an
+        // auth refusal: no live POST follows it.
+        let target_listing =
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let post_url = "https://api.opensuse.org/source?cmd=branch&attribute=OBS%3AMaintained&update_project_attribute=OBS%3AUpdateProject&package=foo";
+        let http = FakeHttp::new()
+            .with_get(target_listing, "<directory/>")
+            .with_post_error_status_sequence(
+                &format!("{post_url}&dryrun=1"),
+                &[(ErrorKind::AuthFailed, 403)],
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.status(), Some(403));
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
