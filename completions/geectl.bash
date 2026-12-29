@@ -5470,12 +5470,16 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea__subcmd__pool__subcmd__resolve)
-            opts="-h --format --debug --debug-body --live --instance --help"
+            opts="-h --component --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --component)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --format)
                     COMPREPLY=($(compgen -W "json text" -- "${cur}"))
                     return 0

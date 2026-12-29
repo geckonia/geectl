@@ -47,10 +47,10 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     CleanupForkEntry, CleanupForkOutcome, CleanupForksResult, ForkRepoOptions, GiteaBranch,
     GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository, GiteaTeam, GiteaTree,
-    GiteaTreeEntry, GiteaUser, POOL_ORG, PoolResolution, RepoCreateFromTemplateOptions,
-    RepoCreateOptions, ShippedHistoryGuardBypass, TruncationReason, convert_scmsync_url,
-    parse_gitea_repo, parse_scmsync_url, validate_gitea_name, validate_scmsync_base,
-    write_permission_denied,
+    GiteaTreeEntry, GiteaUser, POOL_ORG, PoolComponent, PoolResolution,
+    RepoCreateFromTemplateOptions, RepoCreateOptions, ShippedHistoryGuardBypass, TruncationReason,
+    convert_scmsync_url, parse_gitea_repo, parse_scmsync_url, validate_gitea_name,
+    validate_scmsync_base, write_permission_denied,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::maintainership::{MaintainerInfo, Maintainership};
@@ -193,15 +193,27 @@ pub enum GiteaCommand {
     /// and the branch is the release's codestream branch
     /// (Leap 16.0 lives on `slfo-1.2`, Leap 16.1 on `slfo-1.3`),
     /// verified to exist on the pool repo. A codestream or
-    /// `factory` name is its own branch. A release with no
-    /// branch on the repo is an error naming the branches the
-    /// repo does carry.
+    /// `factory` name is its own branch. With `--component`, the
+    /// maintained component project(s) the package is recorded
+    /// in name the branch instead (Backports-only packages live
+    /// on `leap-16.0`, not the SLFO codestream); components
+    /// resolving to different branches are refused, never
+    /// guessed. A release or component with no branch on the
+    /// repo is an error naming the branches the repo does carry.
     PoolResolve {
         /// The package to resolve.
         package: String,
         /// The release: a Leap release (`leap-16.0`, `leap-16.1`)
         /// or a codestream branch (`slfo-1.2`, `factory`).
-        release: String,
+        /// Required unless `--component` is given.
+        release: Option<String>,
+        /// A maintained component project the package is recorded
+        /// in (`openSUSE:Leap:16.0`,
+        /// `openSUSE:Backports:SLE-16.0`, `SUSE:SLFO:1.2`);
+        /// repeatable. When given, it names the branch and the
+        /// release positional must be omitted.
+        #[arg(long = "component")]
+        components: Vec<String>,
     },
     /// Create a package from the pool template: generate the pool
     /// repository from the template (with its Git Content files),
@@ -878,15 +890,47 @@ pub fn run_gitea(
                 &dry_run,
             ))
         }
-        GiteaCommand::PoolResolve { package, release } => {
-            let resolved = client.pool_resolve(&package, &release)?;
-            let payload = pool_resolution_json(&package, &release, &resolved);
+        GiteaCommand::PoolResolve {
+            package,
+            release,
+            components,
+        } => {
+            let (resolved, header, payload) = if components.is_empty() {
+                let release = release.ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "pool-resolve needs a release or --component".to_string(),
+                    )
+                })?;
+                let resolved = client.pool_resolve(&package, &release)?;
+                let payload = pool_resolution_json(&package, Some(&release), &[], &resolved);
+                (
+                    resolved,
+                    format!("package: {package} release: {release}"),
+                    payload,
+                )
+            } else {
+                if release.is_some() {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "pool-resolve takes a release or --component, not both".to_string(),
+                    ));
+                }
+                let parsed = components
+                    .iter()
+                    .map(|c| PoolComponent::parse(c))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let resolved = client.pool_resolve_components(&package, &parsed)?;
+                let payload = pool_resolution_json(&package, None, &components, &resolved);
+                (
+                    resolved,
+                    format!("package: {package} components: {}", components.join(", ")),
+                    payload,
+                )
+            };
             Ok(CommandOutput::new(
                 payload,
-                with_header(
-                    &format!("package: {package} release: {release}"),
-                    render_pool_resolution(&resolved),
-                ),
+                with_header(&header, render_pool_resolution(&resolved)),
             ))
         }
         GiteaCommand::PoolCreate(args) => {
@@ -1885,10 +1929,16 @@ fn render_branch(branch: &GiteaBranch) -> String {
 
 /// A pool resolution as JSON: the package and release asked for,
 /// and the pool repo, branch, and head commit they resolve to.
-fn pool_resolution_json(package: &str, release: &str, resolved: &PoolResolution) -> Value {
+fn pool_resolution_json(
+    package: &str,
+    release: Option<&str>,
+    components: &[String],
+    resolved: &PoolResolution,
+) -> Value {
     json!({
         "package": package,
         "release": release,
+        "components": components,
         "owner": resolved.owner,
         "repo": resolved.repo,
         "branch": resolved.branch,
@@ -3143,9 +3193,42 @@ mod tests {
     #[test]
     fn pool_resolve_command_parses() {
         match parse(&["geectl", "gitea", "pool-resolve", "systemd", "leap-16.0"]) {
-            GiteaCommand::PoolResolve { package, release } => {
+            GiteaCommand::PoolResolve {
+                package,
+                release,
+                components,
+            } => {
                 assert_eq!(package, "systemd");
-                assert_eq!(release, "leap-16.0");
+                assert_eq!(release.as_deref(), Some("leap-16.0"));
+                assert!(components.is_empty());
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn pool_resolve_component_command_parses() {
+        match parse(&[
+            "geectl",
+            "gitea",
+            "pool-resolve",
+            "systemd",
+            "--component",
+            "openSUSE:Backports:SLE-16.0",
+            "--component",
+            "openSUSE:Leap:16.0",
+        ]) {
+            GiteaCommand::PoolResolve {
+                package,
+                release,
+                components,
+            } => {
+                assert_eq!(package, "systemd");
+                assert_eq!(release, None);
+                assert_eq!(
+                    components,
+                    ["openSUSE:Backports:SLE-16.0", "openSUSE:Leap:16.0"]
+                );
             }
             _ => panic!("wrong variant"),
         }
