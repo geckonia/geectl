@@ -2020,12 +2020,14 @@ mod tests {
     }
 
     #[test]
-    fn redact_body_redacts_pwd_and_sessionid_stems_not_pass() {
-        let body = r#"{"pwd": "pw-fake", "sessionid": "sess-fake", "pass": "keep"}"#;
+    fn redact_body_redacts_pwd_sessionid_and_pass() {
+        // A bare pass parameter is a credential name like
+        // pwd: its value redacts on every surface.
+        let body = r#"{"pwd": "pw-fake", "sessionid": "sess-fake", "pass": "pass-fake"}"#;
         let redacted = redact_body(body);
         assert!(!redacted.contains("pw-fake"));
         assert!(!redacted.contains("sess-fake"));
-        assert!(redacted.contains(r#""pass":"keep""#));
+        assert!(!redacted.contains("pass-fake"));
     }
 
     #[test]
@@ -3100,8 +3102,14 @@ mod tests {
         }
         // Well-formed bodies retain their preview.
         assert_eq!(
+            redact_body(r#"<status state="ok"><summary>done</summary></status>"#),
+            r#"<status state="ok"><summary>done</summary></status>"#
+        );
+        // A code attribute is a credential name (the OAuth
+        // code parameter shape): its value redacts.
+        assert_eq!(
             redact_body(r#"<status code="ok"><summary>done</summary></status>"#),
-            r#"<status code="ok"><summary>done</summary></status>"#
+            r#"<status code="[redacted]"><summary>done</summary></status>"#
         );
         assert_eq!(
             redact_body(r#"{"name":"keep","id":1}"#),

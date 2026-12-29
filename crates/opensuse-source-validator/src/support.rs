@@ -2386,12 +2386,23 @@ const CREDENTIAL_NAME_STEMS: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
+    "passcode",
+    "pincode",
     "pwd",
     "token",
     "secret",
     "credential",
     "signature",
     "sessionid",
+    "sessid",
+    "authkey",
+    "authcode",
+    "sessionkey",
+    "csrf",
+    "xsrf",
+    "totp",
+    "hmac",
+    "ticket",
     "cookie",
     "apikey",
     "authorization",
@@ -2597,11 +2608,17 @@ pub fn normalize_name(name: &str) -> String {
 /// value is never inspected.
 /// Short credential names judged as whole name parts only:
 /// `auth` as a stem would redact every `author`, `key` every
-/// `monkey`. A part is a run of alphanumerics between
-/// separators, so `x-auth`, `api-key`, and `session_id` hit
-/// while `author` and `monkey` do not.
+/// `monkey`, `sig` every `signal`, `code` every `barcode`.
+/// A part is a run of alphanumerics between separators, so
+/// `x-auth`, `api-key`, `session_id`, and a bare `pass`,
+/// `sig`, `code`, `pin`, or `pat` parameter hit while
+/// `author`, `monkey`, and `signal` do not. Joined
+/// compounds of the short parts (`authkey`, `sessionkey`,
+/// `phpsessid`) are stems above, since no separator splits
+/// them into parts.
 const CREDENTIAL_NAME_PARTS: &[&str] = &[
-    "auth", "session", "key", "jwt", "otp", "sid", "private", "refresh",
+    "auth", "session", "key", "jwt", "otp", "sid", "private", "refresh", "pass", "sig", "code",
+    "pin", "pat",
 ];
 
 #[doc(hidden)]
@@ -3156,6 +3173,44 @@ pub fn encode_path_segment(segment: &str) -> String {
 #[cfg(test)]
 mod md5_tests {
     use super::*;
+
+    #[test]
+    fn credential_names_cover_plausible_parameter_names() {
+        for name in [
+            "pass",
+            "authkey",
+            "authKey",
+            "authcode",
+            "sig",
+            "code",
+            "phpsessid",
+            "sessid",
+            "csrf",
+            "xsrf",
+            "csrf_token",
+            "hmac",
+            "ticket",
+            "pin",
+            "pat",
+            "sessionkey",
+            "sessionKey",
+            "passcode",
+            "totp",
+        ] {
+            assert!(is_credential_name(name), "{name} is credential-bearing");
+            let sanitized =
+                sanitize_url_for_error(&format!("https://example.org/x?{name}=SECRETVALUE"));
+            assert!(!sanitized.contains("SECRETVALUE"), "{name}: {sanitized}");
+        }
+        // Ordinary names stay readable: short stems judge as
+        // whole parts, never inside a longer word.
+        for name in ["author", "monkey", "signal", "barcode", "shipping", "patch"] {
+            assert!(
+                !is_credential_name(name),
+                "{name} is not credential-bearing"
+            );
+        }
+    }
 
     #[test]
     fn md5_of_regular_file_hashes() {
