@@ -56,6 +56,7 @@ pub enum Rule {
     SpecChangeCoverage,
     EntryClaimsMatchDiff,
     FutureEntryDate,
+    DuplicateFileName,
 }
 
 impl Rule {
@@ -79,6 +80,7 @@ impl Rule {
             Rule::SpecChangeCoverage => "spec-change-coverage",
             Rule::EntryClaimsMatchDiff => "entry-claims-match-diff",
             Rule::FutureEntryDate => "future-entry-date",
+            Rule::DuplicateFileName => "duplicate-file-name",
         }
     }
 }
@@ -126,11 +128,20 @@ impl ValidationReport {
 /// carried only for `.spec` and `.changes` files (UTF-8 lossy);
 /// every other file maps to `""` — it is present by name only, which
 /// is all files-referenced-in-spec needs, and a source tarball is never read into memory
-/// as text. Only top-level regular files; hidden files (`.`-prefixed)
-/// are skipped by the directory reader.
+/// as text. Only top-level regular files; the directory reader
+/// skips hidden files (`.`-prefixed) except the ones it judges
+/// (`.spec`/`.changes` and the byte-judged set), which a listing
+/// would carry and the local gate must not drop.
 #[derive(Debug, Clone, Default)]
 pub struct PackageSnapshot {
     pub files: BTreeMap<String, String>,
+    /// Names carried more than once with differing content:
+    /// no single copy is the file, so validation reports
+    /// each instead of judging whichever copy came last.
+    /// Identical duplicates are one copy and never land
+    /// here. The directory reader refuses name collisions
+    /// outright, so only an API-built snapshot carries any.
+    pub ambiguous_names: Vec<String>,
 }
 
 /// The largest validator content file accepted (100 MiB): the same
@@ -324,21 +335,31 @@ impl PackageSnapshot {
     /// match case-insensitively, like the reads that decode them:
     /// a `FOO.SPEC` is a spec file, not an empty one.
     pub fn from_pairs(files: &[(String, String)]) -> Self {
-        PackageSnapshot {
-            files: files
-                .iter()
-                .map(|(name, content)| {
-                    let content = if has_suffix_ci(name, ".changes") {
-                        normalize_changes_content(content.as_bytes())
-                    } else if has_suffix_ci(name, ".spec") {
-                        content.clone()
-                    } else {
-                        String::new()
-                    };
-                    (name.clone(), content)
-                })
-                .collect(),
+        let mut snapshot = PackageSnapshot::default();
+        for (name, content) in files {
+            let content = if has_suffix_ci(name, ".changes") {
+                normalize_changes_content(content.as_bytes())
+            } else if has_suffix_ci(name, ".spec") {
+                content.clone()
+            } else {
+                String::new()
+            };
+            match snapshot.files.entry(name.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(content);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    // A duplicate with differing content is
+                    // ambiguous: keep the first copy and
+                    // record the name for the report, never
+                    // silently judge the last copy.
+                    if entry.get() != &content && !snapshot.ambiguous_names.contains(name) {
+                        snapshot.ambiguous_names.push(name.clone());
+                    }
+                }
+            }
         }
+        snapshot
     }
 
     /// Refuse when the directory at `dir` is no longer the one
@@ -630,6 +651,10 @@ impl PackageSnapshot {
         // kept, so many files at the per-file cap refuse
         // instead of accumulating.
         let mut total_bytes = 0usize;
+        // The raw entry name behind each lossy map key: two
+        // distinct non-UTF-8 names mapping to one lossy
+        // spelling collide and refuse, never overwrite.
+        let mut seen_names: HashMap<String, std::ffi::OsString> = HashMap::new();
         for entry in entries {
             // Without a handle-relative open, an entry is only
             // usable while the directory at the path is still the
@@ -647,8 +672,30 @@ impl PackageSnapshot {
             Self::check_dir_identity(dir, dir_identity)?;
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            // Hidden files skip, except the ones the gate
+            // judges: a dot-prefixed spec, changes,
+            // byte-judged file, or signed payload a listing
+            // would carry is judged locally, not dropped.
+            let judged_hidden = crate::validators::is_byte_judged_file(&name)
+                || has_suffix_ci(&name, ".spec")
+                || has_suffix_ci(&name, ".changes")
+                || signed_payloads.contains(&name);
+            if name.starts_with('.') && !judged_hidden {
                 continue;
+            }
+            match seen_names.entry(name.clone()) {
+                std::collections::hash_map::Entry::Vacant(seen) => {
+                    seen.insert(file_name.clone());
+                }
+                std::collections::hash_map::Entry::Occupied(seen) if seen.get() != &file_name => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "directory entries collide as {name}: distinct names map to one spelling"
+                        ),
+                    ));
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
             }
             let path = entry.path();
             // Only .spec and .changes files are ever parsed; every
@@ -737,7 +784,13 @@ impl PackageSnapshot {
             };
             files.insert(name, content);
         }
-        Ok((PackageSnapshot { files }, file_bytes))
+        Ok((
+            PackageSnapshot {
+                files,
+                ambiguous_names: Vec::new(),
+            },
+            file_bytes,
+        ))
     }
 
     pub fn spec_names(&self) -> Vec<&str> {
@@ -1151,6 +1204,31 @@ pub fn validate_prepared(
     } = prepared;
     let mut report = ValidationReport::default();
     let entries = options.entries.max(1);
+
+    // Duplicate names with differing content: which copy
+    // builds is unjudged, on either side of the comparison.
+    for name in &local.ambiguous_names {
+        report.findings.push(Finding {
+            rule: Rule::DuplicateFileName,
+            file: name.clone(),
+            line: 0,
+            upper_line: None,
+            message: "duplicate entries carry this name with differing content, so which copy builds is unjudged"
+                .to_string(),
+        });
+    }
+    if let Some(target) = target {
+        for name in &target.ambiguous_names {
+            report.findings.push(Finding {
+                rule: Rule::DuplicateFileName,
+                file: name.clone(),
+                line: 0,
+                upper_line: None,
+                message: "duplicate entries in the target carry this name with differing content, so which copy builds is unjudged"
+                    .to_string(),
+            });
+        }
+    }
 
     // The package names: spec `Name:` tags plus subpackages.
     let mut package_names: BTreeSet<String> = BTreeSet::new();
@@ -5995,6 +6073,7 @@ mod tests {
                 .iter()
                 .map(|(name, content)| ((*name).to_string(), (*content).to_string()))
                 .collect(),
+            ambiguous_names: Vec::new(),
         }
     }
 
@@ -9910,6 +9989,95 @@ mod tests {
         assert_eq!(snapshot.files["baselibs.conf"], "");
         let plain = PackageSnapshot::from_dir(dir.path()).unwrap();
         assert!(plain.files.contains_key("_service"));
+    }
+
+    #[test]
+    fn from_pairs_duplicate_names_report_ambiguous() {
+        // Duplicate names with differing content collapse to
+        // no single copy: validation reports the ambiguity
+        // instead of judging whichever copy came last.
+        // Identical duplicates are one copy and stay quiet.
+        let local = PackageSnapshot::from_pairs(&[
+            ("foo.spec".to_string(), SPEC.to_string()),
+            ("foo.spec".to_string(), SPEC_NO_CHANGELOG.to_string()),
+            (
+                "foo.changes".to_string(),
+                changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule.id() == "duplicate-file-name" && f.file == "foo.spec"),
+            "findings: {:?}",
+            report.findings
+        );
+        let local = PackageSnapshot::from_pairs(&[
+            ("foo.spec".to_string(), SPEC.to_string()),
+            ("foo.spec".to_string(), SPEC.to_string()),
+            (
+                "foo.changes".to_string(),
+                changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule.id() == "duplicate-file-name"),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn from_dir_judges_hidden_judged_files_and_refuses_name_collisions() {
+        // A dot-prefixed spec/keyring/signature the listing
+        // would carry is judged locally, not dropped; an
+        // ordinary hidden file stays skipped.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foo.spec"), SPEC).unwrap();
+        std::fs::write(dir.path().join(".foo.keyring"), "keyring").unwrap();
+        std::fs::write(dir.path().join(".src.tar.gz.asc"), "signature").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "target\n").unwrap();
+        let (snapshot, bytes) = PackageSnapshot::from_dir_with_bytes(dir.path()).unwrap();
+        assert!(
+            snapshot.files.contains_key(".foo.keyring"),
+            "{:?}",
+            snapshot.files
+        );
+        assert!(
+            snapshot.files.contains_key(".src.tar.gz.asc"),
+            "{:?}",
+            snapshot.files
+        );
+        assert!(
+            !snapshot.files.contains_key(".gitignore"),
+            "{:?}",
+            snapshot.files
+        );
+        assert_eq!(bytes[".foo.keyring"], b"keyring");
+        assert_eq!(bytes[".src.tar.gz.asc"], b"signature");
+        // Two distinct non-UTF-8 names mapping to one lossy
+        // spelling refuse instead of overwriting each other.
+        // Linux only: the macOS filesystem refuses such names
+        // at creation, so the collision cannot arise there.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("foo.spec"), SPEC).unwrap();
+            for raw in [b"bad\xff.spec".as_slice(), b"bad\xfe.spec".as_slice()] {
+                let name = std::ffi::OsStr::from_bytes(raw);
+                std::fs::write(dir.path().join(name), SPEC).unwrap();
+            }
+            let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+            assert!(err.to_string().contains("collide"), "{err}");
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Pre-file validation/generation for `.changes` entries. The
 //! commands work on a package directory on disk, optionally compared
 //! against a target project/package on the instance (authenticated
-//! reads). `validate` runs the seventeen rules; `--submission`
+//! reads). `validate` runs the eighteen rules; `--submission`
 //! scopes the report to the entries the submission adds over the
 //! target, so frozen history never refuses. `generate`
 //! emits the diff-derived skeleton entry as a draft for a human to
@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Subcommand)]
 pub enum ChangelogCommand {
     /// Validate the `.changes` entries in a package directory
-    /// against the seventeen rules. Local-only by default; with
+    /// against the eighteen rules. Local-only by default; with
     /// `--target-project`/`--target-package` the target-relative
     /// rules (submission-carries-entry, patches-mentioned-in-changelog, entry-sequence newest-vs-target, changes-file-format older entries, upstream-releases
     /// release coverage) run against the target's current files.
@@ -423,7 +423,13 @@ fn load_from_git_ref(
             }
             rest.to_string()
         };
-        if name.starts_with('.') {
+        // Hidden files skip, except the judged ones a
+        // listing would carry, like the directory reader.
+        if name.starts_with('.')
+            && !crate::validators::is_byte_judged_file(&name)
+            && !has_suffix_ci(&name, ".spec")
+            && !has_suffix_ci(&name, ".changes")
+        {
             continue;
         }
         names.push((name, path.to_string(), mode == "120000"));
@@ -465,7 +471,13 @@ fn load_from_git_ref(
         };
         files.insert(name.clone(), content);
     }
-    Ok((PackageSnapshot { files }, service_text))
+    Ok((
+        PackageSnapshot {
+            files,
+            ambiguous_names: Vec::new(),
+        },
+        service_text,
+    ))
 }
 
 /// Read the package snapshot at a git ref: the committed files, not

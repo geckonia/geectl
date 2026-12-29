@@ -8,7 +8,7 @@
 //!   with code, message, remediation, and exit code).
 //! - [`url`]: the single URL builder (one encoder per context: path segments
 //!   vs query values).
-//! - [`changelog`]: the `.changes` validation/generation layer — the seventeen
+//! - [`changelog`]: the `.changes` validation/generation layer — the eighteen
 //!   rules over a package snapshot, and the diff-derived skeleton
 //!   entry generator with upstream NEWS extraction.
 //! - [`http`]: the HTTP client trait with a bounded timeout, plus a ureq
