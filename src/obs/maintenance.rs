@@ -43,7 +43,9 @@ use crate::xml::xml_unescape;
 /// request, never a direct write. `operation` names the refused
 /// leaf (`commit`, `upload-file`, `copy-package`,
 /// `branch-package`, `maintenance-branch`, `branch create`,
-/// `detach-branch`).
+/// `detach-branch`, `copy-project`, `set-devel-project`,
+/// `link-package`, `repair-link`, `set-link-rev`,
+/// `set-link-rev-project`, `link-to-branch`).
 ///
 /// When the lookup cannot run, a live write fails closed —
 /// the Gitea composites write to OBS after the guard, and a

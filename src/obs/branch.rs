@@ -31,6 +31,7 @@ use super::parse_status_ok;
 use super::prjconf::rpmcrab_stanza_present;
 use super::single_element_text;
 use super::status_data;
+use super::valid_entity_refs;
 use super::valid_obs_filename;
 use crate::auth::OBS_BEARER_USERNAME_GUIDANCE;
 use crate::error::ErrorKind;
@@ -41,6 +42,7 @@ use crate::url::build_url;
 use crate::xml::XmlDoc;
 use crate::xml::find_attr;
 use crate::xml::xml_escape;
+use crate::xml::xml_unescape;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -83,12 +85,14 @@ fn branch_option_suffix(options: &BranchOptions) -> String {
     }
     if options.add_repositories {
         parts.push("add repositories".to_string());
-    }
-    if let Some(block) = &options.add_repositories_block {
-        parts.push(format!("add repositories block {block}"));
-    }
-    if let Some(rebuild) = &options.add_repositories_rebuild {
-        parts.push(format!("add repositories rebuild {rebuild}"));
+        // Block/rebuild ride the query only with add_repositories,
+        // so the plan names them only then too.
+        if let Some(block) = &options.add_repositories_block {
+            parts.push(format!("add repositories block {block}"));
+        }
+        if let Some(rebuild) = &options.add_repositories_rebuild {
+            parts.push(format!("add repositories rebuild {rebuild}"));
+        }
     }
     if options.extend_package_names {
         parts.push("extend package names".to_string());
@@ -116,18 +120,34 @@ fn branch_option_suffix(options: &BranchOptions) -> String {
 /// deprecated `targetproject`, `targetpackage`, `sourceproject`,
 /// `sourcepackage`. The current names win when both are present; the
 /// deprecated ones are the fallback for an older server.
+/// A server-returned project/package name from a status
+/// document, judged before any caller writes into it: trimmed,
+/// entity-unescaped once, and a valid OBS name. Anything else
+/// is no name at all.
+pub(crate) fn clean_result_name(raw: String) -> Option<String> {
+    if !valid_entity_refs(&raw) {
+        return None;
+    }
+    let name = xml_unescape(&raw).trim().to_string();
+    valid_obs_name(&name).then_some(name)
+}
+
 pub(crate) fn parse_branch_result(body: &str) -> Option<BranchResult> {
     if !parse_status_ok(body) {
         return None;
     }
-    let target_project =
-        status_data(body, "target_project").or_else(|| status_data(body, "targetproject"))?;
-    let target_package =
-        status_data(body, "target_package").or_else(|| status_data(body, "targetpackage"))?;
-    let source_project =
-        status_data(body, "project").or_else(|| status_data(body, "sourceproject"))?;
-    let source_package =
-        status_data(body, "package").or_else(|| status_data(body, "sourcepackage"))?;
+    let target_project = status_data(body, "target_project")
+        .or_else(|| status_data(body, "targetproject"))
+        .and_then(clean_result_name)?;
+    let target_package = status_data(body, "target_package")
+        .or_else(|| status_data(body, "targetpackage"))
+        .and_then(clean_result_name)?;
+    let source_project = status_data(body, "project")
+        .or_else(|| status_data(body, "sourceproject"))
+        .and_then(clean_result_name)?;
+    let source_package = status_data(body, "package")
+        .or_else(|| status_data(body, "sourcepackage"))
+        .and_then(clean_result_name)?;
     Some(BranchResult {
         source_project,
         source_package,
@@ -148,20 +168,22 @@ pub(crate) fn parse_fork_result(body: &str, package: &str) -> Option<BranchResul
     if !parse_status_ok(body) {
         return None;
     }
-    let target_project =
-        status_data(body, "target_project").or_else(|| status_data(body, "targetproject"))?;
-    let source_project =
-        status_data(body, "project").or_else(|| status_data(body, "sourceproject"))?;
+    let target_project = status_data(body, "target_project")
+        .or_else(|| status_data(body, "targetproject"))
+        .and_then(clean_result_name)?;
+    let source_project = status_data(body, "project")
+        .or_else(|| status_data(body, "sourceproject"))
+        .and_then(clean_result_name)?;
     let is_project_fork = package == "_project";
     let target_package =
         match status_data(body, "target_package").or_else(|| status_data(body, "targetpackage")) {
-            Some(name) => name,
+            Some(name) => clean_result_name(name)?,
             None if is_project_fork => "_project".to_string(),
             None => return None,
         };
     let source_package =
         match status_data(body, "package").or_else(|| status_data(body, "sourcepackage")) {
-            Some(name) => name,
+            Some(name) => clean_result_name(name)?,
             None if is_project_fork => "_project".to_string(),
             None => return None,
         };
@@ -442,18 +464,21 @@ fn hash_copied_file(path: &Path) -> Result<(String, String), GeectlError> {
     Ok((format!("{:x}", md5.finalize()), sha256_hex))
 }
 
-/// Classify the source files of a commented cross-instance copy:
+/// Classify the source files of a cross-instance copy:
 /// identical files are skipped without a download, the rest are
 /// copied. A duplicate name or a malformed listing md5 is
 /// malformed server data, refused before the target package is
-/// created — the commit list is keyed by name and carries the
-/// md5, so neither can be carried into it, and both are knowable
-/// from the listing before any write.
-fn classify_commented_copy_source<'a>(
+/// created — the copy is keyed by name and judged by the md5,
+/// so neither can be carried into it, and both are knowable
+/// from the listing before any write. With no download pin, an
+/// entry carrying no md5 refuses the same way: nothing would
+/// bind the downloaded bytes to the listing.
+fn classify_copy_source<'a>(
     listing: &'a DirectoryListing,
     target_files: &[SourceFile],
     source_project: &str,
     source_package: &str,
+    download_pin: Option<&RevisionSpec>,
 ) -> Result<(Vec<&'a SourceFile>, usize), GeectlError> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut to_copy: Vec<&SourceFile> = Vec::new();
@@ -466,7 +491,7 @@ fn classify_commented_copy_source<'a>(
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "the source listing of {source_project}/{source_package} names {} twice; refusing to copy it with a comment",
+                    "the source listing of {source_project}/{source_package} names {} twice; refusing to copy it",
                     entry.name
                 ),
             ));
@@ -478,6 +503,15 @@ fn classify_commented_copy_source<'a>(
                 ErrorKind::ServerError,
                 format!(
                     "the source listing of {source_project}/{source_package} carries a malformed md5 for {}: {md5:?}",
+                    entry.name
+                ),
+            ));
+        }
+        if download_pin.is_none() && entry.md5.is_none() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the source listing of {source_project}/{source_package} carries no md5 for {} and no revision pin binds the download; refusing to copy unbound bytes",
                     entry.name
                 ),
             ));
@@ -606,6 +640,66 @@ pub(crate) enum BranchPostOutcome<T> {
 struct BranchSourceResolution {
     scmsync_source: Option<(String, String, String)>,
     expected_sources: Vec<(String, String)>,
+}
+
+/// Disable a package-meta flag element (`build`/`publish`)
+/// without dropping its existing arch/repository flags: the
+/// bare `<disable/>` is appended after them, so it wins over
+/// every earlier enable while the flags survive. An element
+/// already carrying a bare disable with no later enable is
+/// left as it is. A duplicated flag element is malformed
+/// server data and refuses, rather than dropping one copy.
+fn disable_meta_element(doc: &mut XmlDoc, element: &str) -> Result<(), GeectlError> {
+    let count = doc
+        .child_names()
+        .iter()
+        .filter(|name| **name == element)
+        .count();
+    if count > 1 {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected OBS package meta response: duplicate <{element}> in <package>"),
+        ));
+    }
+    let Some(existing) = doc.child(element) else {
+        return doc
+            .replace_or_insert_element(element, &format!("<{element}><disable/></{element}>"));
+    };
+    let mut flags = XmlDoc::parse(&existing)?;
+    // Only a bare disable (no arch/repository qualifier)
+    // disables the whole element; it stands unless an enable
+    // follows it.
+    let inner = existing
+        .split_once('>')
+        .and_then(|(_, rest)| rest.rsplit_once('<').map(|(inner, _)| inner))
+        .unwrap_or("");
+    let disables = crate::xml::xml_child_elements(inner, "disable")?;
+    let mut disable_iter = disables.iter();
+    let mut bare_disable = false;
+    let mut enable_after = false;
+    for name in flags.child_names() {
+        match name {
+            "disable" => {
+                if let Some(raw) = disable_iter.next()
+                    && crate::xml::xml_attr_names(raw).is_empty()
+                {
+                    bare_disable = true;
+                    enable_after = false;
+                }
+            }
+            "enable" => {
+                if bare_disable {
+                    enable_after = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if bare_disable && !enable_after {
+        return Ok(());
+    }
+    flags.append_element("<disable/>")?;
+    doc.replace_or_insert_element(element, &flags.render())
 }
 
 impl<'a> ObsClient<'a> {
@@ -2020,21 +2114,19 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // A commented copy classifies the source listing before
-        // the target package is created, like the name validation
-        // above: a duplicate name or a malformed md5 is knowable
-        // from the listing, and refusing after creation would
-        // leave a partial target behind.
-        let commented = if options.comment.is_some() {
-            Some(classify_commented_copy_source(
-                &listing,
-                &target_files,
-                source_project,
-                source_package,
-            )?)
-        } else {
-            None
-        };
+        // The copy classifies the source listing before the
+        // target package is created, like the name validation
+        // above: a duplicate name, a malformed md5, or an
+        // unpinned entry with no md5 is knowable from the
+        // listing, and refusing after creation would leave a
+        // partial target behind.
+        let (to_copy, skipped) = classify_copy_source(
+            &listing,
+            &target_files,
+            source_project,
+            source_package,
+            download_pin.as_ref(),
+        )?;
         if !target_exists {
             target.create_package(
                 target_project,
@@ -2044,7 +2136,7 @@ impl<'a> ObsClient<'a> {
                 dry_run,
             )?;
         }
-        if let (Some(comment), Some((to_copy, skipped))) = (&options.comment, commented) {
+        if let Some(comment) = &options.comment {
             return self.copy_package_to_instance_with_comment(
                 target,
                 source_project,
@@ -2061,30 +2153,30 @@ impl<'a> ObsClient<'a> {
             );
         }
         let mut copied = 0usize;
-        let mut skipped = 0usize;
         let mut last_revision: Option<u64> = None;
-        for entry in &listing.entries {
-            if entry.name.starts_with("_service:") {
-                // Service-generated output: never copied. The
-                // _service definition itself is copied, so the
-                // target's services regenerate these.
-                continue;
-            }
-            if let Some(target_md5) = target_files
-                .iter()
-                .find(|file| file.name == entry.name)
-                .and_then(|file| file.md5.as_ref())
-                && Some(target_md5) == entry.md5.as_ref()
-            {
-                skipped += 1;
-                continue;
-            }
+        for entry in &to_copy {
             let (_temp_dir, temp_file) = self.download_copied_file(
                 source_project,
                 source_package,
                 entry,
                 download_pin.as_ref(),
             )?;
+            // The downloaded bytes are judged against the listing
+            // md5 before they upload, like the commented copy's
+            // staging: a file that changed between listing and
+            // download is refused, never copied silently.
+            if let Some(listed_md5) = &entry.md5 {
+                let (downloaded_md5, _sha256) = hash_copied_file(&temp_file)?;
+                if &downloaded_md5 != listed_md5 {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "the downloaded {} from {source_project}/{source_package} has md5 {downloaded_md5}, not the listing md5 {listed_md5}; refusing to copy changed bytes",
+                            entry.name
+                        ),
+                    ));
+                }
+            }
             let revision = target.upload_file_from_path_unchecked(
                 target_project,
                 target_package,
@@ -2485,7 +2577,9 @@ impl<'a> ObsClient<'a> {
     /// answers `invoked`; with `no_delay` it runs synchronously and
     /// answers `ok`. Both are success here — the copy is accepted
     /// either way, and a queued copy lands asynchronously, so the
-    /// caller polls for the target project when it needs it.
+    /// caller polls for the target project when it needs it. A
+    /// maintained-product target is refused before the plan
+    /// (see [`refuse_maintained_product_target`]).
     pub fn copy_project(
         &self,
         source_project: &str,
@@ -2501,6 +2595,10 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // A maintained product is never written into directly,
+        // and a whole-project copy is a write into the target:
+        // refused before the dry-run plan.
+        refuse_maintained_product_target(self, target_project, "copy-project", dry_run)?;
         // The dry-run guard: in dry-run the copy is recorded in the
         // plan and nothing is copied —
         if !dry_run.allow(&format!(
@@ -2604,7 +2702,8 @@ impl<'a> ObsClient<'a> {
     /// `bypass` bypasses the opt-in devel-project write guard
     /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
     /// guard refuses setting the devel project of a package in the
-    /// package's devel project.
+    /// package's devel project. A maintained-product project is
+    /// refused before the plan.
     ///
     pub fn set_devel_project(
         &self,
@@ -2641,6 +2740,7 @@ impl<'a> ObsClient<'a> {
         }
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a change the live path would refuse.
+        refuse_maintained_product_target(self, project, "set-devel-project", dry_run)?;
         refuse_devel_project_target(self, project, package, "set-devel-project", bypass)?;
         // The read is authenticated with the client's validated
         // credentials, like the live path's read: the plan prints only
@@ -2783,7 +2883,12 @@ impl<'a> ObsClient<'a> {
     /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
     /// guard refuses linking into the package's devel project.
     /// `options.force` only replaces an existing link in the
-    /// target package; it never bypasses the guard.
+    /// target package; it never bypasses the guard. A
+    /// maintained-product target is refused before the plan.
+    /// The disable options append a bare `<disable/>` after any
+    /// existing arch/repository flags, preserving them. The meta
+    /// PUT lands before the `_link` PUT, so a link failure after
+    /// it reports the meta already created or changed.
     ///
     // Eight arguments with the separate bypass: the source and
     // target coordinates plus the options are the call's shape,
@@ -2815,6 +2920,7 @@ impl<'a> ObsClient<'a> {
         }
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a link the live path would refuse.
+        refuse_maintained_product_target(self, target_project, "link-package", dry_run)?;
         refuse_devel_project_target(self, target_project, target_package, "link-package", bypass)?;
         // The dry-run guard: in dry-run the link is recorded in the
         // plan and nothing is linked —
@@ -2930,10 +3036,10 @@ impl<'a> ObsClient<'a> {
             doc.remove_elements("scmsync");
         }
         if options.disable_build {
-            doc.replace_or_insert_element("build", "<build><disable/></build>")?;
+            disable_meta_element(&mut doc, "build")?;
         }
         if options.disable_publish {
-            doc.replace_or_insert_element("publish", "<publish><disable/></publish>")?;
+            disable_meta_element(&mut doc, "publish")?;
         }
         // Refuse an existing link before writing anything, unless
         // forced — but only when the target package really lives in
@@ -2969,7 +3075,8 @@ impl<'a> ObsClient<'a> {
         // overwritten by the source-built meta — both fail as
         // `PackageMetaChanged` before the `_link` is written.
         let changed = before.as_ref().is_some_and(|orig| *orig != doc);
-        if put_meta || changed {
+        let meta_landed = put_meta || changed;
+        if meta_landed {
             self.guarded_package_meta_doc_write(
                 target_project,
                 target_package,
@@ -3005,23 +3112,35 @@ impl<'a> ObsClient<'a> {
             &["source", target_project, target_package, "_link"],
             &[],
         );
-        let body = self.http.put_file(&link_url, &link, &self.credentials)?;
-        match parse_revision(&body) {
-            Some(_) => Ok(()),
-            None => {
-                let preview = crate::debug::format_body_preview(&body);
-                let received = if preview.is_empty() {
-                    "<empty response>"
-                } else {
-                    preview.as_str()
-                };
-                Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "unexpected OBS link response for package {target_project}/{target_package}; received: {received}"
-                    ),
-                ))
-            }
+        // The meta PUT lands first, so a link failure after it is
+        // a partial apply: the error names the meta already
+        // created or changed and the link not established.
+        let link_result = self
+            .http
+            .put_file(&link_url, &link, &self.credentials)
+            .and_then(|body| match parse_revision(&body) {
+                Some(_) => Ok(()),
+                None => {
+                    let preview = crate::debug::format_body_preview(&body);
+                    let received = if preview.is_empty() {
+                        "<empty response>"
+                    } else {
+                        preview.as_str()
+                    };
+                    Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "unexpected OBS link response for package {target_project}/{target_package}; received: {received}"
+                        ),
+                    ))
+                }
+            });
+        match link_result {
+            Ok(()) => Ok(()),
+            Err(err) if meta_landed => Err(err.with_context(format!(
+                "the meta of {target_project}/{target_package} was already created or changed, but its link was not established"
+            ))),
+            Err(err) => Err(err),
         }
     }
 
@@ -3113,7 +3232,8 @@ impl<'a> ObsClient<'a> {
     /// `bypass` bypasses the opt-in devel-project write guard
     /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
     /// guard refuses repairing the link of a package in the
-    /// package's devel project.
+    /// package's devel project. A maintained-product project is
+    /// refused before the plan.
     ///
     pub fn repair_link(
         &self,
@@ -3132,6 +3252,7 @@ impl<'a> ObsClient<'a> {
         }
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a repair the live path would refuse.
+        refuse_maintained_product_target(self, project, "repair-link", dry_run)?;
         refuse_devel_project_target(self, project, package, "repair-link", bypass)?;
         // The dry-run guard: in dry-run the repair is recorded in the
         // plan and nothing is repaired —
@@ -3298,7 +3419,8 @@ impl<'a> ObsClient<'a> {
     /// `bypass` bypasses the opt-in devel-project write guard
     /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
     /// guard refuses setting the link revision of a package in
-    /// the package's devel project.
+    /// the package's devel project. A maintained-product project
+    /// is refused before the plan.
     ///
     pub fn set_link_rev(
         &self,
@@ -3318,6 +3440,7 @@ impl<'a> ObsClient<'a> {
         }
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a change the live path would refuse.
+        refuse_maintained_product_target(self, project, "set-link-rev", dry_run)?;
         refuse_devel_project_target(self, project, package, "set-link-rev", bypass)?;
         let plan = match revision {
             LinkRevision::Unset => format!("unset link revision of {project}/{package}"),
@@ -3375,6 +3498,7 @@ impl<'a> ObsClient<'a> {
     /// would refuse, naming every blocking package. Packages
     /// without a link are skipped, as the set below skips them.
     /// The project listing is read once and reused for the set.
+    /// A maintained-product project is refused before the plan.
     pub fn set_link_rev_project(
         &self,
         project: &str,
@@ -3397,6 +3521,7 @@ impl<'a> ObsClient<'a> {
                 "setting a pinned link revision needs a package: use set_link_rev for one package at a time",
             ));
         }
+        refuse_maintained_product_target(self, project, "set-link-rev-project", dry_run)?;
         // The opt-in devel-project guard, per linked package: when it
         // can refuse (on, not bypassed), the project listing is read
         // and every package WITH a link is guarded before the dry-run
@@ -3484,7 +3609,13 @@ impl<'a> ObsClient<'a> {
             // the plan; the set reuses them, so no link is read
             // twice.
             for (package, link_body) in linked {
-                let rev = self.set_link_rev_with_link(project, &package, revision, &link_body)?;
+                let rev = self
+                    .set_link_rev_with_link(project, &package, revision, &link_body)
+                    .map_err(|err| {
+                        err.with_context(format!(
+                            "stopped at {project}/{package}; earlier packages keep the set revision"
+                        ))
+                    })?;
                 set.push((package, rev));
             }
         } else {
@@ -3500,9 +3631,19 @@ impl<'a> ObsClient<'a> {
                 let link_body = match self.http.get_with(&link_url, &self.credentials) {
                     Ok(body) => body,
                     Err(err) if err.status() == Some(404) => continue,
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        return Err(err.with_context(format!(
+                            "stopped at {project}/{package}; earlier packages keep the set revision"
+                        )));
+                    }
                 };
-                let rev = self.set_link_rev_with_link(project, &package, revision, &link_body)?;
+                let rev = self
+                    .set_link_rev_with_link(project, &package, revision, &link_body)
+                    .map_err(|err| {
+                        err.with_context(format!(
+                            "stopped at {project}/{package}; earlier packages keep the set revision"
+                        ))
+                    })?;
                 set.push((package, rev));
             }
         }
@@ -3690,7 +3831,8 @@ impl<'a> ObsClient<'a> {
     /// `bypass` bypasses the opt-in devel-project write guard
     /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
     /// guard refuses converting the link of a package in the
-    /// package's devel project into a branch.
+    /// package's devel project into a branch. A
+    /// maintained-product project is refused before the plan.
     ///
     pub fn link_to_branch(
         &self,
@@ -3709,6 +3851,7 @@ impl<'a> ObsClient<'a> {
         }
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a conversion the live path would refuse.
+        refuse_maintained_product_target(self, project, "link-to-branch", dry_run)?;
         refuse_devel_project_target(self, project, package, "link-to-branch", bypass)?;
         // The dry-run guard: in dry-run the conversion is recorded in
         // the plan and nothing is converted —
@@ -3831,6 +3974,12 @@ impl<'a> ObsClient<'a> {
         package: &str,
         copy_err: GeectlError,
     ) -> Result<Option<u64>, GeectlError> {
+        // An ambiguous copy failure may already have detached,
+        // and an auth failure proves nothing about the link:
+        // neither reaches the triage arm that deletes `_link`.
+        if copy_err.may_have_applied() || copy_err.kind() == ErrorKind::AuthFailed {
+            return Err(copy_err);
+        }
         let directory_url = build_url(
             &self.base,
             &["source", project, package],
@@ -3905,6 +4054,438 @@ mod tests {
         ControllableRetryClock, FakeHttp, basic_credentials, run_test_in_subprocess,
     };
     use crate::xml::XmlDoc;
+
+    #[test]
+    fn branch_write_leaves_refuse_a_maintained_product_target_without_http() {
+        // Every branch write leaf refuses a maintained-product
+        // target before the dry-run plan and before any request:
+        // no canned responses exist, so reaching the HTTP client
+        // would error differently.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let target = "openSUSE:Leap:15.6:Update";
+        for dry in [DryRun::new(false), DryRun::new(true)] {
+            let err = client
+                .copy_project("test:factory", target, &CopyProjectOptions::default(), &dry)
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::MaintainedProductWrite,
+                "copy_project"
+            );
+            let err = client
+                .set_devel_project(
+                    target,
+                    "test-pkgA",
+                    Some("test:devel"),
+                    None,
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::MaintainedProductWrite,
+                "set_devel_project"
+            );
+            let err = client
+                .link_package(
+                    "test:factory",
+                    "test-pkgA",
+                    target,
+                    "test-pkgA",
+                    &LinkOptions::default(),
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::MaintainedProductWrite,
+                "link_package"
+            );
+            let err = client
+                .repair_link(target, "test-pkgA", &dry, DevelGuardBypass::Enforce)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite, "repair_link");
+            let err = client
+                .set_link_rev(
+                    target,
+                    "test-pkgA",
+                    &LinkRevision::Unset,
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::MaintainedProductWrite,
+                "set_link_rev"
+            );
+            let err = client
+                .set_link_rev_project(
+                    target,
+                    &LinkRevision::Unset,
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::MaintainedProductWrite,
+                "set_link_rev_project"
+            );
+            let err = client
+                .link_to_branch(target, "test-pkgA", &dry, DevelGuardBypass::Enforce)
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::MaintainedProductWrite,
+                "link_to_branch"
+            );
+            assert!(dry.plan().is_empty());
+        }
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_and_fork_results_trim_unescape_and_validate_names() {
+        let body = "<status code=\"ok\"><data name=\"target_project\"> home&#58;alice:branches:test:factory </data><data name=\"target_package\"> test-pkgA </data><data name=\"project\">test:factory</data><data name=\"package\">test-pkgA</data></status>";
+        let result = parse_branch_result(body).unwrap();
+        assert_eq!(result.target_project, "home:alice:branches:test:factory");
+        assert_eq!(result.target_package, "test-pkgA");
+        let fork = parse_fork_result(body, "test-pkgA").unwrap();
+        assert_eq!(fork.target_project, "home:alice:branches:test:factory");
+        // A name that is not a valid OBS name after unescaping is
+        // no result at all, never a name a caller writes into.
+        let bad = "<status code=\"ok\"><data name=\"target_project\">bad/name</data><data name=\"target_package\">test-pkgA</data><data name=\"project\">test:factory</data><data name=\"package\">test-pkgA</data></status>";
+        assert_eq!(parse_branch_result(bad), None);
+        assert_eq!(parse_fork_result(bad, "test-pkgA"), None);
+        // A bare ampersand is not a valid entity reference.
+        let raw = "<status code=\"ok\"><data name=\"target_project\">home:alice&ampx</data><data name=\"target_package\">test-pkgA</data><data name=\"project\">test:factory</data><data name=\"package\">test-pkgA</data></status>";
+        assert_eq!(parse_branch_result(raw), None);
+    }
+
+    #[test]
+    fn branch_option_suffix_omits_repository_block_and_rebuild_without_add() {
+        // The live query sends block/rebuild only with
+        // add_repositories, so the plan suffix must not promise
+        // them without it.
+        let options = BranchOptions {
+            add_repositories_block: Some("all".to_string()),
+            add_repositories_rebuild: Some("local".to_string()),
+            ..BranchOptions::default()
+        };
+        assert_eq!(branch_option_suffix(&options), "");
+        let options = BranchOptions {
+            add_repositories: true,
+            ..options
+        };
+        assert_eq!(
+            branch_option_suffix(&options),
+            " (add repositories, add repositories block all, add repositories rebuild local)"
+        );
+    }
+
+    #[test]
+    fn link_package_disable_preserves_existing_arch_and_repo_flags() {
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
+        let target_meta = "<package name=\"test-pkgA\" project=\"test:target\"><title>Target</title><description>Old</description><build><disable arch=\"aarch64\"/><enable repository=\"standard\"/></build><publish><disable arch=\"x86_64\"/></publish></package>";
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                target_meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                ErrorKind::NotFound,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                "<revision rev=\"1\" vrev=\"1\" srcmd5=\"abc\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = LinkOptions {
+            disable_build: true,
+            disable_publish: true,
+            ..LinkOptions::default()
+        };
+        client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 2);
+        // The existing arch/repo flags survive; the bare disable
+        // lands after them so it wins.
+        assert!(
+            puts[0].1.contains(
+                "<build><disable arch=\"aarch64\"/><enable repository=\"standard\"/><disable/></build>"
+            ),
+            "{}",
+            puts[0].1
+        );
+        assert!(
+            puts[0]
+                .1
+                .contains("<publish><disable arch=\"x86_64\"/><disable/></publish>"),
+            "{}",
+            puts[0].1
+        );
+    }
+
+    #[test]
+    fn link_package_meta_landed_before_link_failure_is_named() {
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                ErrorKind::NotFound,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            )
+            .with_put_error_sequence(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                &[ErrorKind::ServerError],
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("meta") && err.to_string().contains("test:target/test-pkgA"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn set_link_rev_project_names_the_package_it_stopped_at() {
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_get(
+                "https://api.opensuse.org/source/test:target",
+                "<directory><entry name=\"aaa\"/><entry name=\"bbb\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:target/aaa/_link",
+                "<link project=\"test:factory\" package=\"aaa\" rev=\"1\"/>",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/aaa/_link?comment=Unset%20link%20revision",
+                "<revision rev=\"2\" vrev=\"1\" srcmd5=\"abc\" />",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:target/bbb/_link",
+                ErrorKind::ServerError,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .set_link_rev_project(
+                "test:target",
+                &LinkRevision::Unset,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("stopped at test:target/bbb"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn detach_branch_ambiguous_or_auth_copy_failure_never_deletes_the_link() {
+        // The broken-link triage would drop the link (target proven
+        // gone), but an ambiguous copy failure may already have
+        // detached, and an auth failure proves nothing: neither
+        // may reach the delete.
+        let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"gone:project\" package=\"simple\" error=\"linked package does not exist\"/></directory>";
+        for may_have_applied in [true, false] {
+            let http = FakeHttp::new()
+                .with_maintenance_search_empty("osctest")
+                .with_get(
+                    "https://api.opensuse.org/source/osctest/simple?rev=latest",
+                    directory,
+                )
+                .with_get_error_status(
+                    "https://api.opensuse.org/source/gone:project/simple/_meta",
+                    ErrorKind::NotFound,
+                    410,
+                );
+            let http = if may_have_applied {
+                http.with_post_error_status_may_have_applied(
+                    "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
+                    ErrorKind::ServerError,
+                    500,
+                )
+            } else {
+                http.with_post_error_status(
+                    "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
+                    ErrorKind::AuthFailed,
+                    401,
+                )
+            };
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .detach_branch(
+                    "osctest",
+                    "simple",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            if may_have_applied {
+                assert!(err.may_have_applied(), "{err}");
+            } else {
+                assert_eq!(err.kind(), ErrorKind::AuthFailed);
+            }
+            assert!(http.delete_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn copy_package_to_instance_uncommented_refuses_duplicate_source_names() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
+                "<directory name=\"test-pkgA\" rev=\"3\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"23\"/><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"23\"/></directory>",
+            )
+            .with_get_error_status(
+                "https://api.example.org/source/test:target/test-pkgA",
+                ErrorKind::NotFound,
+                404,
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("twice"), "{err}");
+        // Refused before the target package is created.
+        assert!(http.put_calls().is_empty());
+        assert!(http.put_bytes_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_uncommented_refuses_a_download_off_the_listing_md5() {
+        // The listing names the real md5 of different bytes: the
+        // download is not the listed file and must not upload.
+        let http = cross_instance_target_missing(cross_instance_comment_source_http())
+            .with_get_bytes(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef",
+                b"Name: changed\n",
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("md5"), "{err}");
+        assert!(http.put_bytes_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_unpinned_without_listing_md5_refuses() {
+        // No srcmd5 and no revision pin, and the entry carries no
+        // md5: nothing binds the download to the listing.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
+                "<directory name=\"test-pkgA\" rev=\"3\"><entry name=\"foo.spec\" size=\"23\"/></directory>",
+            )
+            .with_get_error_status(
+                "https://api.example.org/source/test:target/test-pkgA",
+                ErrorKind::NotFound,
+                404,
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("md5"), "{err}");
+        assert!(http.put_calls().is_empty());
+        assert!(http.put_bytes_calls().is_empty());
+    }
 
     #[test]
     fn branch_package_posts_branch_command_and_returns_target() {
@@ -6461,7 +7042,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
-                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"foo.tar.gz\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"99\" mtime=\"1700000001\"/><entry name=\"_service:foo.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"99\" mtime=\"1700000002\"/></directory>",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"foo.tar.gz\" md5=\"b7b6f55519586f8bad7f64e3d5188b0d\" size=\"99\" mtime=\"1700000001\"/><entry name=\"_service:foo.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"99\" mtime=\"1700000002\"/></directory>",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef",
@@ -6776,7 +7357,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
-                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.tar.gz\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"200000000\" mtime=\"1700000001\"/></directory>",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.tar.gz\" md5=\"45dd73d95d12d7328920b40e210a2f90\" size=\"200000000\" mtime=\"1700000001\"/></directory>",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef",
@@ -6823,7 +7404,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
-                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1700000000\"/></directory>",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" mtime=\"1700000000\"/></directory>",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef",
@@ -6924,7 +7505,7 @@ mod tests {
     fn copy_package_to_instance_skips_files_already_identical_on_target() {
         let http = cross_instance_source_http().with_get(
             "https://api.example.org/source/test:target/test-pkgA",
-            "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"foo.tar.gz\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"88\" mtime=\"1700000000\"/></directory>",
+            "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"foo.spec\" md5=\"b95c1718903a03101e1828addd54e556\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"foo.tar.gz\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"88\" mtime=\"1700000000\"/></directory>",
         ).with_put_bytes(
             "https://api.example.org/source/test:target/test-pkgA/foo.tar.gz",
             "<revision rev=\"5\" vrev=\"1\" srcmd5=\"bbbb\" />",
@@ -7445,7 +8026,11 @@ mod tests {
     fn copy_package_to_instance_with_comment_refuses_a_download_off_the_listing_md5() {
         // The downloaded bytes are not the listing's file: staging
         // them would commit content the listing never named.
-        let http = cross_instance_source_http()
+        let http = cross_instance_comment_source_http()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
+                "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"23\" mtime=\"1700000000\"/></directory>",
+            )
             // Missing at the first read, then the created empty
             // package: its identity is captured before staging
             // and re-read before the commit.
@@ -7720,7 +8305,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1&rev=2",
-                "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/></directory>",
+                "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\"><entry name=\"foo.spec\" md5=\"9444ad22a238286bca9bf649b2aef01d\" size=\"1234\" mtime=\"1700000000\"/></directory>",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=2",
@@ -7765,7 +8350,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1&rev=latest",
-                "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/></directory>",
+                "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\"><entry name=\"foo.spec\" md5=\"9444ad22a238286bca9bf649b2aef01d\" size=\"1234\" mtime=\"1700000000\"/></directory>",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec",
@@ -8045,10 +8630,12 @@ mod tests {
 
     #[test]
     fn copy_project_posts_copy_command_and_returns_ok() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:target?cmd=copy&oproject=test%3Afactory",
-            "<status code=\"ok\" />",
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_post(
+                "https://api.opensuse.org/source/test:target?cmd=copy&oproject=test%3Afactory",
+                "<status code=\"ok\" />",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -8070,10 +8657,12 @@ mod tests {
     fn copy_project_invoked_is_success() {
         // The default (queued) copy answers invoked, not ok: both
         // are acceptance.
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:target?cmd=copy&oproject=test%3Afactory",
-            "<status code=\"invoked\"><summary>Job invoked</summary></status>",
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_post(
+                "https://api.opensuse.org/source/test:target?cmd=copy&oproject=test%3Afactory",
+                "<status code=\"invoked\"><summary>Job invoked</summary></status>",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -8089,7 +8678,8 @@ mod tests {
 
     #[test]
     fn copy_project_no_delay_and_options() {
-        let http = FakeHttp::new().with_post(
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target").with_post(
             "https://api.opensuse.org/source/test:target?cmd=copy&oproject=test%3Afactory&withbinaries=1&withhistory=1&makeolder=1&makeoriginolder=1&noservice=1&resign=1&comment=project-copy&nodelay=1",
             "<status code=\"ok\" />",
         );
@@ -8129,7 +8719,7 @@ mod tests {
 
     #[test]
     fn copy_project_rejects_invalid_names_without_http() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -8146,7 +8736,7 @@ mod tests {
 
     #[test]
     fn copy_project_dry_run_records_plan_and_copies_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(
@@ -8168,7 +8758,7 @@ mod tests {
 
     #[test]
     fn copy_project_dry_run_names_comment() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         let options = CopyProjectOptions {
@@ -8192,10 +8782,12 @@ mod tests {
 
     #[test]
     fn copy_project_non_ok_body_is_error_not_success() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:target?cmd=copy&oproject=test%3Afactory",
-            "<status code=\"error\"><summary>nope</summary></status>",
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_post(
+                "https://api.opensuse.org/source/test:target?cmd=copy&oproject=test%3Afactory",
+                "<status code=\"error\"><summary>nope</summary></status>",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .copy_project(
@@ -8212,6 +8804,7 @@ mod tests {
     fn link_package_creates_link_from_source_meta() {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/><person userid=\"alice\" role=\"maintainer\"/><lock><enable/></lock></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -8256,9 +8849,10 @@ mod tests {
             "<link project=\"test:factory\" package=\"test-pkgA\"/>"
         );
         assert!(puts[0].2 && puts[1].2);
-        // Source meta, target meta, and the guard re-read of
-        // the target meta immediately before its PUT.
-        assert_eq!(http.get_calls().len(), 3);
+        // Maintained-product lookup, source meta, target
+        // meta, and the guard re-read of the target meta
+        // immediately before its PUT.
+        assert_eq!(http.get_calls().len(), 4);
     }
 
     #[test]
@@ -8271,6 +8865,7 @@ mod tests {
         let source_meta =
             "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -8316,6 +8911,7 @@ mod tests {
         let source_meta =
             "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -8362,7 +8958,8 @@ mod tests {
         }
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
-        let http = FakeHttp::new().with_get(
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("devel:tools").with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
@@ -8386,7 +8983,7 @@ mod tests {
         // read or written past it.
         assert_eq!(
             http.get_calls(),
-            vec![(
+            vec![("https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27devel%3Atools%27".to_string(), true), (
                 "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
                 true
             )]
@@ -8416,7 +9013,8 @@ mod tests {
         }
         // `force` is the link replacement now: with `bypass` held
         // at `Enforce` it must not open the guard.
-        let http = FakeHttp::new().with_get(
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("devel:tools").with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
@@ -8442,7 +9040,7 @@ mod tests {
         // read or written past it.
         assert_eq!(
             http.get_calls(),
-            vec![(
+            vec![("https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27devel%3Atools%27".to_string(), true), (
                 "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
                 true
             )]
@@ -8476,6 +9074,7 @@ mod tests {
         // the link is created without replacing anything.
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/><person userid=\"alice\" role=\"maintainer\"/><lock><enable/></lock></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("devel:tools")
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
@@ -8524,10 +9123,11 @@ mod tests {
             "<link project=\"test:factory\" package=\"test-pkgA\"/>"
         );
         assert!(puts[0].2 && puts[1].2);
-        // Source meta, target meta, and the guard re-read of
-        // the target meta: the bypass skips the devel-guard
-        // lookup, and the two PUTs are the only writes.
-        assert_eq!(http.get_calls().len(), 3);
+        // Maintained-product lookup, source meta, target
+        // meta, and the guard re-read of the target meta:
+        // the bypass skips the devel-guard lookup, and the
+        // two PUTs are the only writes.
+        assert_eq!(http.get_calls().len(), 4);
     }
     #[test]
     fn link_package_bypass_without_replace_passes_guard() {
@@ -8560,10 +9160,12 @@ mod tests {
                 "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><scmsync url=\"\">https://example.com#main</scmsync></package>",
             ),
         ] {
-            let http = FakeHttp::new().with_get(
-                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-                source_meta,
-            );
+            let http = FakeHttp::new()
+                .with_maintenance_search_empty("test:target")
+                .with_get(
+                    "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                    source_meta,
+                );
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             let err = client
                 .link_package(
@@ -8585,7 +9187,7 @@ mod tests {
                 err.to_string().contains("https://example.com#main"),
                 "case {label}: {err}"
             );
-            assert_eq!(http.get_calls().len(), 1, "case {label}");
+            assert_eq!(http.get_calls().len(), 2, "case {label}");
             assert!(http.put_calls().is_empty(), "case {label}");
         }
     }
@@ -8593,10 +9195,12 @@ mod tests {
     #[test]
     fn link_package_refusal_never_echoes_scmsync_userinfo() {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><scmsync>https://user:s3cret-pw@example.com#main</scmsync></package>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            source_meta,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .link_package(
@@ -8621,10 +9225,12 @@ mod tests {
     fn link_package_reports_a_duplicate_scmsync() {
         // A duplicated <scmsync> is a malformed server response: the read error propagates instead of degrading the refusal to an empty URL.
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><scmsync>https://example.com#main</scmsync><scmsync>https://example.com#other</scmsync></package>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            source_meta,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .link_package(
@@ -8647,7 +9253,8 @@ mod tests {
         // the source meta is read, like copy_package_to_instance and
         // the existing-link refusal. Even with a scmsync source
         // stubbed, the dry-run records the plan and reads nothing.
-        let http = FakeHttp::new().with_get(
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target").with_get(
             "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
             "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><scmsync>https://example.com#main</scmsync></package>",
         );
@@ -8673,7 +9280,8 @@ mod tests {
                     .to_string()
             ]
         );
-        assert!(http.get_calls().is_empty());
+        // Only the maintained-product guard lookup reads.
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
     }
 
@@ -8682,6 +9290,7 @@ mod tests {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let target_meta = "<package name=\"test-pkgA\" project=\"test:target\"><title>Target</title><description>Old</description><scmsync url=\"https://example.com#main\"/></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -8734,6 +9343,7 @@ mod tests {
     fn link_package_disable_publish_adds_publish_disable() {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -8780,6 +9390,7 @@ mod tests {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let target_meta = "<package name=\"test-pkgA\" project=\"test:target\"><title>Target</title><description>Old</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -8818,6 +9429,7 @@ mod tests {
         // copy target the typed-status fix already covers.
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -8859,6 +9471,7 @@ mod tests {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let target_meta = "<package name=\"test-pkgA\" project=\"test:target\"><title>Target</title><description>Old</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -8897,6 +9510,7 @@ mod tests {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let target_meta = "<package name=\"test-pkgA\" project=\"test:target\"><title>Target</title><description>Old</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -8943,6 +9557,7 @@ mod tests {
     fn link_package_same_project_omits_project_attr() {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -8984,6 +9599,7 @@ mod tests {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let shadow_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Shadow</title><description>Shadowed</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -9029,6 +9645,7 @@ mod tests {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let target_meta = "<package name=\"test-pkgA\" project=\"test:target\"><title>Test</title><description>A test package</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -9076,6 +9693,7 @@ mod tests {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let target_meta = "<?xml version=\"1.0\"?><package name=\"test-pkgA\" project=\"test:target\"><title>Test</title><description>A test package</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -9116,10 +9734,12 @@ mod tests {
 
     #[test]
     fn link_package_missing_source_is_not_found() {
-        let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            ErrorKind::NotFound,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                ErrorKind::NotFound,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .link_package(
@@ -9154,7 +9774,7 @@ mod tests {
 
     #[test]
     fn link_package_rejects_invalid_names_without_http() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -9174,7 +9794,7 @@ mod tests {
 
     #[test]
     fn link_package_dry_run_records_plan_and_links_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(
@@ -9197,13 +9817,14 @@ mod tests {
                     .to_string()
             ]
         );
-        assert!(http.get_calls().is_empty());
+        // Only the maintained-product guard lookup reads.
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
     }
 
     #[test]
     fn link_package_dry_run_names_revision_vrev_and_cicount() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         let options = LinkOptions {
@@ -9232,7 +9853,8 @@ mod tests {
                     .to_string()
             ]
         );
-        assert!(http.get_calls().is_empty());
+        // Only the maintained-product guard lookup reads.
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
     }
 
@@ -9240,6 +9862,7 @@ mod tests {
     fn link_package_with_revision_and_vrev_and_cicount() {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 source_meta,
@@ -9289,6 +9912,7 @@ mod tests {
         let base_ok = "<directory name=\"test:factory/test-pkgA\" rev=\"2\" vrev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"120\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" xsrcmd5=\"11111111111111111111111111111111\"/></directory>";
         let link = "<link project=\"test:factory\" package=\"test-pkgA\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><patches><apply name=\"bad.patch\"/></patches></link>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
                 broken,
@@ -9332,6 +9956,7 @@ mod tests {
         let working = "<directory name=\"test:factory/test-pkgA\" rev=\"1\" vrev=\"1\" srcmd5=\"33333333333333333333333333333333\"><entry name=\"_link\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"55555555555555555555555555555555\" xsrcmd5=\"33333333333333333333333333333333\"/></directory>";
         let link = "<link project=\"test:factory\" package=\"test-pkgA\"><patches><apply name=\"bad.patch\"/></patches></link>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
                 broken,
@@ -9414,6 +10039,7 @@ mod tests {
         let prior = "<directory name=\"test:factory/test-pkgA\" rev=\"1\" vrev=\"1\" srcmd5=\"33333333333333333333333333333333\"><entry name=\"_link\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"55555555555555555555555555555555\" xsrcmd5=\"33333333333333333333333333333333\"/></directory>";
         let link = "<link project=\"test:factory\" package=\"test-pkgA\"><patches><apply name=\"bad.patch\"/></patches></link>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
                 broken,
@@ -9462,6 +10088,7 @@ mod tests {
         let working = "<directory name=\"test:factory/test-pkgA\" rev=\"1\" vrev=\"1\" srcmd5=\"33333333333333333333333333333333\"><entry name=\"_link\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"55555555555555555555555555555555\" xsrcmd5=\"33333333333333333333333333333333\"/></directory>";
         let link = "<link project=\"test:factory\" package=\"test-pkgA\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><patches><apply name=\"bad.patch\"/></patches></link>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
                 broken,
@@ -9516,7 +10143,8 @@ mod tests {
         }
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
-        let http = FakeHttp::new().with_get(
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("devel:tools").with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
@@ -9536,7 +10164,7 @@ mod tests {
         // read or written past it.
         assert_eq!(
             http.get_calls(),
-            vec![(
+            vec![("https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27devel%3Atools%27".to_string(), true), (
                 "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
                 true
             )]
@@ -9557,10 +10185,12 @@ mod tests {
     #[test]
     fn repair_link_not_a_link_is_refused() {
         let directory = "<directory name=\"test:factory/test-pkgA\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"test-pkgA.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
-            directory,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
+                directory,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .repair_link(
@@ -9577,10 +10207,12 @@ mod tests {
     #[test]
     fn repair_link_unbroken_link_is_refused() {
         let directory = "<directory name=\"test:factory/test-pkgA\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"dddddddddddddddddddddddddddddddd\" xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
-            directory,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
+                directory,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .repair_link(
@@ -9600,6 +10232,7 @@ mod tests {
         let base_ok = "<directory name=\"test:factory/test-pkgA\" rev=\"2\" vrev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"120\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" xsrcmd5=\"11111111111111111111111111111111\"/></directory>";
         let link = "<link project=\"test:factory\" package=\"test-pkgA\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"/>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
                 broken,
@@ -9630,6 +10263,7 @@ mod tests {
         let broken = "<directory name=\"test:factory/test-pkgA\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"120\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"patch bad.patch failed to apply\"/></directory>";
         let lastworking = "<directory name=\"test:factory/test-pkgA\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"120\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"patch bad.patch failed to apply\"/></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
                 broken,
@@ -9657,6 +10291,7 @@ mod tests {
         let lastworking = "<directory name=\"test:factory/test-pkgA\" rev=\"2\" vrev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"120\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"patch bad.patch failed to apply\" lastworking=\"33333333333333333333333333333333\"/></directory>";
         let working_broken = "<directory name=\"test:factory/test-pkgA\" rev=\"1\" vrev=\"1\" srcmd5=\"33333333333333333333333333333333\"><entry name=\"_link\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"55555555555555555555555555555555\" error=\"patch bad.patch failed to apply\"/></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
                 broken,
@@ -9688,6 +10323,7 @@ mod tests {
         let base_ok = "<directory name=\"test:factory/test-pkgA\" rev=\"2\" vrev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"120\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" xsrcmd5=\"11111111111111111111111111111111\"/></directory>";
         let link = "<link project=\"test:factory\" package=\"test-pkgA\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><patches><topadd name=\"top.patch\"/><apply name=\"bad.patch\"/><delete name=\"gone\"/></patches></link>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
                 broken,
@@ -9723,7 +10359,7 @@ mod tests {
 
     #[test]
     fn repair_link_dry_run_records_plan_and_repairs_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:factory");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(
@@ -9740,7 +10376,8 @@ mod tests {
             dry_run.plan(),
             vec!["[dry-run] would: repair link test:factory/test-pkgA".to_string()]
         );
-        assert!(http.get_calls().is_empty());
+        // Only the maintained-product guard lookup reads.
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
     }
 
@@ -9762,7 +10399,7 @@ mod tests {
 
     #[test]
     fn repair_link_rejects_invalid_names_without_http() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test/factory");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -9779,10 +10416,12 @@ mod tests {
 
     #[test]
     fn repair_link_missing_package_is_not_found() {
-        let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
-            ErrorKind::NotFound,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
+                ErrorKind::NotFound,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .repair_link(
@@ -9802,6 +10441,7 @@ mod tests {
         let base_ok = "<directory name=\"test:factory/test-pkgA\" rev=\"2\" vrev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"120\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" xsrcmd5=\"11111111111111111111111111111111\"/></directory>";
         let link = "<link project=\"test:factory\" package=\"test-pkgA\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><patches><apply name=\"bad.patch\"/></patches></link>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
                 broken,
@@ -9858,6 +10498,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let directory = "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -9899,6 +10540,7 @@ mod tests {
             "<directory name=\"srcpkg\" rev=\"{md5}\" srcmd5=\"{md5}\" vrev=\"3\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>"
         );
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -9945,6 +10587,7 @@ mod tests {
             "<directory name=\"srcpkg\" rev=\"{rev}\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"3\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>"
         );
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -9988,6 +10631,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let directory = "<directory name=\"srcpkg\" srcmd5=\"ffffffffffffffffffffffffffffffff\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get("https://api.opensuse.org/source/osctest/simple/_link", link)
             .with_get(
                 "https://api.opensuse.org/source/srcprj/srcpkg?rev=latest",
@@ -10015,6 +10659,7 @@ mod tests {
     fn set_link_rev_pinned_puts_without_fetching() {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -10037,7 +10682,7 @@ mod tests {
             Some("42".to_string())
         );
         // Only the _link GET: no directory fetch for a pinned rev.
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert_eq!(http.put_calls().len(), 1);
     }
 
@@ -10046,6 +10691,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" />";
         let directory = "<directory name=\"srcpkg\" rev=\"1\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><linkinfo project=\"srcsrcprj\" package=\"srcsrcpkg\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" baserev=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"srcpkg.spec\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -10082,6 +10728,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" rev=\"7\" />";
         let directory = "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -10117,6 +10764,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" rev=\"7\" />";
         let directory = "<directory name=\"srcpkg\" rev=\"1\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><linkinfo project=\"srcsrcprj\" package=\"srcsrcpkg\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" baserev=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"srcpkg.spec\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -10151,6 +10799,7 @@ mod tests {
     fn set_link_rev_expanding_broken_link_propagates_the_error() {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get("https://api.opensuse.org/source/osctest/simple/_link", link)
             .with_get_error(
                 "https://api.opensuse.org/source/srcprj/srcpkg?expand=1&rev=latest",
@@ -10174,6 +10823,7 @@ mod tests {
     fn set_link_rev_unset_strips_the_revision() {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" rev=\"42\" />";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -10205,6 +10855,7 @@ mod tests {
     fn set_link_rev_unset_strips_revision_and_vrev() {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" rev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\" />";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -10235,6 +10886,7 @@ mod tests {
     fn set_link_rev_unset_puts_even_without_a_revision() {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -10268,6 +10920,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let directory = "<directory name=\"srcpkg\" rev=\"2\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -10304,6 +10957,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" rev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\" />";
         let directory = "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -10340,6 +10994,7 @@ mod tests {
     fn set_link_rev_pinned_md5_drops_stale_vrev() {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" rev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\" />";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
                 link,
@@ -10373,6 +11028,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let directory = "<directory name=\"srcpkg\" srcmd5=\"ffffffffffffffffffffffffffffffff\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
             .with_get("https://api.opensuse.org/source/osctest/simple/_link", link)
             .with_get(
                 "https://api.opensuse.org/source/srcprj/srcpkg?rev=latest",
@@ -10394,10 +11050,12 @@ mod tests {
 
     #[test]
     fn set_link_rev_missing_link_is_not_found() {
-        let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/source/osctest/simple/_link",
-            ErrorKind::NotFound,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
+            .with_get_error(
+                "https://api.opensuse.org/source/osctest/simple/_link",
+                ErrorKind::NotFound,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .set_link_rev(
@@ -10423,7 +11081,8 @@ mod tests {
         }
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
-        let http = FakeHttp::new().with_get(
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("devel:tools").with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
@@ -10444,7 +11103,7 @@ mod tests {
         // read or written past it.
         assert_eq!(
             http.get_calls(),
-            vec![(
+            vec![("https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27devel%3Atools%27".to_string(), true), (
                 "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
                 true
             )]
@@ -10464,7 +11123,7 @@ mod tests {
 
     #[test]
     fn set_link_rev_dry_run_records_plan_and_sets_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert_eq!(
@@ -10483,7 +11142,8 @@ mod tests {
             dry_run.plan(),
             vec!["[dry-run] would: set link revision of osctest/simple to latest".to_string()]
         );
-        assert!(http.get_calls().is_empty());
+        // Only the maintained-product guard lookup reads.
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
     }
 
@@ -10505,7 +11165,7 @@ mod tests {
 
     #[test]
     fn set_link_rev_rejects_invalid_names_without_http() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -10527,6 +11187,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let directory = "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory",
                 project,
@@ -10580,6 +11241,7 @@ mod tests {
         // skip silently in the bulk set.
         let project = "<directory name=\"test:factory\"><entry name=\"pkgA\"/></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get("https://api.opensuse.org/source/test:factory", project)
             .with_get_error_status(
                 "https://api.opensuse.org/source/test:factory/pkgA/_link",
@@ -10601,7 +11263,7 @@ mod tests {
 
     #[test]
     fn set_link_rev_project_pinned_is_refused() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:factory");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .set_link_rev_project(
@@ -10617,7 +11279,7 @@ mod tests {
 
     #[test]
     fn set_link_rev_project_dry_run_records_plan_and_sets_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:factory");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert_eq!(
@@ -10635,7 +11297,8 @@ mod tests {
             dry_run.plan(),
             vec!["[dry-run] would: set link revision of every linked package in project test:factory to latest".to_string()]
         );
-        assert!(http.get_calls().is_empty());
+        // Only the maintained-product guard lookup reads.
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
     }
 
@@ -10659,6 +11322,7 @@ mod tests {
         let project = "<directory name=\"test:factory\"><entry name=\"pkgA\"/><entry name=\"pkgB\"/><entry name=\"pkgC\"/></directory>";
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get("https://api.opensuse.org/source/test:factory", project)
             .with_get(
                 "https://api.opensuse.org/source/test:factory/pkgA/_link",
@@ -10700,26 +11364,30 @@ mod tests {
         // has no link, so no Factory lookup runs for it, and the
         // refusal runs before the plan, so nothing is written.
         let gets = http.get_calls();
-        assert_eq!(gets.len(), 6);
-        assert_eq!(gets[0].0, "https://api.opensuse.org/source/test:factory");
+        assert_eq!(gets.len(), 7);
         assert_eq!(
-            gets[1].0,
+            gets[0].0,
+            "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27test%3Afactory%27"
+        );
+        assert_eq!(gets[1].0, "https://api.opensuse.org/source/test:factory");
+        assert_eq!(
+            gets[2].0,
             "https://api.opensuse.org/source/test:factory/pkgA/_link"
         );
         assert_eq!(
-            gets[2].0,
+            gets[3].0,
             "https://api.opensuse.org/source/openSUSE:Factory/pkgA/_meta"
         );
         assert_eq!(
-            gets[3].0,
+            gets[4].0,
             "https://api.opensuse.org/source/test:factory/pkgB/_link"
         );
         assert_eq!(
-            gets[4].0,
+            gets[5].0,
             "https://api.opensuse.org/source/test:factory/pkgC/_link"
         );
         assert_eq!(
-            gets[5].0,
+            gets[6].0,
             "https://api.opensuse.org/source/openSUSE:Factory/pkgC/_meta"
         );
         assert!(http.put_calls().is_empty());
@@ -10752,6 +11420,7 @@ mod tests {
         let project = "<directory name=\"test:factory\"><entry name=\"pkgA\"/><entry name=\"pkgB\"/><entry name=\"pkgC\"/></directory>";
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get("https://api.opensuse.org/source/test:factory", project)
             .with_get(
                 "https://api.opensuse.org/source/test:factory/pkgA/_link",
@@ -10791,26 +11460,30 @@ mod tests {
         assert!(!message.contains("pkgB"));
         assert!(dry_run.plan().is_empty());
         let gets = http.get_calls();
-        assert_eq!(gets.len(), 6);
-        assert_eq!(gets[0].0, "https://api.opensuse.org/source/test:factory");
+        assert_eq!(gets.len(), 7);
         assert_eq!(
-            gets[1].0,
+            gets[0].0,
+            "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27test%3Afactory%27"
+        );
+        assert_eq!(gets[1].0, "https://api.opensuse.org/source/test:factory");
+        assert_eq!(
+            gets[2].0,
             "https://api.opensuse.org/source/test:factory/pkgA/_link"
         );
         assert_eq!(
-            gets[2].0,
+            gets[3].0,
             "https://api.opensuse.org/source/openSUSE:Factory/pkgA/_meta"
         );
         assert_eq!(
-            gets[3].0,
+            gets[4].0,
             "https://api.opensuse.org/source/test:factory/pkgB/_link"
         );
         assert_eq!(
-            gets[4].0,
+            gets[5].0,
             "https://api.opensuse.org/source/test:factory/pkgC/_link"
         );
         assert_eq!(
-            gets[5].0,
+            gets[6].0,
             "https://api.opensuse.org/source/openSUSE:Factory/pkgC/_meta"
         );
         assert!(http.put_calls().is_empty());
@@ -10845,6 +11518,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let directory = "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get("https://api.opensuse.org/source/test:factory", project)
             .with_get(
                 "https://api.opensuse.org/source/test:factory/pkgA/_link",
@@ -10898,27 +11572,31 @@ mod tests {
         // no link is read twice: a second pkgA `_link` read
         // would show up here.
         let gets = http.get_calls();
-        assert_eq!(gets.len(), 7);
-        assert_eq!(gets[0].0, "https://api.opensuse.org/source/test:factory");
+        assert_eq!(gets.len(), 8);
         assert_eq!(
-            gets[1].0,
+            gets[0].0,
+            "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27test%3Afactory%27"
+        );
+        assert_eq!(gets[1].0, "https://api.opensuse.org/source/test:factory");
+        assert_eq!(
+            gets[2].0,
             "https://api.opensuse.org/source/test:factory/pkgA/_link"
         );
         assert_eq!(
-            gets[2].0,
+            gets[3].0,
             "https://api.opensuse.org/source/openSUSE:Factory/pkgA/_meta"
         );
         assert_eq!(
-            gets[3].0,
+            gets[4].0,
             FakeHttp::devel_package_search_url("https://api.opensuse.org", "test:factory", "pkgA")
         );
-        assert_eq!(gets[4].0, crate::obs::devel_packages::DEVEL_PACKAGES_URL);
+        assert_eq!(gets[5].0, crate::obs::devel_packages::DEVEL_PACKAGES_URL);
         assert_eq!(
-            gets[5].0,
+            gets[6].0,
             "https://api.opensuse.org/source/test:factory/pkgB/_link"
         );
         assert_eq!(
-            gets[6].0,
+            gets[7].0,
             "https://api.opensuse.org/source/srcprj/srcpkg?rev=latest"
         );
     }
@@ -10950,6 +11628,7 @@ mod tests {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
         let directory = "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory",
                 project,
@@ -11025,7 +11704,8 @@ mod tests {
         }
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
-        let http = FakeHttp::new().with_get(
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("devel:tools").with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
@@ -11045,7 +11725,7 @@ mod tests {
         // read or written past it.
         assert_eq!(
             http.get_calls(),
-            vec![(
+            vec![("https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27devel%3Atools%27".to_string(), true), (
                 "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
                 true
             )]
@@ -11065,10 +11745,12 @@ mod tests {
 
     #[test]
     fn link_to_branch_posts_the_command_and_succeeds() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/osctest/simple?cmd=linktobranch",
-            "<status code=\"ok\"/>",
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
+            .with_post(
+                "https://api.opensuse.org/source/osctest/simple?cmd=linktobranch",
+                "<status code=\"ok\"/>",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -11090,10 +11772,12 @@ mod tests {
 
     #[test]
     fn link_to_branch_non_ok_body_is_error_not_success() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/osctest/simple?cmd=linktobranch",
-            "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("osctest")
+            .with_post(
+                "https://api.opensuse.org/source/osctest/simple?cmd=linktobranch",
+                "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .link_to_branch(
@@ -11108,7 +11792,7 @@ mod tests {
 
     #[test]
     fn link_to_branch_dry_run_records_plan_and_converts_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(
@@ -11141,7 +11825,7 @@ mod tests {
 
     #[test]
     fn link_to_branch_rejects_invalid_names_without_http() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -11578,6 +12262,7 @@ mod tests {
     fn set_devel_project_sets_devel_in_meta() {
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 meta,
@@ -11687,6 +12372,7 @@ mod tests {
     fn set_devel_project_sets_cross_package_devel() {
         let meta = "<package name=\"test-pkgB\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgB/_meta",
                 meta,
@@ -11727,7 +12413,8 @@ mod tests {
         }
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
-        let http = FakeHttp::new().with_get(
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("devel:tools").with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
@@ -11749,7 +12436,7 @@ mod tests {
         // read or written past it.
         assert_eq!(
             http.get_calls(),
-            vec![(
+            vec![("https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27devel%3Atools%27".to_string(), true), (
                 "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
                 true
             )]
@@ -11771,6 +12458,7 @@ mod tests {
     fn set_devel_project_unsets_devel() {
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 meta,
@@ -11800,10 +12488,12 @@ mod tests {
     fn set_devel_project_no_change_makes_no_put() {
         // The devel is already what was asked: nothing is written.
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            meta,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                meta,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -11817,7 +12507,7 @@ mod tests {
                 )
                 .is_ok()
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
 
@@ -11828,10 +12518,12 @@ mod tests {
         // read a change where there is none. The no-change check
         // compares parsed documents, so nothing is written.
         let meta = "<?xml version=\"1.0\"?><package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            meta,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                meta,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -11845,16 +12537,18 @@ mod tests {
                 )
                 .is_ok()
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
 
     #[test]
     fn set_devel_project_missing_package_is_not_found() {
-        let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            ErrorKind::NotFound,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                ErrorKind::NotFound,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .set_devel_project(
@@ -11888,7 +12582,9 @@ mod tests {
 
     #[test]
     fn set_devel_project_rejects_invalid_names_without_http() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test/factory")
+            .with_maintenance_search_empty("test:factory");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -11920,10 +12616,12 @@ mod tests {
     #[test]
     fn set_devel_project_dry_run_records_plan_and_changes_nothing() {
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            meta,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                meta,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(
@@ -11945,17 +12643,19 @@ mod tests {
                     .to_string()
             ]
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
 
     #[test]
     fn set_devel_project_dry_run_skips_a_devel_already_set() {
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            meta,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                meta,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(
@@ -11977,7 +12677,7 @@ mod tests {
                     .to_string()
             ]
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
 
@@ -11989,6 +12689,7 @@ mod tests {
         // normalization-only write.
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\" package=\"test-pkgA\"/></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 meta,
@@ -12022,10 +12723,12 @@ mod tests {
         // Same setup in dry-run: the plan is a would-do, not a
         // skip — the live path would write, so the plan must say so.
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\" package=\"test-pkgA\"/></package>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            meta,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                meta,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(
@@ -12047,7 +12750,7 @@ mod tests {
                     .to_string()
             ]
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
 
@@ -12059,6 +12762,7 @@ mod tests {
         // PUTs.
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 meta,
@@ -12095,10 +12799,12 @@ mod tests {
         // Same mirror case in dry-run: the plan is a would-do, not
         // a skip — the live path would write, so the plan must say so.
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            meta,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                meta,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(
@@ -12120,7 +12826,7 @@ mod tests {
                     .to_string()
             ]
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
 
@@ -12130,10 +12836,12 @@ mod tests {
         // element is the one already there, so the live path writes
         // nothing.
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\" package=\"test-pkgA\"/></package>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            meta,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                meta,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
             client
@@ -12147,7 +12855,7 @@ mod tests {
                 )
                 .is_ok()
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
 
@@ -12156,10 +12864,12 @@ mod tests {
         // Same setup in dry-run: the skip holds when the live path
         // would also skip.
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\" package=\"test-pkgA\"/></package>";
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            meta,
-        );
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                meta,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(
@@ -12181,7 +12891,7 @@ mod tests {
                     .to_string()
             ]
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
 
@@ -12189,6 +12899,7 @@ mod tests {
     fn set_devel_project_non_ok_body_is_error_not_success() {
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 meta,
