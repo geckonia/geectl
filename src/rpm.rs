@@ -43,9 +43,10 @@
 //! are normalised the way installcheck does: a ghost directory
 //! loses the ghost flag, a ghost file's link target is ignored,
 //! and a ghost file recorded with no permission bits (mode 100000)
-//! reads as 100644. Paths containing `/etc/uefi/certs/` followed
-//! by anything containing `crt` are excluded, as installcheck
-//! excludes them.
+//! reads as 100644. Paths under `/etc/uefi/certs/` whose rest
+//! contains `crt` are excluded, as installcheck excludes them;
+//! the match is anchored and normalised here, narrower than
+//! installcheck's unanchored regex.
 //!
 //! Known gaps against installcheck: directory/file overlaps (one
 //! side ships a file where the other ships a directory below it)
@@ -371,6 +372,23 @@ pub struct RpmPayloadClaimBounds {
     pub max_path_bytes: u64,
 }
 
+/// One header entry for [`validate_rpm_payload_claims`]: the
+/// header path (absolute for a binary package, flat for a
+/// source package) a legacy cpio entry binds to by normalised
+/// name, and its payload presence and content size — `None`
+/// absent from the payload (ghosts), `Some(size)` present with
+/// that many content bytes, non-regular entries and hardlink
+/// non-content members present at zero. Build the list with
+/// [`rpm_payload_entries`], which judges presence, hardlink
+/// grouping, and the name form together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmPayloadEntry {
+    /// The header path of the entry.
+    pub name: String,
+    /// The payload content size, or `None` when absent.
+    pub size: Option<u64>,
+}
+
 /// Why RPM header or payload claims refuse: a claim past its
 /// bound or past the bytes present, judged before the `rpm`
 /// crate allocates from it. Exotic shapes fail closed here or
@@ -435,6 +453,9 @@ pub enum RpmClaimError {
     /// A stripped cpio entry names a header index past the
     /// header entries, or one absent from the payload.
     PayloadEntryIndexPastHeader,
+    /// A legacy cpio entry names no present header entry: the
+    /// name is unknown, or it names an absent (ghost) entry.
+    PayloadEntryNotInHeader,
     /// A cpio entry repeats a header entry or a legacy entry
     /// name.
     PayloadDuplicateEntry,
@@ -508,6 +529,12 @@ impl std::fmt::Display for RpmClaimError {
             }
             Self::PayloadEntryIndexPastHeader => {
                 write!(f, "RPM payload entry index past the header entries")
+            }
+            Self::PayloadEntryNotInHeader => {
+                write!(
+                    f,
+                    "RPM payload entry name does not match a present header entry"
+                )
             }
             Self::PayloadDuplicateEntry => {
                 write!(f, "RPM payload repeats a header entry")
@@ -743,19 +770,24 @@ pub fn validate_rpm_header_claims(
     Ok(offset)
 }
 
-/// Payload presence and content size per header entry, for
-/// [`validate_rpm_payload_claims`]: `None` is absent from the
-/// payload (ghosts), `Some(size)` is present with that many
-/// content bytes — non-regular entries and hardlink
-/// non-content members present at zero, the last member of a
-/// hardlink group (same nonzero device and inode) carrying
-/// the bytes. Device and inode both zero is no hardlink
-/// identity and never groups. Presence is what lets the scan
-/// refuse an early trailer instead of reading it as complete.
-pub fn rpm_payload_sizes(
+/// The header entries for [`validate_rpm_payload_claims`], in
+/// header order: each entry's header path beside its payload
+/// presence and content size. `None` is absent from the payload
+/// (ghosts), `Some(size)` is present with that many content
+/// bytes — non-regular entries and hardlink non-content
+/// members present at zero, the last member of a hardlink
+/// group (same nonzero device and inode) carrying the bytes.
+/// Device and inode both zero is no hardlink identity and
+/// never groups. Presence is what lets the scan refuse an
+/// early trailer instead of reading it as complete; the name
+/// is what a legacy cpio entry binds to, because payload
+/// order is not header order. The name joins dirname and
+/// basename with `/` directly, never through a host path type,
+/// so it keeps the RPM form on every host.
+pub fn rpm_payload_entries(
     metadata: &rpm::PackageMetadata,
     header_entries: &[rpm::FileEntry<'_>],
-) -> Vec<Option<u64>> {
+) -> Vec<RpmPayloadEntry> {
     let devices = metadata
         .header
         .get_entry_data_as_u32_array(IndexTag::RPMTAG_FILEDEVICES)
@@ -796,7 +828,43 @@ pub fn rpm_payload_sizes(
             }
         }
     }
-    payload_sizes
+    header_entries
+        .iter()
+        .zip(payload_sizes)
+        .map(|(entry, size)| {
+            let (dirname, basename) = (entry.dirname(), entry.basename());
+            let name = if dirname.is_empty() {
+                basename.to_string()
+            } else if dirname.ends_with('/') {
+                format!("{dirname}{basename}")
+            } else {
+                format!("{dirname}/{basename}")
+            };
+            RpmPayloadEntry { name, size }
+        })
+        .collect()
+}
+
+/// The normalised form a legacy cpio name and a header path
+/// bind by: components joined with `/`, empty and `.`
+/// components dropped — so `./a`, `a`, `/a`, `./a/`, and
+/// `././a` are one name — and a `..` component refused, so a
+/// traversal name never binds. `None` is a name with no
+/// component left (`.`, `./`, `/`) or a traversal: it binds
+/// to nothing.
+fn normalise_payload_name(name: &[u8]) -> Option<Vec<u8>> {
+    let mut components: Vec<&[u8]> = Vec::new();
+    for component in name.split(|byte| *byte == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => return None,
+            _ => components.push(component),
+        }
+    }
+    if components.is_empty() {
+        return None;
+    }
+    Some(components.join(&b'/'))
 }
 
 /// Validate cpio payload claims before the crate's streaming
@@ -806,15 +874,19 @@ pub fn rpm_payload_sizes(
 /// legacy, so a legacy entry after a stripped one carries the
 /// same bound. The payload is scanned entry by entry through
 /// the decompressor, name sizes and claimed content bytes
-/// bounded against `bounds` and the header's per-entry payload
-/// sizes (`payload_sizes`: `None` absent, non-regular and
-/// hardlink non-content members present at zero). A legacy
-/// entry binds in stream order to the next present header
-/// entry no stripped entry claimed: its claimed content size
-/// must equal that entry's payload size, and legacy names
-/// must be non-empty, NUL-terminated, and unique. The trailer
-/// must follow every present entry — an early trailer is
-/// truncated,
+/// bounded against `bounds` and the header entries
+/// (`header_entries`, from [`rpm_payload_entries`]). A stripped
+/// entry binds by its header index. A legacy entry binds by
+/// normalised name (see `normalise_payload_name`) to the
+/// first header entry of that name, which must be present, in
+/// whatever order the payload carries it — payload order is
+/// not header order, and rpmbuild puts hardlink members last
+/// — and its claimed
+/// content size must equal that entry's payload size. A legacy
+/// name that is a traversal, carries no component, repeats a
+/// normalised name already seen, or names no present header
+/// entry (unknown, or a ghost) refuses. The trailer must
+/// follow every present entry — an early trailer is truncated,
 /// never complete; claims only are judged, extraction stays
 /// with the crate. Returns the scanned decompressed bytes beside the
 /// verdict, on every exit, so a caller charging an extraction
@@ -823,7 +895,7 @@ pub fn validate_rpm_payload_claims(
     bytes: &[u8],
     payload_offset: usize,
     compressor: rpm::CompressionType,
-    payload_sizes: &[Option<u64>],
+    header_entries: &[RpmPayloadEntry],
     bounds: &RpmPayloadClaimBounds,
 ) -> (u64, Result<(), RpmClaimError>) {
     let payload = &bytes[payload_offset.min(bytes.len())..];
@@ -844,7 +916,7 @@ pub fn validate_rpm_payload_claims(
     // most the header file count plus a trailer, and the
     // payload byte bound plus per-entry header/name overhead.
     let scanned_bound = bounds.max_payload_bytes.saturating_add(
-        (payload_sizes.len() as u64 + 1)
+        (header_entries.len() as u64 + 1)
             .saturating_mul(118u64.saturating_add(bounds.max_path_bytes)),
     );
     let mut scanned: u64 = 0;
@@ -862,9 +934,21 @@ pub fn validate_rpm_payload_claims(
             std::io::ErrorKind::UnexpectedEof => RpmClaimError::PayloadEntryPastEnd,
             _ => RpmClaimError::PayloadUnreadable(error.to_string()),
         };
-        let expected = payload_sizes.iter().filter(|size| size.is_some()).count();
+        let expected = header_entries
+            .iter()
+            .filter(|entry| entry.size.is_some())
+            .count();
+        // Header names normalised once: a header name that does
+        // not normalise (traversal, no component) binds to no
+        // legacy name, so a legacy entry naming it refuses as
+        // not in the header; stripped entries bind by index
+        // and are unaffected.
+        let header_names: Vec<Option<Vec<u8>>> = header_entries
+            .iter()
+            .map(|entry| normalise_payload_name(entry.name.as_bytes()))
+            .collect();
         let mut seen = 0usize;
-        let mut seen_indexes = vec![false; payload_sizes.len()];
+        let mut seen_indexes = vec![false; header_entries.len()];
         let mut seen_names: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut entries = 0usize;
         loop {
@@ -898,10 +982,9 @@ pub fn validate_rpm_payload_claims(
                         Err(RpmClaimError::PayloadTruncated)
                     };
                 }
-                let size = payload_sizes
+                let size = header_entries
                     .get(index as usize)
-                    .copied()
-                    .flatten()
+                    .and_then(|entry| entry.size)
                     .ok_or(RpmClaimError::PayloadEntryIndexPastHeader)?;
                 if seen_indexes[index as usize] {
                     return Err(RpmClaimError::PayloadDuplicateEntry);
@@ -1002,21 +1085,32 @@ pub fn validate_rpm_payload_claims(
             if name_bytes.last() != Some(&0) || name_bytes[..name_end].contains(&0) {
                 return Err(RpmClaimError::PayloadCpioHeaderDoesNotParse);
             }
-            if !seen_names.insert(name_bytes[..name_end].to_vec()) {
+            // Bind by normalised name, never stream order: a
+            // traversal or componentless name does not parse, a
+            // normalised repeat is a duplicate however it is
+            // spelled, and a name matching no present header
+            // entry — unknown, or a ghost — is not in the
+            // header. The claimed content size is judged
+            // against the named entry before any content is
+            // skipped.
+            let Some(name) = normalise_payload_name(&name_bytes[..name_end]) else {
+                return Err(RpmClaimError::PayloadCpioHeaderDoesNotParse);
+            };
+            if !seen_names.insert(name.clone()) {
                 return Err(RpmClaimError::PayloadDuplicateEntry);
             }
-            // Bind to the next present header entry in stream
-            // order that no stripped entry claimed, and judge
-            // the claimed content size against it before any
-            // content is skipped.
-            let Some(index) = payload_sizes
+            let Some(index) = header_names
                 .iter()
-                .enumerate()
-                .position(|(index, size)| size.is_some() && !seen_indexes[index])
+                .position(|header_name| header_name.as_deref() == Some(name.as_slice()))
             else {
-                return Err(RpmClaimError::PayloadEntryIndexPastHeader);
+                return Err(RpmClaimError::PayloadEntryNotInHeader);
             };
-            let expected_size = payload_sizes[index].unwrap();
+            if seen_indexes[index] {
+                return Err(RpmClaimError::PayloadDuplicateEntry);
+            }
+            let Some(expected_size) = header_entries[index].size else {
+                return Err(RpmClaimError::PayloadEntryNotInHeader);
+            };
             if file_size != expected_size {
                 return Err(RpmClaimError::PayloadEntrySizeMismatch {
                     claimed: file_size,
@@ -1464,9 +1558,10 @@ fn sanitise_provides(
 /// changed, its `8` to `9`: no string is rewritten, and the tag
 /// is never read by geectl, so no output changes for a header
 /// whose strings are valid UTF-8. Every spelling of the
-/// declaration is neutralised — any case, with or without the
-/// hyphen — so no spelling leaves a strict path in force. Every
-/// ENCODING entry is checked: the tag may be duplicated, and
+/// declaration is neutralised — any case, with a hyphen,
+/// underscore, or space separator or none, surrounded by
+/// whitespace or matching quotes — so no spelling leaves a
+/// strict path in force. Every ENCODING entry is checked: the tag may be duplicated, and
 /// the crate treats the header as utf-8 when any entry declares
 /// it, so stopping at the first would leave a later declaration
 /// in force.
@@ -1487,22 +1582,36 @@ fn neutralise_encoding(buf: &mut [u8], index_start: usize, nindex: u32, hsize: u
         // offset, so this slice is in bounds; a value shorter
         // than "utf-8\0" simply does not match.
         let value = &mut buf[store_start + offset as usize..];
-        let digit = if value.len() >= 6
-            && value[..3].eq_ignore_ascii_case(b"utf")
-            && value[3] == b'-'
-            && value[4] == b'8'
-            && value[5] == 0
-        {
-            Some(4)
-        } else if value.len() >= 5
-            && value[..3].eq_ignore_ascii_case(b"utf")
-            && value[3] == b'8'
-            && value[4] == 0
-        {
-            Some(3)
-        } else {
-            None
-        };
+        // The declared value up to its NUL, trimmed of
+        // surrounding whitespace and one pair of matching
+        // quotes: what remains must be exactly a utf-8
+        // spelling, so a value merely starting with one is
+        // untouched.
+        let digit = (|| {
+            let end = value.iter().position(|byte| *byte == 0)?;
+            let (mut start, mut end) = (0, end);
+            loop {
+                while start < end && matches!(value[start], b' ' | b'\t') {
+                    start += 1;
+                }
+                while end > start && matches!(value[end - 1], b' ' | b'\t') {
+                    end -= 1;
+                }
+                if end - start >= 2
+                    && matches!(value[start], b'"' | b'\'')
+                    && value[end - 1] == value[start]
+                {
+                    start += 1;
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            let core = &value[start..end];
+            let spelling = (core.len() == 4 && core[3] == b'8')
+                || (core.len() == 5 && matches!(core[3], b'-' | b'_' | b' ') && core[4] == b'8');
+            (spelling && core[..3].eq_ignore_ascii_case(b"utf")).then_some(end - 1)
+        })();
         if let Some(digit) = digit {
             value[digit] = b'9';
         }
@@ -1845,10 +1954,10 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
                 path.display()
             ))
         })?;
-    // An empty or non-UTF-8 name is no name: the old reader
-    // errored on the latter, and the crate's lossy fallback
-    // would otherwise read it with U+FFFD.
-    if name.is_empty() || main_name_is_valid_utf8(&bytes) == Some(false) {
+    // An empty, whitespace-only, or non-UTF-8 name is no name:
+    // the old reader errored on the latter, and the crate's
+    // lossy fallback would otherwise read it with U+FFFD.
+    if name.trim().is_empty() || main_name_is_valid_utf8(&bytes) == Some(false) {
         return Err(invalid(format!(
             "{}: RPM header has no package name",
             path.display()
@@ -2198,11 +2307,35 @@ pub fn render_file_side(file: &RpmFile) -> String {
 }
 
 /// Installcheck excludes UEFI certificates: `/etc/uefi/certs/`
-/// followed by anything containing `crt`, matched anywhere in
-/// the path, as upstream's unanchored regex does.
+/// followed by anything containing `crt`. Upstream's regex is
+/// unanchored, matching that text anywhere in the path; here
+/// the match is anchored at the start of the normalised path
+/// (`.` dropped, `..` resolved lexically), so a path merely
+/// containing the text — or reaching it through a traversal
+/// that leaves the certs tree — is judged like any other
+/// path. The exclusion feeds the cross-set join as well as
+/// the install-conflict join, so it stays the narrow shape.
 fn is_uefi_cert(path: &str) -> bool {
-    path.split_once("/etc/uefi/certs/")
-        .is_some_and(|(_, rest)| rest.contains("crt"))
+    let absolute = path.starts_with('/');
+    let mut components: Vec<&str> = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                // A `..` with nothing to pop stays at the root
+                // of an absolute path; on a relative path it
+                // escapes the unknown base, so what follows
+                // never anchors at the certs tree.
+                if components.pop().is_none() && !absolute {
+                    return false;
+                }
+            }
+            _ => components.push(component),
+        }
+    }
+    components.len() > 3
+        && components[..3] == ["etc", "uefi", "certs"]
+        && components[3..].join("/").contains("crt")
 }
 
 /// Render one conflict the way Factory installcheck does: the bare
@@ -2640,27 +2773,101 @@ pub fn rpms_in_dir(dir: &Path) -> Result<Vec<PathBuf>, GeectlError> {
     Ok(out)
 }
 
+/// Lexically normalise a path: `.` components dropped, `..`
+/// resolved against the preceding normal component without
+/// touching the filesystem, so a `..` behind a nonexistent
+/// component still moves the path where it names. A `..` with
+/// nothing to pop stays on a relative path and drops at a
+/// root.
+fn lexical_normalise_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            std::path::Component::RootDir => out.push(std::path::MAIN_SEPARATOR.to_string()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(
+                    out.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            std::path::Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Judge one `BUILD_ROOT` declaration value: one absolute path
+/// with no whitespace, control characters, or `..` component,
+/// optionally quoted with matching single or double quotes.
+/// The path is returned lexically normalised, so repeats
+/// spelled with a trailing slash or a `.` component are the
+/// same declaration. `None` is malformed: a relative value
+/// would resolve against the process working directory, not
+/// the root, and a `..` could name a tree outside the root
+/// through a component that does not exist.
+fn parse_build_root_value(value: &str) -> Option<PathBuf> {
+    let mut value = value.trim().trim_start_matches('\u{feff}').trim();
+    if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        value = value.strip_prefix(quote)?.strip_suffix(quote)?.trim();
+        if value.contains(quote) {
+            return None;
+        }
+    } else if value.ends_with(['"', '\'']) {
+        return None;
+    }
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return None;
+    }
+    let path = Path::new(value);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    Some(lexical_normalise_path(path))
+}
+
 /// The directory holding a build root's built RPMs: the `.build.log`
 /// `BUILD_ROOT` when the log names one, the `.mount` tree for a
 /// kvm root, else the root's own `.build.packages/RPMS`. Only an
 /// anchored `Using BUILD_ROOT=` line declares the root; a mention
 /// inside another line does not. The declaration must be one
-/// non-empty path with no whitespace or control characters, and
-/// repeated declarations must agree: a malformed or ambiguous
+/// absolute path with no `..` component (see
+/// `parse_build_root_value`), and repeated declarations must
+/// agree after normalisation: a malformed or ambiguous
 /// declaration is an error, never a verbatim path or a first-wins
-/// pick. The scan reads at most the first mebibyte of the log: a
-/// declaration inside that bound decides however long the log
-/// runs after it, and a log with no declaration inside the bound
-/// is an error rather than the fallback directory, because the
-/// declaration may sit past the bound. A log that exists but
-/// cannot be read is the same error. A dangling `.build.log`,
-/// `img`, or `.mount` symlink is an error, never an absent
-/// marker: each decides which tree holds the RPMs, so an
-/// unjudgeable marker leaves the choice unjudged. The log reads
-/// lossily, so a non-UTF-8 build log still yields its
-/// `BUILD_ROOT` line.
+/// pick. The whole log is scanned, streamed line by line with
+/// bounded memory, so a declaration anywhere in it is judged —
+/// a reused or appended log naming a second root is ambiguous
+/// however far in the second declaration sits, and a late
+/// declaration decides like an early one. A declaration line
+/// past the line bound is malformed; other overlong lines are
+/// skipped whole. A log that exists but cannot be read is the
+/// same error. A dangling `.build.log`, `img`, or `.mount`
+/// symlink is an error, never an absent marker: each decides
+/// which tree holds the RPMs, so an unjudgeable marker leaves
+/// the choice unjudged. The log reads lossily, so a non-UTF-8
+/// build log still yields its `BUILD_ROOT` line, and a byte
+/// order mark before the first line does not hide it.
 pub fn rpmdir_of(root: &Path) -> Result<PathBuf, GeectlError> {
-    const BUILD_LOG_SCAN_BYTES: u64 = 1024 * 1024;
+    use std::io::{BufRead as _, BufReader};
+    /// The longest log line judged whole: a declaration naming
+    /// a longer path is malformed, any other longer line is
+    /// drained and skipped.
+    const BUILD_LOG_LINE_BYTES: usize = 8192;
+    const ANCHOR: &[u8] = b"Using BUILD_ROOT=";
     let log_path = root.join(".build.log");
     if let Some(meta) = judged_metadata(&log_path)? {
         if !meta.is_file() {
@@ -2669,80 +2876,96 @@ pub fn rpmdir_of(root: &Path) -> Result<PathBuf, GeectlError> {
                 log_path.display()
             )));
         }
-        let mut file = File::open(&log_path).map_err(|e| {
+        let file = File::open(&log_path).map_err(|e| {
             internal(format!(
                 "cannot read build log {}: {e}; the RPM listing is unjudged",
                 log_path.display()
             ))
         })?;
-        let mut bytes = Vec::new();
-        file.by_ref()
-            .take(BUILD_LOG_SCAN_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| {
-                internal(format!(
-                    "cannot read build log {}: {e}; the RPM listing is unjudged",
-                    log_path.display()
-                ))
-            })?;
-        let truncated = bytes.len() as u64 > BUILD_LOG_SCAN_BYTES;
-        if truncated {
-            bytes.truncate(BUILD_LOG_SCAN_BYTES as usize);
-        }
-        let log = String::from_utf8_lossy(&bytes);
-        let mut lines: Vec<&str> = log.lines().collect();
-        if truncated && !log.ends_with('\n') {
-            // The last line is cut by the scan bound: an anchored
-            // declaration there is incomplete and unjudged, any
-            // other partial line carries no declaration.
-            if let Some(partial) = lines.pop()
-                && partial.starts_with("Using BUILD_ROOT=")
-            {
-                return Err(invalid(format!(
-                    "{}: BUILD_ROOT declaration runs past the {BUILD_LOG_SCAN_BYTES}-byte \
-                     build-log scan bound; the RPM listing is unjudged",
-                    log_path.display()
-                )));
+        let read_error = |e: std::io::Error| {
+            internal(format!(
+                "cannot read build log {}: {e}; the RPM listing is unjudged",
+                log_path.display()
+            ))
+        };
+        let mut reader = BufReader::new(file);
+        let mut build_root: Option<PathBuf> = None;
+        let mut first_line = true;
+        let mut line = Vec::new();
+        let mut chunk = Vec::new();
+        loop {
+            line.clear();
+            let read = reader
+                .by_ref()
+                .take(BUILD_LOG_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .map_err(&read_error)?;
+            if read == 0 {
+                break;
             }
-        }
-        let mut build_root: Option<&str> = None;
-        for line in lines {
-            let Some(value) = line.strip_prefix("Using BUILD_ROOT=") else {
-                continue;
-            };
-            let value = value.trim();
-            if value.is_empty()
-                || value
-                    .chars()
-                    .any(|character| character.is_whitespace() || character.is_control())
-            {
-                return Err(invalid(format!(
-                    "{}: malformed BUILD_ROOT declaration; the RPM listing is unjudged",
-                    log_path.display()
-                )));
+            let complete = line.ends_with(b"\n");
+            let mut text: &[u8] = &line;
+            if first_line && text.starts_with(&[0xef, 0xbb, 0xbf]) {
+                text = &text[3..];
             }
-            match build_root {
-                None => build_root = Some(value),
-                Some(existing) if existing != value => {
+            first_line = false;
+            if !complete && line.len() > BUILD_LOG_LINE_BYTES {
+                // An overlong line: drain the rest of it before
+                // judging, so the next line starts clean. A
+                // declaration this long is malformed; any other
+                // line is skipped whole.
+                let declaration = text.starts_with(ANCHOR);
+                loop {
+                    chunk.clear();
+                    let drained = reader
+                        .by_ref()
+                        .take(BUILD_LOG_LINE_BYTES as u64)
+                        .read_until(b'\n', &mut chunk)
+                        .map_err(&read_error)?;
+                    if drained == 0 || chunk.ends_with(b"\n") {
+                        break;
+                    }
+                }
+                if declaration {
                     return Err(invalid(format!(
-                        "{}: ambiguous BUILD_ROOT declarations; the RPM listing is unjudged",
+                        "{}: malformed BUILD_ROOT declaration; the RPM listing is unjudged",
                         log_path.display()
                     )));
                 }
-                _ => {}
+                continue;
+            }
+            if let Some(value) = text.strip_prefix(ANCHOR) {
+                if line.len() > BUILD_LOG_LINE_BYTES {
+                    return Err(invalid(format!(
+                        "{}: malformed BUILD_ROOT declaration; the RPM listing is unjudged",
+                        log_path.display()
+                    )));
+                }
+                let value = String::from_utf8_lossy(value);
+                let Some(value) = parse_build_root_value(&value) else {
+                    return Err(invalid(format!(
+                        "{}: malformed BUILD_ROOT declaration; the RPM listing is unjudged",
+                        log_path.display()
+                    )));
+                };
+                match &build_root {
+                    None => build_root = Some(value),
+                    Some(existing) if *existing != value => {
+                        return Err(invalid(format!(
+                            "{}: ambiguous BUILD_ROOT declarations; \
+                             the RPM listing is unjudged",
+                            log_path.display()
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            if !complete {
+                break;
             }
         }
         if let Some(build_root) = build_root {
-            return Ok(PathBuf::from(build_root)
-                .join(".build.packages")
-                .join("RPMS"));
-        }
-        if truncated {
-            return Err(invalid(format!(
-                "{}: build log runs past the {BUILD_LOG_SCAN_BYTES}-byte scan bound \
-                 with no BUILD_ROOT declaration inside it; the RPM listing is unjudged",
-                log_path.display()
-            )));
+            return Ok(build_root.join(".build.packages").join("RPMS"));
         }
     }
     let img = judged_metadata(&root.join("img"))?;
@@ -2767,30 +2990,6 @@ pub fn is_build_root(dir: &Path) -> Result<bool, GeectlError> {
     Ok(false)
 }
 
-/// A path with its `.` and `..` components resolved lexically:
-/// a `..` pops the component before it, a leading `..` on a
-/// relative path is kept, and a `..` at the filesystem root
-/// stays there. No filesystem access, so a component that does
-/// not exist resolves the same way the kernel would name it
-/// once created.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if normalized.file_name().is_some() {
-                    normalized.pop();
-                } else if !normalized.has_root() {
-                    normalized.push("..");
-                }
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
-}
-
 /// True when the resolved RPMS directory sits inside the root
 /// tree the root scan covers, judging symlinks by their target:
 /// the nearest existing ancestor of the resolved path is
@@ -2802,7 +3001,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// spell an external tree as an inside one.
 fn resolved_inside_root(root: &Path, dir: &Path) -> bool {
     let Ok(canonical_root) = std::fs::canonicalize(root) else {
-        return normalize_lexical(dir).starts_with(normalize_lexical(root));
+        return lexical_normalise_path(dir).starts_with(lexical_normalise_path(root));
     };
     for ancestor in dir.ancestors() {
         if let Ok(canonical) = std::fs::canonicalize(ancestor) {
@@ -3390,6 +3589,18 @@ mod tests {
         out
     }
 
+    /// Header entries for the payload claim scan, from name and
+    /// payload size pairs.
+    fn header_entries(entries: &[(&str, Option<u64>)]) -> Vec<RpmPayloadEntry> {
+        entries
+            .iter()
+            .map(|(name, size)| RpmPayloadEntry {
+                name: (*name).to_string(),
+                size: *size,
+            })
+            .collect()
+    }
+
     /// Layout of the fixture RPMs from `build_rpm`: a 96-byte lead,
     /// an empty signature header (16-byte intro, no entries, no
     /// store), then the main header — 16-byte intro, ten 16-byte
@@ -3897,7 +4108,7 @@ mod tests {
             &payload,
             0,
             rpm::CompressionType::None,
-            &[Some(2)],
+            &header_entries(&[("TRAILER!!!evil", Some(2))]),
             &bounds,
         );
         let error = result.unwrap_err();
@@ -3917,7 +4128,7 @@ mod tests {
             &payload,
             0,
             rpm::CompressionType::None,
-            &[Some(2)],
+            &header_entries(&[("/usr/share/doc/readme", Some(2))]),
             &bounds,
         );
         result.expect("exact trailer ends the scan");
@@ -3942,15 +4153,20 @@ mod tests {
             &stripped,
             0,
             rpm::CompressionType::None,
-            &[Some(2)],
+            &header_entries(&[("a", Some(2))]),
             &bounds,
         );
         result.expect("stripped payload scans clean");
         // A stripped index past the header entries refuses.
         let mut past = stripped.clone();
         past[6..14].copy_from_slice(b"00000005");
-        let (_, result) =
-            validate_rpm_payload_claims(&past, 0, rpm::CompressionType::None, &[Some(2)], &bounds);
+        let (_, result) = validate_rpm_payload_claims(
+            &past,
+            0,
+            rpm::CompressionType::None,
+            &header_entries(&[("a", Some(2))]),
+            &bounds,
+        );
         assert!(result.is_err());
         // Compressed payloads scan through the decompressor.
         use std::io::Write as _;
@@ -3961,7 +4177,7 @@ mod tests {
             &gzipped,
             0,
             rpm::CompressionType::Gzip,
-            &[Some(2)],
+            &header_entries(&[("a", Some(2))]),
             &bounds,
         );
         result.expect("gzip payload scans clean");
@@ -3972,7 +4188,7 @@ mod tests {
                 truncated,
                 0,
                 rpm::CompressionType::None,
-                &[Some(2)],
+                &header_entries(&[("a", Some(2))]),
                 &bounds,
             );
             let error = result.unwrap_err();
@@ -3988,7 +4204,7 @@ mod tests {
             &stripped[20..],
             0,
             rpm::CompressionType::None,
-            &[Some(2), Some(2), Some(2)],
+            &header_entries(&[("a", Some(2)), ("b", Some(2)), ("c", Some(2))]),
             &bounds,
         );
         assert!(result.unwrap_err().to_string().contains("trailer"));
@@ -3999,12 +4215,17 @@ mod tests {
             &duplicate,
             0,
             rpm::CompressionType::None,
-            &[Some(2), Some(2)],
+            &header_entries(&[("a", Some(2)), ("b", Some(2))]),
             &bounds,
         );
         assert!(result.unwrap_err().to_string().contains("repeats"));
-        let (_, result) =
-            validate_rpm_payload_claims(&stripped, 0, rpm::CompressionType::None, &[None], &bounds);
+        let (_, result) = validate_rpm_payload_claims(
+            &stripped,
+            0,
+            rpm::CompressionType::None,
+            &header_entries(&[("a", None)]),
+            &bounds,
+        );
         assert!(result.is_err());
         // Every decompressor scans, not only gzip.
         let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
@@ -4013,7 +4234,7 @@ mod tests {
             &bz.finish().unwrap(),
             0,
             rpm::CompressionType::Bzip2,
-            &[Some(2)],
+            &header_entries(&[("a", Some(2))]),
             &bounds,
         );
         result.expect("bzip2 payload scans clean");
@@ -4023,13 +4244,18 @@ mod tests {
             &xz.finish().unwrap(),
             0,
             rpm::CompressionType::Xz,
-            &[Some(2)],
+            &header_entries(&[("a", Some(2))]),
             &bounds,
         );
         result.expect("xz payload scans clean");
         let zstd = zstd::encode_all(&stripped[..], 1).unwrap();
-        let (_, result) =
-            validate_rpm_payload_claims(&zstd, 0, rpm::CompressionType::Zstd, &[Some(2)], &bounds);
+        let (_, result) = validate_rpm_payload_claims(
+            &zstd,
+            0,
+            rpm::CompressionType::Zstd,
+            &header_entries(&[("a", Some(2))]),
+            &bounds,
+        );
         result.expect("zstd payload scans clean");
         // Legacy shape carries the same pins: an early legacy
         // trailer refuses, and absurd bounds over a legacy
@@ -4072,7 +4298,7 @@ mod tests {
             &legacy_payload,
             0,
             rpm::CompressionType::None,
-            &[Some(2), Some(2)],
+            &header_entries(&[("/usr/share/doc/readme", Some(2)), ("b", Some(2))]),
             &bounds,
         );
         assert!(result.unwrap_err().to_string().contains("trailer"));
@@ -4085,7 +4311,7 @@ mod tests {
             &stripped,
             0,
             rpm::CompressionType::None,
-            &[Some(2)],
+            &header_entries(&[("a", Some(2))]),
             &absurd,
         );
         result.expect("absurd bounds do not overflow");
@@ -4093,7 +4319,7 @@ mod tests {
             &legacy_payload,
             0,
             rpm::CompressionType::None,
-            &[Some(2)],
+            &header_entries(&[("/usr/share/doc/readme", Some(2))]),
             &absurd,
         );
         result.expect("absurd bounds over legacy payload do not overflow");
@@ -4231,7 +4457,7 @@ mod tests {
                 cut,
                 0,
                 rpm::CompressionType::None,
-                &[Some(2)],
+                &header_entries(&[("/usr/share/doc/readme", Some(2))]),
                 &bounds,
             );
             assert_eq!(
@@ -4251,7 +4477,7 @@ mod tests {
                 cut,
                 0,
                 rpm::CompressionType::None,
-                &[Some(2)],
+                &header_entries(&[("/usr/share/doc/readme", Some(2))]),
                 &bounds,
             );
             assert_eq!(
@@ -4276,8 +4502,13 @@ mod tests {
         encoder.write_all(&payload).unwrap();
         let gzipped = encoder.finish().unwrap();
         let cut = &gzipped[..gzipped.len() / 2];
-        let (_, result) =
-            validate_rpm_payload_claims(cut, 0, rpm::CompressionType::Gzip, &[Some(8192)], &bounds);
+        let (_, result) = validate_rpm_payload_claims(
+            cut,
+            0,
+            rpm::CompressionType::Gzip,
+            &header_entries(&[("a", Some(8192))]),
+            &bounds,
+        );
         assert_eq!(result.unwrap_err(), RpmClaimError::PayloadEntryPastEnd);
     }
 
@@ -4288,24 +4519,99 @@ mod tests {
             max_path_bytes: 4096,
         };
         let trailer = legacy_cpio_entry("TRAILER!!!", &[]);
-        let validate = |payload: &[u8], sizes: &[Option<u64>]| {
-            validate_rpm_payload_claims(payload, 0, rpm::CompressionType::None, sizes, &bounds).1
+        let validate = |payload: &[u8], entries: &[(&str, Option<u64>)]| {
+            validate_rpm_payload_claims(
+                payload,
+                0,
+                rpm::CompressionType::None,
+                &header_entries(entries),
+                &bounds,
+            )
+            .1
         };
 
-        // Legacy entries bind in stream order to the present
-        // header entries, skipping absent ones.
-        let mut payload = legacy_cpio_entry("./a", b"hi");
-        payload.extend(legacy_cpio_entry("./b", b"bye"));
+        // Legacy entries bind by name, not stream order: the
+        // payload carries b before a, and the header sizes are
+        // judged per name.
+        let mut payload = legacy_cpio_entry("./b", b"bye");
+        payload.extend(legacy_cpio_entry("./a", b"hi"));
         payload.extend(&trailer);
-        validate(&payload, &[Some(2), None, Some(3)])
-            .expect("legacy entries matching the header sizes scan clean");
+        validate(&payload, &[("a", Some(2)), ("b", Some(3))])
+            .expect("payload order differing from header order scans clean");
+        // Swapped per-name sizes refuse: a claims b's size and
+        // b claims a's, which stream order would pass.
+        let mut payload = legacy_cpio_entry("./a", b"bye");
+        payload.extend(legacy_cpio_entry("./b", b"hi"));
+        payload.extend(&trailer);
+        let error = validate(&payload, &[("a", Some(2)), ("b", Some(3))]).unwrap_err();
+        assert_eq!(
+            error,
+            RpmClaimError::PayloadEntrySizeMismatch {
+                claimed: 3,
+                expected: 2
+            }
+        );
 
-        // A legacy entry claiming different content bytes than
-        // its header entry refuses, even when the stream itself
-        // is well formed.
+        // Hardlink members last, as rpmbuild writes them: the
+        // ordinary file first in the payload, the hardlink
+        // group after it, the content on the group's last
+        // member.
+        let mut payload = legacy_cpio_entry("./ordinary", b"bye");
+        payload.extend(legacy_cpio_entry("./link-a", &[]));
+        payload.extend(legacy_cpio_entry("./link-b", b"hello"));
+        payload.extend(&trailer);
+        validate(
+            &payload,
+            &[
+                ("link-a", Some(0)),
+                ("ordinary", Some(3)),
+                ("link-b", Some(5)),
+            ],
+        )
+        .expect("hardlink members last in the payload scan clean");
+
+        // A ghost between present entries is skipped by name,
+        // and a legacy entry naming the ghost refuses instead
+        // of binding the next present entry.
+        let mut payload = legacy_cpio_entry("./b", b"bye");
+        payload.extend(legacy_cpio_entry("./a", b"hi"));
+        payload.extend(&trailer);
+        validate(&payload, &[("a", Some(2)), ("ghost", None), ("b", Some(3))])
+            .expect("legacy entries around a ghost scan clean");
+        let mut payload = legacy_cpio_entry("./ghost", b"hi");
+        payload.extend(legacy_cpio_entry("./a", b"hi"));
+        payload.extend(&trailer);
+        let error = validate(&payload, &[("ghost", None), ("a", Some(2))]).unwrap_err();
+        assert_eq!(error, RpmClaimError::PayloadEntryNotInHeader);
+        // An unknown name refuses the same way, however well
+        // formed the stream is.
         let mut payload = legacy_cpio_entry("./other", &[]);
         payload.extend(&trailer);
-        let error = validate(&payload, &[Some(100)]).unwrap_err();
+        let error = validate(&payload, &[("a", Some(0))]).unwrap_err();
+        assert_eq!(error, RpmClaimError::PayloadEntryNotInHeader);
+
+        // Header and payload name spellings bind by normalised
+        // name: an absolute header path, a trailing slash, and
+        // a flat source name all match their cpio spellings.
+        let mut payload = legacy_cpio_entry("./usr/share/doc/readme", b"hi");
+        payload.extend(legacy_cpio_entry("pkg.spec", b"bye"));
+        payload.extend(legacy_cpio_entry("./usr/share/dir", &[]));
+        payload.extend(&trailer);
+        validate(
+            &payload,
+            &[
+                ("/usr/share/doc/readme", Some(2)),
+                ("pkg.spec", Some(3)),
+                ("/usr/share/dir/", Some(0)),
+            ],
+        )
+        .expect("normalised name spellings scan clean");
+
+        // A legacy entry claiming different content bytes than
+        // the header entry it names refuses.
+        let mut payload = legacy_cpio_entry("./a", &[]);
+        payload.extend(&trailer);
+        let error = validate(&payload, &[("a", Some(100))]).unwrap_err();
         assert_eq!(
             error,
             RpmClaimError::PayloadEntrySizeMismatch {
@@ -4314,29 +4620,38 @@ mod tests {
             }
         );
 
-        // Duplicate legacy names refuse, including a duplicate
-        // hidden behind extra NUL padding inside the claimed
-        // name size.
-        for second in ["./a", "./a\0"] {
+        // Duplicate legacy names refuse under every spelling,
+        // including a duplicate hidden behind extra NUL padding
+        // inside the claimed name size.
+        for second in ["./a", "a", "./a/", "/a", "././a", "./a\0"] {
             let mut payload = legacy_cpio_entry("./a", b"hi");
             payload.extend(legacy_cpio_entry(second, b"hi"));
             payload.extend(&trailer);
-            let error = validate(&payload, &[Some(2), Some(2)]).unwrap_err();
-            assert!(error.to_string().contains("repeats"), "{error}");
+            let error = validate(&payload, &[("a", Some(2)), ("b", Some(2))]).unwrap_err();
+            assert_eq!(
+                error,
+                RpmClaimError::PayloadDuplicateEntry,
+                "second spelling {second:?}"
+            );
         }
 
-        // Empty, interior-NUL, and unterminated legacy names do
-        // not parse as payload entries.
-        for name in ["", "./a\0b"] {
+        // Empty, interior-NUL, unterminated, dot-only, and
+        // traversal legacy names do not parse as payload
+        // entries.
+        for name in ["", "./a\0b", ".", "./", "/", "../a", "./../a", "a/../b"] {
             let mut payload = legacy_cpio_entry(name, &[]);
             payload.extend(&trailer);
-            let error = validate(&payload, &[Some(0)]).unwrap_err();
-            assert!(error.to_string().contains("does not parse"), "{error}");
+            let error = validate(&payload, &[("a", Some(0))]).unwrap_err();
+            assert_eq!(
+                error,
+                RpmClaimError::PayloadCpioHeaderDoesNotParse,
+                "name {name:?}"
+            );
         }
         let mut unterminated = legacy_cpio_entry("./a", &[]);
         unterminated[113] = b'b';
         unterminated.extend(&trailer);
-        let error = validate(&unterminated, &[Some(0)]).unwrap_err();
+        let error = validate(&unterminated, &[("a", Some(0))]).unwrap_err();
         assert!(error.to_string().contains("does not parse"), "{error}");
 
         // A trailer naming content is not a trailer.
@@ -4344,17 +4659,17 @@ mod tests {
         let error = validate(&payload, &[]).unwrap_err();
         assert!(error.to_string().contains("does not parse"), "{error}");
 
-        // A legacy entry past the present header entries refuses
-        // as past the header, not as a complete scan.
+        // A legacy entry past the present header entries
+        // refuses as not in the header, not as a complete scan.
         let mut payload = legacy_cpio_entry("./a", b"hi");
         payload.extend(legacy_cpio_entry("./b", b"hi"));
         payload.extend(&trailer);
-        let error = validate(&payload, &[Some(2)]).unwrap_err();
-        assert!(error.to_string().contains("past the header"), "{error}");
+        let error = validate(&payload, &[("a", Some(2))]).unwrap_err();
+        assert_eq!(error, RpmClaimError::PayloadEntryNotInHeader);
 
         // Stripped and legacy entries share the seen set: the
-        // legacy entry binds the next present header entry the
-        // stripped entry did not claim.
+        // legacy entry binds by name past the stripped entry,
+        // and naming the stripped entry again is a duplicate.
         let mut payload = Vec::new();
         payload.extend_from_slice(b"07070X00000000");
         payload.extend_from_slice(&[0, 0]);
@@ -4362,12 +4677,23 @@ mod tests {
         payload.extend_from_slice(&[0, 0]);
         payload.extend(legacy_cpio_entry("./b", b"bye"));
         payload.extend(&trailer);
-        validate(&payload, &[Some(2), None, Some(3)])
+        validate(&payload, &[("a", Some(2)), ("ghost", None), ("b", Some(3))])
             .expect("mixed stripped and legacy entries scan clean");
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"07070X00000000");
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend_from_slice(b"hi");
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend(legacy_cpio_entry("./a", b"hi"));
+        payload.extend(&trailer);
+        let error = validate(&payload, &[("a", Some(2)), ("b", Some(2))]).unwrap_err();
+        assert_eq!(error, RpmClaimError::PayloadDuplicateEntry);
     }
 
     /// Payload sizes for a hand-built header whose entries are
-    /// basename, mode, size, flags, device, and inode.
+    /// basename, mode, size, flags, device, and inode. The
+    /// header dirname is `/usr/`, so each entry name is
+    /// `/usr/<basename>`.
     fn payload_sizes_for(entries: &[(&str, u16, i32, i32, i32, i32)]) -> Vec<Option<u64>> {
         let mut store: Vec<u8> = Vec::new();
         let mut index: Vec<(u32, u32, u32, u32)> = Vec::new();
@@ -4443,7 +4769,11 @@ mod tests {
         let mut cursor = Cursor::new(bytes.as_slice());
         let metadata = rpm::PackageMetadata::parse(&mut cursor).unwrap();
         let header_entries = metadata.get_file_entries().unwrap();
-        rpm_payload_sizes(&metadata, &header_entries)
+        let payload_entries = rpm_payload_entries(&metadata, &header_entries);
+        for (entry, (basename, ..)) in payload_entries.iter().zip(entries) {
+            assert_eq!(entry.name, format!("/usr/{basename}"));
+        }
+        payload_entries.iter().map(|entry| entry.size).collect()
     }
 
     #[test]
@@ -4888,6 +5218,43 @@ mod tests {
         let a = round_trip("certs-a", &[], &[("/etc/uefi/certs/foo.crt", REGULAR, "")]);
         let b = round_trip("certs-b", &[], &[("/etc/uefi/certs/foo.crt", REGULAR, "")]);
         assert!(cross_conflicts(std::slice::from_ref(&a), std::slice::from_ref(&b)).is_empty());
+        // The exclusion is anchored and normalised: a path
+        // merely containing the certs text, or leaving the
+        // certs tree through a traversal, conflicts like any
+        // other path, in the cross-set join and the
+        // install-conflict join alike.
+        for path in [
+            "/usr/share/x/etc/uefi/certs/evilcrt",
+            "/etc/uefi/certs/foo.crt/../../etc/shadow",
+            "../etc/uefi/certs/foo.crt",
+        ] {
+            let a = round_trip("a-pkg", &[], &[(path, REGULAR, "")]);
+            let b = round_trip("b-pkg", &[], &[(path, REGULAR, "")]);
+            assert_eq!(
+                cross_conflicts(std::slice::from_ref(&a), std::slice::from_ref(&b)).len(),
+                1,
+                "{path}"
+            );
+            assert_eq!(
+                find_install_conflicts(&a.files, &b.files).len(),
+                1,
+                "{path}"
+            );
+            assert_eq!(count_shared_paths(&a.files, &b.files), 1, "{path}");
+        }
+        // A cert below a subdirectory, and one reached through
+        // a traversal that stays in the tree, stay excluded.
+        for path in [
+            "/etc/uefi/certs/sub/foo.crt",
+            "/etc/uefi/certs/../certs/foo.crt",
+        ] {
+            let a = round_trip("a-pkg", &[], &[(path, REGULAR, "")]);
+            let b = round_trip("b-pkg", &[], &[(path, REGULAR, "")]);
+            assert!(
+                cross_conflicts(std::slice::from_ref(&a), std::slice::from_ref(&b)).is_empty(),
+                "{path}"
+            );
+        }
 
         // A file in one set against a directory at the same
         // path in the other is a conflict under different
@@ -5257,6 +5624,18 @@ mod tests {
             ("empty", "Using BUILD_ROOT=\n"),
             ("junk", "Using BUILD_ROOT=/srv/root extra\n"),
             ("control", "Using BUILD_ROOT=/srv/ro\tot\n"),
+            // A relative value would resolve against the
+            // process working directory, and a `..` component
+            // can escape through a component that does not
+            // exist: both malformed, never judged paths.
+            ("relative", "Using BUILD_ROOT=../outside\n"),
+            ("relative-plain", "Using BUILD_ROOT=outside\n"),
+            ("dotdot", "Using BUILD_ROOT=/srv/root/../outside\n"),
+            (
+                "dotdot-nonexistent",
+                "Using BUILD_ROOT=/srv/root/nonexistent/../../outside\n",
+            ),
+            ("unbalanced-quote", "Using BUILD_ROOT=\"/srv/root\n"),
             (
                 "ambiguous",
                 "Using BUILD_ROOT=/srv/a\nUsing BUILD_ROOT=/srv/b\n",
@@ -5268,12 +5647,17 @@ mod tests {
             let err = rpmdir_of(&root).unwrap_err();
             assert!(err.to_string().contains("unjudged"), "{name}: {err}");
         }
-        // The same declaration repeated is one declaration.
+        // The same declaration repeated is one declaration,
+        // under every normalised spelling: trailing slash, a
+        // `.` component, matching quotes, and a byte order
+        // mark before the first line.
         let root = dir.join("repeated");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join(".build.log"),
-            "Using BUILD_ROOT=/srv/root\nUsing BUILD_ROOT=/srv/root\n",
+            "\u{feff}Using BUILD_ROOT=\"/srv/root\"\n\
+             Using BUILD_ROOT=/srv/root/\n\
+             Using BUILD_ROOT='/srv/./root'\n",
         )
         .unwrap();
         assert_eq!(
@@ -5283,34 +5667,80 @@ mod tests {
     }
 
     #[test]
-    fn rpmdir_of_bounds_the_build_log_scan() {
-        // The log scan is bounded: a declaration inside the
-        // bound decides however long the log runs after it; a
-        // log with no declaration inside the bound is unjudged,
-        // never the fallback directory.
+    fn rpmdir_of_judges_the_whole_build_log() {
+        // The whole log is judged, streamed with bounded
+        // memory: a second, different declaration past any
+        // prefix of the log is ambiguous, a late declaration
+        // decides, and a log with no declaration falls back
+        // however long it runs.
         let filler = "x".repeat(1024 * 1024 + 1);
         let dir = test_dir();
-        let root = dir.join("early");
+        for (name, log, expected) in [
+            (
+                "early",
+                format!("Using BUILD_ROOT=/srv/root\n{filler}\n"),
+                Some("/srv/root/.build.packages/RPMS"),
+            ),
+            (
+                "late",
+                format!("{filler}\nUsing BUILD_ROOT=/srv/root\n"),
+                Some("/srv/root/.build.packages/RPMS"),
+            ),
+            ("none", format!("{filler}\n"), None),
+            (
+                "late-ambiguous",
+                format!("Using BUILD_ROOT=/srv/a\n{filler}\nUsing BUILD_ROOT=/srv/b\n"),
+                None,
+            ),
+            (
+                "late-malformed",
+                format!("Using BUILD_ROOT=/srv/a\n{filler}\nUsing BUILD_ROOT=relative\n"),
+                None,
+            ),
+        ] {
+            let root = dir.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(".build.log"), log).unwrap();
+            match expected {
+                Some(expected) => {
+                    assert_eq!(rpmdir_of(&root).unwrap(), PathBuf::from(expected), "{name}");
+                }
+                None if name == "none" => {
+                    assert_eq!(
+                        rpmdir_of(&root).unwrap(),
+                        root.join(".build.packages").join("RPMS"),
+                        "{name}"
+                    );
+                }
+                None => {
+                    let err = rpmdir_of(&root).unwrap_err();
+                    assert!(err.to_string().contains("unjudged"), "{name}: {err}");
+                }
+            }
+        }
+        // An overlong non-declaration line is skipped whole,
+        // and the declaration after it still decides; an
+        // overlong declaration is malformed.
+        let root = dir.join("overlong-line");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join(".build.log"),
-            format!("Using BUILD_ROOT=/srv/root\n{filler}\n"),
+            format!("{}\nUsing BUILD_ROOT=/srv/root\n", "y".repeat(64 * 1024)),
         )
         .unwrap();
         assert_eq!(
             rpmdir_of(&root).unwrap(),
             PathBuf::from("/srv/root/.build.packages/RPMS")
         );
-        for (name, log) in [
-            ("late", format!("{filler}\nUsing BUILD_ROOT=/srv/root\n")),
-            ("none", format!("{filler}\n")),
-        ] {
-            let root = dir.join(name);
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(root.join(".build.log"), log).unwrap();
-            let err = rpmdir_of(&root).unwrap_err();
-            assert!(err.to_string().contains("unjudged"), "{name}: {err}");
-        }
+        let root = dir.join("overlong-declaration");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".build.log"),
+            format!("Using BUILD_ROOT=/srv/{}\n", "y".repeat(64 * 1024)),
+        )
+        .unwrap();
+        let err = rpmdir_of(&root).unwrap_err();
+        assert!(err.to_string().contains("malformed"), "{err}");
     }
 
     #[test]
@@ -5476,9 +5906,9 @@ mod tests {
             assert!(err.to_string().contains("unjudged"), "{spelling}: {err}");
             assert!(rpms_in_build_root(&root).is_err(), "{spelling}");
         }
-        // The same spelling landing back inside the root keeps
-        // the fallback: `..` past a missing component is
-        // normalised, not refused outright.
+        // A `..` spelling landing back inside the root is
+        // refused the same way: a declaration carrying `..`
+        // is malformed wherever it lands.
         let dir = test_dir();
         let root = dir.join("root");
         std::fs::create_dir_all(&root).unwrap();
@@ -5487,7 +5917,37 @@ mod tests {
             format!("Using BUILD_ROOT={}/nope/..\n", root.display()),
         )
         .unwrap();
-        assert_eq!(rpmdir_of_or_root(&root).unwrap(), root);
+        assert!(rpmdir_of_or_root(&root).is_err());
+    }
+
+    #[test]
+    fn resolved_inside_root_judges_dotdot_lexically() {
+        // A `..` behind a nonexistent component still escapes:
+        // the remainder past the nearest existing ancestor is
+        // normalised before the containment check, so the
+        // escape is external, while a `..` that stays inside
+        // is inside.
+        let dir = test_dir();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!resolved_inside_root(
+            &root,
+            &root
+                .join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("outside")
+                .join(".build.packages")
+                .join("RPMS")
+        ));
+        assert!(resolved_inside_root(
+            &root,
+            &root
+                .join("nonexistent")
+                .join("..")
+                .join(".build.packages")
+                .join("RPMS")
+        ));
     }
 
     #[test]
@@ -5835,6 +6295,11 @@ mod tests {
             (&b"Utf-8\0"[..], &b"Utf-9\0"[..]),
             (&b"utf8\0"[..], &b"utf9\0"[..]),
             (&b"UTF8\0"[..], &b"UTF9\0"[..]),
+            (&b"utf_8\0"[..], &b"utf_9\0"[..]),
+            (&b"utf 8\0"[..], &b"utf 9\0"[..]),
+            (&b" utf-8 \0"[..], &b" utf-9 \0"[..]),
+            (&b"\"utf-8\"\0"[..], &b"\"utf-9\"\0"[..]),
+            (&b"'utf_8'\0"[..], &b"'utf_9'\0"[..]),
             (&b"latin-1\0"[..], &b"latin-1\0"[..]),
             (&b"utf-8x\0"[..], &b"utf-8x\0"[..]),
             (&b"utf8x\0"[..], &b"utf8x\0"[..]),
@@ -6024,9 +6489,19 @@ mod tests {
 
     #[test]
     fn read_rpm_refuses_an_empty_package_name() {
-        // An empty NAME is no name, the same refusal a missing
-        // or non-UTF-8 name gets: an empty package name would
-        // alias every other empty-named package downstream.
+        // An empty or whitespace-only NAME is no name, the same
+        // refusal a missing or non-UTF-8 name gets: an empty
+        // package name would alias every other empty-named
+        // package downstream.
+        for name in [&b"\0"[..], b" \0", b"\t \0"] {
+            let main = build_header(&[(TAG_NAME, TYPE_STRING, name.to_vec())]);
+            let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(
+                error.to_string().contains("has no package name"),
+                "name {name:?}: {error}"
+            );
+        }
         let main = build_header(&[(TAG_NAME, TYPE_STRING, b"\0".to_vec())]);
         let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
