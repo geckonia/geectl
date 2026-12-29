@@ -17,6 +17,10 @@
 //! rust-service check (a rust build requirement without
 //! `cargo_audit` in `_service` refuses; no `_service`, and
 //! `cargo_vendor` without `update=true`, warn), the
+//! service-mode check (a `_service` mode outside the run
+//! context's allowlist — an absent mode runs server-side —
+//! and a stray generated `_service:*` file refuse, judged
+//! by the listing kind the context names), the
 //! patches-applied check (every defined patch
 //! applied, every applied patch defined), the spec-shape check
 //! (`Name:`/`Version:` shape and the deprecated `rust-packaging`
@@ -100,7 +104,7 @@ use crate::text::has_suffix_ci;
 use crate::version::{Evr, compare_versions, is_evr_part};
 use serde::Serialize;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -322,6 +326,13 @@ pub struct ValidationCtx<'a> {
     /// and allows vs the target, overriding the changelog inputs'
     /// count when set (`--entries` on a filing leaf).
     pub changelog_entries: Option<usize>,
+    /// The `_service` policy the service-mode validator judges
+    /// with: the listing kind and the mode allowlist. `None`
+    /// when the call site names no listing policy — the
+    /// validator then reports itself skipped over a view
+    /// carrying `_service` or generated `_service:*` entries,
+    /// never a silent pass.
+    pub service_policy: Option<ServicePolicy<'a>>,
 }
 
 impl fmt::Debug for ValidationCtx<'_> {
@@ -332,6 +343,7 @@ impl fmt::Debug for ValidationCtx<'_> {
             .field("committed", &self.committed.is_some())
             .field("changelog", &self.changelog)
             .field("changelog_entries", &self.changelog_entries)
+            .field("service_policy", &self.service_policy)
             .finish()
     }
 }
@@ -402,6 +414,7 @@ impl ValidatorRegistry {
                 &ByteContentValidator,
                 &BaselibsValidator,
                 &RustServiceValidator,
+                &ServiceModeValidator,
                 &PatchesAppliedValidator,
                 &SpecShapeValidator,
                 &ForbiddenFilesPathsValidator,
@@ -3493,10 +3506,15 @@ fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) 
     (findings, skipped)
 }
 
-/// One `<service>` of a `_service` file: its name and its
-/// `<param>` name/value pairs, entity-resolved.
+/// One `<service>` of a `_service` file: its name, its `mode`
+/// attribute (`None` when absent — OBS then runs the service
+/// server-side), and its `<param>` name/value pairs,
+/// entity-resolved. Element and attribute names match exactly
+/// and unqualified: a `MODE=` or namespace-qualified attribute
+/// is no mode to OBS, so it is no mode here either.
 struct ServiceEntry {
     name: String,
+    mode: Option<String>,
     params: Vec<(String, String)>,
 }
 
@@ -3725,6 +3743,7 @@ fn parse_service_entries(bytes: &[u8]) -> Result<Vec<ServiceEntry>, String> {
                         };
                         let entry = ServiceEntry {
                             name: service_name.to_string(),
+                            mode: attr(&attrs, "mode").map(str::to_string),
                             params: Vec::new(),
                         };
                         if empty {
@@ -3817,6 +3836,315 @@ impl SourceValidator for RustServiceValidator {
         _ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
         rust_service_outcome(new_files).1
+    }
+}
+
+/// What a listing's `_service:*` entries are. In an OBS
+/// listing (and a local checkout of one) they are the stored
+/// output of the services `_service` defines; in a git tree
+/// any `_service:*` file is generated output committed to the
+/// checkout, defined service or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceListingKind {
+    /// An OBS source listing: generated entries are stored
+    /// service output, judged against the defined services.
+    Obs,
+    /// A git tree listing: generated entries are committed
+    /// files, stray whatever `_service` defines.
+    GitTree,
+}
+
+/// The `_service` modes a submission may carry. Any other
+/// mode — including an absent mode, which runs the service
+/// server-side by default — is declined by Factory's source
+/// check.
+pub const SUBMISSION_SERVICE_MODES: &[&str] = &["localonly", "disabled", "buildtime", "manual"];
+
+/// The consumer policy one `_service` judgement runs under:
+/// the listing kind the generated entries judge by, and the
+/// mode allowlist a service may carry. The grammar — the
+/// `_service` document, the mode token, the generated-entry
+/// naming — is the validator's; which modes a submission may
+/// carry and how stray generated files judge per listing kind
+/// is the consumer's call, named here instead of re-derived
+/// per consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServicePolicy<'a> {
+    /// The listing the generated `_service:*` entries stand in.
+    pub listing: ServiceListingKind,
+    /// The modes a service may carry, or `None` when the
+    /// consumer does not judge modes at all: a devel or home
+    /// listing may legitimately carry server-side services,
+    /// and only a Factory submission declines them. Under an
+    /// allowlist an absent mode is in no list, so it refuses.
+    pub allowed_modes: Option<&'a [&'a str]>,
+}
+
+impl ServicePolicy<'_> {
+    /// The submission policy: the Factory allowlist
+    /// ([`SUBMISSION_SERVICE_MODES`]) over the named listing.
+    pub fn submission(listing: ServiceListingKind) -> Self {
+        ServicePolicy {
+            listing,
+            allowed_modes: Some(SUBMISSION_SERVICE_MODES),
+        }
+    }
+
+    /// The listing-only policy: stray generated files and a
+    /// malformed `_service` judge, modes do not.
+    pub fn listing_only(listing: ServiceListingKind) -> Self {
+        ServicePolicy {
+            listing,
+            allowed_modes: None,
+        }
+    }
+}
+
+/// One service-generated listing entry split into its parts:
+/// `_service:<service>:<file>` is `(service, file)`. Both
+/// fields must stand: `_service::foo` names no service and
+/// `_service:obs_scm:` names no output, so neither is
+/// generated output. The literal generated-entry grammar,
+/// shared by every consumer instead of re-derived per view.
+pub fn generated_service_entry(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("_service:")?;
+    let (service, file) = rest.split_once(':')?;
+    (!service.is_empty() && !file.is_empty()).then_some((service, file))
+}
+
+/// One `_service` listing judgement: the proven findings, the
+/// rules the inputs could not judge (each named — unread
+/// `_service` bytes, a generated entry whose defined services
+/// are unknown), the defined service names (`None` when they
+/// cannot be known — bytes unread or malformed — so dependent
+/// rules read unknown instead of guessing), and every
+/// `cargo_vendor` `update` parameter value, trimmed, in file
+/// order across every such service. Empty findings and empty
+/// unknowns is the only pass.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ServiceJudgement {
+    /// Problems proven on the exact names and bytes read.
+    pub findings: Vec<Finding>,
+    /// Rules that could not run over these inputs, named.
+    pub unknowns: Vec<String>,
+    /// The services `_service` defines, or `None` when unknown.
+    pub defined: Option<BTreeSet<String>>,
+    /// Every `cargo_vendor` `update` parameter value, trimmed.
+    pub cargo_vendor_updates: Vec<String>,
+}
+
+/// Judge one listing's `_service` file and generated entries
+/// under `policy`: each service's mode against the allowlist
+/// (an absent mode runs server-side and refuses), and each
+/// generated `_service:*` entry by listing kind — stored
+/// output of a defined service in an OBS listing, stray
+/// committed output in a git tree. `names` is the raw listing
+/// (generated entries under their `_service:*` names, never
+/// expanded plain); `service_bytes` is the `_service` content
+/// the caller read, `None` when the listing names `_service`
+/// but its bytes were not read — modes and the defined set
+/// then read unknown, never a pass. Bytes for a listing that
+/// names no `_service` judge nothing: the listing is the
+/// evidence, not the caller's read cache. Malformed `_service`
+/// bytes refuse on the exact bytes read, and the defined set
+/// stays unknown beside the refusal: a malformed element
+/// could define a service the well-formed ones do not name.
+/// A listing with no `_service` defines no services, so every
+/// generated entry is stray.
+pub fn judge_service_listing<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    service_bytes: Option<&[u8]>,
+    policy: ServicePolicy<'_>,
+) -> ServiceJudgement {
+    let names: Vec<&str> = names.into_iter().collect();
+    let mut judgement = ServiceJudgement::default();
+    if !names.contains(&"_service") {
+        judgement.defined = Some(BTreeSet::new());
+    } else {
+        match service_bytes {
+            None => {
+                judgement.unknowns.push(
+                    "the _service bytes were not read, so its modes are unjudged".to_string(),
+                );
+            }
+            Some(bytes) => match parse_service_entries(bytes) {
+                Err(reason) => {
+                    judgement.findings.push(Finding::error(
+                        "service-file-malformed",
+                        format!("_service is not a well-formed services document: {reason}"),
+                    ));
+                }
+                Ok(services) => {
+                    let mut defined = BTreeSet::new();
+                    for service in &services {
+                        defined.insert(service.name.clone());
+                        if service.name == "cargo_vendor" {
+                            // Every update parameter of every
+                            // cargo_vendor service, in file
+                            // order: an empty value is a set
+                            // parameter that is not true, never
+                            // an absent (default-true) one.
+                            judgement.cargo_vendor_updates.extend(
+                                service
+                                    .params
+                                    .iter()
+                                    .filter(|(name, _)| name == "update")
+                                    .map(|(_, value)| value.trim().to_string()),
+                            );
+                        }
+                        if let Some(allowed) = policy.allowed_modes {
+                            let allowance = if allowed.is_empty() {
+                                "no modes are allowed in a submission".to_string()
+                            } else {
+                                format!("only {} are allowed in a submission", allowed.join(", "))
+                            };
+                            match &service.mode {
+                                Some(mode) if allowed.contains(&mode.as_str()) => {}
+                                Some(mode) => judgement.findings.push(Finding::error(
+                                    "service-mode-not-allowed",
+                                    format!(
+                                        "service {} runs with mode {:?}; {allowance}",
+                                        echo_spec_token(&service.name),
+                                        echo_spec_token(mode)
+                                    ),
+                                )),
+                                None => judgement.findings.push(Finding::error(
+                                    "service-mode-not-allowed",
+                                    format!(
+                                        "service {} names no mode, so it runs server-side by default; {allowance}",
+                                        echo_spec_token(&service.name)
+                                    ),
+                                )),
+                            }
+                        }
+                    }
+                    judgement.defined = Some(defined);
+                }
+            },
+        }
+    }
+    // Stray generated files, by listing kind. A git tree
+    // proves every generated entry stray whatever `_service`
+    // defines or fails to define; an OBS listing judges each
+    // entry against the defined set, and an unknown defined
+    // set leaves the entries unjudged, never passed.
+    // One voice per distinct generated entry: a view carrying
+    // a name twice proves one stray file, not two.
+    let mut seen_generated: HashSet<&str> = HashSet::new();
+    let generated: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with("_service:") && seen_generated.insert(name))
+        .collect();
+    if policy.listing == ServiceListingKind::GitTree {
+        for name in generated {
+            judgement.findings.push(Finding::error(
+                "generated-service-file-stray",
+                format!("{name} is a generated _service file committed to the checkout"),
+            ));
+        }
+        judgement.findings = dedupe_findings(judgement.findings);
+        return judgement;
+    }
+    if generated.is_empty() {
+        judgement.findings = dedupe_findings(judgement.findings);
+        return judgement;
+    }
+    let Some(defined) = &judgement.defined else {
+        judgement.unknowns.push(
+            "generated _service:* files are present but the defined services are unknown"
+                .to_string(),
+        );
+        return judgement;
+    };
+    for name in generated {
+        match generated_service_entry(name) {
+            Some((service, _file)) => {
+                if !defined.contains(service) {
+                    judgement.findings.push(Finding::error(
+                        "generated-service-file-stray",
+                        format!(
+                            "{name} is generated output of service {}, which _service does not define",
+                            echo_spec_token(service)
+                        ),
+                    ));
+                }
+            }
+            None => judgement.findings.push(Finding::error(
+                "generated-service-file-stray",
+                format!("{name} is a generated _service file naming no service output"),
+            )),
+        }
+    }
+    judgement.findings = dedupe_findings(judgement.findings);
+    judgement
+}
+
+/// The `_service` mode and stray-generated-file check: every
+/// service mode outside the run context's allowlist — an
+/// absent mode runs server-side — and every stray generated
+/// `_service:*` file for the context's listing kind refuses,
+/// through [`judge_service_listing`] over the view's raw
+/// names and `_service` bytes. A view carrying `_service`
+/// without bytes, and generated entries whose defined
+/// services are unknown, report skipped; a run context naming
+/// no service policy reports skipped over a view carrying
+/// `_service` or generated entries. Never a silent pass.
+pub struct ServiceModeValidator;
+
+/// One service-mode outcome: findings and skipped reasons, the
+/// shared walk behind `validate` and `skipped`.
+fn service_mode_outcome(
+    view: &EffectivePackage,
+    ctx: ValidationCtx<'_>,
+) -> (Vec<Finding>, Vec<String>) {
+    let relevant = view.has_service_file()
+        || view
+            .names()
+            .iter()
+            .any(|name| name.starts_with("_service:"));
+    let Some(policy) = ctx.service_policy else {
+        if relevant {
+            return (
+                Vec::new(),
+                vec![
+                    "skipped: service-mode: no service listing policy in the run context, so the registry arm did not judge _service modes or generated _service:* files"
+                        .to_string(),
+                ],
+            );
+        }
+        return (Vec::new(), Vec::new());
+    };
+    let judgement = judge_service_listing(view.names(), view.file_bytes("_service"), policy);
+    let skipped = judgement
+        .unknowns
+        .iter()
+        .map(|unknown| format!("skipped: service-mode: {unknown}"))
+        .collect();
+    (judgement.findings, skipped)
+}
+
+impl SourceValidator for ServiceModeValidator {
+    fn name(&self) -> &'static str {
+        "service-mode"
+    }
+
+    fn validate(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+    ) -> Vec<Finding> {
+        service_mode_outcome(new_files, ctx).0
+    }
+
+    fn skipped(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+    ) -> Vec<String> {
+        service_mode_outcome(new_files, ctx).1
     }
 }
 
@@ -21053,5 +21381,323 @@ mod baselibs_rust_tests {
         let (findings, skipped) = rust(SPEC, Some(Some(b"not xml")));
         assert!(findings.is_empty(), "{findings:?}");
         assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    fn service_judgement(
+        names: &[&str],
+        bytes: Option<&[u8]>,
+        listing: ServiceListingKind,
+    ) -> ServiceJudgement {
+        judge_service_listing(
+            names.iter().copied(),
+            bytes,
+            ServicePolicy::submission(listing),
+        )
+    }
+
+    #[test]
+    fn service_modes_allowed_pass_and_server_side_refuses() {
+        for mode in SUBMISSION_SERVICE_MODES {
+            let bytes = format!("<services><service name=\"tar_scm\" mode=\"{mode}\"/></services>");
+            let judgement = service_judgement(
+                &["_service"],
+                Some(bytes.as_bytes()),
+                ServiceListingKind::Obs,
+            );
+            assert_eq!(judgement.findings, Vec::new(), "{mode}: {judgement:?}");
+            assert!(judgement.unknowns.is_empty(), "{mode}: {judgement:?}");
+            assert_eq!(
+                judgement.defined,
+                Some(BTreeSet::from(["tar_scm".to_string()]))
+            );
+        }
+        // Absent mode runs server-side; default/serveronly/
+        // trylocal and a case variant are outside the
+        // allowlist; MODE= is no mode to OBS.
+        for service in [
+            "<service name=\"tar_scm\"/>",
+            "<service name=\"tar_scm\" mode=\"default\"/>",
+            "<service name=\"tar_scm\" mode=\"serveronly\"/>",
+            "<service name=\"tar_scm\" mode=\"trylocal\"/>",
+            "<service name=\"tar_scm\" mode=\"Manual\"/>",
+            "<service name=\"tar_scm\" MODE=\"manual\"/>",
+            "<service name=\"tar_scm\" mode=\"\"/>",
+        ] {
+            let bytes = format!("<services>{service}</services>");
+            let judgement = service_judgement(
+                &["_service"],
+                Some(bytes.as_bytes()),
+                ServiceListingKind::Obs,
+            );
+            assert_eq!(judgement.findings.len(), 1, "{service}: {judgement:?}");
+            assert_eq!(judgement.findings[0].rule, "service-mode-not-allowed");
+            assert_eq!(judgement.findings[0].severity, Severity::Error);
+            assert!(judgement.unknowns.is_empty(), "{service}: {judgement:?}");
+        }
+    }
+
+    #[test]
+    fn service_stray_generated_files_judge_by_listing_kind() {
+        let bytes = b"<services><service name=\"download_files\" mode=\"manual\"/></services>";
+        // Defined output in an OBS listing passes.
+        let judgement = service_judgement(
+            &["_service", "_service:download_files:foo.tar.gz"],
+            Some(bytes),
+            ServiceListingKind::Obs,
+        );
+        assert_eq!(
+            judgement,
+            ServiceJudgement {
+                defined: Some(BTreeSet::from(["download_files".to_string()])),
+                ..ServiceJudgement::default()
+            }
+        );
+        // Undefined, malformed, and no-_service entries stray.
+        for (names, bytes) in [
+            (
+                vec!["_service", "_service:obs_scm:foo.tar.gz"],
+                Some(&bytes[..]),
+            ),
+            (
+                vec!["_service", "_service:download_files"],
+                Some(&bytes[..]),
+            ),
+            (vec!["_service", "_service::foo.tar.gz"], Some(&bytes[..])),
+            (
+                vec!["_service", "_service:download_files:"],
+                Some(&bytes[..]),
+            ),
+            (vec!["_service:tar_scm:foo.tar.gz"], None),
+        ] {
+            let judgement = service_judgement(&names, bytes, ServiceListingKind::Obs);
+            assert_eq!(judgement.findings.len(), 1, "{names:?}: {judgement:?}");
+            assert_eq!(
+                judgement.findings[0].rule, "generated-service-file-stray",
+                "{names:?}"
+            );
+        }
+        // In a git tree even defined output is committed
+        // generated output and refuses.
+        let judgement = service_judgement(
+            &["_service", "_service:download_files:foo.tar.gz"],
+            Some(bytes),
+            ServiceListingKind::GitTree,
+        );
+        assert_eq!(judgement.findings.len(), 1, "{judgement:?}");
+        assert_eq!(judgement.findings[0].rule, "generated-service-file-stray");
+    }
+
+    #[test]
+    fn service_unread_or_malformed_never_passes() {
+        // Bytes unread: modes and the generated entries are
+        // unknown, the defined set unknown.
+        let judgement = service_judgement(
+            &["_service", "_service:tar_scm:foo.tar.gz"],
+            None,
+            ServiceListingKind::Obs,
+        );
+        assert!(judgement.findings.is_empty(), "{judgement:?}");
+        assert_eq!(judgement.unknowns.len(), 2, "{judgement:?}");
+        assert_eq!(judgement.defined, None);
+        // Malformed bytes refuse; the defined set stays
+        // unknown beside the refusal and the generated entry
+        // is unjudged, never passed or proven stray.
+        for bytes in [
+            &b""[..],
+            b"<services><service",
+            b"<services><service name=\"a\" mode=\"manual\"/><bogus/></services>",
+            b"<services><service mode=\"manual\"/></services>",
+            b"<services><service name=\"a\" mode=\"manual\" mode=\"localonly\"/></services>",
+            b"<!DOCTYPE services><services/>",
+            b"<notservices/>",
+        ] {
+            let judgement = service_judgement(
+                &["_service", "_service:tar_scm:foo.tar.gz"],
+                Some(bytes),
+                ServiceListingKind::Obs,
+            );
+            assert_eq!(judgement.findings.len(), 1, "{bytes:?}: {judgement:?}");
+            assert_eq!(judgement.findings[0].rule, "service-file-malformed");
+            assert_eq!(judgement.unknowns.len(), 1, "{bytes:?}: {judgement:?}");
+            assert_eq!(judgement.defined, None);
+        }
+        // A commented-out service defines nothing.
+        let judgement = service_judgement(
+            &["_service", "_service:tar_scm:foo.tar.gz"],
+            Some(b"<services><!-- <service name=\"tar_scm\" mode=\"manual\"/> --></services>"),
+            ServiceListingKind::Obs,
+        );
+        assert_eq!(judgement.findings.len(), 1, "{judgement:?}");
+        assert_eq!(judgement.findings[0].rule, "generated-service-file-stray");
+        // A git tree proves stray beside unread bytes: the
+        // stray finding stands and the modes stay unknown.
+        let judgement = service_judgement(
+            &["_service", "_service:tar_scm:foo.tar.gz"],
+            None,
+            ServiceListingKind::GitTree,
+        );
+        assert_eq!(judgement.findings.len(), 1, "{judgement:?}");
+        assert_eq!(judgement.findings[0].rule, "generated-service-file-stray");
+        assert_eq!(judgement.unknowns.len(), 1, "{judgement:?}");
+    }
+
+    #[test]
+    fn service_policy_allowlist_is_the_consumers() {
+        // A consumer allowlist narrower than the submission
+        // one refuses a submission-allowed mode, and the
+        // message names the consumer's list.
+        let judgement = judge_service_listing(
+            ["_service"],
+            Some(b"<services><service name=\"tar_scm\" mode=\"manual\"/></services>"),
+            ServicePolicy {
+                listing: ServiceListingKind::Obs,
+                allowed_modes: Some(&["localonly"]),
+            },
+        );
+        assert_eq!(judgement.findings.len(), 1, "{judgement:?}");
+        assert!(
+            judgement.findings[0]
+                .message
+                .contains("only localonly are allowed"),
+            "{judgement:?}"
+        );
+    }
+
+    #[test]
+    fn service_cargo_vendor_updates_collect_in_order() {
+        let judgement = service_judgement(
+            &["_service"],
+            Some(b"<services><service name=\"cargo_vendor\" mode=\"manual\"><param name=\"update\"> true </param><param name=\"other\">x</param></service><service name=\"cargo_vendor\" mode=\"manual\"><param name=\"update\"/></service></services>"),
+            ServiceListingKind::Obs,
+        );
+        assert!(judgement.findings.is_empty(), "{judgement:?}");
+        assert_eq!(judgement.cargo_vendor_updates, vec!["true", ""]);
+    }
+
+    #[test]
+    fn generated_service_entry_requires_service_and_file() {
+        assert_eq!(
+            generated_service_entry("_service:obs_scm:foo.spec"),
+            Some(("obs_scm", "foo.spec"))
+        );
+        assert_eq!(generated_service_entry("_service::foo.spec"), None);
+        assert_eq!(generated_service_entry("_service:obs_scm:"), None);
+        assert_eq!(generated_service_entry("_service:obs_scm"), None);
+        assert_eq!(generated_service_entry("foo.spec"), None);
+        // The file part may carry further colons.
+        assert_eq!(
+            generated_service_entry("_service:obs_scm:foo:bar"),
+            Some(("obs_scm", "foo:bar"))
+        );
+    }
+
+    #[test]
+    fn service_mode_validator_skips_without_policy_or_bytes() {
+        let package = view(
+            &[("foo.spec", SPEC), ("_service", "")],
+            &[(
+                "_service",
+                b"<services><service name=\"tar_scm\"/></services>".as_slice(),
+            )],
+        );
+        // No policy in the context: skipped, never a pass,
+        // over a view carrying _service.
+        assert!(
+            ServiceModeValidator
+                .validate(&package, None, ValidationCtx::default())
+                .is_empty()
+        );
+        let skipped = ServiceModeValidator.skipped(&package, None, ValidationCtx::default());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].starts_with("skipped: service-mode:"),
+            "{skipped:?}"
+        );
+        // With the submission policy the absent mode refuses.
+        let ctx = ValidationCtx {
+            service_policy: Some(ServicePolicy::submission(ServiceListingKind::Obs)),
+            ..ValidationCtx::default()
+        };
+        let findings = ServiceModeValidator.validate(&package, None, ctx);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "service-mode-not-allowed");
+        assert!(ServiceModeValidator.skipped(&package, None, ctx).is_empty());
+        // No _service and no generated entries: nothing to
+        // judge, no skip even without a policy.
+        let package = view(&[("foo.spec", SPEC)], &[]);
+        assert!(
+            ServiceModeValidator
+                .skipped(&package, None, ValidationCtx::default())
+                .is_empty()
+        );
+        // _service present without bytes under a policy:
+        // skipped, never clean.
+        let package = view(&[("foo.spec", SPEC), ("_service", "")], &[]);
+        assert!(
+            ServiceModeValidator
+                .validate(&package, None, ctx)
+                .is_empty()
+        );
+        let skipped = ServiceModeValidator.skipped(&package, None, ctx);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("not read"), "{skipped:?}");
+    }
+
+    #[test]
+    fn service_listing_only_policy_leaves_modes_unjudged() {
+        // A devel listing may carry server-side services: an
+        // absent mode and trylocal pass the mode rule, while
+        // stray and malformed still refuse.
+        let policy = ServicePolicy::listing_only(ServiceListingKind::Obs);
+        for bytes in [
+            &b"<services><service name=\"tar_scm\"/></services>"[..],
+            b"<services><service name=\"tar_scm\" mode=\"trylocal\"/></services>",
+        ] {
+            let judgement = judge_service_listing(["_service"], Some(bytes), policy);
+            assert!(judgement.findings.is_empty(), "{judgement:?}");
+            assert!(judgement.unknowns.is_empty(), "{judgement:?}");
+        }
+        let judgement = judge_service_listing(
+            ["_service", "_service:other:foo.tar.gz"],
+            Some(b"<services><service name=\"tar_scm\"/></services>"),
+            policy,
+        );
+        assert_eq!(judgement.findings.len(), 1, "{judgement:?}");
+        assert_eq!(judgement.findings[0].rule, "generated-service-file-stray");
+        let judgement = judge_service_listing(["_service"], Some(b"not xml"), policy);
+        assert_eq!(judgement.findings.len(), 1, "{judgement:?}");
+        assert_eq!(judgement.findings[0].rule, "service-file-malformed");
+    }
+
+    #[test]
+    fn service_judgement_dedupes_findings_and_names_empty_allowlist() {
+        // The same bad service defined twice and the same
+        // stray entry listed twice report once each.
+        let judgement = service_judgement(
+            &[
+                "_service",
+                "_service:other:foo.tar.gz",
+                "_service:other:foo.tar.gz",
+            ],
+            Some(b"<services><service name=\"tar_scm\"/><service name=\"tar_scm\"/></services>"),
+            ServiceListingKind::Obs,
+        );
+        assert_eq!(judgement.findings.len(), 2, "{judgement:?}");
+        // An empty allowlist refuses every mode and says so.
+        let judgement = judge_service_listing(
+            ["_service"],
+            Some(b"<services><service name=\"tar_scm\" mode=\"manual\"/></services>"),
+            ServicePolicy {
+                listing: ServiceListingKind::Obs,
+                allowed_modes: Some(&[]),
+            },
+        );
+        assert_eq!(judgement.findings.len(), 1, "{judgement:?}");
+        assert!(
+            judgement.findings[0]
+                .message
+                .contains("no modes are allowed"),
+            "{judgement:?}"
+        );
     }
 }

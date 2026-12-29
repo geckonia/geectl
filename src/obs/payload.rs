@@ -37,9 +37,9 @@ use crate::spec::{SpecInfo, parse_spec};
 use crate::text::has_suffix_ci;
 use crate::validators::{
     EffectivePackage, Finding, ListingCommitted, MAX_REMOTE_BYTE_BYTES, MAX_REMOTE_BYTE_FILES,
-    MAX_VALIDATOR_FILE_BYTES, RetainedByteBudget, ValidationCtx, ValidatorRegistry,
-    ValidatorReport, has_pending_url_downloads, is_byte_judged_file, partition_findings,
-    signed_payload_names, target_kind_for,
+    MAX_VALIDATOR_FILE_BYTES, RetainedByteBudget, ServiceListingKind, ServicePolicy, TargetKind,
+    ValidationCtx, ValidatorRegistry, ValidatorReport, has_pending_url_downloads,
+    is_byte_judged_file, partition_findings, signed_payload_names, target_kind_for,
 };
 use crate::xml::find_tag_end;
 use crate::xml::xml_escape;
@@ -7205,6 +7205,18 @@ impl<'a> SrFiling<'a> {
                 .as_ref()
                 .map(|v| v.submission_downloader()),
             committed: Some(&committed),
+            // The filing view is the OBS source listing:
+            // generated entries are stored service output. The
+            // submission allowlist judges only a Factory
+            // target; a devel filing may carry server-side
+            // services.
+            service_policy: Some(
+                if target_kind_for(&payload.target_project) == TargetKind::Tumbleweed {
+                    ServicePolicy::submission(ServiceListingKind::Obs)
+                } else {
+                    ServicePolicy::listing_only(ServiceListingKind::Obs)
+                },
+            ),
             ..ValidationCtx::default()
         };
         let (mut errors, mut warnings) =

@@ -36,8 +36,8 @@ pub use crate::pull_request_handle::{
 };
 use crate::text::has_visible_content;
 use crate::validators::{
-    CommittedFiles, Finding, ValidationCtx, ValidatorRegistry, ValidatorReport, partition_findings,
-    target_kind_for,
+    CommittedFiles, Finding, ServiceListingKind, ServicePolicy, TargetKind, ValidationCtx,
+    ValidatorRegistry, ValidatorReport, partition_findings, target_kind_for,
 };
 use crate::working_copy::{
     Backend, GitTargetVerification, GiteaAuth, WorkingCopy, current_branch, origin_repo,
@@ -3300,6 +3300,20 @@ impl<'a> PullRequestClient<'a> {
             target_kind: target.as_ref().map(|(project, _)| target_kind_for(project)),
             downloader: None,
             committed: Some(&head_view.committed as &(dyn CommittedFiles + Send + Sync)),
+            // The head view is a git tree: a generated
+            // `_service:*` file there is committed output. The
+            // submission allowlist judges only a Factory
+            // target; an unresolved or devel target judges the
+            // stray rule alone.
+            service_policy: Some(
+                if target.as_ref().map(|(project, _)| target_kind_for(project))
+                    == Some(TargetKind::Tumbleweed)
+                {
+                    ServicePolicy::submission(ServiceListingKind::GitTree)
+                } else {
+                    ServicePolicy::listing_only(ServiceListingKind::GitTree)
+                },
+            ),
             ..ValidationCtx::default()
         };
         // A base tree with no files is a first submission: the

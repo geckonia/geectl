@@ -150,7 +150,10 @@ pub enum PullRequestCommand {
     /// source-vs-base validator registry: the head tree against
     /// the base tree. Copyright, changelog, source-files,
     /// patches-applied, spec-shape, and forbidden-files-paths
-    /// run fully; byte-content, baselibs, and rust-service
+    /// run fully; byte-content, baselibs, rust-service, and
+    /// service-mode (modes against the submission allowlist
+    /// for a Factory target, generated `_service:*` files
+    /// stray in a git tree)
     /// judge the head bytes the tree view carries;
     /// version-downgrade judges the full EVR against the base
     /// tree on every target kind;
