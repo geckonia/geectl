@@ -499,7 +499,12 @@ impl<'a> Parser<'a> {
 /// (`postscriptdriver(vendor;model;)`), `@` locale
 /// modifiers, and at most one nested group, closing the
 /// content (`bundled(golang(example.com/pkg))`); separators
-/// do not repeat or sit adjacent, `::` aside. An empty
+/// do not repeat or sit adjacent, `::` aside. Three
+/// recorded generator shapes carry their own group grammar,
+/// scoped to their base: modalias wildcards
+/// (`modalias(pci:v*d*sv*sd*bc*sc*i*)`), a scoped npm name
+/// (`npm(@scope/pkg)`), and PEP 508 extras on a python dist
+/// provide (`python3dist(requests[security])`). An empty
 /// group is the recorded form alone (`application()`,
 /// `metainfo()`) or as the soname marker before `(64bit)`
 /// (`libfoo.so.1()(64bit)`,
@@ -539,12 +544,77 @@ fn valid_capability_name(name: &str) -> bool {
         // set.
         c.is_alphanumeric() || "-._+~:;/=@'\\".contains(c)
     }
+    /// A scoped npm group: `@scope/pkg`, each side a plain
+    /// npm name segment.
+    fn valid_scoped_npm(content: &str) -> bool {
+        fn segment(text: &str) -> bool {
+            !text.is_empty()
+                && text
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
+        }
+        match content
+            .strip_prefix('@')
+            .and_then(|rest| rest.split_once('/'))
+        {
+            Some((scope, pkg)) => segment(scope) && segment(pkg),
+            None => false,
+        }
+    }
+    /// A python dist extras group: `name[extra,extra]`, the
+    /// PEP 508 extras spelling the dist generators record.
+    fn valid_python_extras(content: &str) -> bool {
+        fn segment(text: &str) -> bool {
+            !text.is_empty()
+                && text
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+        }
+        match content.split_once('[') {
+            Some((name, rest)) => match rest.strip_suffix(']') {
+                Some(extras) => segment(name) && extras.split(',').all(segment),
+                None => false,
+            },
+            None => false,
+        }
+    }
+    /// Whether the base is a python dist generator base:
+    /// `python3dist`, `python3.11dist`, and their kin.
+    fn python_dist_base(base: &str) -> bool {
+        match base
+            .strip_prefix("python")
+            .and_then(|rest| rest.strip_suffix("dist"))
+        {
+            Some(version) => {
+                version.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    && version.chars().next().is_none_or(|c| c.is_ascii_digit())
+            }
+            None => false,
+        }
+    }
     /// One group's content: nonempty, recorded separator
     /// characters only, separators never repeated or
     /// adjacent (`::` aside), at most one nested group and
     /// it closes the content with alphanumeric content of
-    /// its own, and no empty nested group.
-    fn valid_group(content: &str) -> bool {
+    /// its own, and no empty nested group. The modalias,
+    /// scoped-npm, and python-extras shapes judge by their
+    /// own group grammar, scoped to their base.
+    fn valid_group(content: &str, base: &str) -> bool {
+        if base == "npm" && content.starts_with('@') {
+            return valid_scoped_npm(content);
+        }
+        if python_dist_base(base) && content.contains('[') {
+            return valid_python_extras(content);
+        }
+        let modalias = base == "modalias";
         fn separator(c: char) -> bool {
             matches!(c, ':' | '/' | ';' | '=' | '@')
         }
@@ -573,10 +643,9 @@ fn valid_capability_name(name: &str) -> bool {
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_alphanumeric() || matches!(c, ':' | '_'))
-            || !content
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_alphanumeric() || matches!(c, ';' | ')' | '+' | ':'))
+            || !content.chars().last().is_some_and(|c| {
+                c.is_alphanumeric() || matches!(c, ';' | ')' | '+' | ':') || (modalias && c == '*')
+            })
         {
             return false;
         }
@@ -599,7 +668,7 @@ fn valid_capability_name(name: &str) -> bool {
                         return false;
                     }
                 }
-                _ if group_charset(c) => {}
+                _ if group_charset(c) || (modalias && c == '*') => {}
                 _ => return false,
             }
             previous = c;
@@ -660,11 +729,14 @@ fn valid_capability_name(name: &str) -> bool {
         return false;
     }
     match groups.as_slice() {
-        [only] => only.is_empty() || valid_group(only),
+        [only] => only.is_empty() || valid_group(only, base),
         [first, second] => {
-            (valid_group(first) || (first.is_empty() && *second == "64bit")) && valid_group(second)
+            (valid_group(first, base) || (first.is_empty() && *second == "64bit"))
+                && valid_group(second, base)
         }
-        [first, second, third] => valid_group(first) && second.is_empty() && *third == "64bit",
+        [first, second, third] => {
+            valid_group(first, base) && second.is_empty() && *third == "64bit"
+        }
         _ => false,
     }
 }
@@ -737,6 +809,13 @@ mod tests {
             "postscriptdriver(vendor;model;)",
             "gstreamer1(element-x)()(64bit)",
             "libfoo.so.1(GLIBC_2.2.5)(64bit)",
+            "modalias(pci:v00008086d00001234sv*sd*bc03sc*i*)",
+            "modalias(usb:v*p*d*dc*dsc*dp*ic*isc*ip*in*)",
+            "npm(@scope/pkg)",
+            "npm(@scope/pkg-name)",
+            "python3.11dist(requests[security])",
+            "python3dist(foo[bar,baz])",
+            "python3dist(requests)",
         ] {
             let parsed = Capability::parse(text).expect(text);
             assert_eq!(parsed.name, text);
@@ -813,6 +892,18 @@ mod tests {
             "foo(a;;b)",
             "foo(:=aa)",
             "foo(a:=b)",
+            "foo(a*b)",
+            "modalias(*)",
+            "npm(@scope)",
+            "npm(@/pkg)",
+            "npm(@scope/)",
+            "npm(@scope/pkg/extra)",
+            "foo(@scope/pkg)",
+            "python3dist(foo[])",
+            "python3dist(foo[bar,])",
+            "python3dist(foo[bar]baz)",
+            "python3dist([bar])",
+            "foo(bar[baz])",
         ] {
             assert_eq!(Capability::parse(text), None, "{text:?}");
         }
