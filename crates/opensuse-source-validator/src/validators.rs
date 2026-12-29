@@ -188,12 +188,17 @@ impl Finding {
     }
 
     /// The one-line rendering: `severity: rule: message`.
+    /// The message is untrusted text (file names, spec
+    /// tokens) and the rendering is printed raw downstream,
+    /// so terminal and bidi controls strip and line breaks
+    /// flatten here, at the library surface, not only in
+    /// the shipped binaries.
     pub fn render(&self) -> String {
         format!(
             "{}: {}: {}",
             self.severity.as_str(),
             self.rule,
-            self.message
+            crate::support::flatten_one_line(&self.message)
         )
     }
 }
@@ -566,10 +571,23 @@ pub struct EffectivePackage {
 }
 
 impl fmt::Debug for EffectivePackage {
+    /// Names and lengths only: file content and raw bytes
+    /// (spec text, keyring and signature material) never
+    /// reach a debug log through the view.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let files: Vec<(String, usize)> = self
+            .files
+            .iter()
+            .map(|(name, content)| (crate::support::strip_terminal_controls(name), content.len()))
+            .collect();
+        let bytes: Vec<(String, usize)> = self
+            .bytes
+            .iter()
+            .map(|(name, bytes)| (crate::support::strip_terminal_controls(name), bytes.len()))
+            .collect();
         f.debug_struct("EffectivePackage")
-            .field("files", &self.files)
-            .field("bytes", &self.bytes)
+            .field("files", &files)
+            .field("bytes", &bytes)
             .finish_non_exhaustive()
     }
 }
@@ -1052,8 +1070,9 @@ fn first_token(line: &str) -> &str {
 
 /// Whether a package file name is invalid: shell metacharacters
 /// (including glob, brace, escape, comment, and history forms),
-/// control characters, whitespace, a path separator, or a
-/// leading `-` an argument parser would read as a flag. The
+/// control characters, terminal and bidi format characters,
+/// whitespace, a path separator, or a leading `-` an
+/// argument parser would read as a flag. The
 /// server source validator refuses the same set. One judgement
 /// for the registry and the `check source-files` leaf, so the
 /// leaf cannot pass a name the registry refuses. Doc-hidden
@@ -1067,6 +1086,7 @@ pub fn invalid_filename(name: &str) -> bool {
         || name.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
+                || !crate::support::is_terminal_safe(c)
                 || matches!(
                     c,
                     '[' | ']'
@@ -14044,6 +14064,36 @@ mod tests {
             finding.render(),
             "warning: copyright-holder-removed: dropped"
         );
+        // Untrusted text in a message renders on one line
+        // with terminal and bidi controls stripped: the
+        // library rendering is printed raw downstream.
+        let finding = Finding::error(
+            "source-file-unreferenced",
+            "evil\u{202e}gpj.tar.gz\u{1b}[31m is not referenced\nsecond line".to_string(),
+        );
+        let rendered = finding.render();
+        assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(!rendered.contains('\n'), "{rendered:?}");
+        assert!(rendered.contains("gpj.tar.gz"), "{rendered:?}");
+    }
+
+    #[test]
+    fn effective_package_debug_redacts_content_and_bytes() {
+        let view = EffectivePackage::new(vec![
+            (
+                "foo.spec".to_string(),
+                "Name: secret-content-marker\n".to_string(),
+            ),
+            ("foo.keyring".to_string(), String::new()),
+        ])
+        .with_file_bytes([("foo.keyring".to_string(), b"keyring-bytes-marker".to_vec())]);
+        let debug = format!("{view:?}");
+        assert!(debug.contains("foo.spec"), "{debug}");
+        assert!(debug.contains("foo.keyring"), "{debug}");
+        assert!(!debug.contains("secret-content-marker"), "{debug}");
+        assert!(!debug.contains("keyring-bytes-marker"), "{debug}");
+        assert!(!debug.contains("107, 101, 121"), "{debug}");
     }
 
     #[test]
@@ -19606,6 +19656,8 @@ mod tests {
             "a!b",
             "a/b",
             "a\u{1b}b",
+            "evil\u{202e}gpj.tar.gz",
+            "a\u{200b}b.tar.gz",
         ] {
             let rules = shape_rules(
                 "Name: foo\nVersion: 1.0\nSource0: foo.tar.gz\n",
