@@ -6,7 +6,7 @@ use super::MaintenanceBranchOptions;
 use super::MaintenanceBranchResult;
 use super::MaintenanceIncidentResult;
 use super::ObsClient;
-use super::branch::{BranchPostOutcome, BranchTargetProbe};
+use super::branch::{BranchPostOutcome, BranchTargetProbe, clean_result_name};
 use super::common::map_maintenance_permission_denied;
 use super::find_element_tag;
 use super::parse_status_ok;
@@ -477,27 +477,23 @@ pub(crate) fn parse_maintenance_branch_result(body: &str) -> Option<MaintenanceB
     let mut source_project = None;
     let mut source_package = None;
     for (name, value) in status_data_rows(body)? {
-        if !value.is_empty() {
-            match name.as_str() {
-                "target_project" => target_project = Some(value),
-                "target_package" => target_package = Some(value),
-                "project" => source_project = Some(value),
-                "package" => source_package = Some(value),
-                _ => {}
-            }
+        // First non-empty row wins, like `status_data`; every
+        // name is trimmed, entity-unescaped, and validated
+        // before it is stored — a padded or encoded name failing
+        // validation after the branch landed would invite a
+        // duplicate on retry.
+        let slot = match name.as_str() {
+            "target_project" => &mut target_project,
+            "target_package" => &mut target_package,
+            "project" => &mut source_project,
+            "package" => &mut source_package,
+            _ => continue,
+        };
+        if slot.is_none() && !value.trim().is_empty() {
+            *slot = Some(clean_result_name(value)?);
         }
     }
-    // Every network name is validated before it is stored: an invalid
-    // name from the server is a malformed response, not a result to
-    // hand back.
     let target_project = target_project?;
-    if !valid_obs_name(&target_project)
-        || !target_package.as_deref().is_none_or(valid_obs_name)
-        || !source_project.as_deref().is_none_or(valid_obs_name)
-        || !source_package.as_deref().is_none_or(valid_obs_name)
-    {
-        return None;
-    }
     Some(MaintenanceBranchResult {
         target_project,
         target_package,
@@ -519,22 +515,17 @@ pub(crate) fn parse_create_maintenance_incident_result(
 ) -> Option<MaintenanceIncidentResult> {
     let mut target_project = None;
     for (name, value) in status_data_rows(body)? {
-        // osc strips the value: a padded response still parses.
-        // Without the trim a padded value fails validation after
-        // the server already created the incident, and a retry
-        // would open a duplicate.
-        let value = value.trim();
-        if !value.is_empty() && name.as_str() == "targetproject" {
-            target_project = Some(value.to_string());
+        // First non-empty row wins, like `status_data`. The
+        // value is trimmed, entity-unescaped, and validated: a
+        // padded or encoded name failing validation after the
+        // server already created the incident would invite a
+        // duplicate on retry.
+        if target_project.is_none() && name.as_str() == "targetproject" && !value.trim().is_empty()
+        {
+            target_project = Some(clean_result_name(value)?);
         }
     }
-    // Every network name is validated before it is stored: an invalid
-    // name from the server is a malformed response, not a result to
-    // hand back.
     let target_project = target_project?;
-    if !valid_obs_name(&target_project) {
-        return None;
-    }
     // The caller fills in `project` (the maintenance project the
     // incident was opened in); the parser only reads the incident
     // project from the response.
@@ -1106,7 +1097,10 @@ impl<'a> ObsClient<'a> {
     /// (`force=1`). A single existing patchinfo without `force`
     /// is AlreadyExists; several is InvalidInput (update one
     /// explicitly). The post-create re-list reports the one
-    /// match; zero or several is a server error. Ordering:
+    /// match; zero or several is a server error carrying the
+    /// creation-proven signal, like a failed re-list. An
+    /// ambiguous create POST names that it may have applied.
+    /// Ordering:
     /// name, patchinfo-project scope, dry-run plan (zero I/O — not even
     /// the package list), credentials, credentialed probe, POST.
     /// Requires credentials; the probe reads the credentialed
@@ -1160,8 +1154,24 @@ impl<'a> ObsClient<'a> {
             query.push(("force", "1"));
         }
         let url = build_url(&self.base, &["source", project], &query);
-        self.http.post(&url, "", &self.credentials)?;
-        let after = patchinfo_matches(&self.list_packages(project)?);
+        self.http.post(&url, "", &self.credentials).map_err(|err| {
+            if err.may_have_applied() {
+                err.with_context(format!(
+                    "creating the patchinfo in {project} may have applied; a retry without --force may meet the patchinfo already existing"
+                ))
+            } else {
+                err
+            }
+        })?;
+        // The create POST landed: a re-list failure or a
+        // surprising match count reports the creation as proven,
+        // so the patchinfo existing on a retry is explained.
+        let after = patchinfo_matches(&self.list_packages(project).map_err(|err| {
+            err.with_context(format!(
+                "the patchinfo create in {project} already succeeded, but re-listing the project failed; the patchinfo may now exist"
+            ))
+            .with_creation_proven()
+        })?);
         match after.len() {
             1 => {
                 let name = after[0].clone();
@@ -1169,25 +1179,28 @@ impl<'a> ObsClient<'a> {
                     return Err(GeectlError::new(
                         ErrorKind::ServerError,
                         format!(
-                            "unexpected OBS response: patchinfo create in {project} reported an invalid package name: {name:?}"
+                            "unexpected OBS response: patchinfo create in {project} already succeeded yet reported an invalid package name: {name:?}"
                         ),
-                    ));
+                    )
+                    .with_creation_proven());
                 }
                 Ok(Some(name))
             }
             0 => Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "unexpected OBS response: patchinfo create succeeded in {project} yet no patchinfo package exists"
+                    "unexpected OBS response: patchinfo create already succeeded in {project} yet no patchinfo package exists"
                 ),
-            )),
+            )
+            .with_creation_proven()),
             _ => Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "unexpected OBS response: several patchinfo packages exist in {project} after create ({}): concurrent create?",
+                    "unexpected OBS response: patchinfo create already succeeded in {project} and several patchinfo packages exist after it ({}): concurrent create?",
                     after.join(", ")
                 ),
-            )),
+            )
+            .with_creation_proven()),
         }
     }
 
@@ -1200,7 +1213,8 @@ impl<'a> ObsClient<'a> {
     /// also answers 404 (`patchinfo_not_found`) for a package
     /// that exists but carries no patchinfo, so that surfaces
     /// as NotFound through the generic status mapping, not
-    /// InvalidInput. Ordering: names, patchinfo-project scope, dry-run
+    /// InvalidInput. An ambiguous update POST names that it may
+    /// have applied. Ordering: names, patchinfo-project scope, dry-run
     /// plan (zero I/O), credentials, credentialed probe, POST.
     /// Requires credentials. In dry-run None is returned and
     /// the plan is recorded. No new error kinds or exits.
@@ -1236,7 +1250,15 @@ impl<'a> ObsClient<'a> {
             &["source", project, package],
             &[("cmd", "updatepatchinfo")],
         );
-        self.http.post(&url, "", &self.credentials)?;
+        self.http.post(&url, "", &self.credentials).map_err(|err| {
+            if err.may_have_applied() {
+                err.with_context(format!(
+                    "updating the patchinfo for {project}/{package} may have applied"
+                ))
+            } else {
+                err
+            }
+        })?;
         Ok(Some(package.to_string()))
     }
 }
@@ -1248,6 +1270,91 @@ mod tests {
     use crate::obs::test_support::{
         ControllableRetryClock, FakeHttp, basic_credentials, run_test_in_subprocess,
     };
+
+    #[test]
+    fn maintenance_result_parsers_trim_unescape_and_first_wins() {
+        // A padded or entity-encoded name still parses: failing
+        // validation after the branch/incident landed invites a
+        // duplicate on retry. A duplicate row is first-wins, like
+        // `status_data`.
+        let body = "<status code=\"ok\"><data name=\"target_project\"> home&#58;alice:branches:OBS_Maintained:foo </data><data name=\"target_project\">home:bob:branches:OBS_Maintained:foo</data><data name=\"target_package\"> foo </data><data name=\"project\">openSUSE:Leap:15.6:Update</data><data name=\"package\">foo</data></status>";
+        let result = parse_maintenance_branch_result(body).unwrap();
+        assert_eq!(
+            result.target_project,
+            "home:alice:branches:OBS_Maintained:foo"
+        );
+        assert_eq!(result.target_package.as_deref(), Some("foo"));
+        let incident = parse_create_maintenance_incident_result(
+            "<status code=\"ok\"><data name=\"targetproject\"> openSUSE&#58;Maintenance:1234 </data><data name=\"targetproject\">openSUSE:Maintenance:9999</data></status>",
+        )
+        .unwrap();
+        assert_eq!(incident.incident_project, "openSUSE:Maintenance:1234");
+        // A bare ampersand is not a valid entity reference.
+        assert_eq!(
+            parse_maintenance_branch_result(
+                "<status code=\"ok\"><data name=\"target_project\">home:alice&ampx</data></status>"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_create_maintenance_incident_result(
+                "<status code=\"ok\"><data name=\"targetproject\">openSUSE:Maintenance:1234&ampx</data></status>"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn patchinfo_create_relist_failure_names_the_landed_create() {
+        // The create POST succeeded; the re-list failing must say
+        // the patchinfo may now exist, with the creation-proven
+        // signal, so a retry meeting AlreadyExists is explained.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                PATCHINFO_LIST_URL,
+                &[Ok(&directory_of(&["foo"])), Err(ErrorKind::ServerError)],
+            )
+            .with_post(PATCHINFO_CREATE_URL, PATCHINFO_OK);
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+            .unwrap_err();
+        assert!(err.creation_proven(), "{err}");
+        assert!(err.to_string().contains("already"), "{err}");
+    }
+
+    #[test]
+    fn patchinfo_ambiguous_post_names_may_have_applied() {
+        // An ambiguous create/update POST may have landed: the
+        // error says so and keeps the may-have-applied signal.
+        let http = FakeHttp::new()
+            .with_get(PATCHINFO_LIST_URL, &directory_of(&["foo"]))
+            .with_post_error_status_may_have_applied(
+                PATCHINFO_CREATE_URL,
+                ErrorKind::ServerError,
+                500,
+            );
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+            .unwrap_err();
+        assert!(err.may_have_applied(), "{err}");
+        assert!(err.to_string().contains("may have"), "{err}");
+
+        let http = FakeHttp::new()
+            .with_get(PATCHINFO_LIST_URL, &directory_of(&["patchinfo", "foo"]))
+            .with_post_error_status_may_have_applied(
+                PATCHINFO_UPDATE_URL,
+                ErrorKind::ServerError,
+                500,
+            );
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_update(PATCHINFO_PROJECT, "patchinfo", &DryRun::new(false))
+            .unwrap_err();
+        assert!(err.may_have_applied(), "{err}");
+        assert!(err.to_string().contains("may have"), "{err}");
+    }
 
     fn dry_run_report() -> &'static str {
         "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><devel project=\"devel:languages:python\" package=\"foo\" /><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\" /></package><package project=\"openSUSE:Leap:15.5:Update\" package=\"foo\"><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.5:Update\" /></package></collection>"
