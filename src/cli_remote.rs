@@ -7139,15 +7139,19 @@ fn render_package_meta(meta: &PackageMeta) -> String {
 /// while the meta's `<scmsync>` is the wired repo, so reading
 /// it last catches a winner wire that landed between the two
 /// reads. Two converts of one package pass the
-/// pre-wire re-check together, and the second wire overwrites
-/// the first, so the convert whose repo is not the wired one
-/// fails here — once the winner's wire has landed — instead of
-/// reporting success for a repo the package does not sync from.
-/// A loser whose confirm meta read completes before the winner's
-/// wire lands still succeeds, so exactly one wins in practice,
-/// not by construction: the window is the sync lag against the
-/// push time, since the backend must sync the loser before the
-/// winner finishes its push and wire. The obsinfo read takes
+/// pre-wire re-check together; the package-meta guard then
+/// narrows the wire race to its guard-read-to-PUT transit: a
+/// winner wire the loser's guard re-read observes conflicts on
+/// the scmsync field and the loser fails at the wire as
+/// became-git-backed, so exactly one wins in practice. A loser
+/// whose wire lands inside that transit still overwrites, and
+/// the convert whose repo is then not the wired one fails here
+/// — once the winner's wire has landed — instead of reporting
+/// success for a repo the package does not sync from. A loser
+/// whose confirm meta read completes before the winner's wire
+/// lands still succeeds: the remaining window is the sync lag
+/// against the push time, since the backend must sync the
+/// loser before the winner finishes its push and wire. The obsinfo read takes
 /// `None` for the meta scmsync on purpose: passing the written
 /// URL would short-circuit the read and return it unverified,
 /// so the branch check would never run. The synced commit need
@@ -7437,7 +7441,17 @@ fn convert_to_gitea_push_and_wire(
     }
     let merged = merge_package_meta(&fresh, &flags)?;
     let bypass = DevelGuardBypass::from_flag(force);
-    client.set_package_meta_from_snapshot(project, package, &merged, dry_run, bypass, &snapshot)?;
+    if let Err(err) =
+        client.set_package_meta_from_snapshot(project, package, &merged, dry_run, bypass, &snapshot)
+    {
+        return Err(translate_convert_wire_error(
+            client,
+            project,
+            package,
+            &scmsync_url,
+            err,
+        ));
+    }
     // The synced commit is the pushed head, or a descendant of
     // it: a newer commit pushed to the same branch while the poll
     // waits is what the backend fetches on its first sync. The
@@ -8352,6 +8366,35 @@ fn convert_push_wire_recovery(
         return (team_note, remediation.to_string());
     }
     (team_note, recovery)
+}
+
+/// Translate a convert wire failure: a `PackageMetaChanged`
+/// from the wire write means the meta moved under the guard —
+/// when the re-read scmsync now names another repo, a
+/// concurrent convert won the wire and this convert is the
+/// loser, reported as became-git-backed naming the winner
+/// instead of a bare meta conflict. Any other failure, a
+/// re-read naming this convert's own repo or none, and a
+/// failed re-read all propagate the original error unchanged.
+fn translate_convert_wire_error(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    expected_scmsync: &str,
+    err: GeectlError,
+) -> GeectlError {
+    if err.kind() != ErrorKind::PackageMetaChanged {
+        return err;
+    }
+    match client.package_meta(project, package) {
+        Ok(meta) => match meta.scmsync.filter(|url| !url.trim().is_empty()) {
+            Some(url) if url != expected_scmsync => {
+                git_backed_refusal(project, package, "became git-backed while converting", &url)
+            }
+            _ => err,
+        },
+        Err(_) => err,
+    }
 }
 
 /// The git-backed refusal for a stored scmsync URL: the URL is a
@@ -13377,12 +13420,16 @@ mod tests {
         // Live, each grant re-reads after the removals were
         // written, so the second grant must not strip a role the
         // first grant just re-added: the removed filter runs in
-        // dry-run plans only.
+        // dry-run plans only. Each snapshot appears twice: the
+        // write's guard re-read sees the same meta.
         let http = FakeHttp::new().with_get_sequence(
             "https://api.opensuse.org/source/P/_meta",
             &[
                 "<project name=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></project>",
+                "<project name=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></project>",
                 "<project name=\"P\"><person userid=\"bob\" role=\"maintainer\"/></project>",
+                "<project name=\"P\"><person userid=\"bob\" role=\"maintainer\"/></project>",
+                "<project name=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></project>",
                 "<project name=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></project>",
             ],
         )
@@ -13418,12 +13465,16 @@ mod tests {
     fn apply_package_person_changes_keeps_a_re_added_role_when_a_second_grant_follows() {
         // Same terms as the project twin: live, the second grant
         // re-reads after the first grant's write, so the removed
-        // filter must not strip the re-added role.
+        // filter must not strip the re-added role. Each snapshot
+        // appears twice for the guard re-read.
         let http = FakeHttp::new().with_get_sequence(
             "https://api.opensuse.org/source/P/vim/_meta",
             &[
                 "<package name=\"vim\" project=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></package>",
+                "<package name=\"vim\" project=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></package>",
                 "<package name=\"vim\" project=\"P\"><person userid=\"bob\" role=\"maintainer\"/></package>",
+                "<package name=\"vim\" project=\"P\"><person userid=\"bob\" role=\"maintainer\"/></package>",
+                "<package name=\"vim\" project=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></package>",
                 "<package name=\"vim\" project=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></package>",
             ],
         )
@@ -20603,9 +20654,10 @@ mod tests {
     #[test]
     fn confirm_convert_sync_refuses_a_different_wired_repo() {
         // Two converts of one package pass the pre-wire re-check
-        // together and the second wire overwrites the first: the
-        // convert whose repo is not the wired one must fail here,
-        // naming the wired repo, instead of reporting success.
+        // together and a wire landing in the guard transit
+        // overwrites the first: the convert whose repo is not
+        // the wired one must fail here, naming the wired repo,
+        // instead of reporting success.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
@@ -20636,6 +20688,63 @@ mod tests {
             err.to_string().contains("https://example.com/other#main"),
             "the refusal must name the wired repo; error: {err}"
         );
+    }
+
+    #[test]
+    fn translate_convert_wire_error_names_the_winner_on_a_meta_conflict() {
+        // The guard conflicted on the scmsync field and the
+        // re-read names the winner's repo: the loser fails as
+        // became-git-backed naming the winner, not as a bare
+        // package-meta conflict.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &convert_meta_body("https://example.com/winner#main"),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = translate_convert_wire_error(
+            &obs,
+            "home:alice",
+            "foo",
+            "https://example.com/loser#main",
+            GeectlError::new(ErrorKind::PackageMetaChanged, "conflicting fields: scmsync"),
+        );
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("became git-backed while converting"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("https://example.com/winner#main"),
+            "the refusal must name the winner; error: {err}"
+        );
+    }
+
+    #[test]
+    fn translate_convert_wire_error_propagates_without_a_winner() {
+        // A meta conflict whose re-read names no other repo —
+        // and any non-conflict failure — propagates unchanged.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = translate_convert_wire_error(
+            &obs,
+            "home:alice",
+            "foo",
+            "https://example.com/loser#main",
+            GeectlError::new(ErrorKind::PackageMetaChanged, "conflicting fields: title"),
+        );
+        assert_eq!(err.kind(), ErrorKind::PackageMetaChanged);
+        let err = translate_convert_wire_error(
+            &obs,
+            "home:alice",
+            "foo",
+            "https://example.com/loser#main",
+            GeectlError::new(ErrorKind::ServerError, "boom"),
+        );
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]

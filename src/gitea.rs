@@ -50,6 +50,7 @@ use crate::gitea_name::{valid_gitea_name, valid_scmsync_owner_name};
 use crate::http::HttpClient;
 use crate::http::is_loopback_url;
 use crate::maintainership::{Maintainership, parse_maintainership};
+use crate::obs::BranchTargetProbe;
 use crate::obs::BuildResults;
 use crate::obs::CleanupStep;
 use crate::obs::CreatePackageOptions;
@@ -61,6 +62,7 @@ use crate::obs::ResultsQuery;
 use crate::obs::ScmHead;
 use crate::obs::maintenance::refuse_maintained_product_target;
 use crate::obs::request::validate_comment_body;
+use crate::obs::validate_fork_target_package;
 use crate::obs::{MaintainershipReadError, MaintainershipReader};
 use crate::obs_name::valid_obs_name;
 use crate::plan::{force_suffix, truncate_plan_text};
@@ -7115,6 +7117,12 @@ impl<'a> GiteaClient<'a> {
                 format!("invalid OBS target package name: {target:?}"),
             ));
         }
+        // The `_project` sentinel must agree between source
+        // and target package, refused up front like the guard
+        // below: a mismatched fork probes the wrong meta arm
+        // and its orphan cleanup can delete a landed fork's
+        // project, so it must litter nothing either.
+        validate_fork_target_package(package, options.target_package.as_deref())?;
         // A maintained product is never forked into directly: the
         // composite refuses up front, before the dry-run plan and
         // before the Gitea fork and the target-project creation —
@@ -7281,6 +7289,12 @@ impl<'a> GiteaClient<'a> {
                 .map(|user| default_branch_target_project(user, &source_project, "branch"))
                 .transpose()?,
         };
+        // The resolved source can differ from the requested
+        // package (devel resolution): the sentinel agreement
+        // is re-checked against it before the Gitea fork, so
+        // a mismatch the entry check could not see still
+        // litters nothing.
+        validate_fork_target_package(&source_package, options.target_package.as_deref())?;
         let fork_options = ForkRepoOptions {
             new_name: options.new_repo_name.clone(),
             organization: options.organization.clone(),
@@ -7358,15 +7372,34 @@ impl<'a> GiteaClient<'a> {
             Ok(forked) => forked,
             Err(fork_err) => {
                 // The fork failed after this branch created the
-                // target project: delete the orphan it leaves behind.
+                // target project: delete the orphan it leaves
+                // behind — but only when the fork is proven
+                // absent from it. A fork that landed behind a
+                // 5xx or an ambiguous error, stands partially,
+                // or cannot be probed either way must not be
+                // deleted with the project: the project stays,
+                // named in the error, for the caller to inspect
+                // or clean up.
                 if created_target_project && let Some(target) = &target_project {
-                    return Err(Self::delete_created_target_project(
-                        obs,
-                        target,
-                        "test project",
-                        dry_run,
-                        fork_err,
-                    ));
+                    let target_package =
+                        options.target_package.as_deref().unwrap_or(&source_package);
+                    if obs.fork_target_probe(&source_package, target, target_package, &fork_scmsync)
+                        == BranchTargetProbe::Absent
+                    {
+                        return Err(Self::delete_created_target_project(
+                            obs,
+                            target,
+                            "test project",
+                            dry_run,
+                            fork_err,
+                            true,
+                        ));
+                    }
+                    let context = format!(
+                        "{}; leaving the just-created test project {target} in place: the fork may have landed in it",
+                        fork_err.context
+                    );
+                    return Err(fork_err.with_context(context).with_may_have_applied());
                 }
                 return Err(fork_err);
             }
@@ -7614,6 +7647,7 @@ impl<'a> GiteaClient<'a> {
                         "maintenance branch project",
                         dry_run,
                         create_err,
+                        false,
                     ));
                 }
                 return Err(create_err);
@@ -7849,7 +7883,7 @@ impl<'a> GiteaClient<'a> {
                     // created the project: delete the
                     // orphan it leaves behind.
                     return Err(Self::delete_created_target_project(
-                        obs, target, kind, dry_run, wait_err,
+                        obs, target, kind, dry_run, wait_err, false,
                     ));
                 }
                 self.debug.emit(&format!("created {kind} {target}"));
@@ -7869,14 +7903,32 @@ impl<'a> GiteaClient<'a> {
     /// original error instead of silently swallowing the orphan, and
     /// the combined error keeps the original error's kind and status.
     /// One home for the fork-failure, package-creation-failure, and
-    /// wait-timeout orphan cleanups.
+    /// wait-timeout orphan cleanups. `proven_absent` is the
+    /// caller's probe proof that the failed step landed
+    /// nothing in the project (the fork composite's target
+    /// probe): with it, even an ambiguous failure's orphan
+    /// is deleted; without it, an ambiguous failure leaves
+    /// the project in place.
     fn delete_created_target_project(
         obs: &ObsClient,
         target: &str,
         kind: &str,
         dry_run: &DryRun,
         err: GeectlError,
+        proven_absent: bool,
     ) -> GeectlError {
+        // An ambiguous failure may have landed in the
+        // just-created project: deleting the project could
+        // delete the landed work with it, so it stays, named
+        // in the error — unless the caller proved the work
+        // absent first.
+        if err.may_have_applied() && !proven_absent {
+            let context = format!(
+                "{}; leaving the just-created {kind} {target} in place: the failed step may have landed in it",
+                err.context
+            );
+            return err.with_context(context);
+        }
         if let Err(delete_err) =
             obs.delete_project(target, &DeleteProjectOptions::default(), dry_run)
         {
@@ -18987,6 +19039,45 @@ mod tests {
     }
 
     #[test]
+    fn branch_refuses_a_mismatched_project_sentinel_target_without_http() {
+        // The `_project` sentinel must agree on both sides of
+        // the composite too: refused up front, before the
+        // dry-run plan, the Gitea fork, and the target-project
+        // creation — a mismatched fork probes the wrong meta
+        // arm and its orphan cleanup can delete a landed
+        // fork's project.
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new();
+        for (package, target_package) in [("_project", "foo"), ("foo", "_project")] {
+            let options = ForkOptions {
+                target_project: Some("home:alice:branches:test:factory".to_string()),
+                target_package: Some(target_package.to_string()),
+                ..ForkOptions::default()
+            };
+            let dry_run = DryRun::new(true);
+            let err = client(&gitea_http)
+                .branch(
+                    &obs_client(&obs_http),
+                    "test:factory",
+                    package,
+                    &options,
+                    &dry_run,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidInput,
+                "{package} -> {target_package}"
+            );
+            assert!(dry_run.plan().is_empty());
+        }
+        assert!(gitea_http.get_calls().is_empty());
+        assert!(gitea_http.post_calls().is_empty());
+        assert!(obs_http.get_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+    }
+
+    #[test]
     fn branch_refuses_when_the_guard_lookup_fails_with_a_transport_error() {
         // The composite guards once, with the Gitea-fork route: a transport failure fails
         // closed instead of falling back to the name — the composites write to OBS after
@@ -23247,6 +23338,10 @@ mod tests {
                 "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 "<status code=\"ok\" />",
             )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:fbui:test:descent3/descent3/_meta",
+                ErrorKind::NotFound,
+            )
             .with_post_error(
                 "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master&target_project=home%3Afbui%3Atest%3Adescent3",
                 ErrorKind::ServerError,
@@ -23335,6 +23430,10 @@ mod tests {
                 "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 "<status code=\"ok\" />",
             )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:fbui:test:descent3/descent3/_meta",
+                ErrorKind::NotFound,
+            )
             .with_post_error(
                 "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master&target_project=home%3Afbui%3Atest%3Adescent3",
                 ErrorKind::ServerError,
@@ -23363,6 +23462,95 @@ mod tests {
             ),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn branch_leaves_the_created_target_project_when_the_fork_partially_landed() {
+        // The fork POST answers 500 and a target package
+        // stands with another scmsync: the fork partially
+        // landed or stands unverified, so the just-created
+        // test project is left in place — deleting it could
+        // delete the landed work — and the error names it.
+        let fork_body = repo_json_branch(
+            "fbui",
+            "descent3",
+            Some(("jengelh", "descent3")),
+            "master",
+            false,
+        );
+        let gitea_http = fork_fixture(
+            FakeHttp::new().with_get(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "fbui"}"#,
+            ),
+            "jengelh",
+            "descent3",
+            "https://src.opensuse.org/api/v1/repos/fbui/descent3",
+            &fork_body,
+        );
+        let meta = package_meta(
+            "games",
+            "descent3",
+            Some("https://src.opensuse.org/jengelh/descent3#master"),
+            None,
+        );
+        let obs_http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/games/descent3/_meta",
+                &meta,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
+                &project_meta("home:fbui:test:descent3", None, None),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
+                &[ErrorKind::NotFound],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
+                "<status code=\"ok\" />",
+            )
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/home:fbui:test:descent3/descent3/_meta",
+                &[
+                    Err(ErrorKind::NotFound),
+                    Ok("<package name=\"descent3\" project=\"home:fbui:test:descent3\"><scmsync>https://src.opensuse.org/bob/descent3#master</scmsync></package>"),
+                    Ok("<package name=\"descent3\" project=\"home:fbui:test:descent3\"><scmsync>https://src.opensuse.org/bob/descent3#master</scmsync></package>"),
+                ],
+            )
+            .with_post_error_status(
+                "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master&target_project=home%3Afbui%3Atest%3Adescent3",
+                ErrorKind::ServerError,
+                500,
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/home:fbui:test:descent3",
+                "<status code=\"ok\"/>",
+            );
+        let options = ForkOptions {
+            target_project: Some("home:fbui:test:descent3".to_string()),
+            ..ForkOptions::default()
+        };
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let err = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http).with_retry_clock(clock.clone()),
+                "games",
+                "descent3",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert!(err.may_have_applied(), "{err}");
+        assert!(
+            err.to_string()
+                .contains("leaving the just-created test project home:fbui:test:descent3 in place"),
+            "unexpected error: {err}"
+        );
+        assert!(obs_http.delete_calls().is_empty());
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -23576,8 +23764,9 @@ mod tests {
             .unwrap();
         assert_eq!(result.target_project, "home:fbui:branches:openSUSE:Factory");
         // The devel package's meta was never read: the named meta,
-        // then the target-project existence read, then — after the
-        // fork — the source project's repository list.
+        // then the target-project existence read, then the fork
+        // target's absence probe, then — after the fork — the
+        // source project's repository list.
         assert_eq!(
             obs_http
                 .get_calls()
@@ -23587,6 +23776,7 @@ mod tests {
             vec![
                 "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta",
                 "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/_meta",
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/gsl/_meta",
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
             ]
         );

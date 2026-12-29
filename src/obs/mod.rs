@@ -150,7 +150,9 @@ pub(crate) mod staging;
 pub(crate) mod test_support;
 pub(crate) mod types;
 
+pub(crate) use self::branch::BranchTargetProbe;
 pub(crate) use self::branch::build_link_meta;
+pub(crate) use self::branch::validate_fork_target_package;
 pub use self::build::AddRepositoryOutcome;
 pub use self::build::BinaryFile;
 pub use self::build::BinaryVersion;
@@ -318,6 +320,7 @@ pub(crate) use self::remote::expanded_files_match;
 pub(crate) use self::remote::expanded_files_uncertain;
 pub(crate) use self::remote::is_md5;
 pub(crate) use self::remote::parse_directory;
+pub(crate) use self::remote::parse_directory_named;
 pub(crate) use self::remote::parse_directory_rev;
 pub(crate) use self::remote::parse_link;
 pub(crate) use self::remote::parse_linkinfo;

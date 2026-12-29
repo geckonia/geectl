@@ -5021,6 +5021,76 @@ impl XmlDoc {
             .map(|child| child.raw.clone())
     }
 
+    /// The raw text of every child element named `name`, in
+    /// document order. Opaque entries are never elements, so
+    /// they are never returned.
+    pub(crate) fn children_named(&self, name: &str) -> Vec<String> {
+        self.children
+            .iter()
+            .filter(|child| child.name.as_deref() == Some(name))
+            .map(|child| child.raw.clone())
+            .collect()
+    }
+
+    /// Replace every child element named `name` with `xml`
+    /// (each a single element with that name), at the first
+    /// matching child's position, or append them when there
+    /// is no such element. An empty `xml` removes the
+    /// elements. Anything that is not a single `<name>`
+    /// element is an error, so a bad replacement can never
+    /// be rendered.
+    pub(crate) fn replace_elements(
+        &mut self,
+        name: &str,
+        xml: &[String],
+    ) -> Result<(), GeectlError> {
+        let mut replacements: Vec<XmlEntry> = Vec::new();
+        for fragment in xml {
+            let fragment = fragment_element(fragment);
+            if fragment.starts_with("<?") {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("not a single <{name}> element: {fragment:?}"),
+                ));
+            }
+            let parsed = XmlDoc::parse(fragment).map_err(|_| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("not a single <{name}> element: {fragment:?}"),
+                )
+            })?;
+            if parsed.root_name != name {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("not a single <{name}> element: {fragment:?}"),
+                ));
+            }
+            replacements.push(XmlEntry {
+                name: Some(name.to_string()),
+                raw: fragment.to_string(),
+                text: false,
+            });
+        }
+        match self
+            .children
+            .iter()
+            .position(|child| child.name.as_deref() == Some(name))
+        {
+            Some(idx) => {
+                self.children
+                    .retain(|child| child.name.as_deref() != Some(name));
+                for (offset, replacement) in replacements.into_iter().enumerate() {
+                    self.children.insert(idx + offset, replacement);
+                }
+            }
+            None => self.children.extend(replacements),
+        }
+        if self.has_elements() {
+            self.self_closing = false;
+        }
+        Ok(())
+    }
+
     /// The names of the direct child elements, in document order.
     /// Opaque entries (comments, processing instructions, text)
     /// carry no name and are skipped.

@@ -5231,6 +5231,7 @@ fn remote_set_project_meta_live_add_person_keeps_scmsync() {
                 &[
                     (200, before.as_str()),
                     (200, before.as_str()),
+                    (200, before.as_str()),
                     (200, after.as_str()),
                 ],
             ),
@@ -5303,6 +5304,7 @@ fn remote_set_package_meta_live_add_person_keeps_scmsync() {
                 "GET",
                 "/source/home:alice/vim/_meta",
                 &[
+                    (200, before.as_str()),
                     (200, before.as_str()),
                     (200, before.as_str()),
                     (200, after.as_str()),
@@ -23908,7 +23910,12 @@ fn import_srcpkg_commit_fixture_final_meta(
             (
                 "GET",
                 "/source/home:test/foo/_meta",
-                &[(200, cli_meta), (200, cli_meta), final_meta],
+                &[
+                    (200, cli_meta),
+                    (200, cli_meta),
+                    (200, cli_meta),
+                    final_meta,
+                ],
             ),
             (
                 "GET",

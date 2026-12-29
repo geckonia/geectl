@@ -1091,6 +1091,277 @@ fn parse_spec_meta(spec: &str) -> SpecMeta {
     }
 }
 
+/// One field of the package-meta three-way merge: the desired
+/// value only where it differs from the base; where it equals
+/// the base, the fresh value stands, so a concurrent edit to
+/// that field survives. Equal desired and fresh values are no
+/// conflict; differing values record the field name, and the
+/// fresh value stands in the (discarded) merge.
+fn merge_meta_field<T: PartialEq + Clone>(
+    base: &T,
+    desired: &T,
+    fresh: &T,
+    field: &'static str,
+    conflicts: &mut Vec<&'static str>,
+) -> T {
+    if desired == base {
+        fresh.clone()
+    } else if fresh == base || fresh == desired {
+        desired.clone()
+    } else {
+        conflicts.push(field);
+        fresh.clone()
+    }
+}
+
+/// Three-way merge of a package meta edit against a concurrent
+/// edit: base is the snapshot the edit was computed from,
+/// desired the edit, fresh the re-read. `Err` names every
+/// field both sides changed differently. Persons and groups
+/// merge together as one field: a role edit computed against
+/// the snapshot must not silently drop a concurrent role edit,
+/// and splitting the pair would let half of each side stand.
+/// The list fields (persons/groups, build) compare as ordered
+/// lists, so a concurrent reorder or duplicate of the same
+/// entries can read as a same-field conflict: a false
+/// conflict, in the safe direction — nothing is PUT and the
+/// caller re-runs against the fresh meta — never a dropped
+/// role or flag.
+fn merge_package_meta_three_way(
+    base: &PackageMeta,
+    desired: &PackageMeta,
+    fresh: &PackageMeta,
+) -> Result<PackageMeta, Vec<&'static str>> {
+    let mut conflicts = Vec::new();
+    let title = merge_meta_field(
+        &base.title,
+        &desired.title,
+        &fresh.title,
+        "title",
+        &mut conflicts,
+    );
+    let description = merge_meta_field(
+        &base.description,
+        &desired.description,
+        &fresh.description,
+        "description",
+        &mut conflicts,
+    );
+    let url = merge_meta_field(&base.url, &desired.url, &fresh.url, "url", &mut conflicts);
+    let scmsync = merge_meta_field(
+        &base.scmsync,
+        &desired.scmsync,
+        &fresh.scmsync,
+        "scmsync",
+        &mut conflicts,
+    );
+    let releasename = merge_meta_field(
+        &base.releasename,
+        &desired.releasename,
+        &fresh.releasename,
+        "releasename",
+        &mut conflicts,
+    );
+    let devel = merge_meta_field(
+        &base.devel,
+        &desired.devel,
+        &fresh.devel,
+        "devel",
+        &mut conflicts,
+    );
+    let (persons, groups) = merge_meta_field(
+        &(&base.persons, &base.groups),
+        &(&desired.persons, &desired.groups),
+        &(&fresh.persons, &fresh.groups),
+        "persons/groups",
+        &mut conflicts,
+    );
+    let build = merge_meta_field(
+        &base.build,
+        &desired.build,
+        &fresh.build,
+        "build",
+        &mut conflicts,
+    );
+    if conflicts.is_empty() {
+        Ok(PackageMeta {
+            name: fresh.name.clone(),
+            project: fresh.project.clone(),
+            title,
+            description,
+            url,
+            scmsync,
+            releasename,
+            devel,
+            persons: persons.clone(),
+            groups: groups.clone(),
+            build,
+        })
+    } else {
+        Err(conflicts)
+    }
+}
+
+/// Three-way merge of a project meta edit against a concurrent
+/// edit, on the package merge's terms: `Err` names every field
+/// both sides changed differently, persons and groups merge
+/// together, and repositories merge as one field — a write
+/// that left them alone keeps the fresh list, so a concurrent
+/// repository add survives a title edit.
+fn merge_project_meta_three_way(
+    base: &ProjectMeta,
+    desired: &ProjectMeta,
+    fresh: &ProjectMeta,
+) -> Result<ProjectMeta, Vec<&'static str>> {
+    let mut conflicts = Vec::new();
+    let kind = merge_meta_field(
+        &base.kind,
+        &desired.kind,
+        &fresh.kind,
+        "kind",
+        &mut conflicts,
+    );
+    let title = merge_meta_field(
+        &base.title,
+        &desired.title,
+        &fresh.title,
+        "title",
+        &mut conflicts,
+    );
+    let description = merge_meta_field(
+        &base.description,
+        &desired.description,
+        &fresh.description,
+        "description",
+        &mut conflicts,
+    );
+    let url = merge_meta_field(&base.url, &desired.url, &fresh.url, "url", &mut conflicts);
+    let scmsync = merge_meta_field(
+        &base.scmsync,
+        &desired.scmsync,
+        &fresh.scmsync,
+        "scmsync",
+        &mut conflicts,
+    );
+    let devel = merge_meta_field(
+        &base.devel,
+        &desired.devel,
+        &fresh.devel,
+        "devel",
+        &mut conflicts,
+    );
+    let (persons, groups) = merge_meta_field(
+        &(&base.persons, &base.groups),
+        &(&desired.persons, &desired.groups),
+        &(&fresh.persons, &fresh.groups),
+        "persons/groups",
+        &mut conflicts,
+    );
+    let repositories = merge_meta_field(
+        &base.repositories,
+        &desired.repositories,
+        &fresh.repositories,
+        "repositories",
+        &mut conflicts,
+    );
+    let maintenance = merge_meta_field(
+        &base.maintenance,
+        &desired.maintenance,
+        &fresh.maintenance,
+        "maintenance",
+        &mut conflicts,
+    );
+    if conflicts.is_empty() {
+        Ok(ProjectMeta {
+            name: fresh.name.clone(),
+            kind,
+            title,
+            description,
+            url,
+            scmsync,
+            devel,
+            persons: persons.clone(),
+            groups: groups.clone(),
+            repositories,
+            maintenance,
+        })
+    } else {
+        Err(conflicts)
+    }
+}
+
+/// Three-way merge of a package meta document edit against a
+/// concurrent edit, for the document-shaped writes beside
+/// the typed meta write (`set_devel_project`, the link and
+/// aggregate meta edits): base is the snapshot document the
+/// edit was computed from, desired the edited document,
+/// fresh the re-read. Child elements merge by name: a name
+/// this edit changed takes the desired elements, a name it
+/// left alone keeps the fresh elements, so a concurrent
+/// disjoint edit survives. A name both sides changed
+/// differently is a conflict naming the element. Segments
+/// compare as raw XML, so a formatting-only concurrent
+/// change to an element this edit also changed can read as
+/// a conflict — a false conflict in the safe direction
+/// (nothing PUT, re-run against the fresh meta), like the
+/// typed merge's list fields. Opaque content (comments,
+/// text) and root attributes ride the fresh document: the
+/// document edits never change them, and a desired document
+/// differing from the base only there is a conflict unless
+/// the fresh document is still the base.
+fn merge_package_meta_doc_three_way(
+    base: &XmlDoc,
+    desired: &XmlDoc,
+    fresh: &XmlDoc,
+) -> Result<XmlDoc, Vec<String>> {
+    if base.root_name() != desired.root_name() || base.root_name() != fresh.root_name() {
+        return Err(vec!["root element".to_string()]);
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for doc in [base, desired, fresh] {
+        for name in doc.child_names() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    let mut merged = fresh.clone();
+    let mut conflicts: Vec<String> = Vec::new();
+    let mut changed_any = false;
+    for name in names {
+        let base_segments = base.children_named(name);
+        let desired_segments = desired.children_named(name);
+        let fresh_segments = fresh.children_named(name);
+        if desired_segments == base_segments {
+            continue;
+        }
+        changed_any = true;
+        if fresh_segments == base_segments || fresh_segments == desired_segments {
+            // The segments came out of a parsed document, so
+            // they re-parse as single elements of this name.
+            merged
+                .replace_elements(name, &desired_segments)
+                .expect("parsed meta segments re-parse");
+        } else {
+            conflicts.push(name.to_string());
+        }
+    }
+    if !changed_any && desired != base {
+        // The edit changed only opaque content or root
+        // attributes, which the merge above does not carry:
+        // it stands only against an unchanged fresh document.
+        if fresh == base {
+            return Ok(desired.clone());
+        }
+        conflicts.push("document".to_string());
+    }
+    if conflicts.is_empty() {
+        Ok(merged)
+    } else {
+        Err(conflicts)
+    }
+}
+
 impl<'a> ObsClient<'a> {
     /// The meta-write prelude, shared by the five meta-write entry
     /// points: validate the names, check the meta names the target
@@ -1280,13 +1551,24 @@ impl<'a> ObsClient<'a> {
     /// when anything changed: the shared core of
     /// `set_project_meta` and the role operations, which read the
     /// meta once and write from the same snapshot.
+    ///
+    /// Guarded against concurrent edits on the same terms as
+    /// the package-meta write: a re-read immediately before the
+    /// PUT, a three-way merge of a differing re-read (a field
+    /// this edit changed takes the desired value, a field it
+    /// left alone keeps the fresh value, persons and groups
+    /// together), `ProjectMetaChanged` with nothing PUT on a
+    /// same-field conflict or a meta that keeps changing across
+    /// three attempts. The repository operations already guard
+    /// through `edit_project_meta`; this closes the same race
+    /// for the typed meta writes beside them.
     fn write_project_meta(
         &self,
         project: &str,
         body: &str,
         meta: &ProjectMeta,
     ) -> Result<bool, GeectlError> {
-        let (doc, changed) = Self::edit_project_meta_doc(body, meta)?;
+        let (_, changed) = Self::edit_project_meta_doc(body, meta)?;
         // No change, no PUT: writing the meta that is already there
         // writes nothing. The comparison is on the parsed documents,
         // so a prolog in the fetched meta does not read as a change.
@@ -1294,12 +1576,44 @@ impl<'a> ObsClient<'a> {
             return Ok(false);
         }
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
-        self.put_meta_doc(
-            &url,
-            &doc.render(),
-            &format!("project meta for project {project}"),
-        )?;
-        Ok(true)
+        let mut snapshot = body.to_string();
+        let mut desired = meta.clone().canonicalize();
+        for _ in 0..Self::PACKAGE_META_WRITE_ATTEMPTS {
+            let fresh_body = self.http.get_with(&url, &self.credentials)?;
+            if fresh_body == snapshot {
+                let (doc, _) = Self::edit_project_meta_doc(&snapshot, &desired)?;
+                self.put_meta_doc(
+                    &url,
+                    &doc.render(),
+                    &format!("project meta for project {project}"),
+                )?;
+                return Ok(true);
+            }
+            let base = parse_project_meta(&snapshot)?.canonicalize();
+            let fresh = parse_project_meta(&fresh_body)?.canonicalize();
+            let merged = merge_project_meta_three_way(&base, &desired, &fresh).map_err(
+                |fields| {
+                    GeectlError::new(
+                        ErrorKind::ProjectMetaChanged,
+                        format!(
+                            "project meta of {project} changed while it was being edited (conflicting fields: {}); the change was not applied",
+                            fields.join(", ")
+                        ),
+                    )
+                },
+            )?;
+            if merged == fresh {
+                return Ok(false);
+            }
+            snapshot = fresh_body;
+            desired = merged;
+        }
+        Err(GeectlError::new(
+            ErrorKind::ProjectMetaChanged,
+            format!(
+                "project meta of {project} kept changing while it was being edited; the change was not applied"
+            ),
+        ))
     }
 
     /// Apply the desired project meta to a fetched meta document
@@ -1508,11 +1822,41 @@ impl<'a> ObsClient<'a> {
         Ok(())
     }
 
+    /// Attempts for a package-meta write: 3 in total — the first
+    /// guard re-read plus up to two re-merges, like the
+    /// project-meta edit. A concurrent disjoint edit is merged
+    /// and re-guarded; only a meta that keeps changing across
+    /// all attempts, or a same-field conflict, fails.
+    const PACKAGE_META_WRITE_ATTEMPTS: usize = 3;
+
     /// Edit a fetched package meta document in place and PUT it back
     /// when anything changed: the shared core of
     /// `set_package_meta`, `update_package_meta_from_spec`, and the
     /// package role operations, which read the meta once and write
     /// from the same snapshot.
+    ///
+    /// The read-modify-write is guarded against concurrent edits,
+    /// like [`ObsClient::edit_project_meta`]: the OBS API ignores
+    /// `If-Match` on meta PUTs, so there is no server-side
+    /// conditional write — the guard is a re-read immediately
+    /// before the PUT. A re-read matching the snapshot PUTs as
+    /// before. A differing re-read is three-way merged
+    /// (base = the snapshot, desired = `meta`, fresh = the
+    /// re-read): a field this edit changed takes the desired
+    /// value, a field it left alone keeps the fresh value, so a
+    /// concurrent disjoint edit survives instead of being
+    /// overwritten by the stale snapshot. Persons and groups
+    /// merge as one field. A field both sides changed
+    /// differently is a `PackageMetaChanged` conflict and
+    /// nothing is PUT; a merged edit is re-guarded against a
+    /// further re-read, up to `PACKAGE_META_WRITE_ATTEMPTS`
+    /// attempts, then fails the same way. The guard narrows the
+    /// window to the final re-read-to-PUT transit but does not
+    /// close it: a change landing in that transit is still
+    /// overwritten, because the PUT itself is unconditional.
+    /// An edit that changes nothing writes nothing and needs no
+    /// re-read, returning `Ok(false)`; a concurrent edit that
+    /// already made this edit's change likewise writes nothing.
     fn write_package_meta(
         &self,
         project: &str,
@@ -1520,7 +1864,7 @@ impl<'a> ObsClient<'a> {
         body: &str,
         meta: &PackageMeta,
     ) -> Result<bool, GeectlError> {
-        let (doc, changed) = Self::edit_package_meta_doc(body, project, package, meta)?;
+        let (_, changed) = Self::edit_package_meta_doc(body, project, package, meta)?;
         // No change, no PUT: writing the meta that is already there
         // writes nothing. The comparison is on the parsed documents,
         // so a prolog in the fetched meta does not read as a change.
@@ -1528,12 +1872,172 @@ impl<'a> ObsClient<'a> {
             return Ok(false);
         }
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
-        self.put_meta_doc(
-            &url,
-            &doc.render(),
-            &format!("package meta for package {project}/{package}"),
-        )?;
-        Ok(true)
+        let mut snapshot = body.to_string();
+        let mut desired = meta.clone();
+        for _ in 0..Self::PACKAGE_META_WRITE_ATTEMPTS {
+            let fresh_body = self.http.get_with(&url, &self.credentials)?;
+            if fresh_body == snapshot {
+                let (doc, _) = Self::edit_package_meta_doc(&snapshot, project, package, &desired)?;
+                self.put_meta_doc(
+                    &url,
+                    &doc.render(),
+                    &format!("package meta for package {project}/{package}"),
+                )?;
+                return Ok(true);
+            }
+            let base = parse_package_meta(&snapshot)?;
+            let fresh = parse_package_meta(&fresh_body)?;
+            let merged = merge_package_meta_three_way(&base, &desired, &fresh).map_err(
+                |fields| {
+                    GeectlError::new(
+                        ErrorKind::PackageMetaChanged,
+                        format!(
+                            "package meta of {project}/{package} changed while it was being edited (conflicting fields: {}); the change was not applied",
+                            fields.join(", ")
+                        ),
+                    )
+                },
+            )?;
+            if merged == fresh {
+                // The concurrent edit already made this edit's
+                // change: the desired state stands, nothing to PUT.
+                return Ok(false);
+            }
+            snapshot = fresh_body;
+            desired = merged;
+        }
+        Err(GeectlError::new(
+            ErrorKind::PackageMetaChanged,
+            format!(
+                "package meta of {project}/{package} kept changing while it was being edited; the change was not applied"
+            ),
+        ))
+    }
+
+    /// PUT a document-shaped package meta edit under the
+    /// same concurrent-edit guard as
+    /// [`ObsClient::write_package_meta`], for the writes
+    /// whose edit is a document rather than a typed meta:
+    /// `set_devel_project` (whose redundant `package`
+    /// attribute the typed write would canonicalize away)
+    /// and the link/aggregate target meta edits. `snapshot`
+    /// is the meta body the edit was computed from, or
+    /// `None` when the target did not exist in the project
+    /// yet (absent, or only inherited through a project
+    /// link) and `desired` creates it. `what` names the
+    /// write in the unexpected-response error, on
+    /// `put_meta_doc`'s terms. Returns whether anything was
+    /// PUT.
+    ///
+    /// An existing target is re-read immediately before the
+    /// PUT: a matching re-read PUTs as before, a differing
+    /// one is three-way merged by element name
+    /// ([`merge_package_meta_doc_three_way`]) and re-guarded
+    /// up to `PACKAGE_META_WRITE_ATTEMPTS` attempts, a
+    /// same-element conflict fails as `PackageMetaChanged`
+    /// with nothing PUT, and a target deleted meanwhile
+    /// fails the same way instead of being resurrected. A
+    /// creating write re-reads too: still absent (or still
+    /// only inherited) PUTs, a target created meanwhile
+    /// with exactly the desired meta writes nothing, and
+    /// one created with anything else — including a meta
+    /// naming no project, which is not the inherited shape
+    /// — fails as `PackageMetaChanged` instead of being
+    /// overwritten.
+    /// Like the typed guard, this narrows the window to the
+    /// final re-read-to-PUT transit; the PUT itself is
+    /// unconditional because OBS ignores `If-Match`.
+    pub(crate) fn guarded_package_meta_doc_write(
+        &self,
+        project: &str,
+        package: &str,
+        snapshot: Option<&str>,
+        desired: &XmlDoc,
+        what: &str,
+    ) -> Result<bool, GeectlError> {
+        let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
+        let Some(snapshot) = snapshot else {
+            match self.http.get_with(&url, &self.credentials) {
+                Err(err) if err.status() == Some(404) => {}
+                Err(err) => return Err(err),
+                Ok(fresh_body) => {
+                    let fresh = XmlDoc::parse(&fresh_body)?;
+                    // A meta naming no project (or not a package
+                    // meta at all) is not the inherited shape —
+                    // an inherited meta names its own project —
+                    // so a standing unverified target fails
+                    // closed instead of being PUT over.
+                    if fresh.root_name() != "package" || fresh.root_attr("project").is_none() {
+                        return Err(GeectlError::new(
+                            ErrorKind::PackageMetaChanged,
+                            format!(
+                                "package meta of {project}/{package} was created while it was being edited; the change was not applied"
+                            ),
+                        ));
+                    }
+                    if fresh.root_attr("project").as_deref() == Some(project) {
+                        if fresh == *desired {
+                            return Ok(false);
+                        }
+                        return Err(GeectlError::new(
+                            ErrorKind::PackageMetaChanged,
+                            format!(
+                                "package meta of {project}/{package} was created while it was being edited; the change was not applied"
+                            ),
+                        ));
+                    }
+                }
+            }
+            self.put_meta_doc(&url, &desired.render(), what)?;
+            return Ok(true);
+        };
+        let mut snapshot = snapshot.to_string();
+        let mut desired = desired.clone();
+        for _ in 0..Self::PACKAGE_META_WRITE_ATTEMPTS {
+            let fresh_body = match self.http.get_with(&url, &self.credentials) {
+                Ok(body) => body,
+                Err(err) if err.status() == Some(404) => {
+                    return Err(GeectlError::new(
+                        ErrorKind::PackageMetaChanged,
+                        format!(
+                            "package meta of {project}/{package} was deleted while it was being edited; the change was not applied"
+                        ),
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
+            if fresh_body == snapshot {
+                self.put_meta_doc(&url, &desired.render(), what)?;
+                return Ok(true);
+            }
+            let base = XmlDoc::parse(&snapshot)?;
+            let fresh = XmlDoc::parse(&fresh_body)?;
+            let merged = merge_package_meta_doc_three_way(&base, &desired, &fresh).map_err(
+                |fields| {
+                    GeectlError::new(
+                        ErrorKind::PackageMetaChanged,
+                        format!(
+                            "package meta of {project}/{package} changed while it was being edited (conflicting fields: {}); the change was not applied",
+                            fields.join(", ")
+                        ),
+                    )
+                },
+            )?;
+            if merged == fresh {
+                // The concurrent edit already made this edit's
+                // change: the desired state stands, nothing
+                // to PUT.
+                return Ok(false);
+            }
+            snapshot = fresh_body;
+            desired = merged;
+        }
+        Err(GeectlError::new(
+            ErrorKind::PackageMetaChanged,
+            format!(
+                "package meta of {project}/{package} kept changing while it was being edited; the change was not applied"
+            ),
+        ))
     }
 
     /// Apply the desired package meta to a fetched meta document
@@ -1877,8 +2381,10 @@ impl<'a> ObsClient<'a> {
     /// Read the package meta through the authenticated source route
     /// (`GET /source/<project>/<package>/_meta`), returning the
     /// fetched body with the parsed meta: the role operations and the
-    /// meta writes write from the same snapshot they read, so a
-    /// change between the read and the write cannot be overwritten.
+    /// meta writes write from the same snapshot they read, and the
+    /// write's guard re-read merges or conflicts against that
+    /// snapshot, so a change between the read and the write is not
+    /// silently overwritten.
     pub fn read_package_meta(
         &self,
         project: &str,
@@ -2729,11 +3235,77 @@ mod tests {
     }
 
     #[test]
-    fn set_project_meta_from_snapshot_reads_once_and_puts_the_merged_change() {
+    fn set_project_meta_guard_merges_a_concurrent_disjoint_edit() {
+        // The typed project-meta write guards like the package
+        // one: a concurrent description edit survives this
+        // edit's title change instead of being overwritten.
+        let fresh = PROJECT_META.replace(
+            "<description>Old description</description>",
+            "<description>Concurrent description</description>",
+        );
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                &[PROJECT_META, &fresh, &fresh],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.title = Some("New title".to_string());
+        client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .unwrap();
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(
+            puts[0].1.contains("<title>New title</title>"),
+            "{}",
+            puts[0].1
+        );
+        assert!(
+            puts[0]
+                .1
+                .contains("<description>Concurrent description</description>"),
+            "{}",
+            puts[0].1
+        );
+    }
+
+    #[test]
+    fn set_project_meta_guard_conflicts_on_a_concurrent_same_field_edit() {
+        let fresh = PROJECT_META.replace(
+            "<title>Old title</title>",
+            "<title>Concurrent title</title>",
+        );
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                &[PROJECT_META, &fresh],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.title = Some("New title".to_string());
+        let err = client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ProjectMetaChanged);
+        assert!(err.context.contains("title"), "{}", err.context);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_from_snapshot_puts_the_merged_change() {
         // The merge and the write share one snapshot: the caller
-        // reads once, merges onto it, and the write plans and PUTs
-        // from that same body — no second read, so a change
-        // between the reads cannot be overwritten by a stale merge.
+        // reads once and merges onto it; the write's only further
+        // read is the guard re-read immediately before the PUT,
+        // which here matches the snapshot.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
@@ -2756,7 +3328,7 @@ mod tests {
                 )
                 .is_ok()
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
@@ -4666,11 +5238,12 @@ mod tests {
     }
 
     #[test]
-    fn set_package_meta_from_snapshot_reads_once_and_puts_the_merged_change() {
+    fn set_package_meta_from_snapshot_puts_the_merged_change() {
         // The merge and the write share one snapshot: the caller
-        // reads once, merges onto it, and the write plans and PUTs
-        // from that same body — no second read, so a change
-        // between the reads cannot be overwritten by a stale merge.
+        // reads once and merges onto it; the write's only further
+        // read is the guard re-read immediately before the PUT,
+        // which here matches the snapshot, so the merged change
+        // PUTs as computed.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
@@ -4697,12 +5270,142 @@ mod tests {
                 )
                 .is_ok()
         );
-        assert_eq!(http.get_calls().len(), 1);
+        // The caller's read plus the guard re-read.
+        assert_eq!(http.get_calls().len(), 2);
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
         assert!(rendered.contains("<title>New title</title>"));
         assert!(rendered.contains("<description>Old description</description>"));
+    }
+
+    #[test]
+    fn set_package_meta_guard_merges_a_concurrent_disjoint_edit() {
+        // A concurrent description edit lands between the
+        // snapshot read and the guard re-read: the three-way
+        // merge keeps it and applies this edit's title, instead
+        // of PUTting the stale snapshot over it.
+        let fresh = PACKAGE_META.replace(
+            "<description>Old description</description>",
+            "<description>Concurrent description</description>",
+        );
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &[PACKAGE_META, &fresh, &fresh],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(PACKAGE_META).unwrap();
+        meta.title = Some("New title".to_string());
+        client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        // Snapshot read, guard re-read, re-guard of the merge.
+        assert_eq!(http.get_calls().len(), 3);
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(
+            puts[0].1.contains("<title>New title</title>"),
+            "{}",
+            puts[0].1
+        );
+        assert!(
+            puts[0]
+                .1
+                .contains("<description>Concurrent description</description>"),
+            "{}",
+            puts[0].1
+        );
+        assert!(
+            puts[0].1.contains("<lock><enable/></lock>"),
+            "{}",
+            puts[0].1
+        );
+    }
+
+    #[test]
+    fn set_package_meta_guard_conflicts_on_a_concurrent_same_field_edit() {
+        // Both sides changed the scmsync differently — the
+        // concurrent-convert race: the guard refuses with
+        // PackageMetaChanged naming the field, and nothing is
+        // PUT over the winner.
+        let fresh = PACKAGE_META.replace(
+            "https://github.com/openSUSE/foo.git",
+            "https://src.opensuse.org/winner/foo#main",
+        );
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &[PACKAGE_META, &fresh],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(PACKAGE_META).unwrap();
+        meta.scmsync = Some("https://src.opensuse.org/loser/foo#main".to_string());
+        let err = client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PackageMetaChanged);
+        assert!(err.context.contains("scmsync"), "{}", err.context);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_package_meta_guard_gives_up_after_three_changing_re_reads() {
+        // The meta keeps changing disjointly across every
+        // guard attempt: bounded at three re-reads, then
+        // PackageMetaChanged with nothing PUT — never an
+        // unbounded merge loop, never a stale overwrite.
+        let fresh = |description: &str| {
+            PACKAGE_META.replace(
+                "<description>Old description</description>",
+                &format!("<description>{description}</description>"),
+            )
+        };
+        let (one, two, three) = (fresh("One"), fresh("Two"), fresh("Three"));
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &[PACKAGE_META, &one, &two, &three],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(PACKAGE_META).unwrap();
+        meta.title = Some("New title".to_string());
+        let err = client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PackageMetaChanged);
+        assert_eq!(http.get_calls().len(), 4);
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
@@ -6142,7 +6845,7 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(http.put_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
     }
 
     #[test]
@@ -6369,7 +7072,7 @@ mod tests {
         );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(
             puts[0]
                 .1
@@ -6611,7 +7314,7 @@ mod tests {
         );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(
             puts[0]
                 .1
@@ -6656,7 +7359,7 @@ mod tests {
         );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(
             puts[0]
                 .1
@@ -6884,7 +7587,7 @@ mod tests {
         );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(!puts[0].1.contains("alice"));
         assert!(puts[0].1.contains("<title>Old title</title>"));
         assert!(puts[0].1.contains("<lock><enable/></lock>"));

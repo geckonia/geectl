@@ -21,6 +21,7 @@ use super::maintenance::{
     devel_write_guard_enabled, refuse_devel_project_target, refuse_maintained_product_target,
 };
 use super::parse_directory;
+use super::parse_directory_named;
 use super::parse_directory_rev;
 use super::parse_linkinfo;
 use super::parse_package_names;
@@ -171,6 +172,33 @@ pub(crate) fn parse_fork_result(body: &str, package: &str) -> Option<BranchResul
         target_package,
         rpmcrab: None,
     })
+}
+
+/// Refuse a fork whose `_project` sentinel disagrees between
+/// source and explicit target package: a project fork lands
+/// as the target project's scmsync and a package fork as a
+/// package meta, so a mismatched pair probes the wrong meta
+/// arm — a landed fork reads absent, the 5xx retry re-POSTs
+/// into it, and the composite's orphan cleanup can delete a
+/// landed fork's just-created project. Both entry points
+/// (the composite and `fork_package`) refuse it before any
+/// HTTP; an omitted target package defaults to the source
+/// name and always agrees.
+pub(crate) fn validate_fork_target_package(
+    source_package: &str,
+    target_package: Option<&str>,
+) -> Result<(), GeectlError> {
+    if let Some(target) = target_package
+        && (source_package == "_project") != (target == "_project")
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "invalid OBS target package name: {target:?} for a fork of package {source_package:?}: \"_project\" must name both the source and the target of a project fork, or neither"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The option suffix for a copy plan line: the set options, in the
@@ -531,6 +559,45 @@ fn refuse_if_commented_copy_target_moved(
     Ok(())
 }
 
+/// What a branch-target probe found: the target is proven
+/// absent (a 404, or a listing without it), proven present
+/// and verified as this branch's landing, partially landed
+/// (some but not all of what the branch creates stands, or
+/// the target stands without verifying as this branch's), or
+/// unknown (the probe read itself failed another way, or its
+/// body did not verify). Only a proven-absent target makes a
+/// branch POST eligible for the 5xx retry: a target that
+/// already exists, or whose existence cannot be proven either
+/// way, keeps today's behaviour — one POST, its error
+/// propagated as-is. A partial landing is terminal: the
+/// branch is neither re-POSTed into it nor reported as a
+/// success it did not prove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BranchTargetProbe {
+    Absent,
+    Present,
+    Partial,
+    Unknown,
+}
+
+/// The outcome of a branch POST under the 5xx retry: the
+/// server's answer body to parse as usual, or the branch
+/// proven landed by a target probe after a 5xx, with the
+/// result synthesized from the probed target.
+pub(crate) enum BranchPostOutcome<T> {
+    Body(String),
+    Landed(T),
+}
+
+/// What a branch source resolution found: the scmsync-managed
+/// resolved source `(project, package, url)` when it is one,
+/// and every source the branch link may legitimately name,
+/// for verifying a landed target's linkinfo.
+struct BranchSourceResolution {
+    scmsync_source: Option<(String, String, String)>,
+    expected_sources: Vec<(String, String)>,
+}
+
 impl<'a> ObsClient<'a> {
     /// The query parameters for the branch command
     /// (`POST /source?cmd=branch`), shared by the dry-run listing
@@ -561,6 +628,274 @@ impl<'a> ObsClient<'a> {
         query
     }
 
+    /// Probe the branch target package: `GET
+    /// /source/<target project>/<target package>` authenticated.
+    /// A 404 proves the target absent; a directory listing
+    /// naming the target package (or naming nothing — the
+    /// listing's `name` is optional) proves it present; any
+    /// other failure, a body that is not a directory listing,
+    /// or a listing naming another package is unknown — an
+    /// unverified 200 proves nothing, and the probe never
+    /// fails the branch by itself.
+    pub(crate) fn branch_target_probe(
+        &self,
+        target_project: &str,
+        target_package: &str,
+    ) -> BranchTargetProbe {
+        self.branch_target_listing(target_project, target_package).0
+    }
+
+    /// The branch target's listing, classified like
+    /// [`ObsClient::branch_target_probe`]: the listing rides
+    /// along only on a verified-present answer, for the
+    /// landed-branch verification below.
+    fn branch_target_listing(
+        &self,
+        target_project: &str,
+        target_package: &str,
+    ) -> (BranchTargetProbe, Option<DirectoryListing>) {
+        let url = build_url(&self.base, &["source", target_project, target_package], &[]);
+        match self.http.get_with(&url, &self.credentials) {
+            Ok(body) => match parse_directory_named(&body) {
+                Ok((listing, name))
+                    if name.as_deref().is_none_or(|name| {
+                        name == target_package
+                            || name == format!("{target_project}/{target_package}")
+                    }) =>
+                {
+                    (BranchTargetProbe::Present, Some(listing))
+                }
+                _ => (BranchTargetProbe::Unknown, None),
+            },
+            Err(err) if err.status() == Some(404) => (BranchTargetProbe::Absent, None),
+            Err(_) => (BranchTargetProbe::Unknown, None),
+        }
+    }
+
+    /// Probe whether a branch landed in the target: present
+    /// only when the target listing's linkinfo names one of
+    /// `expected_sources` (the source package, its devel
+    /// package, or the project it is inherited from — the
+    /// shapes the server resolves the branch link through).
+    /// A target that stands but links elsewhere, or carries
+    /// no linkinfo at all, is a partial/unverified landing:
+    /// existence alone does not prove this branch landed, so
+    /// it must not synthesize a success.
+    pub(crate) fn branch_landed_probe(
+        &self,
+        target_project: &str,
+        target_package: &str,
+        expected_sources: &[(String, String)],
+    ) -> BranchTargetProbe {
+        match self.branch_target_listing(target_project, target_package) {
+            (BranchTargetProbe::Present, Some(listing)) => match &listing.linkinfo {
+                Some(source)
+                    if expected_sources.contains(source) && listing.link_error.is_none() =>
+                {
+                    BranchTargetProbe::Present
+                }
+                _ => BranchTargetProbe::Partial,
+            },
+            (probe, _) => probe,
+        }
+    }
+
+    /// Probe whether a fork landed in the target: present
+    /// only when the target meta's scmsync is exactly the
+    /// fork's. The arm is keyed on the source package, never
+    /// the target name: a project fork (source `_project`)
+    /// lands as the target project's own scmsync whatever
+    /// target package was named, and probing the package arm
+    /// for it would read a landed fork absent. A package
+    /// target standing with another (or no) scmsync is
+    /// partial — a concurrent package the fork must not
+    /// claim or rewire by re-POSTing. For a project fork the
+    /// composite creates the target project before forking,
+    /// so that project carrying no scmsync is the fork proven
+    /// absent, not partial; carrying another scmsync, or
+    /// naming another project, is a standing foreign fork —
+    /// partial, never absent, so neither the retry nor the
+    /// composite's orphan cleanup touches it. A 404 is
+    /// absent; any other read failure is unknown.
+    pub(crate) fn fork_target_probe(
+        &self,
+        source_package: &str,
+        target_project: &str,
+        target_package: &str,
+        scmsync: &str,
+    ) -> BranchTargetProbe {
+        if source_package == "_project" {
+            return match self.project_meta(target_project) {
+                Ok(meta)
+                    if meta.name == target_project && meta.scmsync.as_deref() == Some(scmsync) =>
+                {
+                    BranchTargetProbe::Present
+                }
+                Ok(meta) if meta.name == target_project && meta.scmsync.is_none() => {
+                    BranchTargetProbe::Absent
+                }
+                Ok(_) => BranchTargetProbe::Partial,
+                Err(err) if err.status() == Some(404) => BranchTargetProbe::Absent,
+                Err(_) => BranchTargetProbe::Unknown,
+            };
+        }
+        if target_package == "_project" {
+            // A package fork naming the project sentinel is
+            // refused at entry (`validate_fork_target_package`);
+            // if one reaches the probe anyway, its landing
+            // shape is not determinable here — unknown, never
+            // absent, so nothing retries into or deletes it.
+            return BranchTargetProbe::Unknown;
+        }
+        match self.package_meta(target_project, target_package) {
+            // A meta naming another project is the package
+            // only inherited through a project link: the fork
+            // target does not exist here yet.
+            Ok(meta) if meta.project != target_project || meta.name != target_package => {
+                BranchTargetProbe::Absent
+            }
+            Ok(meta) if meta.scmsync.as_deref() == Some(scmsync) => BranchTargetProbe::Present,
+            Ok(_) => BranchTargetProbe::Partial,
+            Err(err) if err.status() == Some(404) => BranchTargetProbe::Absent,
+            Err(_) => BranchTargetProbe::Unknown,
+        }
+    }
+
+    /// POST a branch command, retrying a server 5xx — or an
+    /// ambiguous error carrying may-have-applied — for a
+    /// bounded 30 s when `eligible`: the caller probed the
+    /// branch target absent before the first POST, so an
+    /// error that landed the branch anyway is told apart
+    /// from one that did not by probing the target again —
+    /// verified-present synthesizes the landed result
+    /// instead of re-POSTing into an existing target, absent
+    /// or unknown re-POSTs on a 5 s cadence, and partial
+    /// stops: neither a re-POST into a half-landed branch
+    /// nor a synthesized success. Branching a just-created
+    /// package can answer a transient 500 while the backend
+    /// catches up, and the transport never retries a POST
+    /// mutation, so the retry lives here, in production,
+    /// where the target is known. A definitive non-5xx first
+    /// error propagates unchanged; any error after a
+    /// retryable one probes once before propagating, so a
+    /// branch that landed behind the error is reported, not
+    /// lost. A `Retry-After` past the cap, or an unusable
+    /// one, returns the error instead of re-POSTing sooner
+    /// than asked (the shared cadence admission); a
+    /// deterministic failure exhausts the budget and
+    /// propagates the last error, the most recent diagnosis.
+    /// `map_err` shapes every propagated error (the
+    /// maintenance permission-denied fallback); `what` names
+    /// the branch in the debug retry lines.
+    pub(crate) fn post_branch_with_5xx_retry<T>(
+        &self,
+        url: &str,
+        eligible: bool,
+        probe: &dyn Fn(&Self) -> BranchTargetProbe,
+        landed: &dyn Fn() -> T,
+        map_err: &dyn Fn(GeectlError) -> GeectlError,
+        what: &str,
+    ) -> Result<BranchPostOutcome<T>, GeectlError> {
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+        const CADENCE: std::time::Duration = std::time::Duration::from_secs(5);
+        // The partial-landing error: the mapped error, naming
+        // that the target stands half-landed or unverified,
+        // carrying may-have-applied so a caller cleaning up
+        // after the failure leaves the target in place.
+        let partial_err = |err: GeectlError| {
+            // May-have-applied rides in before mapping, so a
+            // permission-denied remap never names a fallback
+            // route for a branch that partially landed.
+            let mapped = map_err(err.with_may_have_applied());
+            let context = format!(
+                "{}; the branch target partially landed or stands unverified, so the branch was neither retried nor reported as success",
+                mapped.context
+            );
+            mapped.with_context(context).with_may_have_applied()
+        };
+        let deadline = self.retry_clock.now() + BUDGET;
+        let mut saw_retryable = false;
+        let mut probes = 0;
+        loop {
+            match self.http.post(url, "", &self.credentials) {
+                Ok(body) => return Ok(BranchPostOutcome::Body(body)),
+                Err(err) => {
+                    let retryable =
+                        matches!(err.status(), Some(500..=599)) || err.may_have_applied();
+                    if !eligible || (!retryable && !saw_retryable) {
+                        return Err(map_err(err));
+                    }
+                    if retryable {
+                        saw_retryable = true;
+                        // The shared cadence admission: an
+                        // unusable `Retry-After` or a past-cap
+                        // wait returns the error instead of
+                        // re-POSTing sooner than asked; the
+                        // shared deadline admission only sleeps
+                        // when the full delay fits inside the
+                        // budget and re-checks on wake.
+                        let answered = match err.status() {
+                            Some(status) => format!("answered {status}"),
+                            None => "failed ambiguously (may have applied)".to_string(),
+                        };
+                        let admitted = crate::http::cadence_retry_delay(
+                            err.retry_after_signal(),
+                            err.kind(),
+                            CADENCE,
+                        )
+                        .is_some_and(|delay| {
+                            crate::obs::client::admit_retry_delay(
+                                self.retry_clock.as_ref(),
+                                deadline,
+                                delay,
+                            )
+                        });
+                        if admitted {
+                            probes += 1;
+                            let verdict = match probe(self) {
+                                BranchTargetProbe::Present => {
+                                    self.debug.emit(&format!(
+                                        "retry: branch {what} {answered}, probe {probes} within {} budget: target landed",
+                                        Self::format_budget(BUDGET)
+                                    ));
+                                    return Ok(BranchPostOutcome::Landed(landed()));
+                                }
+                                BranchTargetProbe::Partial => {
+                                    self.debug.emit(&format!(
+                                        "retry: branch {what} {answered}, probe {probes} within {} budget: target partially landed, not retrying",
+                                        Self::format_budget(BUDGET)
+                                    ));
+                                    return Err(partial_err(err));
+                                }
+                                BranchTargetProbe::Absent => "target absent, re-posting",
+                                BranchTargetProbe::Unknown => "target unknown, re-posting",
+                            };
+                            self.debug.emit(&format!(
+                                "retry: branch {what} {answered}, probe {probes} within {} budget: {verdict}",
+                                Self::format_budget(BUDGET)
+                            ));
+                            continue;
+                        }
+                    }
+                    // No retry is admitted, or the error is
+                    // definitive after a retryable one: probe
+                    // once before propagating, so a branch
+                    // that landed behind the error is the
+                    // result, not a failure the caller retries
+                    // into an existing target.
+                    match probe(self) {
+                        BranchTargetProbe::Present => {
+                            return Ok(BranchPostOutcome::Landed(landed()));
+                        }
+                        BranchTargetProbe::Partial => return Err(partial_err(err)),
+                        BranchTargetProbe::Absent | BranchTargetProbe::Unknown => {}
+                    }
+                    return Err(map_err(err));
+                }
+            }
+        }
+    }
+
     /// The scmsync-managed source a branch of `package` in `project`
     /// would resolve to, if it is one: the source package itself, or
     /// its devel package when one is registered and
@@ -580,20 +915,41 @@ impl<'a> ObsClient<'a> {
     /// A project-level scmsync with no per-package `<scmsync>` marker
     /// is deliberately not detected: only the resolved source's own
     /// meta or its `_scmsync.obsinfo` decides.
+    ///
+    /// The resolution also carries every source the branch
+    /// link may legitimately name — the package itself, the
+    /// project its meta lives in when inherited through a
+    /// project link, and its devel package — for verifying a
+    /// landed branch target's linkinfo after a 5xx.
     fn scmsync_managed_branch_source(
         &self,
         project: &str,
         package: &str,
         no_devel_project: bool,
-    ) -> Result<Option<(String, String, String)>, GeectlError> {
+    ) -> Result<BranchSourceResolution, GeectlError> {
+        let mut expected_sources = vec![(project.to_string(), package.to_string())];
         // Only a 404 is an absent source: a 410 is gone for
         // good, and reading it as absent would let the branch
         // proceed past the scmsync guard on a dead source.
         let meta = match self.package_meta(project, package) {
             Ok(meta) => meta,
-            Err(err) if err.status() == Some(404) => return Ok(None),
+            Err(err) if err.status() == Some(404) => {
+                return Ok(BranchSourceResolution {
+                    scmsync_source: None,
+                    expected_sources,
+                });
+            }
             Err(err) => return Err(err),
         };
+        if meta.project != project || meta.name != package {
+            expected_sources.push((meta.project.clone(), meta.name.clone()));
+        }
+        if !no_devel_project
+            && let Some(devel) = &meta.devel
+            && !expected_sources.contains(devel)
+        {
+            expected_sources.push(devel.clone());
+        }
         let (source_project, source_package) = match (&meta.devel, no_devel_project) {
             (Some((devel_project, devel_package)), false) => {
                 (devel_project.clone(), devel_package.clone())
@@ -607,13 +963,24 @@ impl<'a> ObsClient<'a> {
                 Ok(devel_meta) => {
                     self.package_scmsync(devel_meta.scmsync, &source_project, &source_package)?
                 }
-                Err(err) if err.status() == Some(404) => return Ok(None),
+                Err(err) if err.status() == Some(404) => {
+                    return Ok(BranchSourceResolution {
+                        scmsync_source: None,
+                        expected_sources,
+                    });
+                }
                 Err(err) => return Err(err),
             }
         };
         match scmsync {
-            Some(url) if !url.trim().is_empty() => Ok(Some((source_project, source_package, url))),
-            _ => Ok(None),
+            Some(url) if !url.trim().is_empty() => Ok(BranchSourceResolution {
+                scmsync_source: Some((source_project, source_package, url)),
+                expected_sources,
+            }),
+            _ => Ok(BranchSourceResolution {
+                scmsync_source: None,
+                expected_sources,
+            }),
         }
     }
 
@@ -654,9 +1021,30 @@ impl<'a> ObsClient<'a> {
     /// A source whose authenticated meta read answers NotFound
     /// proceeds to the branch POST, which produces the authoritative
     /// error. A plain branch of a non-SCM source is one meta GET,
-    /// one obsinfo GET, and one POST; a devel branch adds the devel
-    /// source's meta read (and its obsinfo read when its meta
-    /// carries no scmsync).
+    /// one obsinfo GET, one branch-target probe GET, and one POST;
+    /// a devel branch adds the devel source's meta read (and its
+    /// obsinfo read when its meta carries no scmsync).
+    ///
+    /// A server 5xx (or an ambiguous may-have-applied error)
+    /// from the branch POST retries for a bounded 30 s when
+    /// the target is determinable and proven absent first:
+    /// the explicit target, or the server default
+    /// `home:<user>:branches:<project>` when the credentials
+    /// name a user. The pre-probe is the extra target GET
+    /// above; a target already present, a probe that cannot
+    /// prove absence, and `force` all keep the single-POST
+    /// behaviour — as do `extend_package_names` (the server
+    /// renames the target package with the source project, so
+    /// the unextended name is the wrong probe target),
+    /// `maintenance` (the server names per-instance target
+    /// packages, or creates the incident project), and
+    /// `new_package` (the landed shape is not a plain link
+    /// to verify). After each retryable error the target is
+    /// probed again: a listing whose linkinfo names the
+    /// resolved source synthesizes the result (the rpmcrab
+    /// inject still runs), a target standing without that
+    /// link stops as partially landed, and absent or unknown
+    /// re-POSTs on a 5 s cadence honouring `Retry-After`.
     ///
     /// With `with_rpmcrab`, the rpmcrab stanza is injected into the
     /// branch project's prjconf after the branch lands, so rpmcrab
@@ -810,9 +1198,11 @@ impl<'a> ObsClient<'a> {
         // proceeds to the branch below: the POST produces the
         // authoritative error, as before. The check runs only live —
         // the dry-run guard above already returned.
-        if let Some((source_project, source_package, scmsync)) =
-            self.scmsync_managed_branch_source(project, package, options.no_devel_project)?
-        {
+        let BranchSourceResolution {
+            scmsync_source,
+            expected_sources,
+        } = self.scmsync_managed_branch_source(project, package, options.no_devel_project)?;
+        if let Some((source_project, source_package, scmsync)) = scmsync_source {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
@@ -880,21 +1270,86 @@ impl<'a> ObsClient<'a> {
             query.push(("maintenance", "1"));
         }
         let url = build_url(&self.base, &["source", project, package], &query);
+        // The 5xx retry target: determinable only from an
+        // explicit target, or from the server default when the
+        // credentials name a user. `force` overwrites an
+        // existing target, so existence proves nothing;
+        // `extend_package_names` renames the target package
+        // with the source project, so the name at hand is the
+        // wrong probe target; a maintenance branch names
+        // per-instance packages (or a server-created incident
+        // project no probe can name); and a `new_package`
+        // branch does not land as a plain link the probe can
+        // verify — all four keep the single-POST behaviour.
+        // The pre-probe runs only for a determinable,
+        // eligible-shaped target, and only a proven absence
+        // makes the POST eligible: a present target or an
+        // unknown probe keeps the single-POST behaviour.
+        let retry_target: Option<(String, String)> = if options.force
+            || options.extend_package_names
+            || options.maintenance
+            || options.new_package
+        {
+            None
+        } else if let Some(target) = &options.target_project {
+            Some((target.clone(), target_package.to_string()))
+        } else {
+            self.credentials.username().map(|user| {
+                (
+                    format!("home:{user}:branches:{project}"),
+                    target_package.to_string(),
+                )
+            })
+        };
+        let eligible = match &retry_target {
+            Some((target_project, target_package)) => {
+                self.branch_target_probe(target_project, target_package)
+                    == BranchTargetProbe::Absent
+            }
+            None => false,
+        };
         // A permission denial on a maintenance branch names the
         // `:Update` fallback: branch the package from the `:Update`
         // project instead. A plain branch has no such route, so its
         // denial propagates as-is.
-        let body = self.http.post(&url, "", &self.credentials).map_err(|err| {
-            if options.maintenance {
-                map_maintenance_permission_denied(
-                    err,
-                    &format!("branching {project}/{package} as a maintenance incident"),
-                )
-            } else {
-                err
-            }
-        })?;
-        match parse_branch_result(&body) {
+        let outcome = self.post_branch_with_5xx_retry(
+            &url,
+            eligible,
+            &|client: &Self| match &retry_target {
+                Some((target_project, target_package)) => {
+                    client.branch_landed_probe(target_project, target_package, &expected_sources)
+                }
+                None => BranchTargetProbe::Unknown,
+            },
+            &|| {
+                let (target_project, target_package) = retry_target
+                    .clone()
+                    .expect("a landed probe implies a determinable target");
+                BranchResult {
+                    source_project: project.to_string(),
+                    source_package: package.to_string(),
+                    target_project,
+                    target_package,
+                    rpmcrab: None,
+                }
+            },
+            &|err| {
+                if options.maintenance {
+                    map_maintenance_permission_denied(
+                        err,
+                        &format!("branching {project}/{package} as a maintenance incident"),
+                    )
+                } else {
+                    err
+                }
+            },
+            &format!("{project}/{package}"),
+        )?;
+        let parsed = match outcome {
+            BranchPostOutcome::Body(body) => parse_branch_result(&body),
+            BranchPostOutcome::Landed(result) => Some(result),
+        };
+        match parsed {
             Some(mut result) => {
                 if options.with_rpmcrab {
                     // The branch already landed: the inject runs
@@ -944,6 +1399,21 @@ impl<'a> ObsClient<'a> {
     /// when `None`, so the server applies its defaults
     /// (`home:<user>:branches:<project>` and the package name); the
     /// answer names the actual targets.
+    ///
+    /// A server 5xx (or an ambiguous may-have-applied error)
+    /// retries on the branch terms when the target is
+    /// determinable — explicit, or the server default when
+    /// the credentials name a user — and first proven absent
+    /// as this fork: no target package, or (project fork) a
+    /// target project not yet carrying the fork's scmsync.
+    /// A landed fork is verified by the target meta's
+    /// scmsync naming this fork exactly; a target standing
+    /// with another scmsync stops as partially landed. An
+    /// existing target (the re-fork that rewires it), an
+    /// unknown probe, and username-less credentials with no
+    /// explicit target keep the single-POST behaviour. The
+    /// probe is the only read this adds: the maintained-
+    /// product guard still runs once, in the composite.
     pub(crate) fn fork_package(
         &self,
         project: &str,
@@ -976,6 +1446,7 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS target package name: {target:?}"),
             ));
         }
+        validate_fork_target_package(package, target_package)?;
         let mut query: Vec<(&str, &str)> = vec![("cmd", "fork"), ("scmsync", scmsync)];
         if let Some(target_project) = target_project {
             query.push(("target_project", target_project));
@@ -984,8 +1455,58 @@ impl<'a> ObsClient<'a> {
             query.push(("target_package", target_package));
         }
         let url = build_url(&self.base, &["source", project, package], &query);
-        let body = self.http.post(&url, "", &self.credentials)?;
-        match parse_fork_result(&body, package) {
+        // The 5xx retry target, on the branch terms: the
+        // explicit target, or the server default when the
+        // credentials name a user; only a target proven
+        // absent as this fork makes the POST eligible.
+        let retry_target: Option<(String, String)> = match target_project {
+            Some(target) => Some((
+                target.to_string(),
+                target_package.unwrap_or(package).to_string(),
+            )),
+            None => self.credentials.username().map(|user| {
+                (
+                    format!("home:{user}:branches:{project}"),
+                    target_package.unwrap_or(package).to_string(),
+                )
+            }),
+        };
+        let eligible = match &retry_target {
+            Some((target_project, target_package)) => {
+                self.fork_target_probe(package, target_project, target_package, scmsync)
+                    == BranchTargetProbe::Absent
+            }
+            None => false,
+        };
+        let outcome = self.post_branch_with_5xx_retry(
+            &url,
+            eligible,
+            &|client: &Self| match &retry_target {
+                Some((target_project, target_package)) => {
+                    client.fork_target_probe(package, target_project, target_package, scmsync)
+                }
+                None => BranchTargetProbe::Unknown,
+            },
+            &|| {
+                let (target_project, target_package) = retry_target
+                    .clone()
+                    .expect("a landed probe implies a determinable target");
+                BranchResult {
+                    source_project: project.to_string(),
+                    source_package: package.to_string(),
+                    target_project,
+                    target_package,
+                    rpmcrab: None,
+                }
+            },
+            &|err| err,
+            &format!("fork {project}/{package}"),
+        )?;
+        let parsed = match outcome {
+            BranchPostOutcome::Body(body) => parse_fork_result(&body, package),
+            BranchPostOutcome::Landed(result) => Some(result),
+        };
+        match parsed {
             Some(result) => Ok(result),
             None => Err(GeectlError::new(
                 ErrorKind::ServerError,
@@ -2034,18 +2555,19 @@ impl<'a> ObsClient<'a> {
         if !changed {
             return Ok(());
         }
-        let rendered = doc.render();
-        let body = self.http.put(&url, &rendered, &self.credentials)?;
-        if parse_status_ok(&body) {
-            Ok(())
-        } else {
-            Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected OBS set-devel-project response for package {project}/{package}"
-                ),
-            ))
-        }
+        // The meta PUT is guarded against concurrent edits
+        // on the typed meta write's terms, as a document
+        // edit: a concurrent disjoint change survives, a
+        // concurrent devel change conflicts as
+        // `PackageMetaChanged` with nothing PUT.
+        self.guarded_package_meta_doc_write(
+            project,
+            package,
+            Some(&meta),
+            &doc,
+            &format!("set-devel-project meta for package {project}/{package}"),
+        )?;
+        Ok(())
     }
 
     /// Apply the desired devel to a fetched package meta document
@@ -2305,28 +2827,29 @@ impl<'a> ObsClient<'a> {
                 Err(err) => return Err(err),
             }
         }
-        let rendered = doc.render();
         // A meta built from the source is always PUT; an edited
         // target meta only when the edit changed it — compared on the
         // parsed documents, so a prolog in the fetched meta does not
-        // read as a change.
+        // read as a change. Either PUT is guarded against
+        // concurrent edits on the typed meta write's terms, as
+        // a document edit: an existing target's concurrent
+        // disjoint change survives and a same-element change
+        // conflicts, and a target created meanwhile is never
+        // overwritten by the source-built meta — both fail as
+        // `PackageMetaChanged` before the `_link` is written.
         let changed = before.as_ref().is_some_and(|orig| *orig != doc);
         if put_meta || changed {
-            let body = self.http.put(&target_url, &rendered, &self.credentials)?;
-            if !parse_status_ok(&body) {
-                let preview = crate::debug::format_body_preview(&body);
-                let received = if preview.is_empty() {
-                    "<empty response>"
+            self.guarded_package_meta_doc_write(
+                target_project,
+                target_package,
+                if target_exists_here {
+                    target_meta.as_deref()
                 } else {
-                    preview.as_str()
-                };
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "unexpected OBS link meta response for package {target_project}/{target_package}; received: {received}"
-                    ),
-                ));
-            }
+                    None
+                },
+                &doc,
+                &format!("link meta for package {target_project}/{target_package}"),
+            )?;
         }
         let mut link = String::from("<link");
         if source_project != target_project {
@@ -3247,7 +3770,9 @@ mod tests {
     use super::*;
     use crate::auth::Credentials;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{FakeHttp, basic_credentials, run_test_in_subprocess};
+    use crate::obs::test_support::{
+        ControllableRetryClock, FakeHttp, basic_credentials, run_test_in_subprocess,
+    };
     use crate::xml::XmlDoc;
 
     #[test]
@@ -3301,8 +3826,322 @@ mod tests {
         assert!(posts[0].2);
         // A plain branch reads the source meta first (the scmsync
         // check, plus the obsinfo fallback read when the meta
-        // carries no scmsync), then makes a single POST.
-        assert_eq!(http.whole_file_get_calls().len(), 2);
+        // carries no scmsync), probes the default branch target
+        // for the 5xx retry, then makes a single POST. The probe
+        // here is unregistered, so it reads unknown and the POST
+        // is not retry-eligible.
+        assert_eq!(http.whole_file_get_calls().len(), 3);
+    }
+
+    /// The branch-retry fixture: a non-SCM source meta, the
+    /// obsinfo fallback answering not-found, and the default
+    /// branch target probe answering `probe` in sequence. The
+    /// POST itself is canned by each test.
+    fn branch_retry_http(probe: &[Result<&str, ErrorKind>]) -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/test-pkgA",
+                probe,
+            )
+    }
+
+    const BRANCH_OK: &str = "<status code=\"ok\"><summary>Ok</summary><data name=\"target_project\">home:scarabeus_iv:branches:test:factory</data><data name=\"target_package\">test-pkgA</data><data name=\"project\">test:factory</data><data name=\"package\">test-pkgA</data></status>";
+    const BRANCH_POST_URL: &str =
+        "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch";
+
+    fn branch_retry_client(
+        http: &FakeHttp,
+    ) -> (ObsClient<'_>, std::sync::Arc<ControllableRetryClock>) {
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        (client, clock)
+    }
+
+    #[test]
+    fn branch_package_retries_a_500_then_succeeds() {
+        // The target is absent before the POST and still absent
+        // after the 500, so the branch re-POSTs on the cadence
+        // and the second answer is the result.
+        let http = branch_retry_http(&[Err(ErrorKind::NotFound), Err(ErrorKind::NotFound)])
+            .with_post_error_status_sequence(BRANCH_POST_URL, &[(ErrorKind::ServerError, 500)])
+            .with_post(BRANCH_POST_URL, BRANCH_OK);
+        let (client, clock) = branch_retry_client(&http);
+        let result = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap()
+            .expect("a live branch returns a result");
+        assert_eq!(
+            result.target_project,
+            "home:scarabeus_iv:branches:test:factory"
+        );
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn branch_package_500_that_landed_probes_success_without_a_second_post() {
+        // The 500 answered after the branch landed: the probe
+        // after the sleep finds the target present with its
+        // linkinfo naming the source, and the result is
+        // synthesized from it — no second POST into the
+        // existing target.
+        let http = branch_retry_http(&[
+            Err(ErrorKind::NotFound),
+            Ok("<directory name=\"test-pkgA\"><linkinfo project=\"test:factory\" package=\"test-pkgA\"/></directory>"),
+        ])
+        .with_post_error_status_sequence(BRANCH_POST_URL, &[(ErrorKind::ServerError, 500)]);
+        let (client, clock) = branch_retry_client(&http);
+        let result = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap()
+            .expect("a landed branch returns a result");
+        assert_eq!(
+            result,
+            BranchResult {
+                source_project: "test:factory".to_string(),
+                source_package: "test-pkgA".to_string(),
+                target_project: "home:scarabeus_iv:branches:test:factory".to_string(),
+                target_package: "test-pkgA".to_string(),
+                rpmcrab: None,
+            }
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn branch_package_deterministic_500_exhausts_the_budget() {
+        // Every POST answers 500 and the target never lands:
+        // the 30 s budget at a 5 s cadence admits five retries
+        // (six POSTs), then the last 500 propagates.
+        let http = branch_retry_http(&[Err(ErrorKind::NotFound)])
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/test-pkgA",
+                ErrorKind::NotFound,
+            )
+            .with_post_error_status_sequence(BRANCH_POST_URL, &[(ErrorKind::ServerError, 500); 6]);
+        let (client, clock) = branch_retry_client(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.status(), Some(500));
+        assert_eq!(http.post_calls().len(), 6);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(25));
+    }
+
+    #[test]
+    fn branch_package_pre_existing_target_does_not_retry_a_500() {
+        // The target already exists, so existence after a 500
+        // would prove nothing: one POST, its error as-is.
+        let http = branch_retry_http(&[Ok("<directory name=\"test-pkgA\"/>")])
+            .with_post_error_status_sequence(BRANCH_POST_URL, &[(ErrorKind::ServerError, 500)]);
+        let (client, clock) = branch_retry_client(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn branch_package_force_does_not_probe_or_retry_a_500() {
+        // Force overwrites an existing target, so the probe
+        // cannot distinguish a landed branch: no probe GET at
+        // all, one POST, its error as-is.
+        let http = branch_retry_http(&[]).with_post_error_status_sequence(
+            "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch&force=1",
+            &[(ErrorKind::ServerError, 500)],
+        );
+        let (client, clock) = branch_retry_client(&http);
+        let options = BranchOptions {
+            force: true,
+            ..BranchOptions::default()
+        };
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+        assert!(
+            http.get_calls()
+                .iter()
+                .all(|(url, _)| !url.contains("branches:test:factory")),
+            "force makes no target probe: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn branch_package_non_5xx_does_not_retry() {
+        // Only a server 5xx is transient branch evidence: a 403
+        // propagates at once even with the target proven absent.
+        let http = branch_retry_http(&[Err(ErrorKind::NotFound)])
+            .with_post_error_status_sequence(BRANCH_POST_URL, &[(ErrorKind::AuthFailed, 403)]);
+        let (client, clock) = branch_retry_client(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.status(), Some(403));
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn branch_package_extend_and_maintenance_do_not_probe_or_retry_a_500() {
+        // `extend_package_names` renames the target package
+        // with the source project and a maintenance branch
+        // names per-instance packages: the unextended target
+        // name is the wrong probe target for both, so neither
+        // probes nor retries — one POST, its error as-is.
+        for (label, options, post_url) in [
+            (
+                "extend_package_names",
+                BranchOptions {
+                    extend_package_names: true,
+                    target_project: Some("home:scarabeus_iv:branches:test:factory".to_string()),
+                    ..BranchOptions::default()
+                },
+                "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch&target_project=home%3Ascarabeus_iv%3Abranches%3Atest%3Afactory&extend_package_names=1",
+            ),
+            (
+                "maintenance",
+                BranchOptions {
+                    maintenance: true,
+                    target_project: Some("home:scarabeus_iv:branches:test:factory".to_string()),
+                    ..BranchOptions::default()
+                },
+                "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch&target_project=home%3Ascarabeus_iv%3Abranches%3Atest%3Afactory&maintenance=1",
+            ),
+        ] {
+            let http = branch_retry_http(&[])
+                .with_maintenance_search_empty("home:scarabeus_iv:branches:test:factory")
+                .with_post_error_status_sequence(post_url, &[(ErrorKind::ServerError, 500)]);
+            let (client, clock) = branch_retry_client(&http);
+            let err = client
+                .branch_package(
+                    "test:factory",
+                    "test-pkgA",
+                    &options,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert_eq!(err.status(), Some(500), "{label}");
+            assert_eq!(http.post_calls().len(), 1, "{label}");
+            assert_eq!(clock.slept(), std::time::Duration::ZERO, "{label}");
+            assert!(
+                http.get_calls()
+                    .iter()
+                    .all(|(url, _)| !url.ends_with("/branches:test:factory/test-pkgA")),
+                "{label} makes no target probe: {:?}",
+                http.get_calls()
+            );
+        }
+    }
+
+    #[test]
+    fn branch_package_500_with_unverified_target_is_partial_not_success() {
+        // The target stands after the 500 but carries no
+        // linkinfo naming the source: existence alone does
+        // not prove this branch landed, so the error
+        // propagates as partially landed — no synthesized
+        // success, no re-POST into the standing target.
+        let http = branch_retry_http(&[
+            Err(ErrorKind::NotFound),
+            Ok("<directory name=\"test-pkgA\"/>"),
+        ])
+        .with_post_error_status_sequence(BRANCH_POST_URL, &[(ErrorKind::ServerError, 500)]);
+        let (client, clock) = branch_retry_client(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert!(err.may_have_applied(), "{err}");
+        assert!(err.context.contains("partially landed"), "{}", err.context);
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn branch_package_ambiguous_error_probes_the_landed_target() {
+        // An ambiguous may-have-applied error (no 5xx status
+        // to retry on) probes the proven-absent target the
+        // same way: the verified link is the landed result.
+        let http = branch_retry_http(&[
+            Err(ErrorKind::NotFound),
+            Ok("<directory name=\"test-pkgA\"><linkinfo project=\"test:factory\" package=\"test-pkgA\"/></directory>"),
+        ])
+        .with_post_error_status_may_have_applied(BRANCH_POST_URL, ErrorKind::AuthFailed, 408);
+        let (client, clock) = branch_retry_client(&http);
+        let result = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap()
+            .expect("a landed branch returns a result");
+        assert_eq!(result.target_package, "test-pkgA");
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
     }
 
     /// The rpmcrab stanza, byte-identical to `home:scarabeus_iv`'s
@@ -3478,7 +4317,8 @@ mod tests {
             .unwrap();
         assert!(result.is_some());
         // The source meta and the source itself were read first,
-        // then branched with missingok.
+        // then branched with missingok; a new-package branch
+        // is not retry-eligible, so no target probe runs.
         assert_eq!(http.get_calls().len(), 2);
         assert_eq!(http.post_calls().len(), 1);
     }
@@ -3519,6 +4359,8 @@ mod tests {
             )
             .unwrap();
         assert!(result.is_some());
+        // Source meta, obsinfo, and source listing; no target
+        // probe for a new-package branch.
         assert_eq!(http.whole_file_get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
@@ -4189,7 +5031,7 @@ mod tests {
             )
             .unwrap();
         assert!(result.is_some());
-        assert_eq!(http.whole_file_get_calls().len(), 2);
+        assert_eq!(http.whole_file_get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4226,7 +5068,7 @@ mod tests {
             )
             .unwrap();
         assert!(result.is_some());
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4405,9 +5247,10 @@ mod tests {
     #[test]
     fn fork_package_does_not_guard_the_target() {
         // The branch composite guards the target once before calling this: a maintained
-        // target reaches the fork POST here, with no lookup — a second guard would read
+        // target reaches the fork POST here, with no guard lookup — a second guard would read
         // the maintenance attribute twice and, on the Gitea-fork route, override the
-        // composite's transport-failure fallback with a fail-closed refusal.
+        // composite's transport-failure fallback with a fail-closed refusal. The one
+        // read is the 5xx-retry target probe (the target meta), not a guard.
         let body = "<status code=\"ok\">\n  <summary>Ok</summary>\n  <data name=\"targetproject\">openSUSE:Leap:15.6:Update</data>\n  <data name=\"targetpackage\">kvm-client-container</data>\n  <data name=\"sourceproject\">Virtualization</data>\n  <data name=\"sourcepackage\">kvm-client-container</data>\n</status>\n";
         let url = "https://api.opensuse.org/source/Virtualization/kvm-client-container?cmd=fork&scmsync=https%3A%2F%2Fgithub.com%2FopenSUSE%2Fkvm-client-container%23main&target_project=openSUSE%3ALeap%3A15.6%3AUpdate";
         let http = FakeHttp::new().with_post(url, body);
@@ -4423,7 +5266,184 @@ mod tests {
             .unwrap();
         assert_eq!(result.target_project, "openSUSE:Leap:15.6:Update");
         assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Leap:15.6:Update/kvm-client-container/_meta"
+                    .to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn fork_package_500_that_landed_probes_success_without_a_second_post() {
+        // The fork target is proven absent first; the 500
+        // answered after the fork landed, and the target
+        // meta's scmsync naming this fork verifies it — no
+        // second POST, and the composite never sees a failure
+        // to clean the target project up over.
+        let scmsync = "https://src.opensuse.org/alice/foo#main";
+        let url = "https://api.opensuse.org/source/test:factory/foo?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Falice%2Ffoo%23main&target_project=home%3Aalice%3Abranches%3Atest%3Afactory";
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/home:alice:branches:test:factory/foo/_meta",
+                &[
+                    Err(ErrorKind::NotFound),
+                    Ok("<package name=\"foo\" project=\"home:alice:branches:test:factory\"><scmsync>https://src.opensuse.org/alice/foo#main</scmsync></package>"),
+                ],
+            )
+            .with_post_error_status_sequence(url, &[(ErrorKind::ServerError, 500)]);
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let result = client
+            .fork_package(
+                "test:factory",
+                "foo",
+                scmsync,
+                Some("home:alice:branches:test:factory"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(result.target_project, "home:alice:branches:test:factory");
+        assert_eq!(result.target_package, "foo");
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn fork_package_500_with_a_foreign_target_is_partial_not_success() {
+        // A target standing with another scmsync after the
+        // 500 is not this fork: partially landed, carrying
+        // may-have-applied, with no re-POST rewiring it.
+        let scmsync = "https://src.opensuse.org/alice/foo#main";
+        let url = "https://api.opensuse.org/source/test:factory/foo?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Falice%2Ffoo%23main&target_project=home%3Aalice%3Abranches%3Atest%3Afactory";
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/home:alice:branches:test:factory/foo/_meta",
+                &[
+                    Err(ErrorKind::NotFound),
+                    Ok("<package name=\"foo\" project=\"home:alice:branches:test:factory\"><scmsync>https://src.opensuse.org/bob/foo#main</scmsync></package>"),
+                ],
+            )
+            .with_post_error_status_sequence(url, &[(ErrorKind::ServerError, 500)]);
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .fork_package(
+                "test:factory",
+                "foo",
+                scmsync,
+                Some("home:alice:branches:test:factory"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert!(err.may_have_applied(), "{err}");
+        assert!(err.context.contains("partially landed"), "{}", err.context);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn fork_package_refuses_a_mismatched_project_sentinel_target() {
+        // The `_project` sentinel must agree on both sides: a
+        // project fork naming an explicit package target (or a
+        // package fork naming `_project`) would probe the wrong
+        // meta arm — the landed fork reads absent, so the retry
+        // re-POSTs and the composite's orphan cleanup can delete
+        // a landed fork's project. Refused before any HTTP.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let scmsync = "https://src.opensuse.org/alice/foo#main";
+        for (package, target_package) in [("_project", "foo"), ("foo", "_project")] {
+            let err = client
+                .fork_package(
+                    "test:factory",
+                    package,
+                    scmsync,
+                    Some("home:alice:branches:test:factory"),
+                    Some(target_package),
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidInput,
+                "{package} -> {target_package}"
+            );
+            assert!(err.context.contains("_project"), "{}", err.context);
+        }
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn fork_package_project_fork_500_that_landed_probes_project_meta() {
+        // A project fork lands as the target project's own
+        // scmsync: proven absent first (the pre-created project
+        // carries none), the 500 answered after it landed, and
+        // the project meta naming this fork verifies it — no
+        // second POST.
+        let scmsync = "https://src.opensuse.org/alice/foo#main";
+        let url = "https://api.opensuse.org/source/test:factory/_project?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Falice%2Ffoo%23main&target_project=home%3Aalice%3Abranches%3Atest%3Afactory";
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/home:alice:branches:test:factory/_meta",
+                &[
+                    Ok("<project name=\"home:alice:branches:test:factory\"></project>"),
+                    Ok("<project name=\"home:alice:branches:test:factory\"><scmsync>https://src.opensuse.org/alice/foo#main</scmsync></project>"),
+                ],
+            )
+            .with_post_error_status_sequence(url, &[(ErrorKind::ServerError, 500)]);
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let result = client
+            .fork_package(
+                "test:factory",
+                "_project",
+                scmsync,
+                Some("home:alice:branches:test:factory"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(result.target_package, "_project");
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn fork_package_project_fork_foreign_scmsync_is_not_retried_into() {
+        // A target project already carrying another scmsync is
+        // a standing foreign fork, not this fork proven absent:
+        // the POST keeps single-POST behaviour, so a 500 never
+        // retries into rewiring it.
+        let scmsync = "https://src.opensuse.org/alice/foo#main";
+        let url = "https://api.opensuse.org/source/test:factory/_project?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Falice%2Ffoo%23main&target_project=home%3Aalice%3Abranches%3Atest%3Afactory";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice:branches:test:factory/_meta",
+                "<project name=\"home:alice:branches:test:factory\"><scmsync>https://src.opensuse.org/bob/foo#main</scmsync></project>",
+            )
+            .with_post_error_status_sequence(url, &[(ErrorKind::ServerError, 500)]);
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .fork_package(
+                "test:factory",
+                "_project",
+                scmsync,
+                Some("home:alice:branches:test:factory"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
@@ -4790,10 +5810,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.target_project, "devel:tools");
-        // Source meta and obsinfo, plus the maintained-product
-        // lookup: the bypass skips the devel guard lookup, and
-        // the branch POST is the only write.
-        assert_eq!(http.whole_file_get_calls().len(), 3);
+        // Source meta and obsinfo, the maintained-product
+        // lookup, and the branch-target probe: the bypass skips
+        // the devel guard lookup, and the branch POST is the
+        // only write.
+        assert_eq!(http.whole_file_get_calls().len(), 4);
         assert_eq!(http.post_calls().len(), 1);
     }
     #[test]
@@ -6791,7 +7812,99 @@ mod tests {
             "<link project=\"test:factory\" package=\"test-pkgA\"/>"
         );
         assert!(puts[0].2 && puts[1].2);
-        assert_eq!(http.get_calls().len(), 2);
+        // Source meta, target meta, and the guard re-read of
+        // the target meta immediately before its PUT.
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn link_package_guard_refuses_a_target_created_meanwhile() {
+        // The target is absent at the first read and created
+        // by someone else before the meta PUT: the guard
+        // re-read refuses with PackageMetaChanged instead of
+        // overwriting the concurrent package's meta, and the
+        // _link is never written.
+        let source_meta =
+            "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            )
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                &[
+                    Err(ErrorKind::NotFound),
+                    Ok("<package name=\"test-pkgA\" project=\"test:target\"><title>Concurrent</title></package>"),
+                ],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                "<revision rev=\"1\" vrev=\"1\" srcmd5=\"abc\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PackageMetaChanged);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn link_package_guard_refuses_a_target_meta_without_project_attr() {
+        // The creating guard re-read finds a target meta with
+        // no `project` attribute: that is not the inherited
+        // shape (an inherited meta names its own project), so
+        // it fails closed as PackageMetaChanged instead of
+        // PUTting over a standing unverified target.
+        let source_meta =
+            "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            )
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                &[
+                    Err(ErrorKind::NotFound),
+                    Ok("<package name=\"test-pkgA\"><title>Concurrent</title></package>"),
+                ],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                "<revision rev=\"1\" vrev=\"1\" srcmd5=\"abc\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PackageMetaChanged);
+        assert!(http.put_calls().is_empty());
     }
 
     /// Helper run only as a subprocess by `link_package_guard_refuses_devel_project_target`: the guard
@@ -6967,9 +8080,10 @@ mod tests {
             "<link project=\"test:factory\" package=\"test-pkgA\"/>"
         );
         assert!(puts[0].2 && puts[1].2);
-        // Source meta and target meta: the bypass skips the
-        // guard lookup, and the two PUTs are the only writes.
-        assert_eq!(http.get_calls().len(), 2);
+        // Source meta, target meta, and the guard re-read of
+        // the target meta: the bypass skips the devel-guard
+        // lookup, and the two PUTs are the only writes.
+        assert_eq!(http.get_calls().len(), 3);
     }
     #[test]
     fn link_package_bypass_without_replace_passes_guard() {
@@ -7456,9 +8570,10 @@ mod tests {
                 )
                 .is_ok()
         );
-        // Only the two meta GETs: no _link existence check for a
+        // The two meta GETs plus the guard re-read of the
+        // target meta: no _link existence check for a
         // shadowed package.
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 3);
         assert_eq!(
             http.put_calls()[0].1,
             "<package name=\"test-pkgA\" project=\"test:target\"><title>Test</title><description>A test package</description></package>"
@@ -10047,6 +11162,81 @@ mod tests {
             "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>"
         );
         assert!(puts[0].2);
+    }
+
+    #[test]
+    fn set_devel_project_guard_merges_a_concurrent_disjoint_edit() {
+        // A concurrent title edit lands between the snapshot
+        // read and the guard re-read: the document merge
+        // keeps it and applies the devel change, instead of
+        // PUTting the stale snapshot over it.
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
+        let fresh = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Concurrent</title><description>A test package</description></package>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                &[meta, fresh, fresh],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        client
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                Some("test:devel"),
+                None,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(
+            puts[0].1.contains("<title>Concurrent</title>"),
+            "{}",
+            puts[0].1
+        );
+        assert!(
+            puts[0].1.contains("<devel project=\"test:devel\"/>"),
+            "{}",
+            puts[0].1
+        );
+    }
+
+    #[test]
+    fn set_devel_project_guard_conflicts_on_a_concurrent_devel_edit() {
+        // Both sides changed the devel differently: the guard
+        // refuses with PackageMetaChanged naming the element,
+        // and nothing is PUT over the concurrent edit.
+        let meta =
+            "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title></package>";
+        let fresh = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><devel project=\"other:devel\"/></package>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                &[meta, fresh],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                Some("test:devel"),
+                None,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PackageMetaChanged);
+        assert!(err.context.contains("devel"), "{}", err.context);
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]

@@ -9258,21 +9258,23 @@ impl<'a> ObsClient<'a> {
         // target does not exist yet, or when the target only exists
         // through a project link (its meta names another project):
         // the shadow must not supply the target's meta.
-        let (mut doc, put_meta) = match &target_meta {
+        let (mut doc, put_meta, target_exists_here) = match &target_meta {
             Some(meta) => {
                 let doc = XmlDoc::parse(meta)?;
                 if doc.root_attr("project").as_deref() == Some(target_project) {
-                    (doc, false)
+                    (doc, false, true)
                 } else {
                     (
                         build_link_meta(&source_meta, target_project, target_package)?,
                         true,
+                        false,
                     )
                 }
             }
             None => (
                 build_link_meta(&source_meta, target_project, target_package)?,
                 true,
+                false,
             ),
         };
         if options.disable_publish {
@@ -9297,17 +9299,27 @@ impl<'a> ObsClient<'a> {
             Err(err) if err.status() == Some(404) => {}
             Err(err) => return Err(err),
         }
+        // The meta PUT is guarded against concurrent edits
+        // on the typed meta write's terms, as a document
+        // edit: an existing target's concurrent disjoint
+        // change survives and a same-element change
+        // conflicts, and a target created meanwhile is never
+        // overwritten by the source-built meta — both fail
+        // as `PackageMetaChanged` before the `_aggregate`
+        // is written.
         let rendered = doc.render();
         if put_meta || target_meta.as_deref() != Some(rendered.as_str()) {
-            let body = self.http.put(&target_url, &rendered, &self.credentials)?;
-            if !parse_status_ok(&body) {
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "unexpected OBS meta response for package {target_project}/{target_package}"
-                    ),
-                ));
-            }
+            self.guarded_package_meta_doc_write(
+                target_project,
+                target_package,
+                if target_exists_here {
+                    target_meta.as_deref()
+                } else {
+                    None
+                },
+                &doc,
+                &format!("meta for package {target_project}/{target_package}"),
+            )?;
         }
         let mut aggregate = format!(
             "<aggregatelist><aggregate project=\"{source_project}\"><package>{source_package}</package>"
@@ -13071,6 +13083,68 @@ mod tests {
         assert_eq!(
             puts[0].1,
             "<package name=\"dstpkg\" project=\"dstprj\"><title>Target</title><description>Target package</description><publish><disable/></publish></package>"
+        );
+    }
+
+    #[test]
+    fn aggregate_package_guard_merges_a_concurrent_disjoint_edit() {
+        // Disabling publish on an existing target while a
+        // concurrent title edit lands: the document merge
+        // keeps the title and applies the publish disable,
+        // instead of PUTting the stale snapshot over it.
+        let source_meta =
+            "<package name=\"srcpkg\" project=\"srcprj\"><title>Source</title></package>";
+        let target_meta =
+            "<package name=\"dstpkg\" project=\"dstprj\"><title>Target</title></package>";
+        let fresh =
+            "<package name=\"dstpkg\" project=\"dstprj\"><title>Concurrent</title></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/srcprj/srcpkg/_meta",
+                source_meta,
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/source/dstprj/dstpkg/_meta",
+                &[target_meta, fresh, fresh],
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/dstprj/dstpkg/_aggregate",
+                ErrorKind::NotFound,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/dstprj/dstpkg/_meta",
+                "<status code=\"ok\"/>",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/dstprj/dstpkg/_aggregate",
+                "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = AggregateOptions {
+            disable_publish: true,
+            ..AggregateOptions::default()
+        };
+        client
+            .aggregate_package(
+                "srcprj",
+                "srcpkg",
+                "dstprj",
+                "dstpkg",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 2);
+        assert!(
+            puts[0].1.contains("<title>Concurrent</title>"),
+            "{}",
+            puts[0].1
+        );
+        assert!(
+            puts[0].1.contains("<publish><disable/></publish>"),
+            "{}",
+            puts[0].1
         );
     }
 
