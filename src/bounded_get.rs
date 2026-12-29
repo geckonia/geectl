@@ -37,7 +37,8 @@
 //! status and transport kind alone, so an error answer
 //! cannot grow the caller or smuggle a diagnosis past a
 //! cap. A 429 classifies as rate-limited with its
-//! `Retry-After` delta-seconds when usable; the richer
+//! `Retry-After` delta-seconds when usable, saturated at
+//! a week; the richer
 //! rate-limit signals of an authenticated API client
 //! (corroborated 403s, body phrases) stay with that
 //! client, not this leaf.
@@ -115,7 +116,10 @@ pub enum BoundedGetFailure {
     /// The server answered 429; `retry_after` is its
     /// `Retry-After` delta-seconds when usable.
     RateLimited {
-        /// The named wait, delta-seconds form only.
+        /// The named wait, delta-seconds form only: the
+        /// longest wait repeated fields name, saturated at
+        /// a week so caller arithmetic cannot overflow on
+        /// it. `None` when no usable field is present.
         retry_after: Option<Duration>,
     },
     /// A redirect could not be followed: past the
@@ -298,6 +302,61 @@ fn classify_call_error(err: &ureq::Error) -> BoundedGetFailure {
     }
 }
 
+/// The `Retry-After` wait a 429 names, delta-seconds form
+/// only: repeated fields name the longest wait, a present
+/// but unusable field (empty, non-digit, or not text) makes
+/// the signal unusable, and the wait saturates at a week —
+/// past every retry cap, without surfacing a duration a
+/// caller's deadline arithmetic can overflow on. An
+/// overflowing digit string saturates the same way, never
+/// wraps small.
+fn retry_after(headers: &ureq::http::HeaderMap) -> Option<Duration> {
+    let mut named: Option<Duration> = None;
+    for value in headers.get_all(ureq::http::header::RETRY_AFTER) {
+        let value = value.to_str().ok()?.trim();
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let secs = value.parse::<u64>().unwrap_or(u64::MAX).min(7 * 86_400);
+        named = Some(
+            named.map_or(Duration::from_secs(secs), |previous: Duration| {
+                previous.max(Duration::from_secs(secs))
+            }),
+        );
+    }
+    named
+}
+
+/// Whether the declared content coding refuses the download:
+/// the wire recording decides when it landed, because ureq
+/// strips every `Content-Encoding` field after decoding a
+/// leading gzip and a second coding beside it is invisible
+/// in the visible headers. A missing recording proves
+/// nothing from absence — the stripped fields of a decoded
+/// multi-coding response look exactly like an unencoded
+/// response — so only an explicit identity declaration in
+/// every visible field passes; absent fields and any other
+/// coding refuse.
+fn unsupported_encoding(
+    recorded: Option<&crate::http_recording::OriginalCoding>,
+    headers: &ureq::http::HeaderMap,
+) -> bool {
+    match recorded {
+        Some(coding) => !coding.is_identity_or_single_gzip(),
+        None => {
+            headers.get(ureq::http::header::CONTENT_ENCODING).is_none()
+                || headers
+                    .get_all(ureq::http::header::CONTENT_ENCODING)
+                    .iter()
+                    .any(|value| {
+                        value.to_str().map_or(true, |encoding| {
+                            !encoding.trim().eq_ignore_ascii_case("identity")
+                        })
+                    })
+        }
+    }
+}
+
 /// Fetch `url` once under `options`, judging the result
 /// as a [`BoundedGetOutcome`]. Redirects follow by hand
 /// so every hop passes the same scheme and egress
@@ -416,13 +475,9 @@ pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
             return unreachable(BoundedGetFailure::InvalidRedirect);
         }
         if status == ureq::http::StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = response
-                .headers()
-                .get(ureq::http::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(Duration::from_secs);
-            return unreachable(BoundedGetFailure::RateLimited { retry_after });
+            return unreachable(BoundedGetFailure::RateLimited {
+                retry_after: retry_after(response.headers()),
+            });
         }
         if status != ureq::http::StatusCode::OK {
             return unreachable(BoundedGetFailure::HttpStatus(status.as_u16()));
@@ -432,23 +487,12 @@ pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
         // `Content-Encoding` field after decoding a
         // leading gzip, hiding a second coding from the
         // headers below. A missing recording (a head the
-        // recorder could not parse but ureq could) falls
-        // back to the visible fields, which refuse any
-        // non-identity coding still showing.
-        let recorded = recorded_coding.lock().unwrap().clone();
-        let unsupported_encoding = match &recorded {
-            Some(coding) => !coding.is_identity_or_single_gzip(),
-            None => response
-                .headers()
-                .get_all(ureq::http::header::CONTENT_ENCODING)
-                .iter()
-                .any(|value| {
-                    value.to_str().map_or(true, |encoding| {
-                        !encoding.trim().eq_ignore_ascii_case("identity")
-                    })
-                }),
-        };
-        if unsupported_encoding {
+        // recorder could not parse but ureq could) passes
+        // only on an explicit identity declaration: absent
+        // fields prove nothing once decoding may have
+        // stripped them.
+        let recorded = crate::http_recording::lock_coding_slot(&recorded_coding).clone();
+        if unsupported_encoding(recorded.as_ref(), response.headers()) {
             return unreachable(BoundedGetFailure::UnsupportedEncoding);
         }
         let body = response.into_body();
@@ -1255,10 +1299,69 @@ mod tests {
             fetch("HTTP/1.1 429 Too Many Requests\r\nRetry-After: soon\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()),
             unreachable(BoundedGetFailure::RateLimited { retry_after: None })
         );
+        // A named wait saturates at a week, however large the
+        // digit string: the outcome never carries a duration a
+        // caller's deadline arithmetic can overflow on.
+        for value in ["18446744073709551615", "999999999999999999999999999999"] {
+            assert_eq!(
+                fetch(
+                    format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {value}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes()
+                ),
+                unreachable(BoundedGetFailure::RateLimited {
+                    retry_after: Some(Duration::from_secs(7 * 86_400))
+                }),
+                "Retry-After: {value}"
+            );
+        }
+        // Repeated fields name the longest wait; a present but
+        // unusable field makes the signal unusable rather than
+        // letting a shorter usable field understate the wait.
+        assert_eq!(
+            fetch("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()),
+            unreachable(BoundedGetFailure::RateLimited {
+                retry_after: Some(Duration::from_secs(60))
+            })
+        );
+        assert_eq!(
+            fetch("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nRetry-After: soon\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()),
+            unreachable(BoundedGetFailure::RateLimited { retry_after: None })
+        );
         assert_eq!(
             fetch("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".into()),
             unreachable(BoundedGetFailure::UnsupportedEncoding)
         );
+    }
+
+    #[test]
+    fn missing_recording_requires_an_explicit_identity_declaration() {
+        // Without the wire recording, absent Content-Encoding
+        // fields prove nothing: a decoded multi-coding
+        // response arrives with its fields stripped, exactly
+        // like an unencoded one. Only every visible field
+        // declaring identity passes.
+        let headers = |values: &[&str]| {
+            let mut headers = ureq::http::HeaderMap::new();
+            for value in values {
+                headers.append(ureq::http::header::CONTENT_ENCODING, value.parse().unwrap());
+            }
+            headers
+        };
+        assert!(unsupported_encoding(None, &headers(&[])));
+        assert!(!unsupported_encoding(None, &headers(&["identity"])));
+        assert!(!unsupported_encoding(
+            None,
+            &headers(&["identity", "Identity"])
+        ));
+        assert!(unsupported_encoding(None, &headers(&["identity", "br"])));
+        assert!(unsupported_encoding(None, &headers(&["gzip"])));
+        // A recording that landed decides on its own: no
+        // coding declared on the wire is identity even when
+        // the visible headers carry no field.
+        let recorded = crate::http_recording::OriginalCoding::default();
+        assert!(!unsupported_encoding(Some(&recorded), &headers(&[])));
     }
 
     #[test]
