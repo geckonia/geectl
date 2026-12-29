@@ -3487,12 +3487,6 @@ impl SourceValidator for BaselibsValidator {
 /// refuses as above.
 pub struct StaleChangesValidator;
 
-/// The git-pool spelling equivalence: `+` and `_` name the
-/// same package across the OBS and git spellings.
-fn git_normalize(name: &str) -> String {
-    name.replace('+', "_")
-}
-
 /// One stale-changes outcome: the findings, and the reasons
 /// candidates could not be judged. The shared walk behind
 /// `validate` and `skipped`, so a candidate cannot be both
@@ -3640,7 +3634,7 @@ impl SourceValidator for StaleChangesValidator {
 
 /// The rust `_service` check: the upstream
 /// `80-rust-enforce-audit-capability` rule. A spec build-
- /// requiring `rust`, `cargo`, `cargo-packaging`, or
+/// requiring `rust`, `cargo`, `cargo-packaging`, or
 /// `rust+cargo` warns when no `_service` file is carried,
 /// and any `cargo_vendor` service whose `update` param is
 /// set to something other than `true` warns; a missing
@@ -3654,7 +3648,7 @@ impl SourceValidator for StaleChangesValidator {
 /// is judged by name, like upstream; the service mode is not judged. A `_service` the
 /// view carries without bytes reports skipped; a `_service`
 /// that does not parse as the services document refuses,
- /// because the cargo_vendor update setting is then unproven — fail
+/// because the cargo_vendor update setting is then unproven — fail
 /// closed, never a silent pass. Duplicate spec copies with
 /// differing bytes and unread (empty) spec content report
 /// skipped: no finding is claimed from an ambiguous copy.
@@ -22233,6 +22227,9 @@ mod baselibs_rust_tests {
             names.iter().copied(),
             bytes,
             ServicePolicy::submission(listing),
+        )
+    }
+
     #[test]
     fn baselibs_git_spelling_matches_plus_and_underscore() {
         // A spec building `libfoo++` builds the `libfoo__` a
@@ -22615,6 +22612,9 @@ BuildRequires: cargo
                 .contains("no modes are allowed"),
             "{judgement:?}"
         );
+    }
+
+    #[test]
     fn name_target_stem_and_name_must_match() {
         let clean = [
             ("foo.spec", "Name: foo\nVersion: 1.0\n"),
