@@ -7,32 +7,31 @@
 //! A new validator is one implementation of [`SourceValidator`]
 //! plus one registration line in [`ValidatorRegistry::new`]: no
 //! new plumbing, no new call sites. In registration order: the
-//! copyright-holder warning, the changelog validation over the new
-//! and base `.changes` files, the source-files cross-check (the
-//! `check source-files` both-directions check, plus the invalid
-//! filename rule), the byte-content check (empty/non-validating
-//! patch, encrypted zip, signature verification over the bytes
-//! the view carries), the baselibs check (a `baselibs.conf`
-//! package reference the spec does not build refuses), the
-//! stale-changes check (a `.changes` file naming no built
-//! (sub)package refuses), the
-//! rust-service check (a rust build requirement without
-//! `cargo_audit` in `_service` refuses; no `_service`, and
-//! `cargo_vendor` without `update=true`, warn), the
-//! patches-applied check (every defined patch
-//! applied, every applied patch defined), the spec-shape check
-//! (`Name:`/`Version:` shape and the deprecated `rust-packaging`
-//! build requirement), the forbidden `%files` paths check
-//! (`/usr/man`, `/usr/info`, and `/usr/bin/X11` entries), the
-//! version-downgrade guard (a filed EVR older than the
-//! target's refuses on every target kind, Factory included),
-//! and the source-URL check. The
-//! source-URL check downloads every URL `Source:` in the new file
-//! set and compares it with the committed file, and warns on
-//! `http:` URLs from the pure scan whether or not a download runs.
-//! It is the one validator that fetches: its downloader and
-//! committed side arrive through the run context, never through
-//! the view.
+//! copyright-holder warning, the changelog validation over the
+//! new and base `.changes` files, the source-files cross-check
+//! (the `check source-files` both-directions check, plus the
+//! invalid filename rule), the byte-content check
+//! (empty/non-validating patch, encrypted zip, signature
+//! verification over the bytes the view carries), the baselibs
+//! check (a `baselibs.conf` package reference the spec does not
+//! build refuses), the stale-changes check (a `.changes` file
+//! naming no built (sub)package refuses), the rust-service
+//! check (a rust build requirement without `cargo_audit` in
+//! `_service` refuses; no `_service`, and `cargo_vendor`
+//! without `update=true`, warn), the patches-applied check
+//! (every defined patch applied, every applied patch defined),
+//! the spec-shape check (`Name:`/`Version:` shape and the
+//! deprecated `rust-packaging` build requirement), the
+//! forbidden `%files` paths check (`/usr/man`, `/usr/info`, and
+//! `/usr/bin/X11` entries), the version-downgrade guard (a
+//! filed EVR older than the target's refuses on every target
+//! kind, Factory included), and the source-URL check. The
+//! source-URL check downloads every URL `Source:` in the new
+//! file set and compares it with the committed file, and warns
+//! on `http:` URLs from the pure scan whether or not a
+//! download runs. It is the one validator that fetches: its
+//! downloader and committed side arrive through the run
+//! context, never through the view.
 
 //!
 //! # Example
@@ -569,12 +568,12 @@ impl EffectivePackage {
 
     /// Carry raw file bytes beside the name-and-content view:
     /// the byte-judging rules (patch, zip, signature
-    /// verification, `baselibs.conf` references, the rust
-    /// `_service` check) read these, and a byte-judged file
-    /// without bytes here reports
-    /// itself skipped instead of passing silently. Sorted by
-    /// name like the files; a repeated name keeps its last
-    /// bytes. Additive: a view built without bytes judges
+    /// verification, `baselibs.conf` references, the
+    /// stale-changes `_service` read, the rust `_service`
+    /// check) read these, and a byte-judged file without bytes
+    /// here reports itself skipped instead of passing silently.
+    /// Sorted by name like the files; a repeated name keeps its
+    /// last bytes. Additive: a view built without bytes judges
     /// exactly as before, with the byte rules reported skipped.
     pub fn with_file_bytes(mut self, bytes: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
         // New bytes are a new view: outcomes judged over the
@@ -1228,12 +1227,12 @@ fn dedupe_findings(findings: Vec<Finding>) -> Vec<Finding> {
 /// Whether a file's bytes are judged by a byte-reading
 /// validator: the byte-content files (patches, zips, signatures,
 /// keyrings), plus `baselibs.conf` and `_service`, whose content
-/// the baselibs and rust-service checks judge. One predicate for
-/// every loader that supplies the bytes — the directory loader,
-/// the remote filing view, and the pull-request tree view — so
-/// the set read is the set judged: a name added to one side
-/// alone would read bytes nobody judges, or judge bytes nobody
-/// read.
+/// the baselibs, stale-changes, and rust-service checks judge.
+/// One predicate for every loader that supplies the bytes — the
+/// directory loader, the remote filing view, and the
+/// pull-request tree view — so the set read is the set judged:
+/// a name added to one side alone would read bytes nobody
+/// judges, or judge bytes nobody read.
 pub fn is_byte_judged_file(name: &str) -> bool {
     is_byte_content_file(name) || name == "baselibs.conf" || name == "_service"
 }
