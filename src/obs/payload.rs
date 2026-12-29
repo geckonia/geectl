@@ -37,7 +37,7 @@ use crate::spec::{SpecInfo, parse_spec};
 use crate::text::has_suffix_ci;
 use crate::validators::{
     EffectivePackage, Finding, ListingCommitted, MAX_REMOTE_BYTE_BYTES, MAX_REMOTE_BYTE_FILES,
-    MAX_VALIDATOR_FILE_BYTES, RetainedByteBudget, ValidationCtx, ValidatorRegistry,
+    MAX_VALIDATOR_FILE_BYTES, RetainedByteBudget, TargetKind, ValidationCtx, ValidatorRegistry,
     ValidatorReport, has_pending_url_downloads, is_byte_judged_file, partition_findings,
     signed_payload_names, target_kind_for,
 };
@@ -7199,9 +7199,21 @@ impl<'a> SrFiling<'a> {
         } else {
             (None, None)
         };
+        // The name-target identity is the source (devel)
+        // package, never the submission target package: a
+        // renamed devel package (`python-foo` filed to
+        // `Factory/foo`) carries its stem spec and `Name:`
+        // under the devel name. It is named only on a
+        // Factory filing, where the source is the devel
+        // package the submission builds as; an intermediate
+        // hop (home to devel) may legitimately carry a
+        // renamed or several specs under another stem, so it
+        // names none and the rule reports skipped.
+        let target_kind = target_kind_for(&payload.target_project);
         let ctx = ValidationCtx {
-            target_kind: Some(target_kind_for(&payload.target_project)),
-            target_package: Some(&payload.target_package),
+            target_kind: Some(target_kind),
+            target_package: (target_kind == TargetKind::Tumbleweed)
+                .then_some(payload.source_package.as_str()),
             downloader: downloader_vertical
                 .as_ref()
                 .map(|v| v.submission_downloader()),
@@ -14527,7 +14539,10 @@ mod tests {
     #[test]
     fn file_live_files_when_the_source_carries_several_specs() {
         // Several spec files, none named after the package and none
-        // shared with the target: the version validator compares
+        // shared with the target: an intermediate hop names no
+        // name-target identity, so that rule reports skipped
+        // instead of refusing the renamed stems. The version
+        // validator compares
         // each shared spec by name, so with nothing shared there is
         // nothing to compare — the old ambiguity refusal is gone
         // and the filing proceeds. Each spec carries its own
@@ -14612,6 +14627,14 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
+        assert!(
+            filing
+                .validator_skipped()
+                .iter()
+                .any(|skipped| skipped.starts_with("skipped: name-target:")),
+            "{:?}",
+            filing.validator_skipped()
+        );
     }
 
     #[test]
@@ -18469,6 +18492,57 @@ mod tests {
         let findings = filing.validator_findings();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule, "copyright-holder-removed");
+    }
+
+    #[test]
+    fn check_source_validators_factory_filing_judges_the_source_stem() {
+        // A Factory filing names the source (devel) package
+        // as the name-target identity: devel `foo` carrying
+        // only `bar.spec` refuses, even though the submission
+        // target is also `foo` — the stem judges against the
+        // devel name, and a renamed devel package carries
+        // its own stem, not the target's.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"bar.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/bar.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: bar\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/bar.changes",
+                CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert!(err.to_string().contains("spec-target-mismatch"), "{err}");
+        assert!(
+            filing
+                .validator_findings()
+                .iter()
+                .any(|finding| finding.rule == "spec-target-mismatch"),
+            "{:?}",
+            filing.validator_findings()
+        );
     }
 
     #[test]

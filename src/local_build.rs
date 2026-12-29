@@ -12447,6 +12447,9 @@ impl<'a> LocalBuild<'a> {
         let names: HashSet<String> = new_view.names().into_iter().map(str::to_string).collect();
         let committed = DirCommitted::new(source_dir, &names);
         let ctx = ValidationCtx {
+            // The checkout package is the source identity the
+            // stem spec and `Name:` judge against, never a
+            // submission target a rename files to.
             target_package: Some(&package),
             downloader: has_pending_url_downloads(&new_view, &committed)
                 .then(|| self.submission_downloader()),
