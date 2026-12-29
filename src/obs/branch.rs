@@ -643,25 +643,38 @@ struct BranchSourceResolution {
     expected_sources: Vec<(String, String)>,
 }
 
+/// Refuse a package meta carrying a duplicated `build` or
+/// `publish` flag element: duplicated flag elements are
+/// malformed server data, and a meta write must not carry
+/// either copy into the PUT, whichever element the write
+/// edits.
+fn refuse_duplicate_meta_flag_elements(doc: &XmlDoc) -> Result<(), GeectlError> {
+    for element in ["build", "publish"] {
+        let count = doc
+            .child_names()
+            .iter()
+            .filter(|name| **name == element)
+            .count();
+        if count > 1 {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS package meta response: duplicate <{element}> in <package>"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Disable a package-meta flag element (`build`/`publish`)
 /// without dropping its existing arch/repository flags: the
 /// bare `<disable/>` is appended after them, so it wins over
 /// every earlier enable while the flags survive. An element
 /// already carrying a bare disable with no later enable is
-/// left as it is. A duplicated flag element is malformed
-/// server data and refuses, rather than dropping one copy.
+/// left as it is. A duplicated flag element — the one being
+/// disabled or the other — is malformed server data and
+/// refuses, rather than dropping one copy.
 fn disable_meta_element(doc: &mut XmlDoc, element: &str) -> Result<(), GeectlError> {
-    let count = doc
-        .child_names()
-        .iter()
-        .filter(|name| **name == element)
-        .count();
-    if count > 1 {
-        return Err(GeectlError::new(
-            ErrorKind::ServerError,
-            format!("unexpected OBS package meta response: duplicate <{element}> in <package>"),
-        ));
-    }
+    refuse_duplicate_meta_flag_elements(doc)?;
     let Some(existing) = doc.child(element) else {
         return doc
             .replace_or_insert_element(element, &format!("<{element}><disable/></{element}>"));
@@ -705,6 +718,17 @@ fn disable_meta_element(doc: &mut XmlDoc, element: &str) -> Result<(), GeectlErr
     }
     flags.append_element("<disable/>")?;
     doc.replace_or_insert_element(element, &flags.render())
+}
+
+/// The stopped-at context for a project link-revision set:
+/// earlier packages keep the set revision only when at least
+/// one was set; a failure on the first package set nothing.
+fn set_link_rev_project_stopped_context(project: &str, package: &str, set_count: usize) -> String {
+    if set_count == 0 {
+        format!("stopped at {project}/{package}; no packages were set")
+    } else {
+        format!("stopped at {project}/{package}; earlier packages keep the set revision")
+    }
 }
 
 impl<'a> ObsClient<'a> {
@@ -955,14 +979,10 @@ impl<'a> ObsClient<'a> {
                 Ok(body) => return Ok(BranchPostOutcome::Body(body)),
                 Err(err) => {
                     // Ambiguous transport failures (lost
-                    // response) carry no status/flag: classify
-                    // by kind like the changestate sibling.
-                    let retryable = matches!(err.status(), Some(500..=599))
-                        || err.may_have_applied()
-                        || matches!(
-                            err.kind(),
-                            ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
-                        );
+                    // response) carry no status/flag: the
+                    // shared classification reads status and
+                    // kind, like the changestate sibling.
+                    let retryable = err.is_ambiguous_mutation_failure();
                     // Auth failure stops everything: no probe
                     // (another credential presentation), no
                     // re-POST. Uncertainty from an earlier
@@ -2893,7 +2913,10 @@ impl<'a> ObsClient<'a> {
     /// The disable options append a bare `<disable/>` after any
     /// existing arch/repository flags, preserving them. The meta
     /// PUT lands before the `_link` PUT, so a link failure after
-    /// it reports the meta already created or changed.
+    /// a meta this call wrote reports the meta already created
+    /// or changed; an ambiguous link failure reports that the
+    /// link may have been established instead of claiming it
+    /// was not.
     ///
     // Eight arguments with the separate bypass: the source and
     // target coordinates plus the options are the call's shape,
@@ -3081,7 +3104,12 @@ impl<'a> ObsClient<'a> {
         // `PackageMetaChanged` before the `_link` is written.
         let changed = before.as_ref().is_some_and(|orig| *orig != doc);
         let meta_landed = put_meta || changed;
-        if meta_landed {
+        // Whether this call actually PUT the meta: the guarded
+        // write writes nothing when the desired meta already
+        // stands, and a later link failure must not name a meta
+        // this call did not write.
+        let meta_written = if meta_landed {
+            refuse_duplicate_meta_flag_elements(&doc)?;
             self.guarded_package_meta_doc_write(
                 target_project,
                 target_package,
@@ -3092,8 +3120,10 @@ impl<'a> ObsClient<'a> {
                 },
                 &doc,
                 &format!("link meta for package {target_project}/{target_package}"),
-            )?;
-        }
+            )?
+        } else {
+            false
+        };
         let mut link = String::from("<link");
         if source_project != target_project {
             link.push_str(&format!(" project=\"{}\"", xml_escape(source_project)));
@@ -3117,9 +3147,14 @@ impl<'a> ObsClient<'a> {
             &["source", target_project, target_package, "_link"],
             &[],
         );
-        // The meta PUT lands first, so a link failure after it is
-        // a partial apply: the error names the meta already
-        // created or changed and the link not established.
+        // The meta PUT lands first, so a link failure after a
+        // meta this call wrote is a partial apply: the error
+        // names the meta already created or changed. An
+        // ambiguous link failure (a 5xx, a lost response, a
+        // malformed success body) may have established the
+        // link, so it is named as may-have-applied, never as
+        // not established; only a definitive refusal proves
+        // the link was not established.
         let link_result = self
             .http
             .put_file(&link_url, &link, &self.credentials)
@@ -3142,10 +3177,32 @@ impl<'a> ObsClient<'a> {
             });
         match link_result {
             Ok(()) => Ok(()),
-            Err(err) if meta_landed => Err(err.with_context(format!(
-                "the meta of {target_project}/{target_package} was already created or changed, but its link was not established"
-            ))),
-            Err(err) => Err(err),
+            Err(err) => {
+                let ambiguous = err.is_ambiguous_mutation_failure();
+                let detail = match (meta_written, ambiguous) {
+                    (true, true) => format!(
+                        "the meta of {target_project}/{target_package} was already created or changed, and its link may have been established"
+                    ),
+                    (true, false) => format!(
+                        "the meta of {target_project}/{target_package} was already created or changed, but its link was not established"
+                    ),
+                    (false, true) => format!(
+                        "the link of {target_project}/{target_package} may have been established"
+                    ),
+                    (false, false) => return Err(err),
+                };
+                let context = if err.context.is_empty() {
+                    detail
+                } else {
+                    format!("{}; {detail}", err.context)
+                };
+                let err = err.with_context(context);
+                Err(if ambiguous {
+                    err.with_may_have_applied()
+                } else {
+                    err
+                })
+            }
         }
     }
 
@@ -3627,8 +3684,10 @@ impl<'a> ObsClient<'a> {
                 let rev = self
                     .set_link_rev_with_link(project, &package, revision, &link_body)
                     .map_err(|err| {
-                        err.with_context(format!(
-                            "stopped at {project}/{package}; earlier packages keep the set revision"
+                        err.with_context(set_link_rev_project_stopped_context(
+                            project,
+                            &package,
+                            set.len(),
                         ))
                     })?;
                 set.push((package, rev));
@@ -3647,16 +3706,20 @@ impl<'a> ObsClient<'a> {
                     Ok(body) => body,
                     Err(err) if err.status() == Some(404) => continue,
                     Err(err) => {
-                        return Err(err.with_context(format!(
-                            "stopped at {project}/{package}; earlier packages keep the set revision"
+                        return Err(err.with_context(set_link_rev_project_stopped_context(
+                            project,
+                            &package,
+                            set.len(),
                         )));
                     }
                 };
                 let rev = self
                     .set_link_rev_with_link(project, &package, revision, &link_body)
                     .map_err(|err| {
-                        err.with_context(format!(
-                            "stopped at {project}/{package}; earlier packages keep the set revision"
+                        err.with_context(set_link_rev_project_stopped_context(
+                            project,
+                            &package,
+                            set.len(),
                         ))
                     })?;
                 set.push((package, rev));
@@ -3992,7 +4055,14 @@ impl<'a> ObsClient<'a> {
         // An ambiguous copy failure may already have detached,
         // and an auth failure proves nothing about the link:
         // neither reaches the triage arm that deletes `_link`.
-        if copy_err.may_have_applied() || copy_err.kind() == ErrorKind::AuthFailed {
+        // Ambiguity is classified by status and kind, not only
+        // by the may-have-applied flag the real POST transport
+        // does not set on a 5xx or a lost response; the
+        // returned error carries the flag.
+        if copy_err.is_ambiguous_mutation_failure() {
+            return Err(copy_err.with_may_have_applied());
+        }
+        if copy_err.kind() == ErrorKind::AuthFailed {
             return Err(copy_err);
         }
         let directory_url = build_url(
@@ -4333,6 +4403,185 @@ mod tests {
             err.to_string().contains("meta") && err.to_string().contains("test:target/test-pkgA"),
             "{err}"
         );
+        // The link PUT failed ambiguously: it may have been
+        // established, so the error must not claim it was not,
+        // and the may-have-applied signal rides along.
+        assert!(err.may_have_applied(), "{err}");
+        assert!(!err.to_string().contains("was not established"), "{err}");
+        assert!(err.to_string().contains("may have"), "{err}");
+    }
+
+    #[test]
+    fn link_package_definitive_link_failure_after_meta_write_names_both() {
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            )
+            .with_put_error_sequence(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                &[ErrorKind::InvalidInput],
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert!(!err.may_have_applied(), "{err}");
+        assert!(
+            err.to_string().contains("was already created or changed")
+                && err.to_string().contains("was not established"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn link_package_guarded_meta_no_write_does_not_claim_the_meta() {
+        // The guarded meta write finds the desired meta already
+        // standing (a concurrent edit made the same change) and
+        // PUTs nothing: a link failure after it must not name a
+        // meta this call created or changed.
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
+        let target_meta = "<package name=\"test-pkgA\" project=\"test:target\"><title>Target</title><description>Old</description></package>";
+        let desired_meta = "<package name=\"test-pkgA\" project=\"test:target\"><title>Target</title><description>Old</description><build><disable/></build></package>";
+        for (kind, ambiguous) in [
+            (ErrorKind::InvalidInput, false),
+            (ErrorKind::ServerError, true),
+        ] {
+            let http = FakeHttp::new()
+                .with_maintenance_search_empty("test:target")
+                .with_get(
+                    "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                    source_meta,
+                )
+                .with_get_sequence(
+                    "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                    &[target_meta, desired_meta],
+                )
+                .with_get_error(
+                    "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                    ErrorKind::NotFound,
+                )
+                .with_put_error_sequence(
+                    "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                    &[kind],
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let options = LinkOptions {
+                disable_build: true,
+                ..LinkOptions::default()
+            };
+            let err = client
+                .link_package(
+                    "test:factory",
+                    "test-pkgA",
+                    "test:target",
+                    "test-pkgA",
+                    &options,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert_eq!(err.may_have_applied(), ambiguous, "{err}");
+            assert!(
+                !err.to_string().contains("was already created or changed"),
+                "{err}"
+            );
+            // Only the link PUT went out; no meta PUT.
+            let puts = http.put_calls();
+            assert_eq!(puts.len(), 1, "{puts:?}");
+            assert!(puts[0].0.ends_with("/_link"), "{puts:?}");
+        }
+    }
+
+    #[test]
+    fn link_package_refuses_a_duplicate_flag_element_it_does_not_disable() {
+        // Disabling build while publish is duplicated: the
+        // duplicate must refuse before any PUT, not ride into
+        // the meta write.
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
+        let target_meta = "<package name=\"test-pkgA\" project=\"test:target\"><title>Target</title><description>Old</description><publish><disable/></publish><publish><enable/></publish></package>";
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                target_meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = LinkOptions {
+            disable_build: true,
+            ..LinkOptions::default()
+        };
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate <publish>"), "{err}");
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn link_package_refuses_a_duplicate_flag_element_in_a_created_meta() {
+        // Neither flag is disabled, but the meta built from the
+        // source carries a duplicated publish element into the
+        // creating PUT: refuse before writing.
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><publish><disable/></publish><publish><enable/></publish></package>";
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate <publish>"), "{err}");
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
@@ -4368,6 +4617,45 @@ mod tests {
             err.to_string().contains("stopped at test:target/bbb"),
             "{err}"
         );
+        assert!(
+            err.to_string()
+                .contains("earlier packages keep the set revision"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn set_link_rev_project_first_package_failure_sets_nothing() {
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:target")
+            .with_get(
+                "https://api.opensuse.org/source/test:target",
+                "<directory><entry name=\"aaa\"/><entry name=\"bbb\"/></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:target/aaa/_link",
+                ErrorKind::ServerError,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .set_link_rev_project(
+                "test:target",
+                &LinkRevision::Unset,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("stopped at test:target/aaa"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("no packages were set"), "{err}");
+        assert!(
+            !err.to_string()
+                .contains("earlier packages keep the set revision"),
+            "{err}"
+        );
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
@@ -4417,6 +4705,55 @@ mod tests {
                 assert_eq!(err.kind(), ErrorKind::AuthFailed);
             }
             assert!(http.delete_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn detach_branch_unflagged_ambiguous_copy_failure_never_deletes_the_link() {
+        // The real POST transport answers a 5xx or a lost
+        // response without the may-have-applied flag: the copy
+        // may already have detached, so the broken-link triage
+        // must not drop the link, and the returned error
+        // carries the signal.
+        let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"gone:project\" package=\"simple\" error=\"linked package does not exist\"/></directory>";
+        let copy_url = "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1";
+        for (kind, status) in [
+            (ErrorKind::ServerError, Some(500)),
+            (ErrorKind::ServerError, None),
+            (ErrorKind::Timeout, None),
+            (ErrorKind::NetworkError, None),
+        ] {
+            let http = FakeHttp::new()
+                .with_maintenance_search_empty("osctest")
+                .with_get(
+                    "https://api.opensuse.org/source/osctest/simple?rev=latest",
+                    directory,
+                )
+                .with_get_error_status(
+                    "https://api.opensuse.org/source/gone:project/simple/_meta",
+                    ErrorKind::NotFound,
+                    410,
+                )
+                .with_delete(
+                    "https://api.opensuse.org/source/osctest/simple/_link?comment=removed%20_link",
+                    "<status code=\"ok\"/>",
+                );
+            let http = match status {
+                Some(status) => http.with_post_error_status(copy_url, kind, status),
+                None => http.with_post_error(copy_url, kind),
+            };
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .detach_branch(
+                    "osctest",
+                    "simple",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert!(err.may_have_applied(), "{kind:?} {status:?}: {err}");
+            assert_eq!(err.to_json()["error"]["may_have_applied"], true);
+            assert!(http.delete_calls().is_empty(), "{kind:?} {status:?}");
         }
     }
 
@@ -11919,9 +12256,10 @@ mod tests {
         let directory =
             "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"foo.spec\"/></directory>";
         let http = FakeHttp::new().with_maintenance_search_empty("osctest")
-            .with_post(
+            .with_post_error_status(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
-                "<status code=\"ok\"/>",
+                ErrorKind::InvalidInput,
+                400,
             )
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple?rev=latest",
@@ -11944,9 +12282,10 @@ mod tests {
     fn detach_branch_copy_failure_on_unbroken_link_propagates() {
         let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\"/></directory>";
         let http = FakeHttp::new().with_maintenance_search_empty("osctest")
-            .with_post(
+            .with_post_error_status(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
-                "<status code=\"ok\"/>",
+                ErrorKind::InvalidInput,
+                400,
             )
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple?rev=latest",
@@ -11963,7 +12302,7 @@ mod tests {
             .unwrap_err();
         // The link expands, so the copy failed for another reason:
         // the original copy error propagates.
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.delete_calls().is_empty());
     }
 
@@ -11972,9 +12311,10 @@ mod tests {
         let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"404 package 'srcprj/srcpkg' does not exist\"/></directory>";
         let target_meta = "<package name=\"srcpkg\" project=\"srcprj\"><title>Source</title><description>Source package</description></package>";
         let http = FakeHttp::new().with_maintenance_search_empty("osctest")
-            .with_post(
+            .with_post_error_status(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
-                "<status code=\"ok\"/>",
+                ErrorKind::InvalidInput,
+                400,
             )
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple?rev=latest",
@@ -11995,7 +12335,7 @@ mod tests {
             .unwrap_err();
         // The target still exists, so the broken link is not the
         // target-gone case: the original copy error propagates.
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.delete_calls().is_empty());
     }
 
@@ -12003,9 +12343,10 @@ mod tests {
     fn detach_branch_copy_failure_broken_link_target_gone_drops_the_link() {
         let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"404 package 'srcprj/srcpkg' does not exist\"/></directory>";
         let http = FakeHttp::new().with_maintenance_search_empty("osctest")
-            .with_post(
+            .with_post_error_status(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
-                "<status code=\"ok\"/>",
+                ErrorKind::InvalidInput,
+                400,
             )
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple?rev=latest",
@@ -12054,9 +12395,10 @@ mod tests {
         // never dropped on that reading.
         let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"404 package 'srcprj/srcpkg' does not exist\"/></directory>";
         let http = FakeHttp::new().with_maintenance_search_empty("osctest")
-            .with_post(
+            .with_post_error_status(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
-                "<status code=\"ok\"/>",
+                ErrorKind::InvalidInput,
+                400,
             )
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple?rev=latest",
@@ -12083,7 +12425,7 @@ mod tests {
                 DevelGuardBypass::Enforce,
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.delete_calls().is_empty());
     }
 
@@ -12093,9 +12435,10 @@ mod tests {
         // dropped without a project-visibility read.
         let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"410 package 'srcprj/srcpkg' is gone\"/></directory>";
         let http = FakeHttp::new().with_maintenance_search_empty("osctest")
-            .with_post(
+            .with_post_error_status(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
-                "<status code=\"ok\"/>",
+                ErrorKind::InvalidInput,
+                400,
             )
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple?rev=latest",
@@ -12133,9 +12476,10 @@ mod tests {
         // the hidden-target reading where both 404.
         let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"404 package 'srcprj/srcpkg' does not exist\"/></directory>";
         let http = FakeHttp::new().with_maintenance_search_empty("osctest")
-            .with_post(
+            .with_post_error_status(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
-                "<status code=\"ok\"/>",
+                ErrorKind::InvalidInput,
+                400,
             )
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple?rev=latest",
@@ -12178,9 +12522,10 @@ mod tests {
     #[test]
     fn detach_branch_copy_failure_directory_read_failure_propagates() {
         let http = FakeHttp::new().with_maintenance_search_empty("osctest")
-            .with_post(
+            .with_post_error_status(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
-                "<status code=\"ok\"/>",
+                ErrorKind::InvalidInput,
+                400,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/osctest/simple?rev=latest",
@@ -12195,7 +12540,7 @@ mod tests {
                 DevelGuardBypass::Enforce,
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.delete_calls().is_empty());
     }
 

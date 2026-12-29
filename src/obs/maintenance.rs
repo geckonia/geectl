@@ -9,6 +9,7 @@ use super::ObsClient;
 use super::branch::{BranchPostOutcome, BranchTargetProbe, clean_result_name};
 use super::common::map_maintenance_permission_denied;
 use super::find_element_tag;
+use super::parse_status_code;
 use super::parse_status_ok;
 use super::sle::{attribute_type_missing, parse_project_attribute};
 use super::tag_attr;
@@ -143,6 +144,45 @@ fn patchinfo_matches(packages: &[String]) -> Vec<String> {
         .filter(|name| is_patchinfo_package(name))
         .cloned()
         .collect()
+}
+
+/// Judge a patchinfo create/update POST body: only a
+/// `<status code="ok">` document proves the server ran it. A
+/// non-ok status document is the server refusing, so nothing
+/// landed and no creation is proven from it. A body that is
+/// not a status document at all proves neither landing nor
+/// refusal, so the error carries may-have-applied. `what`
+/// names the operation in the error; `may_have` names the
+/// uncertain outcome.
+fn require_patchinfo_status_ok(body: &str, what: &str, may_have: &str) -> Result<(), GeectlError> {
+    match parse_status_code(body).as_deref() {
+        Some("ok") => Ok(()),
+        Some(_) => {
+            let preview = crate::debug::format_body_preview(body);
+            let received = if preview.is_empty() {
+                "<empty response>"
+            } else {
+                preview.as_str()
+            };
+            Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS {what} response; received: {received}"),
+            ))
+        }
+        None => {
+            let preview = crate::debug::format_body_preview(body);
+            let received = if preview.is_empty() {
+                "<empty response>"
+            } else {
+                preview.as_str()
+            };
+            Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS {what} response; {may_have}; received: {received}"),
+            )
+            .with_may_have_applied())
+        }
+    }
 }
 
 /// The opt-in variable for the devel-project write guard:
@@ -1096,10 +1136,14 @@ impl<'a> ObsClient<'a> {
     /// `force` re-creates the file in the existing package
     /// (`force=1`). A single existing patchinfo without `force`
     /// is AlreadyExists; several is InvalidInput (update one
-    /// explicitly). The post-create re-list reports the one
-    /// match; zero or several is a server error carrying the
-    /// creation-proven signal, like a failed re-list. An
-    /// ambiguous create POST names that it may have applied.
+    /// explicitly). Success is the `<status code="ok">` body
+    /// on the POST; a non-ok status body is the server
+    /// refusing and proves no creation, and a body that is not
+    /// a status document may have applied. The post-create
+    /// re-list reports the one match; zero or several is a
+    /// server error carrying the creation-proven signal, like
+    /// a failed re-list. An ambiguous create POST names that
+    /// it may have applied.
     /// Ordering:
     /// name, patchinfo-project scope, dry-run plan (zero I/O — not even
     /// the package list), credentials, credentialed probe, POST.
@@ -1154,15 +1198,28 @@ impl<'a> ObsClient<'a> {
             query.push(("force", "1"));
         }
         let url = build_url(&self.base, &["source", project], &query);
-        self.http.post(&url, "", &self.credentials).map_err(|err| {
-            if err.may_have_applied() {
-                err.with_context(format!(
-                    "creating the patchinfo in {project} may have applied; a retry without --force may meet the patchinfo already existing"
-                ))
+        let body = self.http.post(&url, "", &self.credentials).map_err(|err| {
+            if err.is_ambiguous_mutation_failure() {
+                let context = if err.context.is_empty() {
+                    format!(
+                        "creating the patchinfo in {project} may have applied; a retry without --force may meet the patchinfo already existing"
+                    )
+                } else {
+                    format!(
+                        "creating the patchinfo in {project} may have applied; a retry without --force may meet the patchinfo already existing ({})",
+                        err.context
+                    )
+                };
+                err.with_context(context).with_may_have_applied()
             } else {
                 err
             }
         })?;
+        require_patchinfo_status_ok(
+            &body,
+            &format!("patchinfo create in {project}"),
+            "the patchinfo may have been created",
+        )?;
         // The create POST landed: a re-list failure or a
         // surprising match count reports the creation as proven,
         // so the patchinfo existing on a retry is explained.
@@ -1213,8 +1270,11 @@ impl<'a> ObsClient<'a> {
     /// also answers 404 (`patchinfo_not_found`) for a package
     /// that exists but carries no patchinfo, so that surfaces
     /// as NotFound through the generic status mapping, not
-    /// InvalidInput. An ambiguous update POST names that it may
-    /// have applied. Ordering: names, patchinfo-project scope, dry-run
+    /// InvalidInput. Success is the `<status code="ok">` body
+    /// on the POST; a non-ok status body is the server
+    /// refusing, and a body that is not a status document may
+    /// have applied. An ambiguous update POST names that it
+    /// may have applied. Ordering: names, patchinfo-project scope, dry-run
     /// plan (zero I/O), credentials, credentialed probe, POST.
     /// Requires credentials. In dry-run None is returned and
     /// the plan is recorded. No new error kinds or exits.
@@ -1250,15 +1310,26 @@ impl<'a> ObsClient<'a> {
             &["source", project, package],
             &[("cmd", "updatepatchinfo")],
         );
-        self.http.post(&url, "", &self.credentials).map_err(|err| {
-            if err.may_have_applied() {
-                err.with_context(format!(
-                    "updating the patchinfo for {project}/{package} may have applied"
-                ))
+        let body = self.http.post(&url, "", &self.credentials).map_err(|err| {
+            if err.is_ambiguous_mutation_failure() {
+                let context = if err.context.is_empty() {
+                    format!("updating the patchinfo for {project}/{package} may have applied")
+                } else {
+                    format!(
+                        "updating the patchinfo for {project}/{package} may have applied ({})",
+                        err.context
+                    )
+                };
+                err.with_context(context).with_may_have_applied()
             } else {
                 err
             }
         })?;
+        require_patchinfo_status_ok(
+            &body,
+            &format!("patchinfo update for {project}/{package}"),
+            "the patchinfo may have been updated",
+        )?;
         Ok(Some(package.to_string()))
     }
 }
@@ -1354,6 +1425,98 @@ mod tests {
             .unwrap_err();
         assert!(err.may_have_applied(), "{err}");
         assert!(err.to_string().contains("may have"), "{err}");
+    }
+
+    #[test]
+    fn patchinfo_unflagged_ambiguous_post_names_may_have_applied() {
+        // The real POST transport answers a 5xx or a lost
+        // response without the may-have-applied flag: the
+        // create/update may have landed, so the error names it
+        // and carries the signal.
+        for (kind, status) in [
+            (ErrorKind::ServerError, Some(500)),
+            (ErrorKind::Timeout, None),
+            (ErrorKind::NetworkError, None),
+        ] {
+            let http = FakeHttp::new().with_get(PATCHINFO_LIST_URL, &directory_of(&["foo"]));
+            let http = match status {
+                Some(status) => http.with_post_error_status(PATCHINFO_CREATE_URL, kind, status),
+                None => http.with_post_error(PATCHINFO_CREATE_URL, kind),
+            };
+            let client = patchinfo_client(&http);
+            let err = client
+                .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+                .unwrap_err();
+            assert!(err.may_have_applied(), "create {kind:?}: {err}");
+            assert!(
+                err.to_string().contains("may have"),
+                "create {kind:?}: {err}"
+            );
+            assert_eq!(err.to_json()["error"]["may_have_applied"], true);
+
+            let http =
+                FakeHttp::new().with_get(PATCHINFO_LIST_URL, &directory_of(&["patchinfo", "foo"]));
+            let http = match status {
+                Some(status) => http.with_post_error_status(PATCHINFO_UPDATE_URL, kind, status),
+                None => http.with_post_error(PATCHINFO_UPDATE_URL, kind),
+            };
+            let client = patchinfo_client(&http);
+            let err = client
+                .patchinfo_update(PATCHINFO_PROJECT, "patchinfo", &DryRun::new(false))
+                .unwrap_err();
+            assert!(err.may_have_applied(), "update {kind:?}: {err}");
+            assert!(
+                err.to_string().contains("may have"),
+                "update {kind:?}: {err}"
+            );
+            assert_eq!(err.to_json()["error"]["may_have_applied"], true);
+        }
+    }
+
+    #[test]
+    fn patchinfo_non_ok_status_body_is_not_landed() {
+        // A 200 carrying a non-ok status document is the server
+        // refusing: create must not re-list or stamp
+        // creation-proven, and update must not report success.
+        // A body that is not a status document at all proves
+        // neither landing nor refusal: it carries
+        // may-have-applied instead.
+        for (body, may_have) in [
+            (
+                "<status code=\"error\"><summary>nope</summary></status>",
+                false,
+            ),
+            ("<html>oops</html>", true),
+        ] {
+            let http = FakeHttp::new()
+                .with_get(PATCHINFO_LIST_URL, &directory_of(&["foo"]))
+                .with_post(PATCHINFO_CREATE_URL, body);
+            let client = patchinfo_client(&http);
+            let err = client
+                .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "create {body}: {err}");
+            assert!(!err.creation_proven(), "create {body}: {err}");
+            assert_eq!(err.may_have_applied(), may_have, "create {body}: {err}");
+            // No re-list after a create that did not prove landed:
+            // the one list read is the pre-create probe.
+            let lists = http
+                .get_calls()
+                .iter()
+                .filter(|(url, _)| url == PATCHINFO_LIST_URL)
+                .count();
+            assert_eq!(lists, 1, "create {body}");
+
+            let http = FakeHttp::new()
+                .with_get(PATCHINFO_LIST_URL, &directory_of(&["patchinfo", "foo"]))
+                .with_post(PATCHINFO_UPDATE_URL, body);
+            let client = patchinfo_client(&http);
+            let err = client
+                .patchinfo_update(PATCHINFO_PROJECT, "patchinfo", &DryRun::new(false))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "update {body}: {err}");
+            assert_eq!(err.may_have_applied(), may_have, "update {body}: {err}");
+        }
     }
 
     fn dry_run_report() -> &'static str {
