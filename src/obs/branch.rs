@@ -645,8 +645,9 @@ impl<'a> ObsClient<'a> {
     /// listing's `name` is optional) proves it present; any
     /// other failure, a body that is not a directory listing,
     /// or a listing naming another package is unknown — an
-    /// unverified 200 proves nothing, and the probe never
-    /// fails the branch by itself.
+    /// unverified 200 proves nothing. An auth failure (401/403)
+    /// is its own verdict carrying the probe's error: the
+    /// caller stops on it instead of POSTing.
     pub(crate) fn branch_target_probe(
         &self,
         target_project: &str,
@@ -688,7 +689,7 @@ impl<'a> ObsClient<'a> {
     /// Probe whether a branch landed in the target: present
     /// only when the target listing's linkinfo names one of
     /// `expected_sources` (the source package, its devel
-    /// package, or the project it is inherited from — the
+    /// package, or the project either is inherited from — the
     /// shapes the server resolves the branch link through).
     /// A target that stands but links elsewhere, or carries
     /// no linkinfo at all, is a partial/unverified landing:
@@ -1005,8 +1006,10 @@ impl<'a> ObsClient<'a> {
     /// The resolution also carries every source the branch
     /// link may legitimately name — the package itself, the
     /// project its meta lives in when inherited through a
-    /// project link, and its devel package — for verifying a
-    /// landed branch target's linkinfo after a 5xx.
+    /// project link, its devel package, and the project that
+    /// devel package's meta lives in when it is inherited —
+    /// for verifying a landed branch target's linkinfo after
+    /// a 5xx.
     fn scmsync_managed_branch_source(
         &self,
         project: &str,

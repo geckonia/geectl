@@ -715,8 +715,9 @@ impl<'a> ObsClient<'a> {
     /// `<package>` or a `<package>.*` instance (the live branch
     /// names its packages per maintained project); absent when
     /// the listing holds neither, or the project itself answers
-    /// 404; unknown on any other failure — the probe never
-    /// fails the branch by itself.
+    /// 404; unknown on any other failure. An auth failure
+    /// (401/403) is its own verdict carrying the probe's
+    /// error: the caller stops on it instead of POSTing.
     pub(crate) fn maintenance_branch_target_probe(
         &self,
         target_project: &str,
