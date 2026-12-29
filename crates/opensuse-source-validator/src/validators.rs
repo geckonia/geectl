@@ -1342,9 +1342,10 @@ fn is_signature_file(name: &str) -> bool {
 /// legacy (non-prehashed) minisign signature verifies
 /// like stock accepts it. The signing
 /// component must also be valid at the signature's creation
-/// time on the shallow expected surface: not revoked by a
-/// revocation that verifies against the primary (a foreign
-/// or corrupt revocation packet revokes nothing), and
+/// time on the shallow expected surface: not revoked
+/// (any revocation packet at or before signing refuses,
+/// foreign or corrupt alike — an exotic spliced packet
+/// fails closed rather than being evaluated), and
 /// carrying the sign key flag in a verified self-signature
 /// or subkey binding — or, on an old key whose self-signature
 /// carries no key-flags subpacket at all, a signing
@@ -2704,11 +2705,11 @@ fn expired_key_warning(name: &str, expired_key: bool) -> Vec<Finding> {
 /// expired-key warning, the shape of upstreams that keep
 /// signing with a lapsed key), so it verifies and warns.
 /// The validity surface is deliberately shallow: the
-/// primary key carries no revocation that verifies
-/// against it and was created at or before signing (a
-/// foreign or corrupt revocation packet revokes nothing,
-/// like stock ignores it), its self-signatures verify,
-/// and the component
+/// primary key carries no revocation created at or before
+/// signing (any revocation packet counts, foreign or
+/// corrupt alike: an exotic spliced packet fails closed
+/// rather than being evaluated), its self-signatures
+/// verify, and the component
 /// that verifies the data — the primary key or a subkey,
 /// upstream signers commonly sign with a subkey — carries
 /// the sign key flag at signature time (or, on an old key
@@ -2760,9 +2761,10 @@ fn signature_verifies(
 }
 
 /// The primary key's state at `at` (Unix seconds): `None`
-/// when a revocation that verifies against the primary
-/// was created at or before `at`, the key was created
-/// after `at`, or carries no verifiable self-signature;
+/// when the key is revoked at or before `at` (any
+/// revocation packet counts, foreign or corrupt alike),
+/// created after `at`, or carries no verifiable
+/// self-signature;
 /// otherwise whether the self-signature governing at `at`
 /// grants signing, and whether the key is expired at `at`
 /// (expired verifies with a warning, never a refusal — see
@@ -2779,13 +2781,7 @@ fn signature_verifies(
 /// skipped.
 fn primary_state_at(key: &pgp::composed::SignedPublicKey, at: u64) -> Option<(bool, bool)> {
     use pgp::types::KeyDetails as _;
-    if revoked_at_or_before(
-        key.details
-            .revocation_signatures
-            .iter()
-            .filter(|signature| signature.verify_key(&key.primary_key).is_ok()),
-        at,
-    ) {
+    if revoked_at_or_before(&key.details.revocation_signatures, at) {
         return None;
     }
     let created = u64::from(key.primary_key.created_at().as_secs());
@@ -2824,16 +2820,15 @@ fn primary_state_at(key: &pgp::composed::SignedPublicKey, at: u64) -> Option<(bo
 
 /// Whether a subkey may sign at `at`, and whether it is
 /// expired at `at` (`None` when it may not sign): no
-/// subkey revocation that verifies against the primary
-/// was created at or before `at` (a later revocation does
-/// not refuse a signature made before it, and a foreign
-/// or corrupt revocation packet revokes nothing), the
-/// subkey bindings verify against the primary key
-/// (including the embedded primary-key binding signature
-/// a signing subkey carries), and the binding signature
-/// governing at `at` grants signing. An encryption-only
-/// subkey — key flags present without the sign flag —
-/// never signs.
+/// subkey revocation created at or before `at` (a later
+/// genuine revocation does not refuse a signature made
+/// before it; any revocation packet counts, foreign or
+/// corrupt alike), the subkey bindings verify against
+/// the primary key (one library call, including the
+/// embedded primary-key binding signature a signing
+/// subkey carries), and the binding signature governing
+/// at `at` grants signing. An encryption-only subkey —
+/// key flags present without the sign flag — never signs.
 fn subkey_signing_valid_at(
     key: &pgp::composed::SignedPublicKey,
     subkey: &pgp::composed::SignedPublicSubKey,
@@ -2843,39 +2838,13 @@ fn subkey_signing_valid_at(
     if revoked_at_or_before(
         subkey.signatures.iter().filter(|signature| {
             signature.typ() == Some(pgp::packet::SignatureType::SubkeyRevocation)
-                && signature
-                    .verify_subkey_binding(&key.primary_key, &subkey.key)
-                    .is_ok()
         }),
         at,
     ) {
         return None;
     }
-    // The bindings verify against the primary, with the
-    // embedded back-signature a signing subkey carries.
-    // Revocations are judged above: one that does not
-    // verify against the primary is ignored, never a
-    // blanket binding failure. Any other signature type
-    // on the subkey is outside the surface and refuses.
-    if subkey.signatures.is_empty() {
+    if subkey.verify_bindings(&key.primary_key).is_err() {
         return None;
-    }
-    for signature in &subkey.signatures {
-        match signature.typ() {
-            Some(pgp::packet::SignatureType::SubkeyBinding) => {
-                signature
-                    .verify_subkey_binding(&key.primary_key, &subkey.key)
-                    .ok()?;
-                if signature.key_flags().sign() {
-                    signature
-                        .embedded_signature()?
-                        .verify_primary_key_binding(&subkey.key, &key.primary_key)
-                        .ok()?;
-                }
-            }
-            Some(pgp::packet::SignatureType::SubkeyRevocation) => {}
-            _ => return None,
-        }
     }
     let created = u64::from(subkey.key.created_at().as_secs());
     if at < created {
@@ -22345,12 +22314,14 @@ mod byte_content_tests {
     }
 
     #[test]
-    fn foreign_revocation_packets_are_ignored() {
+    fn foreign_revocation_packets_refuse() {
         // A revocation packet spliced in from another key
-        // does not revoke this one: only a revocation that
-        // verifies against the primary counts, primary and
-        // subkey alike. The genuine revocations in the
-        // validity vectors still refuse.
+        // is outside the expected surface and fails closed:
+        // any revocation at or before signing refuses,
+        // primary and subkey alike, without evaluating
+        // whether the packet verifies. Genuine revocations
+        // after signing still pass at signing time (the
+        // validity vectors above).
         use pgp::composed::Deserializable as _;
         use pgp::ser::Serialize as _;
         let parse = |bytes: &[u8]| {
@@ -22371,7 +22342,7 @@ mod byte_content_tests {
             ("src.tar.gz.asc", ED_SIG_ASC),
             ("foo.keyring", &keyring),
         ];
-        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
         assert!(skipped(&files).is_empty(), "{:?}", skipped(&files));
         // Foreign subkey revocation spliced onto the signing
         // subkey of a verifying keyring.
@@ -22391,7 +22362,7 @@ mod byte_content_tests {
             ("src.tar.gz.asc", VALIDSUB_SIG),
             ("foo.keyring", &keyring),
         ];
-        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
         assert!(skipped(&files).is_empty(), "{:?}", skipped(&files));
     }
 
