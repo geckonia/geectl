@@ -500,6 +500,12 @@ pub struct EvictionReport {
     /// the eviction continues with the next candidate.
     #[serde(default)]
     pub failures: Vec<String>,
+    /// Non-failure conditions that changed what could be selected,
+    /// such as an unreadable current image digest protecting every
+    /// image. Kept apart from `failures`: a notice on a run that
+    /// never ran is not lock contention.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     /// The bytes of items skipped because a protection rule applied
     /// (locked, recent, current deps, current digest), capped at the
     /// bytes above the low-water mark: the portion of the excess
@@ -10869,17 +10875,25 @@ impl<'a> LocalBuild<'a> {
         digests
     }
 
-    /// The current digest as a prune judges it, plus whether it
-    /// could not be read. A digest that cannot be read (podman
-    /// down) protects every image instead of failing the prune:
-    /// with no current digest the plan selects no image at all
-    /// (see `plan_superseded_images`), and the filesystem
+    /// The current digest as a prune judges it, plus the notice
+    /// when it could not be read. A digest that cannot be read
+    /// (podman down) protects every image instead of failing the
+    /// prune: with no current digest the plan selects no image at
+    /// all (see `plan_superseded_images`), and the filesystem
     /// eviction needs no podman. The scheduled daily prune
     /// therefore still reclaims the cache while podman is down.
-    fn prune_current_digest(&self) -> (Option<String>, bool) {
+    /// The notice carries the podman error, so the scheduled log
+    /// distinguishes a storage or permission failure from podman
+    /// being unavailable.
+    fn prune_current_digest(&self) -> (Option<String>, Option<String>) {
         match self.current_image_digest() {
-            Ok(current) => (current, false),
-            Err(_) => (None, true),
+            Ok(current) => (current, None),
+            Err(e) => (
+                None,
+                Some(format!(
+                    "the current image digest could not be read: {e}; every image is protected"
+                )),
+            ),
         }
     }
 
@@ -10890,12 +10904,10 @@ impl<'a> LocalBuild<'a> {
     /// current digest still are.
     pub fn prune_plan(&self) -> Result<EvictionReport, GeectlError> {
         let images = self.vertical_images();
-        let (current, digest_unreadable) = self.prune_current_digest();
+        let (current, digest_notice) = self.prune_current_digest();
         let mut report = self.evict_plan(&[], &[], current.as_deref(), None, &images)?;
-        if digest_unreadable {
-            report.failures.push(
-                "the current image digest could not be read; every image is protected".to_string(),
-            );
+        if let Some(notice) = digest_notice {
+            report.notices.push(notice);
         }
         Ok(report)
     }
@@ -10905,12 +10917,10 @@ impl<'a> LocalBuild<'a> {
     /// failure to delete one entry is recorded and the rest still
     /// go. Returns the report of what was (and was not) deleted.
     pub fn prune_apply(&self) -> Result<EvictionReport, GeectlError> {
-        let (current, digest_unreadable) = self.prune_current_digest();
+        let (current, digest_notice) = self.prune_current_digest();
         let mut report = self.evict(&[], &[], current.as_deref(), None)?;
-        if digest_unreadable {
-            report.failures.push(
-                "the current image digest could not be read; every image is protected".to_string(),
-            );
+        if let Some(notice) = digest_notice {
+            report.notices.push(notice);
         }
         Ok(report)
     }
@@ -24776,16 +24786,49 @@ exit 0
             let plan = vertical.prune_plan().unwrap();
             assert_eq!(plan.evicted.len(), 1);
             assert_eq!(plan.evicted[0].kind, EvictedKind::Pkg);
+            assert!(plan.failures.is_empty(), "{:?}", plan.failures);
             assert!(
-                plan.failures
-                    .iter()
-                    .any(|f| f.contains("every image is protected")),
+                plan.notices.iter().any(|notice| {
+                    notice.contains("Cannot connect to Podman")
+                        && notice.contains("every image is protected")
+                }),
                 "{:?}",
-                plan.failures
+                plan.notices
             );
             let report = vertical.prune_apply().unwrap();
             assert_eq!(report.evicted.len(), 1);
             assert!(!pkg.exists());
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+            assert!(
+                report.notices.iter().any(|notice| {
+                    notice.contains("Cannot connect to Podman")
+                        && notice.contains("every image is protected")
+                }),
+                "{:?}",
+                report.notices
+            );
+            // Under the cap the notice still records why images
+            // were protected, without becoming a failure: the
+            // text render must not read it as lock contention.
+            let under_cap = vertical.prune_plan().unwrap();
+            assert!(!under_cap.ran);
+            assert!(under_cap.failures.is_empty(), "{:?}", under_cap.failures);
+            assert!(
+                under_cap.notices.iter().any(|notice| {
+                    notice.contains("Cannot connect to Podman")
+                        && notice.contains("every image is protected")
+                }),
+                "{:?}",
+                under_cap.notices
+            );
+            let under_cap_apply = vertical.prune_apply().unwrap();
+            assert!(!under_cap_apply.ran);
+            assert!(
+                under_cap_apply.failures.is_empty(),
+                "{:?}",
+                under_cap_apply.failures
+            );
+            assert_eq!(under_cap_apply.notices, under_cap.notices);
         }
 
         #[test]
