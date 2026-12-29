@@ -3298,6 +3298,9 @@ impl<'a> PullRequestClient<'a> {
         let registry = ValidatorRegistry::new();
         let ctx = ValidationCtx {
             target_kind: target.as_ref().map(|(project, _)| target_kind_for(project)),
+            // The resolved OBS package is the synced source
+            // identity whose tree this is, never a submission
+            // target package a rename files to.
             target_package: target.as_ref().map(|(_, package)| package.as_str()),
             downloader: None,
             committed: Some(&head_view.committed as &(dyn CommittedFiles + Send + Sync)),
@@ -14098,13 +14101,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             submitted.validator_findings[0].message
         );
         // The registry could not run the upstream-release
-        // and entry-author rules in this canned setup: the skips
-        // ride the handle beside the findings.
+        // and entry-author rules in this canned setup, and an
+        // intermediate hop names no name-target identity: the
+        // skips ride the handle beside the findings.
         assert_eq!(
             submitted.validator_skipped,
             vec![
                 "skipped: upstream-releases: no upstream release list supplied".to_string(),
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
+                "skipped: name-target: no filing package names the Name/spec match rule".to_string(),
             ]
         );
     }
@@ -17041,6 +17046,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 validator_skipped: vec![
                 "skipped: upstream-releases: no upstream release list supplied".to_string(),
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
+                "skipped: name-target: no filing package names the Name/spec match rule".to_string(),
             ],
             })
         );
@@ -17236,6 +17242,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 validator_skipped: vec![
                 "skipped: upstream-releases: no upstream release list supplied".to_string(),
                 "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
+                "skipped: name-target: no filing package names the Name/spec match rule".to_string(),
             ],
             })
         );
