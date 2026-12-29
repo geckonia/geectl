@@ -48,6 +48,10 @@ registry = [
     "dep:zip",
     "dep:pgp",
     "dep:minisign-verify",
+    "dep:flate2",
+    "dep:bzip2",
+    "dep:liblzma",
+    "dep:zstd",
     "dep:libc",
     "dep:winapi-util",
 ]
@@ -77,6 +81,16 @@ zip = { version = "9.10", default-features = false, optional = true }
 # minisign author for `.minisig` files.
 pgp = { version = "0.23", default-features = false, optional = true }
 minisign-verify = { version = "0.3", optional = true }
+# Decompression for a detached signature over the uncompressed
+# tarball beside its compressed form (the kernel.org
+# convention): one dedicated library per format stock tries.
+# flate2 and bzip2 default to their pure-Rust backends;
+# liblzma builds its bundled xz source statically, so no
+# system library is linked; zstd bundles its C source.
+flate2 = { version = "1", optional = true }
+bzip2 = { version = "0.6", optional = true }
+liblzma = { version = "0.4", default-features = false, features = ["static"], optional = true }
+zstd = { version = "0.14", default-features = false, features = ["legacy"], optional = true }
 
 [dev-dependencies]
 # Changelog tests decode legacy fixtures through the spec-model
