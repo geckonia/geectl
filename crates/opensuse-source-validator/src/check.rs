@@ -36,6 +36,10 @@ pub struct CheckOptions {
     pub entries: Option<usize>,
     pub force: bool,
     pub target: Option<TargetKind>,
+    /// The package the directory files as, when the caller
+    /// knows it; `None` leaves the name-target rule skipped,
+    /// recorded in the run's skipped lines.
+    pub target_package: Option<String>,
 }
 
 /// Why a check run produced no verdict.
@@ -130,6 +134,7 @@ pub fn run_check(
         } else {
             ServicePolicy::listing_only(ServiceListingKind::Obs)
         }),
+        target_package: options.target_package.as_deref(),
         ..ValidationCtx::default()
     };
     let findings = registry.run(&package, base.as_ref(), ctx);

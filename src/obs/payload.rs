@@ -7143,6 +7143,7 @@ impl<'a> SrFiling<'a> {
         };
         let ctx = ValidationCtx {
             target_kind: Some(target_kind_for(&payload.target_project)),
+            target_package: Some(&payload.target_package),
             downloader: downloader_vertical
                 .as_ref()
                 .map(|v| v.submission_downloader()),

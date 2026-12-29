@@ -3298,6 +3298,7 @@ impl<'a> PullRequestClient<'a> {
         let registry = ValidatorRegistry::new();
         let ctx = ValidationCtx {
             target_kind: target.as_ref().map(|(project, _)| target_kind_for(project)),
+            target_package: target.as_ref().map(|(_, package)| package.as_str()),
             downloader: None,
             committed: Some(&head_view.committed as &(dyn CommittedFiles + Send + Sync)),
             // The head view is a git tree: a generated
