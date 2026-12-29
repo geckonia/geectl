@@ -223,9 +223,13 @@ pub enum LocalBuildCommand {
         /// always selectable.
         #[arg(long)]
         preinstall_image: bool,
-        /// Run the build container privileged: the default is
-        /// rootless, with a cap list only and the build root inside
-        /// the disposable container.
+        /// Run the build container privileged. The default is
+        /// rootless podman, but still container root with
+        /// `SYS_ADMIN` and `MKNOD` added, the cache and source
+        /// directories bind-mounted read-write at their host
+        /// paths, and the network open; only the build root sits
+        /// inside the disposable container. See
+        /// `docs/local-build-design.md` for the container shape.
         #[arg(long)]
         privileged: bool,
         /// Save the built RPMs into this directory (created when
@@ -782,6 +786,7 @@ pub fn run_local_build(
                 "prefer_packages": prefer_packages,
                 "engine": record.engine.name(),
                 "dry_run": !live,
+                "plan": dry_run.plan(),
                 "periodic_auto_install": auto_install_notice,
                 "services": services,
                 "precommit": precommit,
