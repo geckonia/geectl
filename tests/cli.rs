@@ -8767,10 +8767,16 @@ fn set_devel_project_dry_run() {
     // The dry run reads the current meta, so the mock serves a
     // package without a devel and the credentials are configured.
     let dir = TempDir::new();
-    let addr = serve_routes(&[(
-        "/source/test:factory/foo/_meta",
-        "<package name=\"foo\" project=\"test:factory\"><title>Foo</title></package>",
-    )]);
+    let addr = serve_routes(&[
+        (
+            "/search/project/id",
+            "<collection matches=\"0\"></collection>",
+        ),
+        (
+            "/source/test:factory/foo/_meta",
+            "<package name=\"foo\" project=\"test:factory\"><title>Foo</title></package>",
+        ),
+    ]);
     let out = geectl_isolated(&dir)
         .args([
             "branch",
@@ -8816,10 +8822,16 @@ fn set_devel_project_redundant_package_attribute_dry_run_plans_the_write() {
     // so the dry run plans the write instead of skipping as
     // already set.
     let dir = TempDir::new();
-    let addr = serve_routes(&[(
-        "/source/test:factory/foo/_meta",
-        "<package name=\"foo\" project=\"test:factory\"><title>Foo</title><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
-    )]);
+    let addr = serve_routes(&[
+        (
+            "/search/project/id",
+            "<collection matches=\"0\"></collection>",
+        ),
+        (
+            "/source/test:factory/foo/_meta",
+            "<package name=\"foo\" project=\"test:factory\"><title>Foo</title><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+        ),
+    ]);
     let out = geectl_isolated(&dir)
         .args([
             "branch",
@@ -8859,10 +8871,16 @@ fn set_devel_project_removal_dry_run() {
     // that has the devel, so the removal plans instead of
     // skipping as already unset.
     let dir = TempDir::new();
-    let addr = serve_routes(&[(
-        "/source/test:factory/foo/_meta",
-        "<package name=\"foo\" project=\"test:factory\"><title>Foo</title><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
-    )]);
+    let addr = serve_routes(&[
+        (
+            "/search/project/id",
+            "<collection matches=\"0\"></collection>",
+        ),
+        (
+            "/source/test:factory/foo/_meta",
+            "<package name=\"foo\" project=\"test:factory\"><title>Foo</title><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+        ),
+    ]);
     let out = geectl_isolated(&dir)
         .args([
             "branch",
