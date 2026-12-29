@@ -1740,6 +1740,11 @@ struct SubmissionScope {
 /// computed from the local/target comparison itself, so scoping
 /// never drops them: submission-carries-entry is the report that the submission is
 /// empty, patches-mentioned-in-changelog that a patch changed without a changelog mention.
+/// duplicate-file-name is never dropped either, on either
+/// snapshot: which copy of the name builds is unjudged, and the
+/// retained copy happening to equal the target (or the duplicate
+/// sitting in the target) does not judge it — input order must
+/// not change the verdict.
 /// Old entries change only through the whole-file normalization,
 /// which already ran on the snapshots, so a unicode-converted old
 /// entry matches its target twin and is not added.
@@ -1794,8 +1799,11 @@ fn scope_parsed(
         // no `.changes` file differs, patches-mentioned-in-changelog when a patch changes
         // without a changelog mention. Neither belongs to one
         // file's added entries, so scoping never drops them.
+        // duplicate-file-name likewise: the ambiguity is in the
+        // snapshot itself, whichever copy was retained.
         if finding.rule == Rule::SubmissionCarriesEntry
             || finding.rule == Rule::PatchesMentionedInChangelog
+            || finding.rule == Rule::DuplicateFileName
         {
             return true;
         }
@@ -10037,6 +10045,77 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule.id() == "duplicate-file-name"),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn submission_scoping_keeps_duplicate_file_name_in_both_orders() {
+        // The retained copy of a duplicated `foo.changes`
+        // equalling the target gives the file no submission
+        // scope; scoping must still keep the duplicate finding,
+        // in either input order, and for a duplicate in the
+        // target snapshot too. Another changelog changed, so
+        // the submission is not empty.
+        let target_changes = changes_file("- Update to 2.0", "- Initial package");
+        let other_changes = changes_file("- Update to 2.1", "- Initial package");
+        let bar_target = changes_file("- Update to 1.0", "- Initial package");
+        let bar_local = changes_file("- Update to 1.1", "- Initial package");
+        let target = PackageSnapshot::from_pairs(&[
+            ("foo.spec".to_string(), SPEC.to_string()),
+            ("foo.changes".to_string(), target_changes.clone()),
+            ("bar.changes".to_string(), bar_target.clone()),
+        ]);
+        for copies in [
+            [target_changes.clone(), other_changes.clone()],
+            [other_changes.clone(), target_changes.clone()],
+        ] {
+            let local = PackageSnapshot::from_pairs(&[
+                ("foo.spec".to_string(), SPEC.to_string()),
+                ("foo.changes".to_string(), copies[0].clone()),
+                ("foo.changes".to_string(), copies[1].clone()),
+                ("bar.changes".to_string(), bar_local.clone()),
+            ]);
+            let report = validate_prepared(
+                PreparedValidation::new(&local, Some(&target)),
+                &ValidateOptions::default(),
+                &ExpectedRefs::default(),
+                true,
+            );
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| { f.rule == Rule::DuplicateFileName && f.file == "foo.changes" }),
+                "findings: {:?}",
+                report.findings
+            );
+        }
+        // Duplicate in the target, local copy equal to the
+        // retained target copy.
+        let dup_target = PackageSnapshot::from_pairs(&[
+            ("foo.spec".to_string(), SPEC.to_string()),
+            ("foo.changes".to_string(), target_changes.clone()),
+            ("foo.changes".to_string(), other_changes),
+            ("bar.changes".to_string(), bar_target),
+        ]);
+        let local = PackageSnapshot::from_pairs(&[
+            ("foo.spec".to_string(), SPEC.to_string()),
+            ("foo.changes".to_string(), target_changes),
+            ("bar.changes".to_string(), bar_local),
+        ]);
+        let report = validate_prepared(
+            PreparedValidation::new(&local, Some(&dup_target)),
+            &ValidateOptions::default(),
+            &ExpectedRefs::default(),
+            true,
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::DuplicateFileName && f.file == "foo.changes"),
             "findings: {:?}",
             report.findings
         );

@@ -2621,6 +2621,30 @@ const CREDENTIAL_NAME_PARTS: &[&str] = &[
     "pin", "pat",
 ];
 
+/// `text` with fullwidth ASCII folded and invisible format
+/// characters dropped, real separators preserved: the
+/// character normalization a name is judged by, for callers
+/// that split text into name parts themselves — splitting
+/// first would shred a fullwidth or format-split name before
+/// the judge ever sees it.
+#[doc(hidden)]
+pub fn fold_name_chars(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| {
+            let c = match c {
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                '\u{3000}' => ' ',
+                other => other,
+            };
+            if is_name_format_char(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect()
+}
+
 #[doc(hidden)]
 pub fn is_credential_name(name: &str) -> bool {
     let normalized = normalize_name(name);
@@ -2631,8 +2655,11 @@ pub fn is_credential_name(name: &str) -> bool {
     {
         return true;
     }
-    let decoded = decode_name_spelling(name);
-    decoded
+    // Short parts get the same character normalization as the
+    // stem form before splitting, so a fullwidth or
+    // format-split `pass`/`sig` reads as itself.
+    let folded = fold_name_chars(&decode_name_spelling(name));
+    folded
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|part| {
             CREDENTIAL_NAME_PARTS
@@ -3196,6 +3223,13 @@ mod md5_tests {
             "sessionKey",
             "passcode",
             "totp",
+            // Short parts under the same normalization as stems:
+            // fullwidth spelling and a format character splitting
+            // the part still read as the short name.
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}",
+            "pa\u{200b}ss",
+            "x-\u{ff53}\u{ff49}\u{ff47}",
+            "co\u{200d}de",
         ] {
             assert!(is_credential_name(name), "{name} is credential-bearing");
             let sanitized =
@@ -3204,7 +3238,18 @@ mod md5_tests {
         }
         // Ordinary names stay readable: short stems judge as
         // whole parts, never inside a longer word.
-        for name in ["author", "monkey", "signal", "barcode", "shipping", "patch"] {
+        for name in [
+            "author",
+            "monkey",
+            "signal",
+            "barcode",
+            "shipping",
+            "patch",
+            // Fullwidth/format spellings of the longer words stay
+            // longer words, never the short part inside them.
+            "\u{ff53}\u{ff49}\u{ff47}nal",
+            "barco\u{200b}de",
+        ] {
             assert!(
                 !is_credential_name(name),
                 "{name} is not credential-bearing"

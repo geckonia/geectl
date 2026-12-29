@@ -1055,7 +1055,11 @@ fn layer_carries_credential_with(text: &str, word_pair: bool) -> bool {
 /// separator needed. A detector only; over-matching masks
 /// the whole leaf.
 fn text_has_credential_word_pair(text: &str) -> bool {
-    let words: Vec<&str> = text
+    // Fold before splitting: a fullwidth or format-split
+    // credential name is one word, and splitting on ASCII
+    // first would shred it before the judge sees it.
+    let folded = crate::url::fold_name_chars(text);
+    let words: Vec<&str> = folded
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
@@ -1082,7 +1086,8 @@ fn text_has_credential_word_pair(text: &str) -> bool {
 /// not XML the parser judged, so the element name alone
 /// condemns the whole leaf.
 fn text_has_credential_element(text: &str) -> bool {
-    let mut rest = text;
+    let folded = crate::url::fold_name_chars(text);
+    let mut rest = folded.as_str();
     while let Some(open) = rest.find('<') {
         rest = &rest[open + 1..];
         let name_source = rest.strip_prefix('/').unwrap_or(rest);
@@ -1936,6 +1941,37 @@ mod tests {
         let redacted = redact_body(body);
         assert!(!redacted.contains("hunter2-fake"));
         assert!(redacted.contains(r#""name":"keep""#));
+    }
+
+    #[test]
+    fn redact_body_redacts_normalized_short_credential_names_in_json() {
+        // A short credential name spelled fullwidth or split by
+        // a format character masks like the plain spelling, and
+        // the unrelated field stays in the preview.
+        for key in ["\u{ff50}\u{ff41}\u{ff53}\u{ff53}", "pa\u{200b}ss"] {
+            let body = format!("{{\"{key}\": \"hunter2-fake\", \"name\": \"keep\"}}");
+            let redacted = redact_body(&body);
+            assert!(!redacted.contains("hunter2-fake"), "{key}: {redacted}");
+            assert!(redacted.contains(r#""name":"keep""#), "{key}: {redacted}");
+        }
+    }
+
+    #[test]
+    fn redact_body_suppresses_spelled_credential_word_pairs_in_json() {
+        // The bare word-pair prose shape under fullwidth and
+        // format-split spellings suppresses like the plain
+        // spelling.
+        for note in [
+            "pass MARKERvalue123",
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53} MARKERvalue123",
+            "pa\u{200b}ss MARKERvalue123",
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44} MARKERvalue123",
+        ] {
+            let body = format!("{{\"note\":\"{note}\",\"name\":\"keep\"}}");
+            let redacted = redact_body(&body);
+            assert!(!redacted.contains("MARKER"), "{note}: {redacted}");
+            assert!(redacted.contains("suppressed"), "{note}: {redacted}");
+        }
     }
 
     #[test]
