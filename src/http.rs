@@ -1552,9 +1552,11 @@ fn force_tunnel_if_plain(proxy: ureq::Proxy) -> ureq::Proxy {
     }
 }
 
-/// The shared agent config, from explicit timeouts: redirects
-/// only as the redirect bound allows, error statuses as
-/// responses, no credential forwarding, proxy
+/// The shared agent config, from explicit timeouts:
+/// automatic redirects always disabled (no configurable
+/// bound; the manual, hop-judged redirect loop lives in
+/// `crate::bounded_get`), error statuses as responses,
+/// no credential forwarding, proxy
 /// from the environment. The event stream passes no global
 /// deadline and a 90 s per-read timeout: a server-sent event feed
 /// idles between events, so the 30 s read / 60 s total defaults

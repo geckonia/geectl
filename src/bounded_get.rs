@@ -74,8 +74,9 @@ pub struct BoundedGetOptions {
     /// The one deadline for the whole fetch: redirect
     /// hops and resolution draw it down, never reset it.
     /// A deadline already passed at a hop reads
-    /// [`BoundedGetOutcome::TooLarge`] (the caller's
-    /// budget is spent, as an aggregate bound reads).
+    /// [`BoundedGetFailure::DeadlineExceeded`], distinct
+    /// from a byte-cap refusal even when both read zero
+    /// bytes: a timeout is not a size skip.
     pub deadline: Instant,
     /// The most redirects followed (301, 302, 303, 307,
     /// 308 with a `Location`); the next redirect, a
@@ -132,8 +133,15 @@ pub enum BoundedGetFailure {
     /// ureq leaves visible.
     UnsupportedEncoding,
     /// DNS, connect, TLS, protocol or body-read failure,
-    /// including a timeout inside the fetch.
+    /// including a timeout inside a hop.
     Transport,
+    /// The fetch deadline was already spent at a hop
+    /// (between redirect hops, or before the first):
+    /// no request was sent for that hop. Distinct from
+    /// [`BoundedGetOutcome::TooLarge`] so a per-URL
+    /// caller reports a timeout, not a size-cap skip;
+    /// aggregate callers may still group both.
+    DeadlineExceeded,
 }
 
 /// One bounded GET judged as an outcome, with the bytes
@@ -151,8 +159,10 @@ pub enum BoundedGetOutcome {
         /// Bytes read (the decoded count).
         bytes_read: u64,
     },
-    /// The body passed the byte cap, or the deadline was
-    /// already spent at a hop.
+    /// The body passed the byte cap (declared length or
+    /// counted read). Deadline exhaustion is
+    /// [`BoundedGetFailure::DeadlineExceeded`], never
+    /// this variant.
     TooLarge {
         /// Bytes read before the cap refused.
         bytes_read: u64,
@@ -322,7 +332,7 @@ pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
         // time bound hop by hop.
         let remaining = options.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return BoundedGetOutcome::TooLarge { bytes_read: 0 };
+            return unreachable(BoundedGetFailure::DeadlineExceeded);
         }
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(remaining))
@@ -1252,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn byte_cap_and_spent_deadline_read_too_large() {
+    fn byte_cap_reads_too_large_and_spent_deadline_reads_timeout() {
         let (base, _) = serve(vec![ok_response("0123456789")]);
         let mut capped = options(BoundedGetEgress::Unrestricted {
             proxy_from_env: false,
@@ -1275,9 +1285,12 @@ mod tests {
             proxy_from_env: false,
         });
         spent.deadline = Instant::now();
+        // Zero bytes read, like the Content-Length refusal
+        // above, but the cause is the deadline: it must
+        // not read as a size-cap skip.
         assert_eq!(
             fetch_md5("https://example.org/foo.tar.gz", &spent),
-            BoundedGetOutcome::TooLarge { bytes_read: 0 }
+            unreachable(BoundedGetFailure::DeadlineExceeded)
         );
     }
 
