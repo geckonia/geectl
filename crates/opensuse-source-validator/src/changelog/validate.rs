@@ -284,7 +284,15 @@ struct NamedReadError {
 
 impl std::fmt::Display for NamedReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.file_name, self.source)
+        // The displayed name escapes: a newline in it must
+        // not break the diagnostic across lines. The stored
+        // name stays raw for callers that judge it.
+        write!(
+            f,
+            "{}: {}",
+            crate::support::escape_display_name(&self.file_name),
+            self.source
+        )
     }
 }
 
@@ -327,7 +335,10 @@ fn check_snapshot_total(
         }
         None => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("snapshot content exceeds {max_total_bytes} bytes at {name}"),
+            format!(
+                "snapshot content exceeds {max_total_bytes} bytes at {}",
+                crate::support::escape_display_name(name)
+            ),
         )),
     }
 }
@@ -700,7 +711,8 @@ impl PackageSnapshot {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!(
-                            "directory entries collide as {name}: distinct names map to one spelling"
+                            "directory entries collide as {}: distinct names map to one spelling",
+                            crate::support::escape_display_name(&name)
                         ),
                     ));
                 }
@@ -10276,6 +10288,27 @@ mod tests {
         let (key, content) = snapshot.files.iter().next().unwrap();
         assert_eq!(key.as_str(), &*name.to_string_lossy());
         assert!(content.contains("Name: foo"));
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn from_dir_refuses_a_colliding_pair_with_a_newline_escaped() {
+        // Distinct non-UTF-8 names mapping to one lossy
+        // spelling refuse, and the newline in the displayed
+        // name escapes instead of breaking the diagnostic.
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        for raw in [b"bad\n\xff.spec".as_slice(), b"bad\n\xfe.spec".as_slice()] {
+            std::fs::write(
+                dir.path().join(std::ffi::OsStr::from_bytes(raw)),
+                "Name: bad\n",
+            )
+            .unwrap();
+        }
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("collide"), "{err}");
+        assert!(err.to_string().contains(r"bad\n"), "{err}");
+        assert!(!err.to_string().contains("bad\n"), "{err}");
     }
 
     #[test]

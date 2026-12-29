@@ -1469,6 +1469,35 @@ fn compute_byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutco
             }
         }
     }
+    // A minisign signature whose bytes the view does not
+    // carry still refuses on a missing signed file: a
+    // `.minisig` is always detached, so the payload absence
+    // is a listing fact needing no bytes. Beside a readable
+    // OpenPGP keyring the definite type mismatch refuses
+    // instead, as it does when the signature bytes are
+    // present. An unread OpenPGP signature stays unjudged:
+    // it could be clearsigned, carrying its payload embedded.
+    if !signatures.keyrings.is_empty() {
+        for (name, outcome) in outcomes.iter_mut() {
+            if !has_suffix_ci(name, ".minisig") || !matches!(outcome, ByteOutcome::Unjudged(_)) {
+                continue;
+            }
+            let Some(payload_name) = signed_file_name(name) else {
+                continue;
+            };
+            if new_files.names().contains(&payload_name.as_str()) {
+                continue;
+            }
+            *outcome = if !signatures.pgp_keys.is_empty()
+                && signatures.minisign_key.is_none()
+                && !signatures.keyring_unjudged
+            {
+                signatures.missing_key_kind(name, "minisign", true)
+            } else {
+                ByteOutcome::Findings(vec![signature_without_file(name, &payload_name, false)])
+            };
+        }
+    }
     outcomes
 }
 
@@ -2344,6 +2373,36 @@ impl SignatureContext {
         }
     }
 
+    /// The outcome for a detached signature whose key kind
+    /// the keyring does not carry, with the signed file's
+    /// listing absence checked before any skip: a missing
+    /// payload refuses on the listing alone, even when the
+    /// keyring is unread and the signature would otherwise
+    /// stay unjudged. A readable keyring of the other kind
+    /// keeps the definite type-mismatch refusal. The
+    /// compressed alternatives count as present for the
+    /// OpenPGP form, like stock; minisign has none.
+    fn missing_key_kind_detached(
+        &self,
+        name: &str,
+        kind: &str,
+        other_parsed: bool,
+        payload_name: &str,
+        package: &EffectivePackage,
+        compressed: bool,
+    ) -> ByteOutcome {
+        if other_parsed && !self.keyring_unjudged {
+            return self.missing_key_kind(name, kind, other_parsed);
+        }
+        let present = package.names().contains(&payload_name)
+            || (compressed && !compressed_payload_names(package.names(), payload_name).is_empty());
+        if present {
+            self.missing_key_kind(name, kind, other_parsed)
+        } else {
+            ByteOutcome::Findings(vec![signature_without_file(name, payload_name, compressed)])
+        }
+    }
+
     /// The keyring rules: empty refuses, more than one keyring
     /// file refuses (upstream `25-keyring-validate`), a
     /// keyring carrying no parseable key refuses, and an
@@ -2425,7 +2484,14 @@ impl SignatureContext {
             )]);
         };
         if self.pgp_keys.is_empty() {
-            return self.missing_key_kind(name, "OpenPGP", self.minisign_key.is_some());
+            return self.missing_key_kind_detached(
+                name,
+                "OpenPGP",
+                self.minisign_key.is_some(),
+                &payload_name,
+                package,
+                true,
+            );
         }
         // The signed file itself, or — stock's kernel.org
         // convention — every compressed form of it present
@@ -2437,12 +2503,7 @@ impl SignatureContext {
             Err(outcome) => return outcome,
         };
         if payload_forms.is_empty() {
-            return ByteOutcome::Findings(vec![Finding::error(
-                "signature-without-file",
-                format!(
-                    "signature file {name} signs {payload_name}, which is not in the package in plain or compressed form"
-                ),
-            )]);
+            return ByteOutcome::Findings(vec![signature_without_file(name, &payload_name, true)]);
         }
         let signatures = match parse_detached_signatures(bytes) {
             Ok(signatures) if !signatures.is_empty() => signatures,
@@ -2585,13 +2646,17 @@ impl SignatureContext {
             )]);
         };
         let Some(key) = &self.minisign_key else {
-            return self.missing_key_kind(name, "minisign", !self.pgp_keys.is_empty());
+            return self.missing_key_kind_detached(
+                name,
+                "minisign",
+                !self.pgp_keys.is_empty(),
+                &payload_name,
+                package,
+                false,
+            );
         };
         if !package.names().contains(&payload_name.as_str()) {
-            return ByteOutcome::Findings(vec![Finding::error(
-                "signature-without-file",
-                format!("signature file {name} signs {payload_name}, which is not in the package"),
-            )]);
+            return ByteOutcome::Findings(vec![signature_without_file(name, &payload_name, false)]);
         }
         let Some(payload) = package.file_bytes(&payload_name) else {
             return ByteOutcome::Unjudged(format!(
@@ -2664,6 +2729,26 @@ fn signature_without_keyring(name: &str) -> Finding {
     Finding::error(
         "signature-without-keyring",
         format!("signature file {name} has no keyring to verify against"),
+    )
+}
+
+/// The missing-payload refusal for a detached signature
+/// whose signed file is not in the package, in plain form
+/// and — for the OpenPGP form, where stock verifies the
+/// decompressed stream — in no compressed form either.
+fn signature_without_file(name: &str, payload_name: &str, compressed: bool) -> Finding {
+    let forms = if compressed {
+        " in plain or compressed form"
+    } else {
+        ""
+    };
+    Finding::error(
+        "signature-without-file",
+        format!(
+            "signature file {} signs {}, which is not in the package{forms}",
+            crate::support::escape_display_name(name),
+            crate::support::escape_display_name(payload_name)
+        ),
     )
 }
 
@@ -22311,6 +22396,90 @@ mod byte_content_tests {
             ("foo.keyring", b"not a keyring".as_slice()),
         ];
         assert_eq!(rules(&files), ["keyring-unparsable"], "{:?}", rules(&files));
+        // A missing signed file refuses on the listing alone,
+        // even when the keyring bytes are unread: the payload
+        // absence needs no key to judge, for both signature
+        // formats.
+        for (sig_name, sig) in [
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("src.tar.gz.minisig", MINI_SIG),
+        ] {
+            let view = EffectivePackage::new(vec![
+                (sig_name.to_string(), String::new()),
+                ("foo.keyring".to_string(), String::new()),
+            ])
+            .with_file_bytes([(sig_name.to_string(), sig.to_vec())]);
+            let findings = ByteContentValidator.validate(&view, None, ValidationCtx::default());
+            let found: Vec<&str> = findings.iter().map(|finding| finding.rule).collect();
+            assert_eq!(found, ["signature-without-file"], "{sig_name}: {found:?}");
+            assert_eq!(
+                ByteContentValidator
+                    .skipped(&view, None, ValidationCtx::default())
+                    .len(),
+                1,
+                "{sig_name}"
+            );
+        }
+        // A compressed form of the signed file in the listing
+        // is not a missing payload: the unread keyring still
+        // leaves the signature unjudged.
+        let view = EffectivePackage::new(vec![
+            ("src.tar.gz.gz".to_string(), String::new()),
+            ("src.tar.gz.asc".to_string(), String::new()),
+            ("foo.keyring".to_string(), String::new()),
+        ])
+        .with_file_bytes([("src.tar.gz.asc".to_string(), ED_SIG_ASC.to_vec())]);
+        assert!(
+            ByteContentValidator
+                .validate(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+        assert_eq!(
+            ByteContentValidator
+                .skipped(&view, None, ValidationCtx::default())
+                .len(),
+            2
+        );
+        // An unparsable keyring beside a missing payload
+        // reports both refusals.
+        let files = [
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", b"not a keyring".as_slice()),
+        ];
+        assert_eq!(
+            rules(&files),
+            ["keyring-unparsable", "signature-without-file"],
+            "{:?}",
+            rules(&files)
+        );
+        // A readable keyring of the other kind keeps the
+        // definite type-mismatch refusal when the payload is
+        // also missing, for both signature formats.
+        let files = [("src.tar.gz.asc", ED_SIG_ASC), ("foo.keyring", MINI_KEY)];
+        assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
+        let files = [
+            ("src.tar.gz.minisig", MINI_SIG),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
+        // Minisign signature bytes the view does not carry
+        // still refuse on a missing payload: the signed file
+        // the name alone derives is a listing fact. Beside a
+        // readable OpenPGP keyring the definite mismatch
+        // refusal stands instead.
+        for (keyring, expected) in [
+            (MINI_KEY, "signature-without-file"),
+            (ED_KEYRING, "signature-invalid"),
+        ] {
+            let view = EffectivePackage::new(vec![
+                ("src.tar.gz.minisig".to_string(), String::new()),
+                ("foo.keyring".to_string(), String::new()),
+            ])
+            .with_file_bytes([("foo.keyring".to_string(), keyring.to_vec())]);
+            let findings = ByteContentValidator.validate(&view, None, ValidationCtx::default());
+            let found: Vec<&str> = findings.iter().map(|finding| finding.rule).collect();
+            assert_eq!(found, [expected], "{found:?}");
+        }
     }
 
     #[test]

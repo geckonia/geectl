@@ -342,6 +342,46 @@ pub fn flatten_one_line(text: &str) -> String {
     strip_terminal_controls_marked(text).replace(['\n', '\t', '\u{2028}', '\u{2029}'], " ")
 }
 
+/// A file name for a one-line diagnostic: line breaks, tabs,
+/// backslashes, terminal controls, and invisible bidi/format
+/// characters escape in place (`bad\nname` reads as the two
+/// characters `\\` and `n`), so the displayed name stays
+/// identifiable without breaking the diagnostic across lines
+/// or steering the terminal. Ordinary text, combining marks
+/// included, prints as itself. The raw name still drives
+/// every comparison; only the display form escapes.
+pub fn escape_display_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control()
+                || matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206f}'
+                    | '\u{034f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}'
+                    | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}') =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Accumulates stripper output, collapsing each run of removed content to one [`STRIP_MARKER`] when `marked`.
 struct StripSink {
     out: String,
@@ -2577,23 +2617,10 @@ pub fn normalize_name(name: &str) -> String {
     if decode_name_layer(&current) != current {
         current.push(UNRESOLVABLE_NAME);
     }
-    current
+    fold_name_chars(&current)
         .chars()
-        .filter_map(|c| {
-            let c = match c {
-                '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
-                '\u{3000}' => ' ',
-                other => other,
-            };
-            if is_name_format_char(c) || matches!(c, '-' | '_' | ' ' | '"' | '\'' | '.' | ':' | '/')
-            {
-                None
-            } else {
-                Some(c)
-            }
-        })
-        .collect::<String>()
-        .to_lowercase()
+        .filter(|c| !matches!(c, '-' | '_' | ' ' | '"' | '\'' | '.' | ':' | '/'))
+        .collect()
 }
 
 /// True when `name` (an argv flag, attribute, JSON key,
@@ -2621,15 +2648,22 @@ const CREDENTIAL_NAME_PARTS: &[&str] = &[
     "pin", "pat",
 ];
 
-/// `text` with fullwidth ASCII folded and invisible format
-/// characters dropped, real separators preserved: the
-/// character normalization a name is judged by, for callers
-/// that split text into name parts themselves — splitting
-/// first would shred a fullwidth or format-split name before
-/// the judge ever sees it.
+/// `text` case folded, with fullwidth ASCII folded and
+/// invisible format characters dropped, real separators
+/// preserved: the character normalization a name is judged
+/// by, shared by the stem form ([`normalize_name`]) and the
+/// whole-part form, for callers that split text into name
+/// parts themselves — splitting first would shred a
+/// fullwidth or format-split name before the judge ever
+/// sees it. Lowercasing runs first, so a Unicode case
+/// equivalent of a short name (`\u{212a}ey`, `P\u{130}N`)
+/// folds to the ASCII spelling before any split, and the
+/// combining mark dotted capital I lowercases to drops as
+/// the format character it is.
 #[doc(hidden)]
 pub fn fold_name_chars(text: &str) -> String {
-    text.chars()
+    text.to_lowercase()
+        .chars()
         .filter_map(|c| {
             let c = match c {
                 '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
@@ -2656,58 +2690,66 @@ pub fn is_credential_name(name: &str) -> bool {
         return true;
     }
     // Short parts get the same character normalization as the
-    // stem form before splitting, so a fullwidth or
-    // format-split `pass`/`sig` reads as itself.
+    // stem form before splitting, so a fullwidth,
+    // format-split, or Unicode-case-spelled `pass`/`sig`
+    // reads as itself. The split is on Unicode
+    // non-alphanumerics, so a part carrying a non-ASCII
+    // letter stays one longer part, never the short name
+    // inside it.
     let folded = fold_name_chars(&decode_name_spelling(name));
     folded
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| {
-            CREDENTIAL_NAME_PARTS
-                .iter()
-                .any(|candidate| part.eq_ignore_ascii_case(candidate))
-        })
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|part| CREDENTIAL_NAME_PARTS.contains(&part))
+}
+
+/// True when `name` is exactly one of the short credential
+/// names judged as whole parts (`code`, `pass`, `key`),
+/// under the shared folding: a bare word of that shape is
+/// ordinary prose as often as a credential name, so prose
+/// detectors judge it more narrowly than a stem name.
+#[doc(hidden)]
+pub fn is_short_credential_name(name: &str) -> bool {
+    CREDENTIAL_NAME_PARTS.contains(&normalize_name(name).as_str())
 }
 
 /// True when free text carries a credential assignment: a
-/// credential stem or name part immediately followed by a
-/// separator in the folded text — case folded, fullwidth
-/// folded, separators and invisible format characters dropped,
-/// so `api key=`, `api.key:` and `pass\u{200b}word=` read as
-/// the assignment they spell, and attached punctuation
-/// (`password]value`) counts as the separator it is. The
-/// caller peels encoding layers
-/// first ([`decode_name_spelling`]); an unresolvable name
-/// sentinel in the text also counts, failing closed. This is a
-/// detector for whole-leaf masking/suppression, never a
-/// span redactor: over-matching only masks more.
+/// credential stem or whole name part immediately followed
+/// by a separator in the folded text — case folded,
+/// fullwidth folded, separators and invisible format
+/// characters dropped for stems, so `api key=`, `api.key:`
+/// and `pass\u{200b}word=` read as the assignment they
+/// spell, and attached punctuation (`password]value`)
+/// counts as the separator it is. Short names judge as
+/// whole parts of the name token before the separator,
+/// never inside a longer word: `code=` and `code_id=` are
+/// assignments, `barcode=` and `bypass=` are not. The
+/// caller peels encoding layers first
+/// ([`decode_name_spelling`]); an unresolvable name
+/// sentinel in the text also counts, failing closed. This
+/// is a detector for whole-leaf masking/suppression, never
+/// a span redactor: over-matching only masks more.
 #[doc(hidden)]
 pub fn text_has_credential_assignment(text: &str) -> bool {
     if text.contains(UNRESOLVABLE_NAME) {
         return true;
     }
-    // Two foldings judged: separators dropped (`api.key=`
-    // reads `apikey=`) and attached punctuation kept as a
-    // separator marker (`password]value`, `token/value` read
-    // as assignments). Whitespace never marks: `user not
-    // found` is prose, not an assignment.
-    let chars: Vec<char> = text.chars().collect();
-    let folded_char = |c: char| -> Option<char> {
-        let c = match c {
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
-            _ => c,
-        };
-        if c.is_ascii_alphanumeric() {
-            Some(c.to_ascii_lowercase())
-        } else {
-            None
-        }
-    };
+    // The shared folding first: case, fullwidth, and format
+    // characters fold before any split, so a Unicode-case
+    // or format-split name reads as itself and separators
+    // survive for the whole-part judge.
+    let folded = fold_name_chars(text);
+    let chars: Vec<char> = folded.chars().collect();
+    // Two foldings judged for stems: separators dropped
+    // (`api.key=` reads `apikey=`) and attached punctuation
+    // kept as a separator marker (`password]value`,
+    // `token/value` read as assignments). Whitespace never
+    // marks: `user not found` is prose, not an assignment.
     let mut dropped = String::new();
     let mut marked = String::new();
     for (index, &c) in chars.iter().enumerate() {
-        if let Some(folded) = folded_char(c) {
-            dropped.push(folded);
-            marked.push(folded);
+        if c.is_alphanumeric() {
+            dropped.push(c);
+            marked.push(c);
             continue;
         }
         if c == '=' || c == ':' {
@@ -2715,28 +2757,164 @@ pub fn text_has_credential_assignment(text: &str) -> bool {
             marked.push(c);
             continue;
         }
-        if c.is_whitespace() || is_name_format_char(c) || matches!(c, '-' | '_' | '.') || c == '~' {
+        if c.is_whitespace() || matches!(c, '-' | '_' | '.') || c == '~' {
             // Name separators glue a name together; they do
             // not separate a name from a value.
             continue;
         }
-        let prev_alnum = index > 0 && folded_char(chars[index - 1]).is_some();
+        let prev_alnum = index > 0 && chars[index - 1].is_alphanumeric();
         let next_alnum = chars
             .get(index + 1)
-            .is_some_and(|&next| folded_char(next).is_some());
+            .is_some_and(|next| next.is_alphanumeric());
         if prev_alnum && next_alnum {
             marked.push(':');
         }
     }
-    let stems = CREDENTIAL_NAME_STEMS
-        .iter()
-        .copied()
-        .chain(CREDENTIAL_NAME_PARTS.iter().copied());
-    stems.into_iter().any(|stem| {
+    if CREDENTIAL_NAME_STEMS.iter().any(|stem| {
         [dropped.as_str(), marked.as_str()].iter().any(|folded| {
             folded.contains(&format!("{stem}=")) || folded.contains(&format!("{stem}:"))
         })
-    })
+    }) {
+        return true;
+    }
+    // Short names: the name token before each separator,
+    // judged part by part in its last word. The token runs
+    // back over name characters and name separators
+    // (`x-code`, `code_id`), stopping at anything else;
+    // closing quotes, brackets, markdown marks, and any
+    // whitespace between the name and the separator
+    // (`"code"=`, `code\n=`) do not break it. Only the last
+    // whitespace-delimited word judges, plus the word
+    // before a compound tail (`code value=`, `session
+    // id=`): a short name earlier in a sentence does not
+    // make its colon an assignment (`status code 500:
+    // repository`, `auth failed: repository` stay prose).
+    // Attached punctuation between alphanumerics counts as
+    // the separator it is (`pin;1234`, `otp,123456`); the
+    // same punctuation before a space is prose punctuation
+    // (`code, repository`).
+    //
+    // An `=` assignment judges any part of the last word.
+    // A colon or attached punctuation judges stricter: the
+    // short part must end the word or be followed only by
+    // compound-tail parts (`code_id:`, `x-code:`), so a
+    // dotted or hyphenated token carrying a short part
+    // before a colon — a host, file, or error slug in
+    // prose (`code.opensuse.org: 500`, `auth.log: denied`,
+    // `auth-failed: repository`) — stays readable.
+    const TAIL_PARTS: &[&str] = &[
+        "id", "value", "phrase", "key", "code", "name", "token", "is", "was", "equals",
+    ];
+    let parts_of = |word: &[char]| -> Vec<String> {
+        word.split(|c: &char| !c.is_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .map(|part| part.iter().collect())
+            .collect()
+    };
+    let word_judges = |word: &[char], strict: bool| {
+        let parts = parts_of(word);
+        parts.iter().enumerate().any(|(at, part)| {
+            CREDENTIAL_NAME_PARTS.contains(&part.as_str())
+                && (!strict
+                    || parts[at + 1..]
+                        .iter()
+                        .all(|following| TAIL_PARTS.contains(&following.as_str())))
+        })
+    };
+    let word_is_tail = |word: &[char]| {
+        let parts = parts_of(word);
+        // A tail word carries a tail part (`value-1`); a
+        // bare number (`status code 500:`) is not a tail,
+        // so the walk never reaches the short name before
+        // a status number.
+        parts.iter().any(|part| TAIL_PARTS.contains(&part.as_str()))
+            && parts.iter().all(|part| {
+                TAIL_PARTS.contains(&part.as_str()) || part.chars().all(|c| c.is_ascii_digit())
+            })
+    };
+    for (index, &c) in chars.iter().enumerate() {
+        let separator = c == '='
+            || c == ':'
+            || (!c.is_alphanumeric()
+                && !c.is_whitespace()
+                && !matches!(c, '-' | '_' | '.')
+                && index > 0
+                && chars[index - 1].is_alphanumeric()
+                && chars.get(index + 1).is_some_and(|next| {
+                    next.is_alphanumeric()
+                        // A possessive apostrophe is prose
+                        // (`code's repository`); an apostrophe
+                        // before a digit separates a value.
+                        && (!matches!(c, '\'' | '\u{2019}') || next.is_ascii_digit())
+                }));
+        if !separator {
+            continue;
+        }
+        let strict = c != '=';
+        let mut end = index;
+        if c == '=' || c == ':' {
+            while end > 0
+                && (chars[end - 1].is_whitespace()
+                    || matches!(
+                        chars[end - 1],
+                        '"' | '\''
+                            | ']'
+                            | ')'
+                            | '}'
+                            | '>'
+                            | '*'
+                            | '`'
+                            | '~'
+                            | ','
+                            | ';'
+                            | '\u{201d}'
+                            | '\u{2019}'
+                            | '\u{00bb}'
+                    ))
+            {
+                end -= 1;
+            }
+        }
+        let mut start = end;
+        while start > 0 && end - start < 256 {
+            let prev = chars[start - 1];
+            // A sentence break ends the token: `code. value=`
+            // names `value`, not the `code` before the break.
+            if prev.is_whitespace() && start >= 2 && chars[start - 2] == '.' {
+                break;
+            }
+            if prev.is_alphanumeric()
+                || prev.is_whitespace()
+                || matches!(prev, '-' | '_' | '.' | ':')
+            {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        let token = &chars[start..end];
+        let words: Vec<&[char]> = token
+            .split(|c: &char| c.is_whitespace())
+            .filter(|word| !word.is_empty())
+            .collect();
+        // Judge the last word, then walk back over compound
+        // tails (`code is value=`, `session id value=`),
+        // judging each word the tail chain reaches.
+        let mut at = words.len();
+        for _ in 0..4 {
+            let Some(word) = at.checked_sub(1).and_then(|index| words.get(index)) else {
+                break;
+            };
+            if word_judges(word, strict) {
+                return true;
+            }
+            if !word_is_tail(word) {
+                break;
+            }
+            at -= 1;
+        }
+    }
+    false
 }
 
 /// True when `name` is credential-bearing under the shared
@@ -3230,6 +3408,13 @@ mod md5_tests {
             "pa\u{200b}ss",
             "x-\u{ff53}\u{ff49}\u{ff47}",
             "co\u{200d}de",
+            // Unicode case equivalents of short names judge
+            // like the ASCII spelling: the Kelvin sign folds
+            // to `k`, and dotted capital I lowercases to `i`
+            // plus a combining mark the folding drops.
+            "\u{212a}ey",
+            "P\u{130}N",
+            "x-\u{212a}ey",
         ] {
             assert!(is_credential_name(name), "{name} is credential-bearing");
             let sanitized =
@@ -3255,6 +3440,96 @@ mod md5_tests {
                 "{name} is not credential-bearing"
             );
         }
+    }
+
+    #[test]
+    fn credential_assignments_judge_short_parts_as_whole_parts() {
+        // A short credential name as a whole name part before
+        // the separator is an assignment, under the same
+        // folding as the name judge.
+        for text in [
+            "code=123",
+            "x-code=123",
+            "code_id=123",
+            "auth=123",
+            "pass: 123",
+            "api-key=123",
+            "session_id=123",
+            "code]value123",
+            "\"code\"=123",
+            "\u{212a}ey=123",
+            "P\u{130}N=123",
+            "password=123",
+            "api.key=123",
+            "code value=123",
+            "code\n=123456",
+            "code\u{a0}=123456",
+            "pin;1234",
+            "otp,123456",
+            "code;123456",
+            "code_id: 123456",
+            "code_name: 123456",
+            "x-code: 123456",
+            "api-key: 123456",
+            "`code`=123456",
+            "**code**=123456",
+            "code, =123456",
+            "code~123456",
+            "code'123456",
+            "code is value=123456",
+            "session id value=123456",
+        ] {
+            assert!(text_has_credential_assignment(text), "{text}");
+        }
+        // The short part inside a longer word is not an
+        // assignment: the whole-part contract the name judge
+        // keeps applies to free text too.
+        for text in [
+            "barcode=123",
+            "bypass=true",
+            "author=123",
+            "monkey=123",
+            "signal=123",
+            "shipping=123",
+            "barcode:value123",
+            "code123=123",
+            "status code 500",
+            // Ordinary colon prose: a short name earlier in
+            // the sentence does not make the colon an
+            // assignment.
+            "status code 500: repository foo",
+            "exit code 1: repository unavailable",
+            "auth failed: repository unavailable",
+            "session expired: repository",
+            "private repository: unavailable",
+            "code, repository unavailable",
+            // A dotted or hyphenated token carrying a short
+            // part before a colon is a host, file, or error
+            // slug in prose, not an assignment.
+            "code.opensuse.org: 500",
+            "auth.example.com: 443 unavailable",
+            "auth.log: permission denied",
+            "code.txt: not found",
+            "session.json: corrupted",
+            "key.pem: invalid format",
+            "auth-failed: repository unavailable",
+            "session-expired: repository",
+            "code-review: repository unavailable",
+            "private-repository: unavailable",
+            "key-exchange: failed",
+        ] {
+            assert!(!text_has_credential_assignment(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn escape_display_name_escapes_controls_and_keeps_text() {
+        assert_eq!(
+            escape_display_name("bad\nname\r\t\\\u{1b}[2J\u{202e}foo.spec"),
+            r"bad\nname\r\t\\\u{1b}[2J\u{202e}foo.spec"
+        );
+        // Ordinary text, combining marks included, is itself.
+        assert_eq!(escape_display_name("cafe\u{301}.spec"), "cafe\u{301}.spec");
     }
 
     #[test]
