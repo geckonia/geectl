@@ -891,6 +891,21 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package to create:_default' \
 && ret=0
 ;;
+(create-group)
+_arguments "${_arguments_options[@]}" : \
+'--email=[The group email; omit for no email]:EMAIL:_default' \
+'*--member=[A member login (repeatable)]:MEMBERS:_default' \
+'*--maintainer=[A maintainer login (repeatable)]:MAINTAINERS:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':title -- The group title\: the group'\''s name:_default' \
+&& ret=0
+;;
 (create-token)
 _arguments "${_arguments_options[@]}" : \
 '--operation=[The operation the token authorises\: runservice, rebuild, release, or workflow]:OPERATION:((runservice\:"Run source services\: the \`runservice\` trigger"
@@ -1341,6 +1356,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (create-package)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(create-group)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5479,6 +5498,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(create-group)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (create-token)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -8414,6 +8437,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'upload-file:Upload a file into a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the upload. The local file is read from \`--from\`; \`--binary\` uploads bytes instead of text' \
 'create-project:Create a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation' \
 'create-package:Create a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. Without \`--scmsync\` and \`--force\` the package is created directly; with either, the creation goes through the options form, which refuses an existing package unless \`--force\` is set and refuses a project managed in git' \
+'create-group:Create or update a group. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. The write carries the whole group definition\: the email, the members and the maintainers replace the server'\''s wholesale, so an omitted email is cleared and an omitted list is emptied, never preserved' \
 'create-token:Create an operation-scoped trigger token for the authenticated user. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. The secret prints once, at creation\: store it now. Project and package go together\: give both to scope the token to a package, or neither for a global token' \
 'list-tokens:List the authenticated user'\''s operation-scoped tokens. A read, always live' \
 'delete-token:Delete one of the authenticated user'\''s operation-scoped tokens, by id. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion' \
@@ -8462,6 +8486,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__convert-to-gitea_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__count-scmsync-projects_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote count-scmsync-projects commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__create-group_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__create-group_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote create-group commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__create-package_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__create-package_commands() {
@@ -9782,6 +9811,7 @@ _geectl__subcmd__remote_commands() {
 'upload-file:Upload a file into a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the upload. The local file is read from \`--from\`; \`--binary\` uploads bytes instead of text' \
 'create-project:Create a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation' \
 'create-package:Create a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. Without \`--scmsync\` and \`--force\` the package is created directly; with either, the creation goes through the options form, which refuses an existing package unless \`--force\` is set and refuses a project managed in git' \
+'create-group:Create or update a group. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. The write carries the whole group definition\: the email, the members and the maintainers replace the server'\''s wholesale, so an omitted email is cleared and an omitted list is emptied, never preserved' \
 'create-token:Create an operation-scoped trigger token for the authenticated user. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. The secret prints once, at creation\: store it now. Project and package go together\: give both to scope the token to a package, or neither for a global token' \
 'list-tokens:List the authenticated user'\''s operation-scoped tokens. A read, always live' \
 'delete-token:Delete one of the authenticated user'\''s operation-scoped tokens, by id. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion' \
@@ -9831,6 +9861,11 @@ _geectl__subcmd__remote__subcmd__convert-to-gitea_commands() {
 _geectl__subcmd__remote__subcmd__count-scmsync-projects_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote count-scmsync-projects commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__create-group_commands] )) ||
+_geectl__subcmd__remote__subcmd__create-group_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote create-group commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__create-package_commands] )) ||
 _geectl__subcmd__remote__subcmd__create-package_commands() {
@@ -9955,6 +9990,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'upload-file:Upload a file into a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the upload. The local file is read from \`--from\`; \`--binary\` uploads bytes instead of text' \
 'create-project:Create a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation' \
 'create-package:Create a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. Without \`--scmsync\` and \`--force\` the package is created directly; with either, the creation goes through the options form, which refuses an existing package unless \`--force\` is set and refuses a project managed in git' \
+'create-group:Create or update a group. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. The write carries the whole group definition\: the email, the members and the maintainers replace the server'\''s wholesale, so an omitted email is cleared and an omitted list is emptied, never preserved' \
 'create-token:Create an operation-scoped trigger token for the authenticated user. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. The secret prints once, at creation\: store it now. Project and package go together\: give both to scope the token to a package, or neither for a global token' \
 'list-tokens:List the authenticated user'\''s operation-scoped tokens. A read, always live' \
 'delete-token:Delete one of the authenticated user'\''s operation-scoped tokens, by id. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion' \
@@ -10004,6 +10040,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__convert-to-gitea_commands() {
 _geectl__subcmd__remote__subcmd__help__subcmd__count-scmsync-projects_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help count-scmsync-projects commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__create-group_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__create-group_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help create-group commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__create-package_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__create-package_commands() {

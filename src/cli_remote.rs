@@ -112,8 +112,8 @@ use crate::obs::{
     AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag,
     CreatePackageOptions, CreateTokenOptions, CreatedToken, DeletePackageOptions,
     DeleteProjectOptions, DevelGuardBypass, DevelRecord, DirectoryListing, DownloadMaster, DryRun,
-    ExpandedLink, FACTORY_PROJECT, FilePatch, FilePatchStatus, HistoryEntry, NamedRole,
-    Notification, NotificationQuery, ObsClient, Owner, PackageDiff, PackageDiffStatus,
+    ExpandedLink, FACTORY_PROJECT, FilePatch, FilePatchStatus, GroupDefinition, HistoryEntry,
+    NamedRole, Notification, NotificationQuery, ObsClient, Owner, PackageDiff, PackageDiffStatus,
     PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch, ProjectMeta, PublishedVersion,
     ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, RevisionPatch, RevisionRange,
     RevisionSpec, RoleGrant, ScmsyncProjectList, SleMembership, SleMembershipKind, SourceFile,
@@ -1065,6 +1065,25 @@ pub enum RemoteCommand {
         /// Overwrite the package when it already exists.
         #[arg(long)]
         force: bool,
+    },
+    /// Create or update a group. A mutation: dry-run is the
+    /// default (only the plan is printed); `--live` performs
+    /// the write. The write carries the whole group definition:
+    /// the email, the members and the maintainers replace the
+    /// server's wholesale, so an omitted email is cleared and
+    /// an omitted list is emptied, never preserved.
+    CreateGroup {
+        /// The group title: the group's name.
+        title: String,
+        /// The group email; omit for no email.
+        #[arg(long)]
+        email: Option<String>,
+        /// A member login (repeatable).
+        #[arg(long = "member")]
+        members: Vec<String>,
+        /// A maintainer login (repeatable).
+        #[arg(long = "maintainer")]
+        maintainers: Vec<String>,
     },
     /// Create an operation-scoped trigger token for the
     /// authenticated user. A mutation: dry-run is the default (only
@@ -2562,6 +2581,38 @@ pub fn run_remote(
                 plan,
             ))
         }
+        RemoteCommand::CreateGroup {
+            title,
+            email,
+            members,
+            maintainers,
+        } => {
+            let group = GroupDefinition {
+                title,
+                email,
+                members,
+                maintainers,
+            };
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The write plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad title, email or login as InvalidInput.
+            ObsClient::create_group_plan(&group, &dry_run)?;
+            if !live {
+                return Ok(create_group_result(
+                    &group,
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
+            client.create_group(&group, &dry_run)?;
+            let plan = if dry_run.enabled() {
+                Some(dry_run.plan())
+            } else {
+                None
+            };
+            Ok(create_group_result(&group, dry_run.enabled(), plan))
+        }
         RemoteCommand::CreateToken {
             operation,
             project,
@@ -3529,6 +3580,55 @@ fn effective_scm_token(
         Some(flag) => Ok(Some(flag)),
         None => resolve_scm_token(vars, read_file),
     }
+}
+
+/// The `create-group` result: the payload carries the whole
+/// definition the write carried; the text carries the email and
+/// the member and maintainer lists in the result line, naming
+/// an unset email and an empty list as such — the write clears
+/// them, and the result must not read as preserving them.
+fn create_group_result(
+    group: &GroupDefinition,
+    dry_run: bool,
+    plan: Option<Vec<String>>,
+) -> CommandOutput {
+    let payload = json!({
+        "title": group.title,
+        "email": group.email,
+        "members": group.members,
+        "maintainers": group.maintainers,
+    });
+    let email = match &group.email {
+        Some(email) => format!("email: {email}"),
+        None => "email: none".to_string(),
+    };
+    let list = |logins: &[String]| {
+        if logins.is_empty() {
+            "none".to_string()
+        } else {
+            logins.join(", ")
+        }
+    };
+    let definition = format!(
+        " ({email}; members: {}; maintainers: {})",
+        list(&group.members),
+        list(&group.maintainers)
+    );
+    let result_line = if dry_run {
+        format!(
+            "dry-run: would create or update group {}{definition}",
+            group.title
+        )
+    } else {
+        format!("created or updated group {}{definition}", group.title)
+    };
+    mutation_result(
+        payload,
+        format!("group: {}", group.title),
+        result_line,
+        dry_run,
+        plan,
+    )
 }
 
 /// The `create-token` result: the payload carries the operation,
@@ -10200,6 +10300,85 @@ mod tests {
         assert_eq!(
             text,
             "project: home:alice\ndry_run: true\ndry-run: would create project home:alice (title: Alice)\n[dry-run] would: create project home:alice"
+        );
+    }
+
+    #[test]
+    fn create_group_parses_title_email_members_and_maintainers() {
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "create-group",
+            "factory-maintainers",
+            "--email",
+            "factory-maintainers@example.com",
+            "--member",
+            "alice",
+            "--member",
+            "bob",
+            "--maintainer",
+            "alice",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::CreateGroup {
+                title,
+                email,
+                members,
+                maintainers,
+            } if title == "factory-maintainers"
+                && email.as_deref() == Some("factory-maintainers@example.com")
+                && members == ["alice", "bob"]
+                && maintainers == ["alice"]
+        ));
+        // The email and both lists are optional: a bare title
+        // writes them empty.
+        assert!(matches!(
+            parse(&["geectl", "remote", "create-group", "reviewers"]),
+            RemoteCommand::CreateGroup {
+                email: None,
+                members,
+                maintainers,
+                ..
+            } if members.is_empty() && maintainers.is_empty()
+        ));
+    }
+
+    #[test]
+    fn create_group_result_carries_the_definition_in_both_formats() {
+        let group = GroupDefinition {
+            title: "factory-maintainers".to_string(),
+            email: Some("factory-maintainers@example.com".to_string()),
+            members: vec!["alice".to_string(), "bob".to_string()],
+            maintainers: vec!["alice".to_string()],
+        };
+        let CommandOutput { payload, text, .. } = create_group_result(&group, false, None);
+        assert_eq!(payload["title"], "factory-maintainers");
+        assert_eq!(payload["email"], "factory-maintainers@example.com");
+        assert_eq!(payload["members"], json!(["alice", "bob"]));
+        assert_eq!(payload["maintainers"], json!(["alice"]));
+        assert_eq!(payload["dry_run"], false);
+        assert_eq!(
+            text,
+            "group: factory-maintainers\ndry_run: false\ncreated or updated group factory-maintainers (email: factory-maintainers@example.com; members: alice, bob; maintainers: alice)"
+        );
+        let bare = GroupDefinition {
+            title: "reviewers".to_string(),
+            ..GroupDefinition::default()
+        };
+        let CommandOutput { payload, text, .. } = create_group_result(
+            &bare,
+            true,
+            Some(vec![
+                "[dry-run] would: create or update group reviewers".to_string(),
+            ]),
+        );
+        assert_eq!(payload["email"], Value::Null);
+        assert_eq!(payload["members"], json!([]));
+        assert_eq!(payload["dry_run"], true);
+        assert_eq!(
+            text,
+            "group: reviewers\ndry_run: true\ndry-run: would create or update group reviewers (email: none; members: none; maintainers: none)\n[dry-run] would: create or update group reviewers"
         );
     }
 

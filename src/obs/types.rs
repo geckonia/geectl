@@ -1074,6 +1074,25 @@ pub struct Person {
     pub state: String,
 }
 
+/// A group definition (`<group>`): the whole document a group
+/// write carries. The server rewrites the group from it — the
+/// email, the maintainer list and the member list are replaced
+/// wholesale, so a field left empty here is cleared there, never
+/// preserved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupDefinition {
+    /// The group title: the group's name, and the path segment
+    /// of the group route.
+    pub title: String,
+    /// The group email, when the group carries one.
+    pub email: Option<String>,
+    /// The member logins, in the order given.
+    pub members: Vec<String>,
+    /// The maintainer logins, in the order given. A maintainer
+    /// may also be a member.
+    pub maintainers: Vec<String>,
+}
+
 /// Whether a package is the same, different, or only on one side
 /// of a project diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -89,8 +89,8 @@ use geectl::gitea::{GiteaClient, GiteaPullRequestState, PrCreateOptions, RepoCre
 use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::{
     BranchOptions, ChangeDevelPayload, CreatePackageOptions, DevelGuardBypass, DryRun,
-    MaintenanceBranchOptions, ObsClient, Request, RequestAction, RequestState, SourceUpdate,
-    SrFiling, SrPayload,
+    GroupDefinition, MaintenanceBranchOptions, ObsClient, Request, RequestAction, RequestState,
+    SourceUpdate, SrFiling, SrPayload,
 };
 use geectl::pull_request::{PullRequestClient, PullRequestRef, SubmitTarget};
 use geectl::url::sanitize_url_for_error;
@@ -615,30 +615,24 @@ fn ensure_factory_maintainers_maintainer(base: &str, project: &str) {
         UreqClient::new(Timeout::default()).expect("default timeout is valid"),
     ));
     // Seed the group once per test process: every test thread
-    // reaching here would otherwise PUT the same group
-    // concurrently. The document carries the shape the server
-    // accepts and returns: a maintainer element plus members
-    // nested under a person envelope.
+    // reaching here would otherwise write the same group
+    // concurrently. The seeding goes through the library leaf,
+    // like every other setup write.
     static GROUP_SEEDED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     GROUP_SEEDED.get_or_init(|| {
         let user = live_username();
-        let group = format!(
-            "<group><title>factory-maintainers</title>\
-             <maintainer userid=\"{user}\"/>\
-             <person><person userid=\"{user}\"/></person></group>"
-        );
-        let body = http
-            .put(
-                &format!("{base}/group/factory-maintainers"),
-                &group,
-                &live_credentials(),
+        live_client_authed(base)
+            .create_group(
+                &GroupDefinition {
+                    title: "factory-maintainers".to_string(),
+                    email: None,
+                    members: vec![user.clone()],
+                    maintainers: vec![user],
+                },
+                &DryRun::new(false),
             )
             .map_err(|err| redact_live_username(&format!("{err}")))
-            .expect("PUT factory-maintainers group on the live instance");
-        assert!(
-            response_is_status_ok(&body),
-            "creating the factory-maintainers group did not return <status code=\"ok\"/>; body: {body}"
-        );
+            .expect("create factory-maintainers group on the live instance");
     });
     let meta = http
         .get_with(
