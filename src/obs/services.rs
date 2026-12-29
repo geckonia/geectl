@@ -1020,9 +1020,7 @@ impl ObsClient<'_> {
     ///
     /// The `_project` package reads the project's own service state
     /// through the authed source endpoints instead: the listing
-    /// route cannot address `_project` at all. The live probe
-    /// records what the instance returns rather than asserting a
-    /// state.
+    /// route cannot address `_project` at all.
     pub fn service_state(
         &self,
         project: &str,
