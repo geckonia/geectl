@@ -435,8 +435,17 @@ pub enum RpmClaimError {
     /// A stripped cpio entry names a header index past the
     /// header entries, or one absent from the payload.
     PayloadEntryIndexPastHeader,
-    /// A stripped cpio entry repeats a header index.
+    /// A cpio entry repeats a header entry or a legacy entry
+    /// name.
     PayloadDuplicateEntry,
+    /// A legacy cpio entry claims different content bytes than
+    /// the header entry it binds to.
+    PayloadEntrySizeMismatch {
+        /// The content size the cpio entry claims.
+        claimed: u64,
+        /// The header entry's payload content size.
+        expected: u64,
+    },
     /// A cpio entry claims content past the payload end.
     PayloadEntryPastEnd,
     /// The payload carries more entries than the header file
@@ -501,8 +510,13 @@ impl std::fmt::Display for RpmClaimError {
                 write!(f, "RPM payload entry index past the header entries")
             }
             Self::PayloadDuplicateEntry => {
-                write!(f, "RPM payload repeats a header entry index")
+                write!(f, "RPM payload repeats a header entry")
             }
+            Self::PayloadEntrySizeMismatch { claimed, expected } => write!(
+                f,
+                "RPM payload entry claims {claimed} content bytes, \
+                 but the header entry carries {expected}"
+            ),
             Self::PayloadEntryPastEnd => {
                 write!(f, "RPM payload entry extracts past the payload end")
             }
@@ -732,9 +746,11 @@ pub fn validate_rpm_header_claims(
 /// Payload presence and content size per header entry, for
 /// [`validate_rpm_payload_claims`]: `None` is absent from the
 /// payload (ghosts), `Some(size)` is present with that many
-/// content bytes — hardlink non-content members present at
-/// zero, the last member of a hardlink group (same device and
-/// inode) carrying the bytes. Presence is what lets the scan
+/// content bytes — non-regular entries and hardlink
+/// non-content members present at zero, the last member of a
+/// hardlink group (same nonzero device and inode) carrying
+/// the bytes. Device and inode both zero is no hardlink
+/// identity and never groups. Presence is what lets the scan
 /// refuse an early trailer instead of reading it as complete.
 pub fn rpm_payload_sizes(
     metadata: &rpm::PackageMetadata,
@@ -753,8 +769,10 @@ pub fn rpm_payload_sizes(
         .map(|entry| {
             if entry.flags().contains(rpm::FileFlags::GHOST) {
                 None
-            } else {
+            } else if matches!(entry.file_type(), rpm::FileType::Regular) {
                 Some(entry.size() as u64)
+            } else {
+                Some(0)
             }
         })
         .collect();
@@ -766,6 +784,7 @@ pub fn rpm_payload_sizes(
         if matches!(entry.file_type(), rpm::FileType::Regular)
             && !entry.flags().contains(rpm::FileFlags::GHOST)
             && let (Some(device), Some(inode)) = (devices.get(index), inodes.get(index))
+            && (*device, *inode) != (0, 0)
         {
             groups.entry((*device, *inode)).or_default().push(index);
         }
@@ -788,8 +807,13 @@ pub fn rpm_payload_sizes(
 /// same bound. The payload is scanned entry by entry through
 /// the decompressor, name sizes and claimed content bytes
 /// bounded against `bounds` and the header's per-entry payload
-/// sizes (`payload_sizes`: `None` absent, hardlink
-/// non-content members present at zero), and the trailer must
+/// sizes (`payload_sizes`: `None` absent, non-regular and
+/// hardlink non-content members present at zero). A legacy
+/// entry binds in stream order to the next present header
+/// entry no stripped entry claimed: its claimed content size
+/// must equal that entry's payload size, and legacy names
+/// must be non-empty, NUL-terminated, and unique. The trailer
+/// must
 /// follow every present entry — an early trailer is truncated,
 /// never complete; claims only are judged, extraction stays
 /// with the crate. Returns the scanned decompressed bytes beside the
@@ -841,6 +865,7 @@ pub fn validate_rpm_payload_claims(
         let expected = payload_sizes.iter().filter(|size| size.is_some()).count();
         let mut seen = 0usize;
         let mut seen_indexes = vec![false; payload_sizes.len()];
+        let mut seen_names: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut entries = 0usize;
         loop {
             entries += 1;
@@ -930,11 +955,17 @@ pub fn validate_rpm_payload_claims(
             let mut remaining = name_padded;
             let mut position: u64 = 0;
             let mut chunk = [0u8; 8192];
+            // The name bytes actually read, never a buffer sized
+            // by the claim alone: the claimed size is already
+            // bounded by the path bound, and the buffer grows
+            // only as the stream yields the name.
+            let mut name_bytes = Vec::with_capacity(name_size.min(8192) as usize);
             while remaining > 0 {
                 let want = remaining.min(chunk.len() as u64) as usize;
                 stream.read_exact(&mut chunk[..want]).map_err(exact_read)?;
                 for byte in &chunk[..want] {
                     if position < name_size {
+                        name_bytes.push(*byte);
                         trailer &= if position < 10 {
                             *byte == b"TRAILER!!!"[position as usize]
                         } else {
@@ -947,12 +978,52 @@ pub fn validate_rpm_payload_claims(
             }
             scanned = scanned.saturating_add(name_padded);
             if trailer {
+                if file_size != 0 {
+                    return Err(RpmClaimError::PayloadCpioHeaderDoesNotParse);
+                }
                 return if seen == expected {
                     Ok(())
                 } else {
                     Err(RpmClaimError::PayloadTruncated)
                 };
             }
+            // The claimed name size includes the NUL terminator
+            // and may carry further NUL padding inside it: the
+            // entry name is the bytes before that padding. An
+            // empty name, an interior NUL, or no terminator at
+            // all does not parse.
+            let Some(name_end) = name_bytes
+                .iter()
+                .rposition(|byte| *byte != 0)
+                .map(|index| index + 1)
+            else {
+                return Err(RpmClaimError::PayloadCpioHeaderDoesNotParse);
+            };
+            if name_bytes.last() != Some(&0) || name_bytes[..name_end].contains(&0) {
+                return Err(RpmClaimError::PayloadCpioHeaderDoesNotParse);
+            }
+            if !seen_names.insert(name_bytes[..name_end].to_vec()) {
+                return Err(RpmClaimError::PayloadDuplicateEntry);
+            }
+            // Bind to the next present header entry in stream
+            // order that no stripped entry claimed, and judge
+            // the claimed content size against it before any
+            // content is skipped.
+            let Some(index) = payload_sizes
+                .iter()
+                .enumerate()
+                .position(|(index, size)| size.is_some() && !seen_indexes[index])
+            else {
+                return Err(RpmClaimError::PayloadEntryIndexPastHeader);
+            };
+            let expected_size = payload_sizes[index].unwrap();
+            if file_size != expected_size {
+                return Err(RpmClaimError::PayloadEntrySizeMismatch {
+                    claimed: file_size,
+                    expected: expected_size,
+                });
+            }
+            seen_indexes[index] = true;
             seen += 1;
             let skip = file_size.saturating_add(3) / 4 * 4;
             scanned = scanned.saturating_add(skip);
@@ -3112,6 +3183,41 @@ mod tests {
         read_bytes(&build_rpm_signed(name, provides, files)).unwrap()
     }
 
+    /// One legacy newc cpio entry: the 110-byte header, the
+    /// NUL-terminated name padded to four bytes, then the content
+    /// padded the same way.
+    fn legacy_cpio_entry(name: &str, content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"070701");
+        for field in [
+            1,
+            0o100644,
+            0,
+            0,
+            1,
+            0,
+            content.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            name.len() as u32 + 1,
+            0,
+        ] {
+            out.extend_from_slice(format!("{field:08x}").as_bytes());
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(content);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
     /// Layout of the fixture RPMs from `build_rpm`: a 96-byte lead,
     /// an empty signature header (16-byte intro, no entries, no
     /// store), then the main header — 16-byte intro, ten 16-byte
@@ -3998,27 +4104,113 @@ mod tests {
     }
 
     #[test]
-    fn payload_sizes_exclude_ghosts_from_hardlink_groups() {
-        // Real, hardlink, ghost-last sharing device+inode: the
-        // ghost is absent and must not zero the real member
-        // that carries the content.
+    fn legacy_payload_entries_bind_names_and_sizes() {
+        let bounds = RpmPayloadClaimBounds {
+            max_payload_bytes: 1024 * 1024,
+            max_path_bytes: 4096,
+        };
+        let trailer = legacy_cpio_entry("TRAILER!!!", &[]);
+        let validate = |payload: &[u8], sizes: &[Option<u64>]| {
+            validate_rpm_payload_claims(payload, 0, rpm::CompressionType::None, sizes, &bounds).1
+        };
+
+        // Legacy entries bind in stream order to the present
+        // header entries, skipping absent ones.
+        let mut payload = legacy_cpio_entry("./a", b"hi");
+        payload.extend(legacy_cpio_entry("./b", b"bye"));
+        payload.extend(&trailer);
+        validate(&payload, &[Some(2), None, Some(3)])
+            .expect("legacy entries matching the header sizes scan clean");
+
+        // A legacy entry claiming different content bytes than
+        // its header entry refuses, even when the stream itself
+        // is well formed.
+        let mut payload = legacy_cpio_entry("./other", &[]);
+        payload.extend(&trailer);
+        let error = validate(&payload, &[Some(100)]).unwrap_err();
+        assert_eq!(
+            error,
+            RpmClaimError::PayloadEntrySizeMismatch {
+                claimed: 0,
+                expected: 100
+            }
+        );
+
+        // Duplicate legacy names refuse, including a duplicate
+        // hidden behind extra NUL padding inside the claimed
+        // name size.
+        for second in ["./a", "./a\0"] {
+            let mut payload = legacy_cpio_entry("./a", b"hi");
+            payload.extend(legacy_cpio_entry(second, b"hi"));
+            payload.extend(&trailer);
+            let error = validate(&payload, &[Some(2), Some(2)]).unwrap_err();
+            assert!(error.to_string().contains("repeats"), "{error}");
+        }
+
+        // Empty, interior-NUL, and unterminated legacy names do
+        // not parse as payload entries.
+        for name in ["", "./a\0b"] {
+            let mut payload = legacy_cpio_entry(name, &[]);
+            payload.extend(&trailer);
+            let error = validate(&payload, &[Some(0)]).unwrap_err();
+            assert!(error.to_string().contains("does not parse"), "{error}");
+        }
+        let mut unterminated = legacy_cpio_entry("./a", &[]);
+        unterminated[113] = b'b';
+        unterminated.extend(&trailer);
+        let error = validate(&unterminated, &[Some(0)]).unwrap_err();
+        assert!(error.to_string().contains("does not parse"), "{error}");
+
+        // A trailer naming content is not a trailer.
+        let payload = legacy_cpio_entry("TRAILER!!!", b"hi");
+        let error = validate(&payload, &[]).unwrap_err();
+        assert!(error.to_string().contains("does not parse"), "{error}");
+
+        // A legacy entry past the present header entries refuses
+        // as past the header, not as a complete scan.
+        let mut payload = legacy_cpio_entry("./a", b"hi");
+        payload.extend(legacy_cpio_entry("./b", b"hi"));
+        payload.extend(&trailer);
+        let error = validate(&payload, &[Some(2)]).unwrap_err();
+        assert!(error.to_string().contains("past the header"), "{error}");
+
+        // Stripped and legacy entries share the seen set: the
+        // legacy entry binds the next present header entry the
+        // stripped entry did not claim.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"07070X00000000");
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend_from_slice(b"hi");
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend(legacy_cpio_entry("./b", b"bye"));
+        payload.extend(&trailer);
+        validate(&payload, &[Some(2), None, Some(3)])
+            .expect("mixed stripped and legacy entries scan clean");
+    }
+
+    /// Payload sizes for a hand-built header whose entries are
+    /// basename, mode, size, flags, device, and inode.
+    fn payload_sizes_for(entries: &[(&str, u16, i32, i32, i32, i32)]) -> Vec<Option<u64>> {
         let mut store: Vec<u8> = Vec::new();
-        let mut entries: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut index: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut put_strings = |store: &mut Vec<u8>, tag: u32, values: &[&str]| {
             let offset = store.len() as u32;
             for value in values {
                 store.extend_from_slice(value.as_bytes());
                 store.push(0);
             }
-            entries.push((tag, 8, offset, values.len() as u32));
+            index.push((tag, 8, offset, values.len() as u32));
         };
+        let basenames: Vec<&str> = entries.iter().map(|entry| entry.0).collect();
+        let empty: Vec<&str> = entries.iter().map(|_| "").collect();
+        let root: Vec<&str> = entries.iter().map(|_| "root").collect();
         put_strings(&mut store, 1000, &["pkg"]);
-        put_strings(&mut store, 1117, &["real", "link", "ghost"]);
+        put_strings(&mut store, 1117, &basenames);
         put_strings(&mut store, 1118, &["/usr/"]);
-        put_strings(&mut store, 1036, &["", "", ""]);
-        put_strings(&mut store, 1039, &["root", "root", "root"]);
-        put_strings(&mut store, 1035, &["", "", ""]);
-        put_strings(&mut store, 1040, &["root", "root", "root"]);
+        put_strings(&mut store, 1036, &empty);
+        put_strings(&mut store, 1039, &root);
+        put_strings(&mut store, 1035, &empty);
+        put_strings(&mut store, 1040, &root);
         let mut put_i32 = |store: &mut Vec<u8>, tag: u32, values: &[i32]| {
             while !store.len().is_multiple_of(4) {
                 store.push(0);
@@ -4027,23 +4219,30 @@ mod tests {
             for value in values {
                 store.extend_from_slice(&value.to_be_bytes());
             }
-            entries.push((tag, 4, offset, values.len() as u32));
+            index.push((tag, 4, offset, values.len() as u32));
         };
-        put_i32(&mut store, 1116, &[0, 0, 0]);
-        put_i32(&mut store, 1037, &[0, 0, FLAG_GHOST as i32]);
-        put_i32(&mut store, 1028, &[5, 5, 5]);
-        put_i32(&mut store, 1095, &[1, 1, 1]);
-        put_i32(&mut store, 1034, &[0, 0, 0]);
-        put_i32(&mut store, 1096, &[7, 7, 7]);
+        let zeros: Vec<i32> = entries.iter().map(|_| 0).collect();
+        let flags: Vec<i32> = entries.iter().map(|entry| entry.3).collect();
+        let sizes: Vec<i32> = entries.iter().map(|entry| entry.2).collect();
+        let devices: Vec<i32> = entries.iter().map(|entry| entry.4).collect();
+        let inodes: Vec<i32> = entries.iter().map(|entry| entry.5).collect();
+        put_i32(&mut store, 1116, &zeros);
+        put_i32(&mut store, 1037, &flags);
+        put_i32(&mut store, 1028, &sizes);
+        put_i32(&mut store, 1095, &devices);
+        put_i32(&mut store, 1034, &zeros);
+        put_i32(&mut store, 1096, &inodes);
         while !store.len().is_multiple_of(2) {
             store.push(0);
         }
-        for (tag, values) in [(1030, [0o100644u16; 3]), (1033, [0u16; 3])] {
+        let modes: Vec<u16> = entries.iter().map(|entry| entry.1).collect();
+        let rdevs: Vec<u16> = entries.iter().map(|_| 0).collect();
+        for (tag, values) in [(1030, modes), (1033, rdevs)] {
             let offset = store.len() as u32;
-            for value in values {
+            for value in &values {
                 store.extend_from_slice(&value.to_be_bytes());
             }
-            entries.push((tag, 3, offset, 3));
+            index.push((tag, 3, offset, values.len() as u32));
         }
         let mut bytes = vec![0u8; 96];
         bytes[..4].copy_from_slice(&RPM_LEAD_MAGIC);
@@ -4053,9 +4252,9 @@ mod tests {
         }
         let mut main = Vec::new();
         main.extend_from_slice(&[0x8e, 0xad, 0xe8, 1, 0, 0, 0, 0]);
-        main.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        main.extend_from_slice(&(index.len() as u32).to_be_bytes());
         main.extend_from_slice(&(store.len() as u32).to_be_bytes());
-        for (tag, kind, offset, count) in &entries {
+        for (tag, kind, offset, count) in &index {
             main.extend_from_slice(&tag.to_be_bytes());
             main.extend_from_slice(&kind.to_be_bytes());
             main.extend_from_slice(&offset.to_be_bytes());
@@ -4066,9 +4265,47 @@ mod tests {
         let mut cursor = Cursor::new(bytes.as_slice());
         let metadata = rpm::PackageMetadata::parse(&mut cursor).unwrap();
         let header_entries = metadata.get_file_entries().unwrap();
+        rpm_payload_sizes(&metadata, &header_entries)
+    }
+
+    #[test]
+    fn payload_sizes_exclude_ghosts_from_hardlink_groups() {
+        // Real, hardlink, ghost-last sharing device+inode: the
+        // ghost is absent and must not zero the real member
+        // that carries the content.
         assert_eq!(
-            rpm_payload_sizes(&metadata, &header_entries),
+            payload_sizes_for(&[
+                ("real", 0o100644, 5, 0, 1, 7),
+                ("link", 0o100644, 5, 0, 1, 7),
+                ("ghost", 0o100644, 5, FLAG_GHOST as i32, 1, 7),
+            ]),
             vec![Some(0), Some(5), None]
+        );
+    }
+
+    #[test]
+    fn payload_sizes_do_not_group_zero_device_and_inode() {
+        // Device and inode both zero is no hardlink identity:
+        // regular files carrying it keep their own content
+        // sizes instead of zeroing all but the last.
+        assert_eq!(
+            payload_sizes_for(&[("a", 0o100644, 5, 0, 0, 0), ("b", 0o100644, 7, 0, 0, 0),]),
+            vec![Some(5), Some(7)]
+        );
+    }
+
+    #[test]
+    fn payload_sizes_zero_non_regular_content() {
+        // Directory and symlink header sizes are not payload
+        // content bytes: both entries are present in the cpio
+        // stream at zero, beside the regular file's bytes.
+        assert_eq!(
+            payload_sizes_for(&[
+                ("dir", DIRECTORY, 4096, 0, 1, 7),
+                ("link", SYMLINK, 12, 0, 1, 8),
+                ("file", 0o100644, 5, 0, 1, 9),
+            ]),
+            vec![Some(0), Some(0), Some(5)]
         );
     }
 
