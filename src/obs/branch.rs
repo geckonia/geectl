@@ -110,16 +110,6 @@ fn branch_option_suffix(options: &BranchOptions) -> String {
     }
 }
 
-/// Parse the branch target out of the server's `cmd=branch`
-/// response: a `<status code="ok"/>` carrying the source and the
-/// target as `<data>` elements. Returns None when the body is not
-/// one (a non-ok status, a missing element, an empty value).
-///
-/// The server renders the names two ways: the current
-/// `target_project`, `target_package`, `project`, `package`, and the
-/// deprecated `targetproject`, `targetpackage`, `sourceproject`,
-/// `sourcepackage`. The current names win when both are present; the
-/// deprecated ones are the fallback for an older server.
 /// A server-returned project/package name from a status
 /// document, judged before any caller writes into it: trimmed,
 /// entity-unescaped once, and a valid OBS name. Anything else
@@ -132,6 +122,17 @@ pub(crate) fn clean_result_name(raw: String) -> Option<String> {
     valid_obs_name(&name).then_some(name)
 }
 
+/// Parse the branch target out of the server's `cmd=branch`
+/// response: a `<status code="ok"/>` carrying the source and the
+/// target as `<data>` elements. Returns None when the body is not
+/// one (a non-ok status, a missing element, an empty or invalid
+/// value).
+///
+/// The server renders the names two ways: the current
+/// `target_project`, `target_package`, `project`, `package`, and the
+/// deprecated `targetproject`, `targetpackage`, `sourceproject`,
+/// `sourcepackage`. The current names win when both are present; the
+/// deprecated ones are the fallback for an older server.
 pub(crate) fn parse_branch_result(body: &str) -> Option<BranchResult> {
     if !parse_status_ok(body) {
         return None;
