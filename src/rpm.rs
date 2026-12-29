@@ -2445,9 +2445,7 @@ fn audit_set(packages: &[RpmPackage]) -> (Vec<SonameFinding>, Vec<SonameAdvisory
 fn cross_conflicts(a: &[RpmPackage], b: &[RpmPackage]) -> Vec<SonameFinding> {
     // Per path, per package name: whether that package ships the
     // path as a directory, and whether as a non-directory.
-    fn owners<'a>(
-        packages: &'a [RpmPackage],
-    ) -> BTreeMap<&'a str, BTreeMap<&'a str, (bool, bool)>> {
+    fn owners(packages: &[RpmPackage]) -> BTreeMap<&str, BTreeMap<&str, (bool, bool)>> {
         let mut owners: BTreeMap<&str, BTreeMap<&str, (bool, bool)>> = BTreeMap::new();
         for package in packages {
             for file in &package.files {

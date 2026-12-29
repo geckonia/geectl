@@ -696,7 +696,7 @@ mod tests {
         // guard instead of panicking the guard path.
         let slot = Arc::new(Mutex::new(Some(OriginalCoding::default())));
         let poison = Arc::clone(&slot);
-        let joined = std::thread::spawn(move || {
+        let joined = crate::env::spawn_thread(move || {
             let _guard = poison.lock().unwrap();
             panic!("poison the slot");
         })

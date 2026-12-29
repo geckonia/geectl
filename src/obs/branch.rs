@@ -693,10 +693,8 @@ fn disable_meta_element(doc: &mut XmlDoc, element: &str) -> Result<(), GeectlErr
                     enable_after = false;
                 }
             }
-            "enable" => {
-                if bare_disable {
-                    enable_after = true;
-                }
+            "enable" if bare_disable => {
+                enable_after = true;
             }
             _ => {}
         }
