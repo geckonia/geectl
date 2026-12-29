@@ -1256,10 +1256,21 @@ fn is_byte_content_file(name: &str) -> bool {
 /// keyring that does not parse, or a signature that does not
 /// verify, refuses — never a silent pass. The signing
 /// component must also be valid at the signature's creation
-/// time on the shallow expected surface: not revoked, not
-/// expired, and carrying the sign key flag in a verified
-/// self-signature or subkey binding; anything outside that
-/// surface refuses instead of being evaluated further.
+/// time on the shallow expected surface: not revoked, and
+/// carrying the sign key flag in a verified self-signature
+/// or subkey binding — or, on an old key whose self-signature
+/// carries no key-flags subpacket at all, a signing
+/// algorithm, the shape `gpg --verify` accepts. A component
+/// already expired at signing still verifies, like stock,
+/// and warns instead of refusing. Anything outside that
+/// surface refuses instead of being evaluated further. A
+/// detached signature whose signed file is absent verifies
+/// against the decompressed stream of a compressed form of
+/// it (`.gz`/`.bz2`/`.xz`/`.zst`), the kernel.org
+/// convention stock follows, and plain text around a
+/// keyring's armored blocks — the `gpg --list-keys` listing
+/// documenting the key — is skipped like `gpg --import`
+/// skips it.
 /// Private key material in a signature or keyring file
 /// refuses. Verification is
 /// local only: no network, no keyserver, no trust database;
@@ -2225,17 +2236,23 @@ impl SignatureContext {
         let Some(payload_name) = signed_file_name(name) else {
             return ByteOutcome::Unjudged(format!("cannot derive the signed file of {name}"));
         };
-        if !package.names().contains(&payload_name.as_str()) {
+        // The signed file itself, or — stock's kernel.org
+        // convention — every compressed form of it present
+        // when the file itself is absent, verified over the
+        // decompressed stream. The exact file present means
+        // the compressed forms are not consulted, like stock.
+        let payload_forms = match signed_payload_forms(package, &payload_name) {
+            Ok(forms) => forms,
+            Err(outcome) => return outcome,
+        };
+        if payload_forms.is_empty() {
             return ByteOutcome::Findings(vec![Finding::error(
                 "signature-without-file",
-                format!("signature file {name} signs {payload_name}, which is not in the package"),
+                format!(
+                    "signature file {name} signs {payload_name}, which is not in the package in plain or compressed form"
+                ),
             )]);
         }
-        let Some(payload) = package.file_bytes(&payload_name) else {
-            return ByteOutcome::Unjudged(format!(
-                "the view carries no bytes for signed file {payload_name}"
-            ));
-        };
         if self.pgp_keys.is_empty() {
             return ByteOutcome::Unjudged(
                 "the keyring carries no OpenPGP key to verify against".to_string(),
@@ -2258,25 +2275,55 @@ impl SignatureContext {
                 )]);
             }
         };
-        // Every signature present must verify: a second,
-        // invalid signature behind a valid first one refuses.
-        if signatures.iter().all(|signature| {
-            signature_verifies(
-                &self.pgp_keys,
-                &signature.signature,
-                |key| signature.verify(key, payload).is_ok(),
-                |subkey| signature.verify(subkey, payload).is_ok(),
-            )
-        }) {
-            ByteOutcome::Findings(Vec::new())
-        } else {
-            ByteOutcome::Findings(vec![Finding::error(
-                "signature-invalid",
-                format!(
-                    "signature file {name} does not verify against the keyring for {payload_name}"
-                ),
-            )])
+        // Every signature present must verify against every
+        // payload form judged: a second, invalid signature
+        // behind a valid first one refuses, and so does a
+        // compressed form whose decompressed stream does not
+        // verify beside one that does.
+        let mut expired_key = false;
+        for form in &payload_forms {
+            // Decompress one form, judge it, drop it: the
+            // bounded streams never accumulate.
+            let payload: std::borrow::Cow<'_, [u8]> = match form {
+                PayloadForm::Plain(bytes) => std::borrow::Cow::Borrowed(bytes),
+                PayloadForm::Compressed(form_name, bytes) => {
+                    match decompress_payload(form_name, bytes) {
+                        Ok(payload) => std::borrow::Cow::Owned(payload),
+                        Err(DecompressError::TooLarge) => {
+                            return ByteOutcome::Unjudged(format!(
+                                "the decompressed stream of {form_name} exceeds the judged-bytes bound"
+                            ));
+                        }
+                        Err(DecompressError::Corrupt) => {
+                            return ByteOutcome::Findings(vec![Finding::error(
+                                "signature-invalid",
+                                format!("signed file {form_name} does not decompress"),
+                            )]);
+                        }
+                    }
+                }
+            };
+            for signature in &signatures {
+                match signature_verifies(
+                    &self.pgp_keys,
+                    &signature.signature,
+                    |key| signature.verify(key, &payload).is_ok(),
+                    |subkey| signature.verify(subkey, &payload).is_ok(),
+                ) {
+                    VerifyOutcome::Verified => {}
+                    VerifyOutcome::VerifiedExpiredKey => expired_key = true,
+                    VerifyOutcome::Failed => {
+                        return ByteOutcome::Findings(vec![Finding::error(
+                            "signature-invalid",
+                            format!(
+                                "signature file {name} does not verify against the keyring for {payload_name}"
+                            ),
+                        )]);
+                    }
+                }
+            }
         }
+        ByteOutcome::Findings(expired_key_warning(name, expired_key))
     }
 
     /// A clearsigned `.asc`: verify the embedded text against
@@ -2312,15 +2359,19 @@ impl SignatureContext {
         }
         // Every signature on the message must verify against
         // some keyring key, not only the first that matches.
+        let expired_key = std::cell::Cell::new(false);
         let verified = message
             .verify_many(|_index, signature, text| {
-                let ok = signature_verifies(
+                let outcome = signature_verifies(
                     &self.pgp_keys,
                     signature,
                     |key| signature.verify(key, text).is_ok(),
                     |subkey| signature.verify(subkey, text).is_ok(),
                 );
-                if ok {
+                if outcome == VerifyOutcome::VerifiedExpiredKey {
+                    expired_key.set(true);
+                }
+                if outcome != VerifyOutcome::Failed {
                     Ok(())
                 } else {
                     Err(pgp::errors::Error::from(std::io::Error::new(
@@ -2331,7 +2382,7 @@ impl SignatureContext {
             })
             .is_ok();
         if verified {
-            ByteOutcome::Findings(Vec::new())
+            ByteOutcome::Findings(expired_key_warning(name, expired_key.get()))
         } else {
             ByteOutcome::Findings(vec![Finding::error(
                 "signature-invalid",
@@ -2408,6 +2459,33 @@ impl SignatureContext {
     }
 }
 
+/// One data signature's verification outcome against the
+/// keyring: verified by a component valid at signing time,
+/// verified by a component already expired at signing time
+/// (stock `gpg --verify` accepts it with a warning, so the
+/// finding warns rather than refusing), or not verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyOutcome {
+    Verified,
+    VerifiedExpiredKey,
+    Failed,
+}
+
+/// The expired-key warning for a verified signature, or no
+/// finding when the signing component was valid at signing.
+fn expired_key_warning(name: &str, expired_key: bool) -> Vec<Finding> {
+    if expired_key {
+        vec![Finding::warning(
+            "signature-expired-key",
+            format!(
+                "signature file {name} verifies with a key that was already expired when the signature was made"
+            ),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Whether a data signature verifies against a keyring key
 /// whose signing component was valid at the signature's
 /// creation time. Validity is judged at signing time, not
@@ -2416,45 +2494,71 @@ impl SignatureContext {
 /// signature made while it was valid — a package signed
 /// before a key rotation stays valid for the life of the
 /// product, and keyrings cannot be chased to undo a later
-/// rotation or expiry. The validity surface is deliberately
-/// shallow: the primary key carries no revocation created
-/// at or before signing and is not expired at signature
-/// time, its self-signatures verify, and the component
+/// rotation or expiry. A component already expired at
+/// signing is the one exception to refusal: stock
+/// `gpg --verify` exits 0 on it ("Good signature" beside an
+/// expired-key warning, the shape of upstreams that keep
+/// signing with a lapsed key), so it verifies and warns.
+/// The validity surface is deliberately shallow: the
+/// primary key carries no revocation created at or before
+/// signing, its self-signatures verify, and the component
 /// that verifies the data — the primary key or a subkey,
 /// upstream signers commonly sign with a subkey — carries
-/// the sign key flag at signature time and is not expired
-/// then or revoked at or before signing. A revocation with
-/// no creation time refuses: when it took effect cannot be
-/// judged. Anything outside that surface does not verify:
-/// no further evaluation of exotic key shapes is attempted.
-/// A signature with no creation time does not verify.
+/// the sign key flag at signature time (or, on an old key
+/// with no key-flags subpacket at all, a signing algorithm)
+/// and is not revoked at or before signing. A revocation
+/// with no creation time refuses: when it took effect
+/// cannot be judged. Anything outside that surface does
+/// not verify: no further evaluation of exotic key shapes
+/// is attempted. A signature with no creation time does
+/// not verify.
 fn signature_verifies(
     keys: &[pgp::composed::SignedPublicKey],
     signature: &pgp::packet::Signature,
     verify_primary: impl Fn(&pgp::composed::SignedPublicKey) -> bool,
     verify_subkey: impl Fn(&pgp::composed::SignedPublicSubKey) -> bool,
-) -> bool {
+) -> VerifyOutcome {
     let Some(created) = signature.created() else {
-        return false;
+        return VerifyOutcome::Failed;
     };
     let at = u64::from(created.as_secs());
-    keys.iter().any(|key| {
-        let Some(primary_signs) = primary_state_at(key, at) else {
-            return false;
+    let mut expired = false;
+    for key in keys {
+        let Some((primary_signs, primary_expired)) = primary_state_at(key, at) else {
+            continue;
         };
-        (primary_signs && verify_primary(key))
-            || key
-                .public_subkeys
-                .iter()
-                .any(|subkey| subkey_signing_valid_at(key, subkey, at) && verify_subkey(subkey))
-    })
+        if primary_signs && verify_primary(key) {
+            if !primary_expired {
+                return VerifyOutcome::Verified;
+            }
+            expired = true;
+        }
+        for subkey in &key.public_subkeys {
+            let Some(subkey_expired) = subkey_signing_valid_at(key, subkey, at) else {
+                continue;
+            };
+            if verify_subkey(subkey) {
+                if !primary_expired && !subkey_expired {
+                    return VerifyOutcome::Verified;
+                }
+                expired = true;
+            }
+        }
+    }
+    if expired {
+        VerifyOutcome::VerifiedExpiredKey
+    } else {
+        VerifyOutcome::Failed
+    }
 }
 
 /// The primary key's state at `at` (Unix seconds): `None`
-/// when the key is revoked at or before `at`, expired at
-/// `at`, created after `at`, or carries no verifiable
-/// self-signature; otherwise whether the self-signature
-/// governing at `at` grants the sign flag. A revocation
+/// when the key is revoked at or before `at`, created
+/// after `at`, or carries no verifiable self-signature;
+/// otherwise whether the self-signature governing at `at`
+/// grants signing, and whether the key is expired at `at`
+/// (expired verifies with a warning, never a refusal — see
+/// [`signature_verifies`]). A revocation
 /// created after `at` does not refuse a signature made
 /// before it. Direct key self-signatures are the
 /// flags/expiry source when present (the v6 shape), else
@@ -2465,7 +2569,7 @@ fn signature_verifies(
 /// them stays usable. Every self-signature present must
 /// verify; a corrupt one refuses the key instead of being
 /// skipped.
-fn primary_state_at(key: &pgp::composed::SignedPublicKey, at: u64) -> Option<bool> {
+fn primary_state_at(key: &pgp::composed::SignedPublicKey, at: u64) -> Option<(bool, bool)> {
     use pgp::types::KeyDetails as _;
     if revoked_at_or_before(&key.details.revocation_signatures, at) {
         return None;
@@ -2496,31 +2600,29 @@ fn primary_state_at(key: &pgp::composed::SignedPublicKey, at: u64) -> Option<boo
     }
     let chosen =
         latest_signature_at(&direct, at).or_else(|| latest_signature_at(&certifications, at))?;
-    if expired_at(chosen, created, at) {
-        return None;
-    }
-    if let Some(days) = key.primary_key.legacy_v3_expiration_days()
-        && at >= created + u64::from(days) * 86_400
-    {
-        return None;
-    }
-    Some(has_sign_flag(chosen))
+    let expired = expired_at(chosen, created, at)
+        || key
+            .primary_key
+            .legacy_v3_expiration_days()
+            .is_some_and(|days| at >= created + u64::from(days) * 86_400);
+    Some((signs_at(chosen, key.primary_key.algorithm()), expired))
 }
 
-/// Whether a subkey may sign at `at`: no subkey revocation
-/// created at or before `at` (a later revocation does not
-/// refuse a signature made before it), the subkey bindings
-/// verify against the primary key (one library call,
-/// including the embedded primary-key binding signature a
-/// signing subkey carries), and the binding signature
-/// governing at `at` grants the sign flag and is not
-/// expired at `at`. An encryption-only subkey — key flags
-/// present without the sign flag — never signs.
+/// Whether a subkey may sign at `at`, and whether it is
+/// expired at `at` (`None` when it may not sign): no
+/// subkey revocation created at or before `at` (a later
+/// revocation does not refuse a signature made before it),
+/// the subkey bindings verify against the primary key (one
+/// library call, including the embedded primary-key
+/// binding signature a signing subkey carries), and the
+/// binding signature governing at `at` grants signing. An
+/// encryption-only subkey — key flags present without the
+/// sign flag — never signs.
 fn subkey_signing_valid_at(
     key: &pgp::composed::SignedPublicKey,
     subkey: &pgp::composed::SignedPublicSubKey,
     at: u64,
-) -> bool {
+) -> Option<bool> {
     use pgp::types::KeyDetails as _;
     if revoked_at_or_before(
         subkey.signatures.iter().filter(|signature| {
@@ -2528,24 +2630,25 @@ fn subkey_signing_valid_at(
         }),
         at,
     ) {
-        return false;
+        return None;
     }
     if subkey.verify_bindings(&key.primary_key).is_err() {
-        return false;
+        return None;
     }
     let created = u64::from(subkey.key.created_at().as_secs());
     if at < created {
-        return false;
+        return None;
     }
     let bindings: Vec<&pgp::packet::Signature> = subkey
         .signatures
         .iter()
         .filter(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyBinding))
         .collect();
-    let Some(binding) = latest_signature_at(&bindings, at) else {
-        return false;
-    };
-    has_sign_flag(binding) && !expired_at(binding, created, at)
+    let binding = latest_signature_at(&bindings, at)?;
+    if !signs_at(binding, subkey.key.algorithm()) {
+        return None;
+    }
+    Some(expired_at(binding, created, at))
 }
 
 /// Whether a key signature names the primary key as its
@@ -2611,15 +2714,28 @@ fn latest_signature_at<'a>(
         })
 }
 
-/// Whether a binding or self-signature carries a key-flags
-/// subpacket granting signing. Absent flags grant nothing:
-/// the expected keyring surface states its flags.
-fn has_sign_flag(signature: &pgp::packet::Signature) -> bool {
-    signature.config().is_some_and(|config| {
+/// Whether a binding or self-signature grants signing to a
+/// component of `algorithm`: a key-flags subpacket decides
+/// when present — flags present without the sign flag are
+/// encryption-only and never sign. No key-flags subpacket
+/// at all is the old-key shape (a 2002 DSA keyring carries
+/// none): the algorithm decides, as `gpg --verify` infers
+/// usage for such keys, so a DSA primary signs and an
+/// ElGamal subkey still does not.
+fn signs_at(
+    signature: &pgp::packet::Signature,
+    algorithm: pgp::crypto::public_key::PublicKeyAlgorithm,
+) -> bool {
+    let flags_present = signature.config().is_some_and(|config| {
         config
             .hashed_subpackets()
             .any(|subpacket| matches!(subpacket.data, pgp::packet::SubpacketData::KeyFlags(_)))
-    }) && signature.key_flags().sign()
+    });
+    if flags_present {
+        signature.key_flags().sign()
+    } else {
+        algorithm.can_sign()
+    }
 }
 
 /// Whether the component a binding or self-signature
@@ -2633,10 +2749,16 @@ fn expired_at(signature: &pgp::packet::Signature, created: u64, at: u64) -> bool
         .is_some_and(|seconds| at >= created + u64::from(seconds))
 }
 
-/// Split armored text into its blocks of one label, refusing
-/// any non-blank material outside a block: trailing junk
-/// behind a valid block is unparsable material, never ignored.
-fn armor_blocks(text: &str, label: &str) -> Option<Vec<String>> {
+/// Split armored text into its blocks of one label. With
+/// `allow_outside_text` false, any non-blank material
+/// outside a block refuses: trailing junk behind a valid
+/// signature block is unparsable material, never ignored.
+/// A keyring allows plain text around its blocks — the
+/// `gpg --list-keys` listing documenting the key, which
+/// `gpg --import` skips — but an armor header of another
+/// type outside the blocks still refuses, so a signature or
+/// private-key block cannot ride along as "text".
+fn armor_blocks(text: &str, label: &str, allow_outside_text: bool) -> Option<Vec<String>> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
     let mut blocks = Vec::new();
@@ -2657,7 +2779,12 @@ fn armor_blocks(text: &str, label: &str) -> Option<Vec<String>> {
                 in_block = false;
                 blocks.push(block.join("\n"));
             }
-        } else if !trimmed.is_empty() {
+        } else if !trimmed.is_empty()
+            && (!allow_outside_text
+                || trimmed.starts_with("-----BEGIN PGP")
+                || trimmed.starts_with("-----END PGP")
+                || trimmed.chars().any(|ch| ch.is_control() && ch != '\t'))
+        {
             return None;
         }
     }
@@ -2671,9 +2798,12 @@ fn armor_blocks(text: &str, label: &str) -> Option<Vec<String>> {
 /// blocks one by one (a keyring commonly concatenates several
 /// `PGP PUBLIC KEY BLOCK`s, which a single armor read would
 /// stop after the first of), or binary packets in sequence.
-/// Strict: every block and packet must parse and no material
-/// may trail the last one — a corrupt second key refuses the
-/// keyring instead of being silently dropped. The parser
+/// Plain text around the armored blocks is skipped, like
+/// `gpg --import` skips the `gpg --list-keys` listing that
+/// commonly documents a keyring. Strict otherwise: every
+/// block and packet must parse and no material may trail
+/// the last one — a corrupt second key refuses the keyring
+/// instead of being silently dropped. The parser
 /// stops at material it does not expect (a secret-key packet
 /// behind a public key, say) without an error, so the parsed
 /// keys must re-serialize to exactly the bytes read: any
@@ -2686,8 +2816,12 @@ fn parse_pgp_keys(bytes: &[u8]) -> Result<Vec<pgp::composed::SignedPublicKey>, &
     use std::io::Read as _;
     let text = String::from_utf8_lossy(bytes);
     if text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
-        let blocks =
-            armor_blocks(&text, "PGP PUBLIC KEY BLOCK").ok_or("material outside the key blocks")?;
+        // Armored keyrings are text: bytes that are not
+        // UTF-8 around the blocks are binary material riding
+        // along, not documenting text, and refuse.
+        let text = std::str::from_utf8(bytes).map_err(|_| "material outside the key blocks")?;
+        let blocks = armor_blocks(text, "PGP PUBLIC KEY BLOCK", true)
+            .ok_or("material outside the key blocks")?;
         let mut keys = Vec::new();
         for block in &blocks {
             // One block may carry several keys (the standard
@@ -2754,8 +2888,8 @@ fn parse_detached_signatures(
     use pgp::composed::Deserializable as _;
     let text = String::from_utf8_lossy(bytes);
     if text.contains("-----BEGIN PGP SIGNATURE-----") {
-        let blocks =
-            armor_blocks(&text, "PGP SIGNATURE").ok_or("material outside the signature blocks")?;
+        let blocks = armor_blocks(&text, "PGP SIGNATURE", false)
+            .ok_or("material outside the signature blocks")?;
         let mut signatures = Vec::new();
         for block in &blocks {
             // One block may carry several signature packets
@@ -2800,22 +2934,144 @@ pub fn signed_file_name(name: &str) -> Option<String> {
         .filter(|base| !base.is_empty())
 }
 
+/// The compressed forms a detached signature verifies
+/// against when the signed file itself is absent, in
+/// stock's order.
+const COMPRESSED_PAYLOAD_EXTENSIONS: [&str; 4] = ["gz", "bz2", "xz", "zst"];
+
+/// The compressed file names for `payload_name` present in
+/// `names`, matched case-insensitively like the rest of
+/// the view.
+fn compressed_payload_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    payload_name: &str,
+) -> Vec<String> {
+    let names: Vec<&str> = names.into_iter().collect();
+    // Every case-variant match is judged: matching is
+    // case-insensitive, so a second spelling of the same
+    // compressed form cannot ride unjudged behind the first.
+    COMPRESSED_PAYLOAD_EXTENSIONS
+        .iter()
+        .flat_map(|extension| {
+            let candidate = format!("{payload_name}.{extension}");
+            names
+                .iter()
+                .filter(move |name| name.eq_ignore_ascii_case(&candidate))
+                .map(|name| (*name).to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// One payload form a detached signature judges: the
+/// signed file's own bytes, or one compressed form of it
+/// by name with its bytes. Forms are judged one at a time
+/// and dropped, so decompressed streams never accumulate
+/// past one bounded stream however many forms are present.
+enum PayloadForm<'a> {
+    Plain(&'a [u8]),
+    Compressed(String, &'a [u8]),
+}
+
+/// The payload forms a detached signature judges: the
+/// signed file itself when it is in the package, else
+/// every compressed form of it present (stock verifies
+/// each one). An empty result means no form is present. A
+/// present form whose bytes the view does not carry is
+/// unjudged, never a pass.
+fn signed_payload_forms<'a>(
+    package: &'a EffectivePackage,
+    payload_name: &str,
+) -> Result<Vec<PayloadForm<'a>>, ByteOutcome> {
+    if package.names().contains(&payload_name) {
+        return match package.file_bytes(payload_name) {
+            Some(bytes) => Ok(vec![PayloadForm::Plain(bytes)]),
+            None => Err(ByteOutcome::Unjudged(format!(
+                "the view carries no bytes for signed file {payload_name}"
+            ))),
+        };
+    }
+    let mut forms = Vec::new();
+    for name in compressed_payload_names(package.names(), payload_name) {
+        let Some(bytes) = package.file_bytes(&name) else {
+            return Err(ByteOutcome::Unjudged(format!(
+                "the view carries no bytes for signed file {name}"
+            )));
+        };
+        forms.push(PayloadForm::Compressed(name, bytes));
+    }
+    Ok(forms)
+}
+
+/// Why a compressed payload did not decompress: corrupt
+/// stream, or a decompressed stream past the bound.
+enum DecompressError {
+    Corrupt,
+    TooLarge,
+}
+
+/// Decompress one compressed payload form, bounded: the
+/// decompressed stream is judged bytes like any other, so
+/// it stops at the snapshot bound instead of expanding
+/// without limit behind a small compressed file. Each
+/// format goes through its dedicated library; multi-stream
+/// gzip, bzip2 and xz read every concatenated stream and
+/// refuse trailing garbage, like `zcat`/`bzcat`/`xzcat`, so
+/// a second stream cannot ride unjudged behind the first.
+fn decompress_payload(name: &str, bytes: &[u8]) -> Result<Vec<u8>, DecompressError> {
+    use std::io::Read as _;
+    // The snapshot total bound, shared with the loaders:
+    // no judged view carries more than this in total.
+    const MAX_DECOMPRESSED_PAYLOAD_BYTES: u64 =
+        crate::changelog::validate::MAX_SNAPSHOT_TOTAL_BYTES as u64;
+    let reader: Box<dyn std::io::Read> = if has_suffix_ci(name, ".gz") {
+        Box::new(flate2::read::MultiGzDecoder::new(bytes))
+    } else if has_suffix_ci(name, ".bz2") {
+        Box::new(bzip2::read::MultiBzDecoder::new(bytes))
+    } else if has_suffix_ci(name, ".xz") {
+        Box::new(liblzma::read::XzDecoder::new_multi_decoder(bytes))
+    } else if has_suffix_ci(name, ".zst") {
+        Box::new(zstd::stream::read::Decoder::new(bytes).map_err(|_| DecompressError::Corrupt)?)
+    } else {
+        return Err(DecompressError::Corrupt);
+    };
+    let mut payload = Vec::new();
+    reader
+        .take(MAX_DECOMPRESSED_PAYLOAD_BYTES + 1)
+        .read_to_end(&mut payload)
+        .map_err(|_| DecompressError::Corrupt)?;
+    if payload.len() as u64 > MAX_DECOMPRESSED_PAYLOAD_BYTES {
+        return Err(DecompressError::TooLarge);
+    }
+    Ok(payload)
+}
+
 /// The signed payloads among `names`: every listed file a
 /// detached signature in the same listing signs, derived from
 /// the names alone before any read. A loader carrying file
 /// bytes for [`ByteContentValidator`] carries these beside the
 /// byte-judged files, so signature verification judges the
 /// signed bytes instead of reporting the signed file skipped
-/// for want of them. A signature whose payload is not listed
-/// derives nothing here — the validator refuses that shape
-/// itself.
+/// for want of them. When the signed file itself is absent,
+/// its compressed forms present are the payloads judged, so
+/// they are derived instead (minisign has no compressed
+/// form, like stock). A signature whose payload is not listed
+/// in any form derives nothing here — the validator refuses
+/// that shape itself.
 pub fn signed_payload_names<'a>(names: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
     let names: HashSet<&str> = names.into_iter().collect();
-    names
-        .iter()
-        .filter_map(|name| signed_file_name(name))
-        .filter(|payload| names.contains(payload.as_str()))
-        .collect()
+    let mut payloads = HashSet::new();
+    for name in &names {
+        let Some(payload) = signed_file_name(name) else {
+            continue;
+        };
+        if names.contains(payload.as_str()) {
+            payloads.insert(payload);
+        } else if !has_suffix_ci(name, ".minisig") {
+            payloads.extend(compressed_payload_names(names.iter().copied(), &payload));
+        }
+    }
+    payloads
 }
 
 /// The signature/keyring shape rules, judged before
@@ -20121,13 +20377,11 @@ mod byte_content_tests {
 
     #[test]
     fn signing_component_validity_at_signature_time() {
-        // Expired, revoked at or before signing, and
-        // encryption-only signing components refuse, primary
-        // and subkey alike, even though the signature itself
-        // verifies cryptographically.
+        // Revoked at or before signing and encryption-only
+        // signing components refuse, primary and subkey
+        // alike, even though the signature itself verifies
+        // cryptographically.
         for (sig, keyring) in [
-            (EXPPRIM_SIG, EXPPRIM_KEYRING),
-            (EXPSUB_SIG, EXPSUB_KEYRING),
             (REVPRIM_SIG, REVPRIM_KEYRING),
             (REVSUBBEFORE_SIG, REVSUBBEFORE_KEYRING),
             (ENCPRIM_SIG, ENCPRIM_KEYRING),
@@ -20139,6 +20393,24 @@ mod byte_content_tests {
                 ("foo.keyring", keyring),
             ];
             assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
+        }
+        // Expired at signing verifies with a warning, never
+        // an error, primary and subkey alike: stock
+        // `gpg --verify` exits 0 on a good signature made
+        // with a lapsed key.
+        for (sig, keyring) in [(EXPPRIM_SIG, EXPPRIM_KEYRING), (EXPSUB_SIG, EXPSUB_KEYRING)] {
+            let files = [
+                ("src.tar.gz", PAYLOAD),
+                ("src.tar.gz.asc", sig),
+                ("foo.keyring", keyring),
+            ];
+            assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+            let findings =
+                ByteContentValidator.validate(&view(&files), None, ValidationCtx::default());
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].severity, Severity::Warning);
+            assert_eq!(findings[0].rule, "signature-expired-key");
+            assert!(skipped(&files).is_empty());
         }
         // Valid at signature time passes: a signing subkey
         // under a certify-only primary, a primary expired
@@ -20310,6 +20582,180 @@ mod byte_content_tests {
         // text with no sibling payload file.
         let files = [("notes.asc", CLEARSIGNED), ("foo.keyring", ED_KEYRING)];
         assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+    }
+
+    #[test]
+    fn keyring_text_around_armor_is_skipped() {
+        // The `gpg --list-keys` listing documenting the key
+        // before (and text after) the armored block: stock
+        // `gpg --import` skips it, and the signature then
+        // verifies against the key inside.
+        let mut keyring = b"pub   ed25519 2026-01-01 [SC]\n      ABCD\nuid           [ unknown] Test Signer <test@example.invalid>\n\n".to_vec();
+        keyring.extend_from_slice(ED_KEYRING);
+        keyring.extend_from_slice(b"exported for the package keyring\n");
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", &keyring),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        assert!(skipped(&files).is_empty());
+        // An armor block of another type is not documenting
+        // text: a signature block beside the key block, and
+        // binary bytes around the armor, still refuse.
+        let mut mixed = ED_KEYRING.to_vec();
+        mixed.extend_from_slice(ED_SIG_ASC);
+        assert_eq!(rules(&[("foo.keyring", &mixed)]), ["keyring-unparsable"]);
+        let mut binary = vec![0x94, 0x03, 0x04, 0x00];
+        binary.extend_from_slice(ED_KEYRING);
+        assert_eq!(rules(&[("foo.keyring", &binary)]), ["keyring-unparsable"]);
+        // Control bytes are not documenting text either.
+        let mut control = b"listing\x00\x07\n".to_vec();
+        control.extend_from_slice(ED_KEYRING);
+        assert_eq!(rules(&[("foo.keyring", &control)]), ["keyring-unparsable"]);
+        // Text around a signature block stays refused:
+        // only the keyring carries documenting text.
+        let mut sig = b"signature for src.tar.gz\n".to_vec();
+        sig.extend_from_slice(ED_SIG_ASC);
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", &sig),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-unparsable"]);
+    }
+
+    #[test]
+    fn compressed_payload_forms_verify() {
+        use std::io::Write as _;
+        // A signature over the uncompressed tarball beside
+        // only a compressed form of it (the kernel.org
+        // convention): every form stock tries verifies over
+        // the decompressed stream.
+        let mut gz = Vec::new();
+        flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default())
+            .write_all(PAYLOAD)
+            .unwrap();
+        let mut bz2 = Vec::new();
+        bzip2::write::BzEncoder::new(&mut bz2, bzip2::Compression::default())
+            .write_all(PAYLOAD)
+            .unwrap();
+        let mut xz = Vec::new();
+        liblzma::write::XzEncoder::new(&mut xz, 6)
+            .write_all(PAYLOAD)
+            .unwrap();
+        let zst = zstd::encode_all(PAYLOAD, 3).unwrap();
+        for (name, compressed) in [
+            ("src.tar.gz", &gz),
+            ("src.tar.bz2", &bz2),
+            ("src.tar.xz", &xz),
+            ("src.tar.zst", &zst),
+        ] {
+            let files: [(&str, &[u8]); 3] = [
+                (name, compressed),
+                ("src.tar.sign", ED_SIG_BIN),
+                ("foo.keyring", ED_KEYRING),
+            ];
+            assert!(rules(&files).is_empty(), "{name}: {:?}", rules(&files));
+            assert!(skipped(&files).is_empty(), "{name}");
+            // The loader derivation carries the compressed
+            // form, so remote views judge the same bytes.
+            assert_eq!(
+                signed_payload_names([name, "src.tar.sign", "foo.keyring"]),
+                HashSet::from([name.to_string()]),
+                "{name}"
+            );
+        }
+        // A tampered compressed form, a corrupt stream, and
+        // a second compressed form that does not verify
+        // beside one that does all refuse.
+        let mut tampered = Vec::new();
+        flate2::write::GzEncoder::new(&mut tampered, flate2::Compression::default())
+            .write_all(b"tampered payload\n")
+            .unwrap();
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", &tampered),
+            ("src.tar.sign", ED_SIG_BIN),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.xz", b"not an xz stream".as_slice()),
+            ("src.tar.sign", ED_SIG_BIN),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+        let files: [(&str, &[u8]); 4] = [
+            ("src.tar.gz", &gz),
+            ("src.tar.xz", &tampered),
+            ("src.tar.sign", ED_SIG_BIN),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+        // The plain file present is judged alone, like
+        // stock: a tampered compressed form beside it is
+        // not consulted.
+        let files: [(&str, &[u8]); 4] = [
+            ("src.tar", PAYLOAD),
+            ("src.tar.gz", &tampered),
+            ("src.tar.sign", ED_SIG_BIN),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        // A second xz stream behind the signed one is
+        // judged, not skipped: concatenated streams verify
+        // as the whole decompressed stream, and trailing
+        // garbage refuses.
+        let mut concat = xz.clone();
+        concat.extend_from_slice(&xz);
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.xz", &concat),
+            ("src.tar.sign", ED_SIG_BIN),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+        let mut garbage = xz.clone();
+        garbage.extend_from_slice(b"GARBAGE");
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.xz", &garbage),
+            ("src.tar.sign", ED_SIG_BIN),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+        // Case-variant spellings of one compressed form are
+        // all judged.
+        let files: [(&str, &[u8]); 4] = [
+            ("SRC.TAR.GZ", &gz),
+            ("src.tar.gz", &tampered),
+            ("src.tar.sign", ED_SIG_BIN),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
+        // No form present still refuses.
+        let files: [(&str, &[u8]); 2] = [("src.tar.sign", ED_SIG_BIN), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(rules(&files), ["signature-without-file"]);
+    }
+
+    #[test]
+    fn old_key_without_key_flags_signs_by_algorithm() {
+        // A 2002 DSA keyring (the atool shape): the
+        // self-signature and the ElGamal subkey binding
+        // carry no key-flags subpacket at all. Usage is
+        // inferred from the algorithm like `gpg --verify`:
+        // the DSA primary may sign, the ElGamal subkey may
+        // not.
+        const OLD_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: GnuPG v1.4.0 (GNU/Linux)\n\nmQGiBD26vZ8RBADxhiag5yHg/j0JsbDBQatKmRiSHHb41kFVeCaD8KpS/Mju5sL6\n5L6+J6Oy8dCw3lQxyGQDf32Y36VAxakFUtuXMXtFi1+zSv7Qc1jj2jjW9LU6aqjE\nVRXn4gNc/nC/X1FNo7x7gxiql4XP/7/I5wHrlA0CjmNYVoGtubYQRTtQawCg6Y5p\nDdAqOhjRqKHLvZm5Ae6YLA8EANkfe7Y98WPsyKwQhtdABjcwcduWMtkmtTcxDJe5\ni/S9LJIowQHdnVYe/9+DTSzxUEKnB0eAJfJjVjZZiV47MqhoEBK6mALPsbO1dX7L\nc1zvBDuXFYxGIon/8mVvLJbtEKM8XWHqZ4nXQyrLfTShNjHgFBjSY6vk1yp3EHgp\npmWWBACSK89tjMwuC0CXj2Y6/wpCMsCTM2ua7EWFJiy+dymBJV2NyuDku+Re3f8E\nvikxLLIU9ZepG8S5ZEyCzr7FJm76wTxT/gFqoSEQiQ8x+Gw8K/cA/BwtlIdROETL\nH3gvzIPX0UqpZT4UwfXeWa64pdLxEMax3CN+PWAu/BOKrBl+KbQjT3NrYXIgTGls\namVibGFkIDxvc2thckBvc2subWluZS5udT6IWQQTEQIAGQUCPbq9nwQLBwMCAxUC\nAwMWAgECHgECF4AACgkQiqrDDnCI78vWMACggiwTN/hX4sJk8ffN3m92do+4+aEA\nnilW3ULXhadQ4M0Woo4Ju8ZLbPCGuQENBD26vaAQBACmW9c8Py0btI9HaAu9Ukn0\n5riDhUbMO0rEOlFnlYowDvf7DnEBxugK1VFO186BHcqjABVQ6DNso43i1DdAzv0G\nyTtymchMbYmKVJnZ4UosOChjCzqCKpebd/8l0UBx/D6YhQw/2+a6fNmimT8ni+5G\n6opuuhfO2uh1lwUSt+dRWwADBQP/bplOnC5i8OqRusOx00d+VtCrQ5PI018w3B1C\nSE+XE4s6kdAy5u1v4qe4d9AZ+0dMYRjjwXXSyKR8FrIHH2WcYrEK7x8WvTXrzVN9\nJ6/zA0jbX6vd3H3HlhrZg3MXcRC2lyg5sJVQnavaOu66csGd/z+k+nSXx2XB9lbe\ne57SUPCIRgQYEQIABgUCPbq9oAAKCRCKqsMOcIjvy4JjAKCRYf/topoEBws5Vn+m\nJiMwpUzwzgCcDLTrpZUQfL9uJjXvMgL12Bh77ls=\n=61Ex\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        let keys = parse_pgp_keys(OLD_KEYRING).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            primary_state_at(&keys[0], 1_333_390_460),
+            Some((true, false))
+        );
+        assert_eq!(keys[0].public_subkeys.len(), 1);
+        assert_eq!(
+            subkey_signing_valid_at(&keys[0], &keys[0].public_subkeys[0], 1_333_390_460),
+            None
+        );
     }
 
     #[test]
