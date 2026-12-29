@@ -107,8 +107,9 @@ use crate::spec::TARBALL_SUFFIXES;
 use crate::text::has_suffix_ci;
 use crate::url::encode_path_segment;
 use crate::validators::{
-    DirCommitted, EffectivePackage, ValidationCtx, ValidatorRegistry, ValidatorReport,
-    has_pending_url_downloads, partition_findings,
+    DirCommitted, EffectivePackage, ServiceListingKind, ServicePolicy, TargetKind, ValidationCtx,
+    ValidatorRegistry, ValidatorReport, has_pending_url_downloads, partition_findings,
+    target_kind_for,
 };
 use crate::working_copy::md5_of_file_capped;
 
@@ -12450,6 +12451,17 @@ impl<'a> LocalBuild<'a> {
             downloader: has_pending_url_downloads(&new_view, &committed)
                 .then(|| self.submission_downloader()),
             committed: Some(&committed),
+            // A local checkout stands as the OBS listing it
+            // commits to: generated entries are stored service
+            // output, judged against the defined services. The
+            // submission allowlist judges only a Factory
+            // checkout; a devel or home checkout may carry
+            // server-side services.
+            service_policy: Some(if target_kind_for(&project) == TargetKind::Tumbleweed {
+                ServicePolicy::submission(ServiceListingKind::Obs)
+            } else {
+                ServicePolicy::listing_only(ServiceListingKind::Obs)
+            }),
             ..ValidationCtx::default()
         };
         let (errors, warnings) =
