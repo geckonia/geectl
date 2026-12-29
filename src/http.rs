@@ -124,7 +124,7 @@ use crate::auth::{
 use crate::auth_breaker::{AuthBreaker, BreakerAdmission, BreakerKey};
 use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError, RetryAfterSignal};
-use crate::http_recording::{OriginalCoding, RecordingConnector};
+use crate::http_recording::{OriginalCoding, RecordingConnector, lock_coding_slot};
 use crate::metrics;
 use crate::session_cookie::{SessionCookies, SessionKey};
 use crate::signature_auth;
@@ -1837,7 +1837,7 @@ impl UreqClient {
             false,
             false,
             |resp, _attempt| {
-                let original = slot.lock().unwrap().clone();
+                let original = lock_coding_slot(&slot).clone();
                 read_ranged_body(resp, max_bytes, original.as_ref())
             },
             Some(

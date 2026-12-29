@@ -59,6 +59,17 @@ pub struct OriginalCoding {
     values: Vec<String>,
 }
 
+/// Lock a recording slot, recovering the guard when an
+/// earlier holder panicked: the slot carries one coding
+/// value, written and read whole, so a poisoned lock still
+/// holds a usable recording and must not panic the guard
+/// that reads it.
+pub(crate) fn lock_coding_slot(
+    slot: &Mutex<Option<OriginalCoding>>,
+) -> std::sync::MutexGuard<'_, Option<OriginalCoding>> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl OriginalCoding {
     /// Whether the recorded declaration proves the body arrived as
     /// identity: no coding declared, or every declared coding
@@ -336,7 +347,7 @@ impl RecordingTransport {
         // records then leaves the slot empty — the conservative
         // fallback — instead of inheriting a coding that belongs
         // to another response.
-        *slot.lock().unwrap() = None;
+        *lock_coding_slot(&slot) = None;
         Self {
             inner,
             bufs: LazyBuffers::new(input_size, output_size),
@@ -367,7 +378,7 @@ impl RecordingTransport {
                 let chunk: &[u8] = &self.inner.buffers().input()[..n];
                 self.bufs.input_append_buf()[..n].copy_from_slice(chunk);
                 if let Some(coding) = self.recorder.feed(chunk) {
-                    *self.slot.lock().unwrap() = Some(coding);
+                    *lock_coding_slot(&self.slot) = Some(coding);
                 }
             }
             self.bufs.input_appended(n);
@@ -676,6 +687,24 @@ mod tests {
             }
             .is_identity()
         );
+    }
+
+    #[test]
+    fn poisoned_slot_still_reads_and_writes() {
+        // A holder panicking with the lock held poisons the
+        // slot: reading and writing the recording recover the
+        // guard instead of panicking the guard path.
+        let slot = Arc::new(Mutex::new(Some(OriginalCoding::default())));
+        let poison = Arc::clone(&slot);
+        let joined = std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison the slot");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(lock_coding_slot(&slot).is_some());
+        *lock_coding_slot(&slot) = None;
+        assert_eq!(*lock_coding_slot(&slot), None);
     }
 
     /// A controllable inner transport for the pump tests: its input
