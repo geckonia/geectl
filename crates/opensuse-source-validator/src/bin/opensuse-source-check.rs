@@ -198,6 +198,9 @@ fn main() -> ExitCode {
         entries: args.entries,
         force: args.force,
         target: args.target,
+        // The directory alone names no filing package, so
+        // the name-target rule reports skipped.
+        target_package: None,
     };
     let mut out = io::stdout().lock();
     match run_check(&args.dir, &options, &mut out) {

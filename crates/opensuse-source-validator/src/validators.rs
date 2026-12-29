@@ -26,6 +26,9 @@
 //! (`Name:`/`Version:` shape and the deprecated `rust-packaging`
 //! build requirement), the forbidden `%files` paths check
 //! (`/usr/man`, `/usr/info`, and `/usr/bin/X11` entries), the
+//! name-target check (the stem spec/changes and the stem
+//! spec's `Name:` against the target package the run context
+//! names; no target named reports skipped, never a pass), the
 //! version-downgrade guard (a filed EVR older than the
 //! target's refuses on every target kind, Factory included),
 //! and the source-URL check. The
@@ -312,6 +315,12 @@ pub struct ValidationCtx<'a> {
     /// The submission target's kind, or `None` when the call site
     /// names no submission target.
     pub target_kind: Option<TargetKind>,
+    /// The package the submission files as, or `None` when the
+    /// call site names none. The name-target validator judges
+    /// the stem spec/changes and the stem spec's `Name:`
+    /// against it; a spec-carrying view with no target named
+    /// reports that rule skipped, never a silent pass.
+    pub target_package: Option<&'a str>,
     /// The URL downloader the source-URL validator fetches through,
     /// or `None` when the call site passes none.
     pub downloader: Option<&'a (dyn UrlDownloader + Send + Sync)>,
@@ -339,6 +348,7 @@ impl fmt::Debug for ValidationCtx<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ValidationCtx")
             .field("target_kind", &self.target_kind)
+            .field("target_package", &self.target_package)
             .field("downloader", &self.downloader.is_some())
             .field("committed", &self.committed.is_some())
             .field("changelog", &self.changelog)
@@ -419,6 +429,7 @@ impl ValidatorRegistry {
                 &PatchesAppliedValidator,
                 &SpecShapeValidator,
                 &ForbiddenFilesPathsValidator,
+                &NameTargetValidator,
                 &VersionDowngradeValidator,
                 &SourceUrlValidator,
             ],
@@ -3296,6 +3307,12 @@ fn built_packages(view: &EffectivePackage) -> BuiltPackages {
     }
 }
 
+/// The git-pool spelling equivalence: `+` and `_` name the
+/// same package across the OBS and git spellings.
+fn git_normalize(name: &str) -> String {
+    name.replace('+', "_")
+}
+
 /// The `baselibs.conf` check: the upstream `70-baselibs` rule.
 /// A package reference naming a package the spec does not build
 /// is stale — the server declines the submission over it, so
@@ -3381,10 +3398,15 @@ fn baselibs_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
         ));
         return (Vec::new(), skipped);
     }
+    // The git-pool spelling equivalence applies to built
+    // names and references alike: a spec building `libfoo++`
+    // builds the `libfoo__` a baselibs reference names.
+    let built_normalized: HashSet<String> =
+        built.names.iter().map(|name| git_normalize(name)).collect();
     let mut findings = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for (line, name) in &references {
-        if built.names.contains(name.as_str()) || !seen.insert(name.as_str()) {
+        if built_normalized.contains(&git_normalize(name)) || !seen.insert(name.as_str()) {
             continue;
         }
         if built.multibuild {
@@ -3611,7 +3633,8 @@ impl SourceValidator for StaleChangesValidator {
 
 /// The rust `_service` check: the upstream
 /// `80-rust-enforce-audit-capability` rule. A spec build-
-/// requiring `rust`, `cargo`, or `cargo-packaging` needs the
+/// requiring `rust`, `cargo`, `cargo-packaging`, or
+/// `rust+cargo` needs the
 /// audit capability configured: no `_service` file warns (the
 /// audit cannot run), a `_service` carrying no `cargo_audit`
 /// service refuses, and any `cargo_vendor` service without
@@ -3632,6 +3655,14 @@ pub struct RustServiceValidator;
 /// One rust-service outcome: findings and skipped reasons, the
 /// shared walk behind `validate` and `skipped`.
 fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
+    // The exempt packages upstream names carry no rust
+    // sources of their own, so the audit capability is not
+    // theirs to configure.
+    const EXEMPT: &[&str] = &[
+        "cargo-audit-advisory-db",
+        "obs-service-cargo_vendor",
+        "obs-service-cargo_audit",
+    ];
     let mut rust_specs: Vec<&str> = Vec::new();
     // A spec whose context turns inexact before any rust
     // requirement is read may carry one in the unread suffix
@@ -3646,11 +3677,18 @@ fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) 
             continue;
         }
         let parsed = parse_spec(content);
+        if parsed
+            .name
+            .as_deref()
+            .is_some_and(|name| EXEMPT.contains(&name))
+        {
+            continue;
+        }
         let rust = parsed.build_requires.iter().any(|value| {
             value
                 .split(|c: char| c.is_whitespace() || c == ',')
                 .any(|token| {
-                    ["rust", "cargo", "cargo-packaging"]
+                    ["rust", "cargo", "cargo-packaging", "rust+cargo"]
                         .iter()
                         .any(|name| build_requires_token_names(token, name))
                 })
@@ -8549,10 +8587,10 @@ impl SourceValidator for ForbiddenFilesPathsValidator {
         _ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
         let mut findings = Vec::new();
-        for (name, content) in new_files.files() {
-            if !has_suffix_ci(name, ".spec") {
+        for (name, content) in spec_copies(new_files) {
+            let Some(content) = content else {
                 continue;
-            }
+            };
             for entry in scan_forbidden_files(content).forbidden {
                 findings.push(Finding::error(
                     "files-forbidden-path",
@@ -8572,18 +8610,175 @@ impl SourceValidator for ForbiddenFilesPathsValidator {
         if !new_files.has_spec() {
             return vec!["skipped: forbidden-files-paths: no .spec file".to_string()];
         }
-        new_files
-            .files()
-            .iter()
-            .filter(|(name, _)| has_suffix_ci(name, ".spec"))
-            .flat_map(|(name, content)| {
-                scan_forbidden_files(content)
+        spec_copies(new_files)
+            .into_iter()
+            .flat_map(|(name, content)| match content {
+                Some(content) => scan_forbidden_files(content)
                     .unjudgeable
                     .into_iter()
                     .map(|reason| format!("skipped: forbidden-files-paths: {name}: {reason}"))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>(),
+                None => vec![format!(
+                    "skipped: forbidden-files-paths: {name}: duplicate entries carry the plain name with differing bytes, so which copy builds is unjudged"
+                )],
             })
             .collect()
+    }
+}
+
+/// The view's spec files grouped by plain name: identical
+/// duplicate copies are one effective spec, and a name whose
+/// copies differ carries `None` — which copy builds is
+/// unjudged, so no rule claims a finding from either copy
+/// and the duplicate reports skipped instead.
+fn spec_copies(view: &EffectivePackage) -> Vec<(&str, Option<&str>)> {
+    let mut copies: Vec<(&str, Option<&str>)> = Vec::new();
+    for (name, content) in view.files() {
+        if !has_suffix_ci(name, ".spec") {
+            continue;
+        }
+        match copies.iter_mut().find(|(held, _)| *held == name.as_str()) {
+            Some((_, held)) => {
+                if *held != Some(content.as_str()) {
+                    *held = None;
+                }
+            }
+            None => copies.push((name.as_str(), Some(content.as_str()))),
+        }
+    }
+    copies
+}
+
+/// The name-target check: the submission builds as the target
+/// package the run context names — a stem `<target>.spec` and
+/// `<target>.changes` in the view, and the stem spec's
+/// `Name:` naming the target. The stem spelling matches
+/// case-insensitively and under the git-pool `+`/`_`
+/// equivalence, like every other gate predicate; the `Name:`
+/// tag names the target under the same equivalence, exactly
+/// otherwise. A spec-less view (a kiwi, Dockerfile, or mkosi
+/// package) carries no `Name:` to judge and is not judged. A
+/// spec-carrying view with no target named, a stem spec
+/// whose content the view does not carry (empty content is
+/// the unread mark a consumer view stands in), a
+/// macro-bearing `Name:`, and duplicate stem-spec copies
+/// with differing bytes report skipped, never a pass and
+/// never a refusal on bytes nobody judged.
+pub struct NameTargetValidator;
+
+/// One name-target outcome: findings and skipped reasons, the
+/// shared walk behind `validate` and `skipped`.
+fn name_target_outcome(
+    view: &EffectivePackage,
+    target: Option<&str>,
+) -> (Vec<Finding>, Vec<String>) {
+    if !view.has_spec() {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(target) = target.filter(|target| !target.is_empty()) else {
+        return (
+            Vec::new(),
+            vec![
+                "skipped: name-target: no target package names the Name/spec match rule"
+                    .to_string(),
+            ],
+        );
+    };
+    let stem_matches = |name: &str, suffix: &str| {
+        has_suffix_ci(name, suffix)
+            && git_normalize(&name[..name.len() - suffix.len()])
+                .eq_ignore_ascii_case(&git_normalize(target))
+    };
+    let mut findings = Vec::new();
+    let mut skipped = Vec::new();
+    let stem_specs: Vec<(&str, Option<&str>)> = spec_copies(view)
+        .into_iter()
+        .filter(|(name, _)| stem_matches(name, ".spec"))
+        .collect();
+    if stem_specs.is_empty() {
+        findings.push(Finding::error(
+            "spec-target-mismatch",
+            format!(
+                "no {target}.spec in the submission; a package submitted as {target} carries its stem spec"
+            ),
+        ));
+        return (findings, skipped);
+    }
+    if !view
+        .names()
+        .iter()
+        .any(|name| stem_matches(name, ".changes"))
+    {
+        findings.push(Finding::error(
+            "changes-target-mismatch",
+            format!(
+                "no {target}.changes in the submission; a package submitted as {target} carries its stem changes file"
+            ),
+        ));
+    }
+    // Every stem spelling judges: case-variant duplicates
+    // (`foo.spec` beside `Foo.SPEC`) each carry a Name the
+    // build could read.
+    for (file, content) in stem_specs {
+        let Some(content) = content else {
+            skipped.push(format!(
+                "skipped: name-target: {file}: duplicate entries carry the plain name with differing bytes, so which copy builds is unjudged"
+            ));
+            continue;
+        };
+        if content.is_empty() {
+            skipped.push(format!(
+                "skipped: name-target: {file}: the stem spec content was not read, so its Name is unjudged"
+            ));
+            continue;
+        }
+        match parse_spec(content).name {
+            None => findings.push(Finding::error(
+                "name-target-mismatch",
+                format!(
+                    "{file}: carries no Name tag; a package submitted as {target} builds as Name: {target}"
+                ),
+            )),
+            Some(name) if name.contains('%') => skipped.push(format!(
+                "skipped: name-target: {file}: Name {} carries a macro, so the Name/target match is unjudged",
+                echo_spec_token(&name)
+            )),
+            Some(name) if git_normalize(&name) != git_normalize(target) => {
+                findings.push(Finding::error(
+                    "name-target-mismatch",
+                    format!(
+                        "{file}: a package submitted as {target} has to build as Name: {target} - found Name {}",
+                        echo_spec_token(&name)
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    (findings, skipped)
+}
+
+impl SourceValidator for NameTargetValidator {
+    fn name(&self) -> &'static str {
+        "name-target"
+    }
+
+    fn validate(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+    ) -> Vec<Finding> {
+        name_target_outcome(new_files, ctx.target_package).0
+    }
+
+    fn skipped(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+    ) -> Vec<String> {
+        name_target_outcome(new_files, ctx.target_package).1
     }
 }
 
@@ -21999,6 +22194,56 @@ mod baselibs_rust_tests {
             names.iter().copied(),
             bytes,
             ServicePolicy::submission(listing),
+    #[test]
+    fn baselibs_git_spelling_matches_plus_and_underscore() {
+        // A spec building `libfoo++` builds the `libfoo__` a
+        // baselibs reference names in the git spelling, and
+        // the reverse spelling judges the same.
+        let spec = "Name: libfoo++\nVersion: 1.0\n%changelog\n";
+        let (findings, skipped) = baselibs(spec, Some(b"libfoo__\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let spec = "Name: libfoo__\nVersion: 1.0\n%changelog\n";
+        let (findings, skipped) = baselibs(spec, Some(b"libfoo++\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn rust_exempt_packages_and_rust_cargo_trigger() {
+        // The exempt packages upstream names carry no rust
+        // sources of their own: no warning without _service,
+        // no refusal beside one without cargo_audit.
+        for name in [
+            "cargo-audit-advisory-db",
+            "obs-service-cargo_vendor",
+            "obs-service-cargo_audit",
+        ] {
+            let spec = format!("Name: {name}\nVersion: 1.0\nBuildRequires: cargo\n%changelog\n");
+            let (findings, skipped) = rust(&spec, None);
+            assert!(findings.is_empty(), "{name}: {findings:?}");
+            assert!(skipped.is_empty(), "{name}: {skipped:?}");
+            let service = b"<services><service name=\"tar_scm\"/></services>";
+            let (findings, skipped) = rust(&spec, Some(Some(service)));
+            assert!(findings.is_empty(), "{name}: {findings:?}");
+            assert!(skipped.is_empty(), "{name}: {skipped:?}");
+        }
+        // `rust+cargo` is a rust build requirement.
+        let spec = "Name: foo\nVersion: 1.0\nBuildRequires: rust+cargo\n%changelog\n";
+        let (findings, _) = rust(spec, None);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "rust-service-missing");
+    }
+
+    fn name_target(files: &[(&str, &str)], target: Option<&str>) -> (Vec<Finding>, Vec<String>) {
+        let view = view(files, &[]);
+        let ctx = ValidationCtx {
+            target_package: target,
+            ..ValidationCtx::default()
+        };
+        (
+            NameTargetValidator.validate(&view, None, ctx),
+            NameTargetValidator.skipped(&view, None, ctx),
         )
     }
 
@@ -22306,5 +22551,142 @@ mod baselibs_rust_tests {
                 .contains("no modes are allowed"),
             "{judgement:?}"
         );
+    fn name_target_stem_and_name_must_match() {
+        let clean = [
+            ("foo.spec", "Name: foo\nVersion: 1.0\n"),
+            ("foo.changes", "entry\n"),
+        ];
+        let (findings, skipped) = name_target(&clean, Some("foo"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        // Foreign Name refuses.
+        let files = [
+            ("foo.spec", "Name: bar\nVersion: 1.0\n"),
+            ("foo.changes", "entry\n"),
+        ];
+        let (findings, _) = name_target(&files, Some("foo"));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "name-target-mismatch");
+        // No Name tag refuses.
+        let files = [("foo.spec", "Version: 1.0\n"), ("foo.changes", "entry\n")];
+        let (findings, _) = name_target(&files, Some("foo"));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "name-target-mismatch");
+        // Missing stem spec refuses; missing stem changes too.
+        let files = [("bar.spec", "Name: bar\nVersion: 1.0\n")];
+        let (findings, _) = name_target(&files, Some("foo"));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "spec-target-mismatch");
+        let files = [("foo.spec", "Name: foo\nVersion: 1.0\n")];
+        let (findings, _) = name_target(&files, Some("foo"));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "changes-target-mismatch");
+    }
+
+    #[test]
+    fn name_target_unjudged_inputs_skip_never_pass() {
+        // No target named beside a spec: skipped.
+        let files = [
+            ("foo.spec", "Name: foo\nVersion: 1.0\n"),
+            ("foo.changes", "entry\n"),
+        ];
+        let (findings, skipped) = name_target(&files, None);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].starts_with("skipped: name-target:"),
+            "{skipped:?}"
+        );
+        // Macro Name: skipped, never a pass or a refusal.
+        let files = [
+            (
+                "foo.spec",
+                "%define pkgname foo\nName: %{pkgname}\nVersion: 1.0\n",
+            ),
+            ("foo.changes", "entry\n"),
+        ];
+        let (findings, skipped) = name_target(&files, Some("foo"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        // Unread stem spec content (empty in the view): skipped.
+        let files = [("foo.spec", ""), ("foo.changes", "entry\n")];
+        let (findings, skipped) = name_target(&files, Some("foo"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        // Duplicate stem-spec copies with differing bytes:
+        // neither copy's Name is claimed.
+        let files = [
+            ("foo.spec", "Name: bar\nVersion: 1.0\n"),
+            ("foo.spec", "Name: foo\nVersion: 1.0\n"),
+            ("foo.changes", "entry\n"),
+        ];
+        let (findings, skipped) = name_target(&files, Some("foo"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        // Spec-less view: not judged, even with no target.
+        let files = [("Dockerfile", "FROM scratch\n")];
+        let (findings, skipped) = name_target(&files, None);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn name_target_case_and_git_spelling_judge() {
+        // Case-variant stem spec judges; its Name still names
+        // the target exactly.
+        let files = [
+            ("Foo.SPEC", "Name: foo\nVersion: 1.0\n"),
+            ("FOO.CHANGES", "entry\n"),
+        ];
+        let (findings, skipped) = name_target(&files, Some("foo"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        // Case-variant duplicate stem specs each judge.
+        let files = [
+            ("foo.spec", "Name: foo\nVersion: 1.0\n"),
+            ("Foo.SPEC", "Name: bar\nVersion: 1.0\n"),
+            ("foo.changes", "entry\n"),
+        ];
+        let (findings, _) = name_target(&files, Some("foo"));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "name-target-mismatch");
+        // The git-pool spelling equivalence: libfoo++ files
+        // as libfoo__ and the reverse.
+        let files = [
+            ("libfoo__.spec", "Name: libfoo++\nVersion: 1.0\n"),
+            ("libfoo__.changes", "entry\n"),
+        ];
+        let (findings, skipped) = name_target(&files, Some("libfoo++"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (findings, skipped) = name_target(&files, Some("libfoo__"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn forbidden_duplicate_differing_spec_copies_skip() {
+        // Duplicate spec copies with differing bytes: which
+        // copy builds is unjudged, so the forbidden path in
+        // one copy claims no finding and the duplicate
+        // reports skipped. Identical copies judge once.
+        let dirty = "Name: foo\nVersion: 1.0\n%files\n/usr/man/man1/foo.1.gz\n";
+        let clean = "Name: foo\nVersion: 1.0\n%files\n/usr/share/man/man1/foo.1.gz\n";
+        let differing = view(&[("foo.spec", dirty), ("foo.spec", clean)], &[]);
+        let findings =
+            ForbiddenFilesPathsValidator.validate(&differing, None, ValidationCtx::default());
+        assert!(findings.is_empty(), "{findings:?}");
+        let skipped =
+            ForbiddenFilesPathsValidator.skipped(&differing, None, ValidationCtx::default());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].starts_with("skipped: forbidden-files-paths: foo.spec:"),
+            "{skipped:?}"
+        );
+        let identical = view(&[("foo.spec", dirty), ("foo.spec", dirty)], &[]);
+        let findings =
+            ForbiddenFilesPathsValidator.validate(&identical, None, ValidationCtx::default());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "files-forbidden-path");
     }
 }
