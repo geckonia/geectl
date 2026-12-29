@@ -506,10 +506,9 @@ impl std::fmt::Display for RpmClaimError {
             Self::PayloadEntryPastEnd => {
                 write!(f, "RPM payload entry extracts past the payload end")
             }
-            Self::PayloadEntriesOverBound { bound } => write!(
-                f,
-                "RPM payload carries over {bound} entries, over the bound"
-            ),
+            Self::PayloadEntriesOverBound { bound } => {
+                write!(f, "RPM payload carries more than {bound} entries")
+            }
             Self::PayloadScannedOverBound { scanned } => write!(
                 f,
                 "RPM payload entries claim {scanned} scanned bytes, over the bound"
@@ -712,7 +711,11 @@ pub fn validate_rpm_header_claims(
             claims.check_entry(
                 read_u32(at) as u32,
                 read_u32(at + 4) as u32,
-                read_u32(at + 8) as i64,
+                // The offset is signed, as `scan_index` reads
+                // it: a negative offset refuses here, never
+                // wraps to a huge positive one a large enough
+                // store could satisfy.
+                i64::from(read_u32(at + 8) as u32 as i32),
                 read_u32(at + 12),
                 store,
                 main,
@@ -3508,6 +3511,14 @@ mod tests {
         // String offset into an empty data section.
         let empty = claim_rpm_bytes(claim_header(&[(1, 6, 100, 1)], 0));
         assert!(validate_rpm_header_claims(&empty, &bounds).is_err());
+        // A negative entry offset refuses as outside the store,
+        // the signed verdict `scan_index` gives; it never wraps
+        // to a huge positive offset.
+        let negative = claim_rpm_bytes(claim_header(&[(1, 4, u32::MAX, 1)], 16));
+        assert_eq!(
+            validate_rpm_header_claims(&negative, &bounds).unwrap_err(),
+            RpmClaimError::EntryOffsetOutsideStore { tag: 1 }
+        );
         // A per-file array past the payload-file bound, sized to
         // fit its data section so only the file bound catches it.
         let mut bytes = vec![0u8; 96];
