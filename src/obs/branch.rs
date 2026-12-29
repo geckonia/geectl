@@ -669,10 +669,16 @@ fn disable_meta_element(doc: &mut XmlDoc, element: &str) -> Result<(), GeectlErr
     // Only a bare disable (no arch/repository qualifier)
     // disables the whole element; it stands unless an enable
     // follows it.
-    let inner = existing
-        .split_once('>')
-        .and_then(|(_, rest)| rest.rsplit_once('<').map(|(inner, _)| inner))
-        .unwrap_or("");
+    // The open tag ends at the first unquoted `>`: a quoted
+    // attribute value may carry one of its own.
+    let inner = match crate::xml::find_tag_end(&existing) {
+        Some(open_end) if existing[..open_end].ends_with('/') => "",
+        Some(open_end) => existing[open_end + 1..]
+            .rsplit_once('<')
+            .map(|(inner, _)| inner)
+            .unwrap_or(""),
+        None => "",
+    };
     let disables = crate::xml::xml_child_elements(inner, "disable")?;
     let mut disable_iter = disables.iter();
     let mut bare_disable = false;
@@ -3551,7 +3557,12 @@ impl<'a> ObsClient<'a> {
                 let link_body = match self.http.get_with(&link_url, &self.credentials) {
                     Ok(body) => body,
                     Err(err) if err.status() == Some(404) => continue,
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        return Err(err.with_context(format!(
+                            "stopped at {project}/{package} while reading its link; \
+                             no packages were set"
+                        )));
+                    }
                 };
                 match refuse_devel_project_target(
                     self,
@@ -3564,7 +3575,12 @@ impl<'a> ObsClient<'a> {
                     Err(err) if err.kind() == ErrorKind::DevelProjectWrite => {
                         blockers.push(package);
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        return Err(err.with_context(format!(
+                            "stopped at {project}/{package} while checking its \
+                             devel project; no packages were set"
+                        )));
+                    }
                 }
             }
             if !blockers.is_empty() {
@@ -4250,6 +4266,30 @@ mod tests {
                 .contains("<publish><disable arch=\"x86_64\"/><disable/></publish>"),
             "{}",
             puts[0].1
+        );
+    }
+
+    #[test]
+    fn disable_meta_element_reads_past_a_quoted_tag_end() {
+        // A `>` inside a quoted attribute value does not end
+        // the flag element's open tag: the bare disable inside
+        // is still the element's own, and the attribute and
+        // flags survive.
+        let mut doc =
+            XmlDoc::parse("<package><build note=\"a>b\"><disable/></build></package>").unwrap();
+        disable_meta_element(&mut doc, "build").unwrap();
+        assert_eq!(
+            doc.render(),
+            "<package><build note=\"a>b\"><disable/></build></package>"
+        );
+        let mut doc = XmlDoc::parse(
+            "<package><build note=\"a>b\"><enable arch=\"x86_64\"/></build></package>",
+        )
+        .unwrap();
+        disable_meta_element(&mut doc, "build").unwrap();
+        assert_eq!(
+            doc.render(),
+            "<package><build note=\"a>b\"><enable arch=\"x86_64\"/><disable/></build></package>"
         );
     }
 
