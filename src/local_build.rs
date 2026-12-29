@@ -10869,6 +10869,20 @@ impl<'a> LocalBuild<'a> {
         digests
     }
 
+    /// The current digest as a prune judges it, plus whether it
+    /// could not be read. A digest that cannot be read (podman
+    /// down) protects every image instead of failing the prune:
+    /// with no current digest the plan selects no image at all
+    /// (see `plan_superseded_images`), and the filesystem
+    /// eviction needs no podman. The scheduled daily prune
+    /// therefore still reclaims the cache while podman is down.
+    fn prune_current_digest(&self) -> (Option<String>, bool) {
+        match self.current_image_digest() {
+            Ok(current) => (current, false),
+            Err(_) => (None, true),
+        }
+    }
+
     /// Build the plan for `build-prune` without deleting anything:
     /// the same eviction order the build start uses, against the
     /// current usage. No dep set is protected (no build is running),
@@ -10876,11 +10890,14 @@ impl<'a> LocalBuild<'a> {
     /// current digest still are.
     pub fn prune_plan(&self) -> Result<EvictionReport, GeectlError> {
         let images = self.vertical_images();
-        // A digest that cannot be read is not "no current
-        // digest": fail the plan instead of planning to delete
-        // an image that may be current.
-        let current = self.current_image_digest()?;
-        self.evict_plan(&[], &[], current.as_deref(), None, &images)
+        let (current, digest_unreadable) = self.prune_current_digest();
+        let mut report = self.evict_plan(&[], &[], current.as_deref(), None, &images)?;
+        if digest_unreadable {
+            report.failures.push(
+                "the current image digest could not be read; every image is protected".to_string(),
+            );
+        }
+        Ok(report)
     }
 
     /// Delete what `prune_plan` lists: plan under the shared
@@ -10888,8 +10905,14 @@ impl<'a> LocalBuild<'a> {
     /// failure to delete one entry is recorded and the rest still
     /// go. Returns the report of what was (and was not) deleted.
     pub fn prune_apply(&self) -> Result<EvictionReport, GeectlError> {
-        let current = self.current_image_digest()?;
-        self.evict(&[], &[], current.as_deref(), None)
+        let (current, digest_unreadable) = self.prune_current_digest();
+        let mut report = self.evict(&[], &[], current.as_deref(), None)?;
+        if digest_unreadable {
+            report.failures.push(
+                "the current image digest could not be read; every image is protected".to_string(),
+            );
+        }
+        Ok(report)
     }
 
     /// Remove one image by digest via podman.
@@ -24718,6 +24741,51 @@ exit 0
             assert!(!pkg.exists());
             assert!(fresh.exists());
             assert!(report.bytes_after <= report.low_water_bytes);
+        }
+
+        #[test]
+        fn prune_evicts_the_filesystem_when_podman_cannot_answer() {
+            // Podman down (inspect fails): the digest is unknown,
+            // so every image is protected, but the filesystem
+            // eviction still plans and applies — the scheduled
+            // daily prune must not fail whole while podman is off.
+            let dir = TempDir::new();
+            let setup = Setup::new();
+            let client = setup.client();
+            let failing = dir.path().join("podman-down");
+            write_script(
+                &failing,
+                "#!/bin/sh\necho \"Error: Cannot connect to Podman\" >&2\nexit 1\n",
+            );
+            let vertical = vertical(&client, dir.path(), failing).with_cache_cap_bytes(1024 * 1024);
+            let pkg_dir = dir
+                .path()
+                .join("cache")
+                .join("pkg")
+                .join("testproject")
+                .join("standard")
+                .join(host_arch());
+            fs::create_dir_all(&pkg_dir).unwrap();
+            let pkg = pkg_dir.join("old-1.0-1.x86_64.rpm");
+            fs::write(&pkg, vec![0u8; 2 * 1024 * 1024]).unwrap();
+            let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 86400);
+            let file = File::open(&pkg).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(two_days_ago))
+                .unwrap();
+            drop(file);
+            let plan = vertical.prune_plan().unwrap();
+            assert_eq!(plan.evicted.len(), 1);
+            assert_eq!(plan.evicted[0].kind, EvictedKind::Pkg);
+            assert!(
+                plan.failures
+                    .iter()
+                    .any(|f| f.contains("every image is protected")),
+                "{:?}",
+                plan.failures
+            );
+            let report = vertical.prune_apply().unwrap();
+            assert_eq!(report.evicted.len(), 1);
+            assert!(!pkg.exists());
         }
 
         #[test]
