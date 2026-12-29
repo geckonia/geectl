@@ -16,7 +16,13 @@
 #   containers and volumes)
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Physical, not logical: a relative checkout label is resolved
+# against this directory with cd -P, and on macOS the logical
+# spelling (/tmp/...) traverses the /private symlink first, so
+# `..` components land in a different tree and a matching label
+# refuses. provision.sh resolves the OBS parent physical for the
+# same reason.
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 OBS_SOURCE_DIR="${OBS_SOURCE_DIR:-$SCRIPT_DIR/obs}"
 # Compose treats a relative bind-mount source without a leading `./`
 # as a named volume, so a relative OBS_SOURCE_DIR (the second stack's

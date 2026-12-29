@@ -96,7 +96,23 @@ WORKER_PROJECT = "consumer-devel"
 WORKER_REPOSITORY = "standard"
 WORKER_PACKAGE = "consumer-pkg-a"
 DOD_URL = "https://download.opensuse.org/tumbleweed/repo/oss/"
-LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+LOOPBACK_HOSTS = {"localhost", "::1"}
+# Canonical dotted-quad loopback (127.0.0.0/8, the Rust harness
+# bound): each octet decimal without leading zeros, so integer,
+# hex, and leading-zero spellings a resolver might reinterpret
+# never pass.
+LOOPBACK_IPV4_RE = re.compile(
+    r"127\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})")
+
+
+def _is_loopback_host(host):
+    if host in LOOPBACK_HOSTS:
+        return True
+    if not LOOPBACK_IPV4_RE.fullmatch(host):
+        return False
+    return all(int(part) <= 255 for part in host.split("."))
+
+
 # At least one letter or hyphen: a pure-numeric label is an
 # integer-IP spelling (2130706433 is 127.0.0.1 to a resolver),
 # never a container name. A digit-start name such as 9stack-gitea
@@ -104,7 +120,8 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 # A container bridge hostname is one DNS label: underscores are
 # legal in container names but not in hostnames, so a name
 # carrying one can never be the scmsync fetch target.
-CONTAINER_HOST_RE = re.compile(r"(?=.*[a-z-])[a-z0-9]([a-z0-9-]*[a-z0-9])?")
+CONTAINER_HOST_RE = re.compile(
+    r"(?=.*[A-Za-z-])[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?")
 # The fixture login is interpolated into API, push and scmsync
 # paths: one path-safe token, never a slash or dot segment.
 GITEA_USER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -128,33 +145,57 @@ def _validated_port(parts, label):
     return port
 
 
+def _bare_http_parts(raw, label):
+    """Split a bare http:// base or raise SeedError. Pure.
+
+    The raw spelling is judged, not only the parsed parts: an
+    empty userinfo/query/fragment (`http://@host`, `...?`, `...#`)
+    parses to empty strings, and an uppercase scheme parses to
+    lowercase, so `@`, `?`, and `#` anywhere in the base and a
+    non-lowercase `http://` prefix refuse outright.
+    """
+    url = raw.strip().rstrip("/").strip()
+    if not url.startswith("http://"):
+        raise SeedError(
+            f"{label} URL must be http:// on loopback, got {raw!r}")
+    if any(char in url for char in "@?#"):
+        raise SeedError(
+            f"{label} URL must be a bare base URL "
+            "(no userinfo, path, query, or fragment)")
+    parts = urlsplit(url)
+    if parts.path:
+        raise SeedError(
+            f"{label} URL must be a bare base URL "
+            "(no path, query, or fragment)")
+    _validated_port(parts, label)
+    return url, parts
+
+
 def validate_loopback_base(raw, label="OBS"):
     """Return the cleaned base URL or raise SeedError. Pure."""
-    url = raw.strip().rstrip("/").strip()
-    parts = urlsplit(url)
-    if parts.scheme != "http":
-        raise SeedError(f"{label} URL must be http:// on loopback, got scheme {parts.scheme!r}")
-    if parts.username or parts.password:
-        raise SeedError(f"{label} URL must not carry userinfo; credentials go through the environment")
-    if parts.path or parts.query or parts.fragment:
-        raise SeedError(f"{label} URL must be a bare base URL (no path, query, or fragment)")
-    if (parts.hostname or "").lower() not in LOOPBACK_HOSTS:
+    url, parts = _bare_http_parts(raw, label)
+    if not _is_loopback_host((parts.hostname or "").lower()):
         raise SeedError(
             f"{label} URL host {parts.hostname!r} is not loopback; "
             "the consumer harness only ever seeds a local instance"
         )
-    _validated_port(parts, label)
     return url
 
 
 def validate_container_name(raw):
-    """The stack's Gitea container name: one DNS label. Pure."""
-    name = (raw or "").strip().lower()
-    if not CONTAINER_HOST_RE.fullmatch(name) or HEX_IP_HOST_RE.fullmatch(name):
+    """The stack's Gitea container name: one DNS label. Pure.
+
+    No silent strip/lowercase: the name is judged as given (the
+    harness regex refuses the same spellings), at most 63 chars
+    (the DNS label bound), case preserved.
+    """
+    name = raw or ""
+    if len(name) > 63 or not CONTAINER_HOST_RE.fullmatch(name) \
+            or HEX_IP_HOST_RE.fullmatch(name.lower()):
         raise SeedError(
             f"gitea container name {raw!r} is not a single DNS label; "
             "it is the scmsync bridge hostname, so dotted, underscored, "
-            "and numeric/hex IP spellings are refused")
+            "over-63-char, and numeric/hex IP spellings are refused")
     return name
 
 
@@ -178,29 +219,22 @@ def validate_scmsync_base(raw, container=None):
     such as 2130706433 or 0x7f000001 (both 127.0.0.1 to a
     resolver) are refused either way, before any request.
     """
-    url = raw.strip().rstrip("/").strip()
-    parts = urlsplit(url)
-    if parts.scheme != "http":
-        raise SeedError(f"scmsync base must be http://, got scheme {parts.scheme!r}")
-    if parts.username or parts.password:
-        raise SeedError("scmsync base must not carry userinfo")
-    if parts.path or parts.query or parts.fragment:
-        raise SeedError("scmsync base must be a bare base URL (no path, query, or fragment)")
+    url, parts = _bare_http_parts(raw, "scmsync base")
     host = (parts.hostname or "").lower()
     if container is not None:
-        container = validate_container_name(container)
-    if host in LOOPBACK_HOSTS:
+        container = validate_container_name(container).lower()
+    if _is_loopback_host(host):
         pass
     elif container is not None:
         if host != container:
             raise SeedError(
                 f"scmsync base host {parts.hostname!r} is not this stack's "
                 f"Gitea container {container!r}; refusing a foreign fetch target")
-    elif not CONTAINER_HOST_RE.fullmatch(host) or HEX_IP_HOST_RE.fullmatch(host):
+    elif len(host) > 63 or not CONTAINER_HOST_RE.fullmatch(host) \
+            or HEX_IP_HOST_RE.fullmatch(host):
         raise SeedError(
             f"scmsync base host {parts.hostname!r} is neither loopback nor a "
             "single-label container name; refusing a foreign fetch target")
-    _validated_port(parts, "scmsync base")
     return url
 
 

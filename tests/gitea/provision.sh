@@ -24,8 +24,10 @@
 # runtime is derived from the OBS engine instead, so it always
 # matches the stack whose network it joins.
 #
-# The image is pinned to a stable release (1.24.7), bumped by hand
-# when a new stable Gitea lands — the pin lives in `IMAGE` below, and
+# The image is pinned to a stable release (1.24.7) by digest, so
+# the tag cannot move under the gate; bumped by hand (tag and
+# digest together) when a new stable Gitea lands — the pin lives
+# in `IMAGE` below, and
 # the live tests in the gate prove the new version still accepts
 # geectl's auth. It is not `:latest`: a moving tag would let a Gitea
 # release break the per-PR gate for reasons unrelated to geectl.
@@ -108,13 +110,21 @@ if [[ "$CONTAINER_NAME" =~ ^[0-9]+$ || "$CONTAINER_NAME" =~ ^0[xX][0-9a-fA-F]+$ 
     echo "GITEA_CONTAINER_NAME must not be a numeric/hex IP spelling; got '$CONTAINER_NAME'" >&2
     exit 1
 fi
+if [ "${#CONTAINER_NAME}" -gt 63 ]; then
+    echo "GITEA_CONTAINER_NAME must be at most 63 chars (one DNS label); got '$CONTAINER_NAME'" >&2
+    exit 1
+fi
+if [ "${#VOLUME_NAME}" -gt 128 ]; then
+    echo "GITEA_VOLUME_NAME must be at most 128 chars; got '$VOLUME_NAME'" >&2
+    exit 1
+fi
 case "$VOLUME_NAME" in
     ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*)
         echo "GITEA_VOLUME_NAME must match ^[A-Za-z0-9][A-Za-z0-9_.-]*$: got '$VOLUME_NAME'" >&2
         exit 1
         ;;
 esac
-IMAGE="gitea/gitea:1.24.7"
+IMAGE="gitea/gitea:1.24.7@sha256:918955f16b1e91732af6c449bb2db3a34271748dbed1ccfbae48f8a2fb5480b8"
 GITEA_PORT="${GITEA_PORT:-3001}"
 # A port is 1-65535: anything else (a hostname, a path, an empty
 # string) would be interpolated into the container's -p mapping and
@@ -147,12 +157,57 @@ if [ -z "${GITEA_PASSWORD:-}" ]; then
     GITEA_PASSWORD="$(head -c 48 /dev/urandom | base64 | tr -d '=+/\n' | head -c 32)"
 fi
 GITEA_EMAIL="${GITEA_EMAIL:-geectl@test.invalid}"
-TOKEN_FILE="${GITEA_TOKEN_FILE:-$SCRIPT_DIR/.gitea-token}"
-# A stale token from a previous instance must not survive a failed
-# provision (which never reaches the fresh-token write below).
-rm -f "$TOKEN_FILE"
-READINESS_TIMEOUT_SECONDS="${READINESS_TIMEOUT_SECONDS:-120}"
+# A timeout reaches bash arithmetic ($((SECONDS + VAR))), where a
+# non-numeric value is evaluated, not compared: digits only,
+# bounded, normalised before any arithmetic. Prints the number.
+validate_timeout_seconds() {
+    case "$2" in
+        ''|*[!0-9]*)
+            echo "$1 must be a number of seconds (1-86400); got '$2'" >&2
+            exit 1
+            ;;
+    esac
+    if [ "${#2}" -gt 5 ] || [ "$((10#$2))" -lt 1 ] || [ "$((10#$2))" -gt 86400 ]; then
+        echo "$1 must be a number of seconds (1-86400); got '$2'" >&2
+        exit 1
+    fi
+    printf '%s\n' "$((10#$2))"
+}
+READINESS_TIMEOUT_SECONDS="$(validate_timeout_seconds READINESS_TIMEOUT_SECONDS "${READINESS_TIMEOUT_SECONDS:-120}")"
 
+TOKEN_FILE="${GITEA_TOKEN_FILE:-$SCRIPT_DIR/.gitea-token}"
+# The token file is removed below and rewritten: only the harness
+# shape may name it, and an existing file that cannot be a stale
+# token (a symlink, a directory, oversized) refuses instead of
+# being deleted.
+case "$(basename "$TOKEN_FILE")" in
+    .gitea-token|.gitea-token-*) ;;
+    *)
+        echo "GITEA_TOKEN_FILE basename must be .gitea-token or .gitea-token-<stack>; got '$TOKEN_FILE'" >&2
+        exit 1
+        ;;
+esac
+if [ -L "$TOKEN_FILE" ] || { [ -e "$TOKEN_FILE" ] && [ ! -f "$TOKEN_FILE" ]; }; then
+    echo "GITEA_TOKEN_FILE exists and is not a regular token file; refusing to remove it: $TOKEN_FILE" >&2
+    exit 1
+fi
+if [ -f "$TOKEN_FILE" ]; then
+    # Stat, not wc: an unreadable oversized file must still
+    # refuse, and a size that cannot be told refuses too
+    # (fail closed, never delete on an empty size).
+    token_size="$(stat -c %s "$TOKEN_FILE" 2>/dev/null \
+        || stat -f %z "$TOKEN_FILE" 2>/dev/null || true)"
+    case "$token_size" in
+        ''|*[!0-9]*)
+            echo "GITEA_TOKEN_FILE size cannot be told; refusing to remove it: $TOKEN_FILE" >&2
+            exit 1
+            ;;
+    esac
+    if [ "$token_size" -gt 1024 ]; then
+        echo "GITEA_TOKEN_FILE exists and is too large to be a stale token file; refusing to remove it: $TOKEN_FILE" >&2
+        exit 1
+    fi
+fi
 # Validate the network to join before any $CONTAINER side effect:
 # a bad network name or a missing network must fail before the
 # stale-instance cleanup and the image pull below, not after them.
@@ -177,6 +232,12 @@ if [ -n "${GITEA_NETWORK:-}" ]; then
     fi
 fi
 
+# Every validation above runs before this removal: a refused
+# provision (bad timeout, bad/missing network, unshaped token
+# path) deletes nothing. A stale token from a previous instance
+# must not survive a failed provision past this point (which
+# never reaches the fresh-token write below).
+rm -f "$TOKEN_FILE"
 # A stale instance (previous run, no teardown) would make user/token
 # creation fail, so start from a fresh volume every time. Removal is
 # scoped to this stack's named container and volume only: a parallel
@@ -227,7 +288,7 @@ $CONTAINER run -d --name "$CONTAINER_NAME" --rm \
 
 echo "Waiting for Gitea at $BASE_URL/api/healthz ..."
 deadline=$((SECONDS + READINESS_TIMEOUT_SECONDS))
-until curl --max-time 5 -fsS -o /dev/null "$BASE_URL/api/healthz" >/dev/null 2>&1; do
+until curl --noproxy '*' --max-time 5 -fsS -o /dev/null "$BASE_URL/api/healthz" >/dev/null 2>&1; do
     if [ "$SECONDS" -ge "$deadline" ]; then
         echo "Gitea did not come up within ${READINESS_TIMEOUT_SECONDS}s" >&2
         $CONTAINER logs "$CONTAINER_NAME" | tail -50 >&2

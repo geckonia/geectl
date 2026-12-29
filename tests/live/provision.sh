@@ -209,9 +209,38 @@ esac
     echo "Download-on-demand cache enabled (DOD_CACHE=1)."
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
+# The port is interpolated into the compose mapping and the base
+# URL: digits only, bounded, normalised (03120 is 3120).
+case "$FRONTEND_PORT" in
+    ''|*[!0-9]*)
+        echo "FRONTEND_PORT must be a port number (1-65535); got '$FRONTEND_PORT'" >&2
+        exit 1
+        ;;
+esac
+if [ "${#FRONTEND_PORT}" -gt 5 ] || [ "$((10#$FRONTEND_PORT))" -lt 1 ] || [ "$((10#$FRONTEND_PORT))" -gt 65535 ]; then
+    echo "FRONTEND_PORT must be a port number (1-65535); got '$FRONTEND_PORT'" >&2
+    exit 1
+fi
+FRONTEND_PORT="$((10#$FRONTEND_PORT))"
 BASE_URL="http://127.0.0.1:${FRONTEND_PORT}"
-READINESS_TIMEOUT_SECONDS="${READINESS_TIMEOUT_SECONDS:-600}"
-PROVISION_LOCK_TIMEOUT_SECONDS="${PROVISION_LOCK_TIMEOUT_SECONDS:-1800}"
+# A timeout reaches bash arithmetic ($((SECONDS + VAR))), where a
+# non-numeric value is evaluated, not compared: digits only,
+# bounded, normalised before any arithmetic. Prints the number.
+validate_timeout_seconds() {
+    case "$2" in
+        ''|*[!0-9]*)
+            echo "$1 must be a number of seconds (1-86400); got '$2'" >&2
+            exit 1
+            ;;
+    esac
+    if [ "${#2}" -gt 5 ] || [ "$((10#$2))" -lt 1 ] || [ "$((10#$2))" -gt 86400 ]; then
+        echo "$1 must be a number of seconds (1-86400); got '$2'" >&2
+        exit 1
+    fi
+    printf '%s\n' "$((10#$2))"
+}
+READINESS_TIMEOUT_SECONDS="$(validate_timeout_seconds READINESS_TIMEOUT_SECONDS "${READINESS_TIMEOUT_SECONDS:-600}")"
+PROVISION_LOCK_TIMEOUT_SECONDS="$(validate_timeout_seconds PROVISION_LOCK_TIMEOUT_SECONDS "${PROVISION_LOCK_TIMEOUT_SECONDS:-1800}")"
 
 # Fail fast on missing prerequisites: without git the clone fails
 # late, and without curl the readiness loop spins until the
@@ -1978,7 +2007,7 @@ deadline=$((SECONDS + READINESS_TIMEOUT_SECONDS))
 # per-attempt bounds (a single hung curl must not exceed the
 # outer deadline: the deadline is only checked between probes).
 while true; do
-    readiness_code="$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 "$BASE_URL/about" 2>/dev/null)" || readiness_code=000
+    readiness_code="$(curl --noproxy '*' -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 "$BASE_URL/about" 2>/dev/null)" || readiness_code=000
     if [ "$readiness_code" = "200" ]; then
         break
     fi

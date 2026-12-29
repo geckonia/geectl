@@ -45,6 +45,32 @@ class LoopbackValidationTest(unittest.TestCase):
             with self.assertRaises(seed.SeedError, msg=url):
                 seed.validate_loopback_base(url)
 
+    def test_empty_userinfo_query_fragment_and_uppercase_scheme_refused(self):
+        for url in (
+                "http://@127.0.0.1:3120",
+                "http://127.0.0.1:3120?",
+                "http://127.0.0.1:3120#",
+                "HTTP://127.0.0.1:3120"):
+            with self.assertRaises(seed.SeedError, msg=url):
+                seed.validate_loopback_base(url)
+            with self.assertRaises(seed.SeedError, msg=url):
+                seed.validate_scmsync_base(
+                    url.replace("127.0.0.1", "geectl-consumer-gitea"))
+
+    def test_loopback_slash8_accepted_like_rust_harness(self):
+        self.assertEqual(
+            seed.validate_loopback_base("http://127.0.0.2:3120"),
+            "http://127.0.0.2:3120")
+
+    def test_container_name_length_and_whitespace_bound(self):
+        self.assertEqual(
+            seed.validate_container_name("a" * 63), "a" * 63)
+        self.assertEqual(
+            seed.validate_container_name("Stack-Gitea"), "Stack-Gitea")
+        for name in ("a" * 64, " stack-gitea", "stack-gitea ", ""):
+            with self.assertRaises(seed.SeedError, msg=name):
+                seed.validate_container_name(name)
+
     def test_bad_port_is_seed_error_not_traceback(self):
         for url in (
             "http://127.0.0.1:99999",
@@ -802,7 +828,7 @@ class RealGitSeedTest(unittest.TestCase):
 RUNTIME_STUB = """#!/usr/bin/env bash
 # Stub docker/podman: state in $STUB_STATE/<runtime>-{containers,volumes,obs}
 runtime="$(basename "$0")"
-echo "$runtime $*" >>"$STUB_LOG"
+echo "$runtime $* COMPOSE=${COMPOSE-UNSET} DOCKER_HOST=${DOCKER_HOST-UNSET} CONTAINER_HOST=${CONTAINER_HOST-UNSET} DOCKER_CONTEXT=${DOCKER_CONTEXT-UNSET} CONTAINER_CONNECTION=${CONTAINER_CONNECTION-UNSET}" >>"$STUB_LOG"
 upper="$(printf '%s' "$runtime" | tr '[:lower:]' '[:upper:]')"
 case "${1:-}" in
     info)
@@ -833,17 +859,17 @@ exit 0
 """
 
 LIVE_PROVISION_STUB = """#!/usr/bin/env bash
-echo "live-provision LIVE_WORKER=${LIVE_WORKER-UNSET} LIVE_ENABLE_DOD=${LIVE_ENABLE_DOD-UNSET} LIVE_CACHE=${LIVE_CACHE-UNSET} DOD_CACHE=${DOD_CACHE-UNSET} PROJECT=${COMPOSE_PROJECT_NAME-UNSET}" >>"$STUB_LOG"
+echo "live-provision LIVE_WORKER=${LIVE_WORKER-UNSET} LIVE_ENABLE_DOD=${LIVE_ENABLE_DOD-UNSET} LIVE_CACHE=${LIVE_CACHE-UNSET} DOD_CACHE=${DOD_CACHE-UNSET} PROJECT=${COMPOSE_PROJECT_NAME-UNSET} COMPOSE=${COMPOSE-UNSET} DOCKER_HOST=${DOCKER_HOST-UNSET} CONTAINER_HOST=${CONTAINER_HOST-UNSET} TARBALL_URL=${OBS_BUILD_TARBALL_URL-UNSET} TARBALL_SHA=${OBS_BUILD_TARBALL_SHA256-UNSET} READINESS=${READINESS_TIMEOUT_SECONDS-UNSET} LOCK_TIMEOUT=${PROVISION_LOCK_TIMEOUT_SECONDS-UNSET}" >>"$STUB_LOG"
 exit "${STUB_LIVE_RC:-0}"
 """
 
 LIVE_TEARDOWN_STUB = """#!/usr/bin/env bash
-echo "live-teardown PROJECT=${COMPOSE_PROJECT_NAME-UNSET}" >>"$STUB_LOG"
+echo "live-teardown PROJECT=${COMPOSE_PROJECT_NAME-UNSET} COMPOSE=${COMPOSE-UNSET} DOCKER_HOST=${DOCKER_HOST-UNSET} CONTAINER_HOST=${CONTAINER_HOST-UNSET} DOCKER_CONTEXT=${DOCKER_CONTEXT-UNSET} CONTAINER_CONNECTION=${CONTAINER_CONNECTION-UNSET}" >>"$STUB_LOG"
 exit "${STUB_LIVE_TEARDOWN_RC:-0}"
 """
 
 GITEA_PROVISION_STUB = """#!/usr/bin/env bash
-echo "gitea-provision USER=${GITEA_USER-UNSET} GITHUB_ENV=${GITHUB_ENV-UNSET} CONTAINER=${CONTAINER-UNSET} NAME=${GITEA_CONTAINER_NAME-UNSET}" >>"$STUB_LOG"
+echo "gitea-provision USER=${GITEA_USER-UNSET} GITHUB_ENV=${GITHUB_ENV-UNSET} CONTAINER=${CONTAINER-UNSET} NAME=${GITEA_CONTAINER_NAME-UNSET} COMPOSE=${COMPOSE-UNSET} DOCKER_HOST=${DOCKER_HOST-UNSET} CONTAINER_HOST=${CONTAINER_HOST-UNSET}" >>"$STUB_LOG"
 runtime="${CONTAINER:-podman}"
 echo "$GITEA_CONTAINER_NAME" >>"$STUB_STATE/$runtime-containers"
 echo "$GITEA_VOLUME_NAME" >>"$STUB_STATE/$runtime-volumes"
@@ -903,7 +929,10 @@ class HarnessShellTest(unittest.TestCase):
                 (os.path.join(live_dir, "teardown.sh"), LIVE_TEARDOWN_STUB),
                 (os.path.join(gitea_dir, "provision.sh"), GITEA_PROVISION_STUB),
                 (os.path.join(bin_dir, "docker"), RUNTIME_STUB),
-                (os.path.join(bin_dir, "podman"), RUNTIME_STUB)):
+                (os.path.join(bin_dir, "podman"), RUNTIME_STUB),
+                # A stub geectl: /bin/true does not exist on macOS.
+                (os.path.join(bin_dir, "geectl-stub"),
+                 "#!/usr/bin/env bash\nexit 0\n")):
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(content)
             os.chmod(path, 0o755)
@@ -915,7 +944,7 @@ class HarnessShellTest(unittest.TestCase):
             "CONSUMER_HARNESS_PROJECT": "stub-stack",
             "CONSUMER_HARNESS_OBS_PORT": str(free_port()),
             "CONSUMER_HARNESS_GITEA_PORT": str(free_port()),
-            "GEECTL_BIN": "/bin/true",
+            "GEECTL_BIN": os.path.join(bin_dir, "geectl-stub"),
             "OBS_SOURCE_DIR": os.path.join(root, "obs"),
         }
 
@@ -1055,6 +1084,91 @@ class HarnessShellTest(unittest.TestCase):
             proc = self.run_harness("up", **ambient)
             self.assertNotEqual(proc.returncode, 0, ambient)
         self.assertNotIn("live-provision", self.log_text())
+
+    def test_up_strips_ambient_compose_host_and_tarball_env(self):
+        proc = self.run_harness(
+            "up", COMPOSE="evil-compose",
+            DOCKER_HOST="tcp://192.0.2.1:2375",
+            CONTAINER_HOST="ssh://evil.invalid",
+            DOCKER_CONTEXT="evil-context",
+            CONTAINER_CONNECTION="evil-connection",
+            OBS_BUILD_TARBALL_URL="https://example.invalid/x.tar.gz",
+            OBS_BUILD_TARBALL_SHA256="0" * 64,
+            READINESS_TIMEOUT_SECONDS="a[$(echo PWNED)]",
+            PROVISION_LOCK_TIMEOUT_SECONDS="a[$(echo PWNED)]")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log = self.log_text()
+        self.assertIn(
+            "COMPOSE=UNSET DOCKER_HOST=UNSET CONTAINER_HOST=UNSET "
+            "TARBALL_URL=UNSET TARBALL_SHA=UNSET READINESS=UNSET "
+            "LOCK_TIMEOUT=UNSET", log)
+        self.assertIn(
+            "COMPOSE=UNSET DOCKER_HOST=UNSET CONTAINER_HOST=UNSET", log)
+        self.assertNotIn("PWNED", proc.stderr)
+        # The same ambient overrides on down: the ownership/name
+        # probes and both teardowns must see the same stripped
+        # environment provision saw, never the ambient endpoint.
+        # An OBS container on the recorded runtime makes down run
+        # the live teardown stub as well as the real gitea
+        # teardown (whose runtime calls land in the same log).
+        self.set_state("podman", "obs", ["stub-stack-backend"])
+        proc = self.run_harness(
+            "down", COMPOSE="evil-compose",
+            DOCKER_HOST="tcp://192.0.2.1:2375",
+            CONTAINER_HOST="ssh://evil.invalid",
+            DOCKER_CONTEXT="evil-context",
+            CONTAINER_CONNECTION="evil-connection")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log = self.log_text()
+        for line in log.splitlines():
+            if line.startswith(("docker ", "podman ", "live-teardown ")):
+                self.assertIn(
+                    "COMPOSE=UNSET DOCKER_HOST=UNSET "
+                    "CONTAINER_HOST=UNSET DOCKER_CONTEXT=UNSET "
+                    "CONTAINER_CONNECTION=UNSET", line)
+        self.assertNotIn("evil-compose", log)
+        self.assertNotIn("192.0.2.1", log)
+        self.assertNotIn("evil.invalid", log)
+        self.assertNotIn("evil-context", log)
+        self.assertNotIn("evil-connection", log)
+        self.assertIn("live-teardown ", log)
+
+    def test_port_spelling_collision_and_long_names_refused(self):
+        proc = self.run_harness(
+            "up", CONSUMER_HARNESS_OBS_PORT="03120",
+            CONSUMER_HARNESS_GITEA_PORT="3120")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("ports must differ", proc.stderr)
+        for ambient in (
+                {"CONSUMER_HARNESS_GITEA_CONTAINER": "a" * 64},
+                {"CONSUMER_HARNESS_PROJECT": "a" * 58},
+                {"CONSUMER_HARNESS_GITEA_VOLUME": "a" * 129},
+                {"CONSUMER_HARNESS_GITEA_TOKEN_FILE": "/tmp/evil-name"}):
+            proc = self.run_harness("up", **ambient)
+            self.assertNotEqual(proc.returncode, 0, ambient)
+        self.assertNotIn("live-provision", self.log_text())
+
+    def test_seed_and_up_refuse_foreign_env_file_without_marker(self):
+        with open(self.env_file, "w", encoding="utf-8") as handle:
+            handle.write("FOREIGN=1\n")
+        for action in ("seed", "up"):
+            proc = self.run_harness(action)
+            self.assertNotEqual(proc.returncode, 0, action)
+            with open(self.env_file, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "FOREIGN=1\n")
+        self.assertNotIn("live-provision", self.log_text())
+        self.assertFalse(os.path.exists(self.owner_file))
+
+    def test_down_unreachable_runtime_keeps_env_and_marker(self):
+        self.assertEqual(self.run_harness("up").returncode, 0)
+        # Docker is installed but unreachable; podman lists no OBS
+        # containers. Absence is unproven, so down must not remove
+        # the ownership proof.
+        proc = self.run_harness("down", STUB_DOCKER_INFO_RC="1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(os.path.exists(self.env_file))
+        self.assertTrue(os.path.exists(self.owner_file))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _HARNESS = os.path.join(_HERE, "scmsync-harness.py")
@@ -118,6 +119,105 @@ class FromStateTest(unittest.TestCase):
     def test_gitea_user_mismatch_rejected(self):
         with self.assertRaises(RuntimeError):
             self._load(_state(gitea_user="mallory"))
+
+
+class LocalUrlTest(unittest.TestCase):
+    def test_bare_loopback_bases_accepted_and_cleaned(self):
+        for raw, want in (
+                ("http://127.0.0.1:3000", "http://127.0.0.1:3000"),
+                ("http://127.0.0.2:3000/", "http://127.0.0.2:3000"),
+                ("http://localhost:3001", "http://localhost:3001"),
+                ("http://[::1]:3000", "http://[::1]:3000")):
+            self.assertEqual(
+                harness.require_local_url("GEECTL_OBS_URL", raw), want)
+
+    def test_non_bare_or_non_loopback_bases_refused(self):
+        for url in (
+                "ftp://127.0.0.1:3000",
+                "https://127.0.0.1:3000",
+                "HTTP://127.0.0.1:3000",
+                "http://user:pass@127.0.0.1:3000",
+                "http://@127.0.0.1:3000",
+                "http://127.0.0.1:3000/path",
+                "http://127.0.0.1:3000?x=1",
+                "http://127.0.0.1:3000?",
+                "http://127.0.0.1:3000#",
+                "http://127.0.0.1:99999",
+                "http://127.0.0.1:0",
+                "http://127.0.0.1",
+                "http://api.opensuse.org:3000",
+                "http://2130706433:3000",
+                ""):
+            with self.assertRaises(RuntimeError, msg=url):
+                harness.require_local_url("GEECTL_OBS_URL", url)
+
+    def test_scmsync_url_bare_http_container_or_loopback_only(self):
+        self.assertEqual(
+            harness.require_scmsync_url(
+                "http://geectl-gitea-live:3000/"),
+            "http://geectl-gitea-live:3000")
+        self.assertEqual(
+            harness.require_scmsync_url("http://127.0.0.1:3001"),
+            "http://127.0.0.1:3001")
+        for url in (
+                "https://geectl-gitea-live:3000",
+                "http://user@geectl-gitea-live:3000",
+                "http://@geectl-gitea-live:3000",
+                "http://geectl-gitea-live:3000/path",
+                "http://geectl-gitea-live:3000?",
+                "http://geectl-gitea-live",
+                "http://geectl-gitea-live:99999",
+                "http://other-host:3000",
+                "http://src.opensuse.org:3000"):
+            with self.assertRaises(RuntimeError, msg=url):
+                harness.require_scmsync_url(url)
+
+
+class GeectlEnvTest(unittest.TestCase):
+    def test_geectl_env_pins_validated_loopback_urls(self):
+        # The validated defaults must reach the subprocess: an unset
+        # GEECTL_OBS_URL otherwise falls through to geectl's
+        # production default, and ambient alias/token/proxy state
+        # must not retarget or re-credential the local run.
+        polluted = {
+            "GEECTL_OBS_USERNAME": "Admin",
+            "GEECTL_OBS_PASSWORD": "opensuse",
+            "GEECTL_GITEA_TOKEN": "ambient-token",
+            "GEECTL_OBS_USERNAME_PROD": "prod-user",
+            "GEECTL_FORMAT": "text",
+            "http_proxy": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+        }
+        with unittest.mock.patch.dict(os.environ, polluted):
+            os.environ.pop("GEECTL_OBS_URL", None)
+            os.environ.pop("GEECTL_GITEA_URL", None)
+            env = harness.geectl_env()
+        self.assertEqual(env["GEECTL_OBS_URL"], harness.OBS_URL)
+        self.assertEqual(env["GEECTL_GITEA_URL"], harness.GITEA_URL)
+        self.assertEqual(
+            env["GEECTL_GITEA_TOKEN_FILE"], harness.GITEA_TOKEN_FILE)
+        self.assertEqual(env["GEECTL_FORMAT"], "json")
+        self.assertEqual(env["GEECTL_OBS_USERNAME"], "Admin")
+        self.assertNotIn("GEECTL_GITEA_TOKEN", env)
+        self.assertNotIn("GEECTL_OBS_USERNAME_PROD", env)
+        self.assertNotIn("http_proxy", env)
+        self.assertNotIn("HTTPS_PROXY", env)
+
+    def test_git_env_is_hermetic(self):
+        polluted = {
+            "GIT_DIR": "/evil/.git",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "url.https://example.invalid/.insteadOf",
+            "http_proxy": "http://127.0.0.1:9",
+        }
+        rig = harness.Harness("envtest", [], keep=False)
+        with unittest.mock.patch.dict(os.environ, polluted):
+            env = rig.git_env()
+        for key in polluted:
+            self.assertNotIn(key, env)
+        self.assertEqual(env["GIT_ASKPASS"], rig.askpass)
+        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
 
 
 if __name__ == "__main__":

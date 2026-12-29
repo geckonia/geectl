@@ -9,6 +9,66 @@
 use std::path::Path;
 use std::process::Command;
 
+/// A `git` command with a hermetic environment for loopback
+/// clone/push in the live tests: no inherited `GIT_*` state
+/// (`GIT_DIR`, `GIT_CONFIG_*` url rewrites, credential helpers)
+/// or proxy variables can retarget the loopback remote, and no
+/// system/global git config is read. Signing, credential
+/// helpers, and redirects are pinned off: a redirecting loopback
+/// endpoint must not hop a token to another host.
+#[allow(dead_code)]
+pub fn git_hermetic() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "tag.gpgsign=false",
+        "-c",
+        "push.gpgsign=false",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "http.followRedirects=false",
+    ])
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env(
+        "GIT_CONFIG_GLOBAL",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
+    .env("GIT_TERMINAL_PROMPT", "0");
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(|name| name.to_ascii_uppercase().starts_with("GIT_"))
+        {
+            cmd.env_remove(&name);
+        }
+    }
+    for name in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
+/// Carry a token to git as an `http.<base>.extraHeader` through
+/// the environment, never argv (ps-visible), scoped to the
+/// instance base so git only sends it there — the production
+/// `token_env` shape.
+#[allow(dead_code)]
+pub fn git_token_header(cmd: &mut Command, base: &str, header: &str) {
+    cmd.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", format!("http.{base}.extraHeader"))
+        .env("GIT_CONFIG_VALUE_0", header);
+}
+
 /// The geectl binary with an isolated environment: HOME,
 /// XDG_CONFIG_HOME, and XDG_STATE_HOME point at the temp dir
 /// (so no real config or persisted auth state is read or
