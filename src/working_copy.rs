@@ -1522,7 +1522,11 @@ fn network_git_env<'a>(
 // operation opens the connection and becomes the master, later
 // operations reuse it through the control socket. The control
 // directory is per-process (`gssh-<pid>` under the temp
-// directory), so concurrent geectl runs never share a master. The
+// directory), so concurrent geectl runs never share a master. It
+// is created exclusively: a path that already exists — a leftover,
+// or a link another local user planted at the predictable name in
+// a shared temp directory — is never followed, chmodded, or
+// removed; sharing is skipped instead. The
 // socket path is `<dir>/%C`, where `%C` expands to a 40-character
 // hash — when that path would exceed the socket limit the sharing
 // is skipped and the git operation runs exactly as before, never
@@ -1634,24 +1638,54 @@ fn ssh_multiplex_command_for(dir: &Path) -> String {
     )
 }
 
+/// The control directory this process created, if any. Sharing
+/// reuses exactly this directory and the close removes exactly
+/// this directory: a pre-existing path at the predictable name is
+/// never adopted, so it is never chmodded, socketed, or removed.
+#[cfg(unix)]
+static SSH_CONTROL_CREATED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Create `dir` exclusively, private to the user. `false` when
+/// anything already sits at the path (a leftover directory, a
+/// planted symlink, a file) or creation fails: the existing path
+/// is left exactly as found.
+#[cfg(unix)]
+fn create_ssh_control_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    // Single-level, exclusive create: `create_dir_all` would
+    // follow a planted symlink and report success on its target.
+    if std::fs::DirBuilder::new().mode(0o700).create(dir).is_err() {
+        return false;
+    }
+    // The directory is ours alone now; the chmod only counters a
+    // umask that stripped the create mode. Sharing is best-effort:
+    // a directory that cannot be made private must not carry a
+    // control socket.
+    if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+        let _ = std::fs::remove_dir(dir);
+        return false;
+    }
+    true
+}
+
 /// Ensure the control directory exists, private to the user, and
 /// return the `GIT_SSH_COMMAND` that shares one ssh connection
 /// across the network git operations of this invocation. `None`
 /// when sharing is unavailable (non-unix, an overlong path, or a
-/// directory that cannot be created) — the caller then runs the
-/// git operation exactly as before.
+/// directory that cannot be created exclusively) — the caller
+/// then runs the git operation exactly as before.
 fn ssh_multiplex_command() -> Option<String> {
     let dir = ssh_control_dir()?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::create_dir_all(&dir).is_err() {
-            return None;
-        }
-        // Sharing is best-effort: a directory that cannot be made
-        // private must not carry a control socket.
-        if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
-            return None;
+        let mut created = SSH_CONTROL_CREATED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if created.as_deref() != Some(dir.as_path()) {
+            if !create_ssh_control_dir(&dir) {
+                return None;
+            }
+            *created = Some(dir.clone());
         }
     }
     Some(ssh_multiplex_command_for(&dir))
@@ -2322,7 +2356,13 @@ pub fn close_ssh_control_masters() {
     return;
     #[cfg(unix)]
     {
-        if let Some(dir) = ssh_control_dir() {
+        // Only the directory this process created is closed and
+        // removed; a pre-existing path at the name is not ours.
+        let dir = SSH_CONTROL_CREATED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(dir) = dir {
             close_ssh_control_masters_in(&dir);
         }
     }
@@ -2333,6 +2373,13 @@ pub fn close_ssh_control_masters() {
 /// testable on a directory the test owns.
 #[cfg(unix)]
 fn close_ssh_control_masters_in(dir: &Path) {
+    // A symlink at the path is never followed into its target:
+    // the entries behind it are not this process's sockets and
+    // the target is not this process's to remove.
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        _ => return,
+    }
     // Each socket is one master (one host, one user, one port):
     // tell it to exit, then drop the directory. A literal
     // ControlPath makes the host argument irrelevant — ssh
@@ -27056,6 +27103,41 @@ mod tests {
         std::fs::write(dir.path.join("dead-socket"), b"").unwrap();
         close_ssh_control_masters_in(&dir.path);
         assert!(!dir.path.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_control_dir_creation_refuses_a_planted_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        // A link planted at the predictable name, pointing at a
+        // directory with contents: creation refuses, the target
+        // keeps its mode and contents, and the close leaves both
+        // the link and the target alone.
+        let base = TempDirGuard::new("ssh-planted");
+        let victim = base.path.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(victim.join("keep"), b"keep").unwrap();
+        let planted = base.path.join("gssh-planted");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        assert!(!create_ssh_control_dir(&planted));
+        close_ssh_control_masters_in(&planted);
+        assert!(planted.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(std::fs::read(victim.join("keep")).unwrap(), b"keep");
+        // A pre-existing plain directory is refused the same way,
+        // contents untouched; a fresh path creates private.
+        assert!(!create_ssh_control_dir(&victim));
+        assert_eq!(std::fs::read(victim.join("keep")).unwrap(), b"keep");
+        let fresh = base.path.join("gssh-fresh");
+        assert!(create_ssh_control_dir(&fresh));
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]
