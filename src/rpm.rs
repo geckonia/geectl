@@ -421,6 +421,8 @@ pub enum RpmClaimError {
     PayloadUnreadable(String),
     /// The payload is not cpio.
     PayloadNotCpio,
+    /// The payload ends before its cpio trailer.
+    PayloadTruncated,
     /// A cpio entry header does not parse.
     PayloadCpioHeaderDoesNotParse,
     /// A stripped cpio entry names a header index past the
@@ -459,14 +461,12 @@ impl std::fmt::Display for RpmClaimError {
                 f,
                 "RPM header claims {claimed} bytes, over the {bound}-byte bound"
             ),
-            Self::EntryOffsetOutsideStore { .. } => write!(
-                f,
-                "RPM header entry offset outside its data section, over the bound"
-            ),
-            Self::EntryPastDataSection { .. } => write!(
-                f,
-                "RPM header entry claims past its data section, over the bound"
-            ),
+            Self::EntryOffsetOutsideStore { .. } => {
+                write!(f, "RPM header entry offset outside its data section")
+            }
+            Self::EntryPastDataSection { .. } => {
+                write!(f, "RPM header entry claims past its data section")
+            }
             Self::PayloadFilesOverBound { count, bound } => write!(
                 f,
                 "RPM header claims {count} payload files, over the {bound}-file bound"
@@ -477,7 +477,10 @@ impl std::fmt::Display for RpmClaimError {
                  over the {bound}-byte bound"
             ),
             Self::PayloadUnreadable(error) => write!(f, "RPM payload unreadable: {error}"),
-            Self::PayloadNotCpio => write!(f, "RPM payload is not cpio, over the bound"),
+            Self::PayloadNotCpio => write!(f, "RPM payload is not cpio"),
+            Self::PayloadTruncated => {
+                write!(f, "RPM payload ends before its cpio trailer")
+            }
             Self::PayloadCpioHeaderDoesNotParse => {
                 write!(f, "RPM payload cpio header does not parse")
             }
@@ -522,14 +525,6 @@ impl<'a> HeaderClaimValidator<'a> {
         }
     }
 
-    /// Judge one index entry's claims against its header's data
-    /// section: the offset inside the section, the item count
-    /// fitting it (numeric arrays by element size, string arrays
-    /// by at least one byte per string), the payload-file count
-    /// on the main header's per-file arrays, and the aggregate
-    /// claimed parsed size, weighted by retained element or
-    /// string-slot size. Claims only; parsing stays with the
-    /// crate.
     /// Judge one entry's offset alone: inside the data section.
     /// The audit read's provides exemption (see `scan_index`)
     /// still runs this, because the provides sanitiser slices
@@ -546,15 +541,27 @@ impl<'a> HeaderClaimValidator<'a> {
         Ok(())
     }
 
+    /// Judge one index entry's claims against its header's data
+    /// section (`store`): the offset inside the section, the
+    /// item count fitting it (numeric arrays by element size,
+    /// string arrays by at least one byte per string), the
+    /// payload-file count on the main header's per-file arrays,
+    /// and the aggregate claimed parsed size. String entries
+    /// weigh the bytes their strings actually occupy in the
+    /// store plus a slot per string, so a legit large header
+    /// aggregates near its store size while aliased entries
+    /// still each claim a full retained copy. Claims only;
+    /// parsing stays with the crate.
     pub(crate) fn check_entry(
         &mut self,
         tag: u32,
         kind: u32,
         offset: i64,
         count: u64,
-        data_bytes: u64,
+        store: &[u8],
         main: bool,
     ) -> Result<(), RpmClaimError> {
+        let data_bytes = store.len() as u64;
         self.check_offset(tag, offset, data_bytes)?;
         let entry_offset = offset as u64;
         let element_bytes = match kind {
@@ -563,7 +570,9 @@ impl<'a> HeaderClaimValidator<'a> {
             5 => 8,
             _ => 1,
         };
-        if (kind != 6 && kind != 9 && entry_offset + count * element_bytes > data_bytes)
+        if (kind != 6
+            && kind != 9
+            && entry_offset.saturating_add(count.saturating_mul(element_bytes)) > data_bytes)
             || ((kind == 8 || kind == 9) && count > data_bytes)
         {
             return Err(RpmClaimError::EntryPastDataSection { tag });
@@ -574,7 +583,20 @@ impl<'a> HeaderClaimValidator<'a> {
         if main
             && matches!(
                 tag,
-                1028..=1045 | 1095..=1097 | 1117..=1119 | 1140 | 1141 | 1147 | 5010 | 5045
+                1028..=1045
+                    | 1095..=1097
+                    | 1116..=1121
+                    | 1140
+                    | 1141
+                    | 1143
+                    | 1144
+                    | 1147
+                    | 5000
+                    | 5007
+                    | 5008
+                    | 5010
+                    | 5040
+                    | 5045
             )
             && count > self.bounds.max_payload_files
         {
@@ -584,12 +606,16 @@ impl<'a> HeaderClaimValidator<'a> {
             });
         }
         // Per-entry retained overhead plus the claimed parsed
-        // payload.
-        self.claimed_parsed += 64;
-        self.claimed_parsed += match kind {
-            6 | 8 | 9 => data_bytes.saturating_sub(entry_offset) + count * 16,
-            _ => count * element_bytes,
+        // payload, saturating so absurd consumer bounds cannot
+        // overflow the accounting.
+        let claimed = match kind {
+            6 | 8 | 9 => string_claimed_bytes(store, entry_offset, count),
+            _ => count.saturating_mul(element_bytes),
         };
+        self.claimed_parsed = self
+            .claimed_parsed
+            .saturating_add(64)
+            .saturating_add(claimed);
         if self.claimed_parsed > self.bounds.max_claimed_parsed_bytes {
             return Err(RpmClaimError::AggregateParsedOverBound {
                 claimed: self.claimed_parsed,
@@ -598,6 +624,29 @@ impl<'a> HeaderClaimValidator<'a> {
         }
         Ok(())
     }
+}
+
+/// The parsed bytes a string entry claims: the bytes its
+/// `count` NUL-terminated strings occupy from `offset` in the
+/// store, plus a retained slot per string. An unterminated or
+/// missing string weighs the store remainder it would scan;
+/// the crate parse refuses it after this claim pass.
+fn string_claimed_bytes(store: &[u8], offset: u64, count: u64) -> u64 {
+    let mut pos = offset.min(store.len() as u64) as usize;
+    let mut bytes: u64 = 0;
+    for _ in 0..count {
+        match store[pos..].iter().position(|byte| *byte == 0) {
+            Some(end) => {
+                bytes = bytes.saturating_add(end as u64 + 1);
+                pos += end + 1;
+            }
+            None => {
+                bytes = bytes.saturating_add((store.len() - pos) as u64);
+                break;
+            }
+        }
+    }
+    bytes.saturating_add(count.saturating_mul(16))
 }
 
 /// Validate RPM lead/signature/main header claims in `bytes`
@@ -636,6 +685,8 @@ pub fn validate_rpm_header_claims(
                 bound: bounds.max_header_bytes,
             });
         }
+        let store_start = offset + 16 + entries as usize * 16;
+        let store = &bytes[store_start..store_start + data_bytes as usize];
         for index in 0..entries as usize {
             let at = offset + 16 + index * 16;
             claims.check_entry(
@@ -643,7 +694,7 @@ pub fn validate_rpm_header_claims(
                 read_u32(at + 4) as u32,
                 read_u32(at + 8) as i64,
                 read_u32(at + 12),
-                data_bytes,
+                store,
                 main,
             )?;
         }
@@ -684,7 +735,11 @@ pub fn rpm_payload_sizes(
         .collect();
     let mut groups: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
     for (index, entry) in header_entries.iter().enumerate() {
+        // Ghosts carry no payload and the crate's layout
+        // excludes them from hardlink groups: grouping one as
+        // the last member would zero the real member's size.
         if matches!(entry.file_type(), rpm::FileType::Regular)
+            && !entry.flags().contains(rpm::FileFlags::GHOST)
             && let (Some(device), Some(inode)) = (devices.get(index), inodes.get(index))
         {
             groups.entry((*device, *inode)).or_default().push(index);
@@ -737,8 +792,10 @@ pub fn validate_rpm_payload_claims(
     // content) and entry count are bounded like extraction: at
     // most the header file count plus a trailer, and the
     // payload byte bound plus per-entry header/name overhead.
-    let scanned_bound = bounds.max_payload_bytes
-        + (payload_sizes.len() as u64 + 1) * (110 + bounds.max_path_bytes + 8);
+    let scanned_bound = bounds.max_payload_bytes.saturating_add(
+        (payload_sizes.len() as u64 + 1)
+            .saturating_mul(118u64.saturating_add(bounds.max_path_bytes)),
+    );
     let mut scanned: u64 = 0;
     let result = (|| -> Result<(), RpmClaimError> {
         let unreadable =
@@ -754,7 +811,9 @@ pub fn validate_rpm_payload_claims(
             let mut magic = [0u8; 6];
             match stream.read_exact(&mut magic) {
                 Ok(()) => scanned += 6,
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(RpmClaimError::PayloadTruncated);
+                }
                 Err(error) => return Err(unreadable(error)),
             }
             if &magic == b"07070X" {
@@ -778,7 +837,7 @@ pub fn validate_rpm_payload_claims(
                     .get(index as usize)
                     .copied()
                     .ok_or(RpmClaimError::PayloadEntryIndexPastHeader)?;
-                let skip = size.div_ceil(4) * 4;
+                let skip = size.saturating_add(3) / 4 * 4;
                 scanned = scanned.saturating_add(skip);
                 if scanned > scanned_bound {
                     return Err(RpmClaimError::PayloadScannedOverBound { scanned });
@@ -812,24 +871,39 @@ pub fn validate_rpm_payload_claims(
                     bound: bounds.max_path_bytes,
                 });
             }
-            let name_padded = (110 + name_size).div_ceil(4) * 4 - 110;
-            let mut name = vec![0u8; name_padded as usize];
-            stream.read_exact(&mut name).map_err(unreadable)?;
+            let name_padded = 110u64.saturating_add(name_size).saturating_add(3) / 4 * 4 - 110;
+            // Read the name in bounded chunks, never a buffer
+            // sized by the claim: only the exact trailer name
+            // ends the scan, as the streaming reader judges it —
+            // the name bytes (the claimed size, NUL terminator
+            // and any NUL padding inside it included) are
+            // `TRAILER!!!` and nothing else. An entry merely
+            // starting with it is a regular entry whose claim is
+            // bounded below.
+            let mut trailer = name_size > 10;
+            let mut remaining = name_padded;
+            let mut position: u64 = 0;
+            let mut chunk = [0u8; 8192];
+            while remaining > 0 {
+                let want = remaining.min(chunk.len() as u64) as usize;
+                stream.read_exact(&mut chunk[..want]).map_err(unreadable)?;
+                for byte in &chunk[..want] {
+                    if position < name_size {
+                        trailer &= if position < 10 {
+                            *byte == b"TRAILER!!!"[position as usize]
+                        } else {
+                            *byte == 0
+                        };
+                    }
+                    position += 1;
+                }
+                remaining -= want as u64;
+            }
             scanned = scanned.saturating_add(name_padded);
-            // Only the exact trailer name ends the scan, as the
-            // streaming reader judges it: the name bytes (the
-            // claimed size, NUL terminator and any NUL padding
-            // inside it included) are `TRAILER!!!` and nothing
-            // else. An entry merely starting with it is a regular
-            // entry whose claim is bounded below.
-            let name_bytes = &name[..name_size as usize];
-            if name_bytes.len() > 10
-                && &name_bytes[..10] == b"TRAILER!!!"
-                && name_bytes[10..].iter().all(|byte| *byte == 0)
-            {
+            if trailer {
                 return Ok(());
             }
-            let skip = file_size.div_ceil(4) * 4;
+            let skip = file_size.saturating_add(3) / 4 * 4;
             scanned = scanned.saturating_add(skip);
             if scanned > scanned_bound {
                 return Err(RpmClaimError::PayloadScannedOverBound { scanned });
@@ -926,9 +1000,11 @@ fn read_header_bytes(
     }
     // The lead counts toward the 16 MiB total header cap, the way
     // the old file-list reader counted it. The aggregate
-    // claimed-parsed bound is the per-header store cap: the
-    // total cap already bounds each store, and the aggregate
-    // bound refuses aliased entries amplifying past it. The
+    // claimed-parsed bound is the per-header store cap: string
+    // entries weigh their actual bytes, so a legit header
+    // aggregates near its store size (well under the bound),
+    // while aliased entries amplifying retained copies past it
+    // refuse. The
     // payload-file bound is the tag-count cap the audit already
     // enforces per entry.
     let bounds = RpmClaimBounds {
@@ -1003,16 +1079,6 @@ fn read_one_header(
             path.display()
         ))
     })?;
-    let provides = scan_index(
-        &index_bytes,
-        hsize,
-        path,
-        what,
-        main,
-        buffer,
-        &mut state.claims,
-    )?;
-    state.buf.extend_from_slice(&index_bytes);
     let mut store = vec![0u8; hsize as usize];
     file.read_exact(&mut store).map_err(|_| {
         invalid(format!(
@@ -1020,6 +1086,19 @@ fn read_one_header(
             path.display()
         ))
     })?;
+    // The claim validation weighs string entries by the bytes
+    // they occupy, so it runs with the store in hand; the
+    // buffer still appends index then store, in file order.
+    let provides = scan_index(
+        &index_bytes,
+        &store,
+        path,
+        what,
+        main,
+        buffer,
+        &mut state.claims,
+    )?;
+    state.buf.extend_from_slice(&index_bytes);
     state.buf.extend_from_slice(&store);
     state.used += header_len;
     if main {
@@ -1073,7 +1152,7 @@ fn read_one_header(
 /// index, when the header carries one.
 fn scan_index(
     index: &[u8],
-    hsize: u32,
+    store: &[u8],
     path: &Path,
     what: &str,
     main: bool,
@@ -1102,18 +1181,11 @@ fn scan_index(
         // on. An exact read patches nothing and judges it.
         if main && buffer == HeaderBuffer::Audit && tag == TAG_PROVIDENAME {
             claims
-                .check_offset(tag, i64::from(offset), u64::from(hsize))
+                .check_offset(tag, i64::from(offset), store.len() as u64)
                 .map_err(|error| claim_error(path, what, error))?;
         } else {
             claims
-                .check_entry(
-                    tag,
-                    typ,
-                    i64::from(offset),
-                    u64::from(count),
-                    u64::from(hsize),
-                    main,
-                )
+                .check_entry(tag, typ, i64::from(offset), u64::from(count), store, main)
                 .map_err(|error| claim_error(path, what, error))?;
         }
         // The caller only sanitises the main header's provides,
@@ -3390,6 +3462,32 @@ mod tests {
     }
 
     #[test]
+    fn legit_large_store_string_entries_fit_the_aggregate_bound() {
+        // A kernel/texlive-class header: a multi-MiB store with
+        // dozens of string entries at sequential offsets. Each
+        // entry retains only its own strings, so the aggregate
+        // claimed parsed size is near the store size, not the
+        // store remainder summed per entry.
+        let bounds = RpmClaimBounds {
+            max_header_bytes: 16 * 1024 * 1024,
+            max_claimed_parsed_bytes: 64 * 1024 * 1024,
+            max_payload_files: 1_000_000,
+        };
+        let store = 4 * 1024 * 1024usize;
+        let entries: Vec<(u32, u32, u32, u32)> =
+            (0..35u32).map(|i| (2000 + i, 8, i * 100_000, 10)).collect();
+        let bytes = claim_rpm_bytes(claim_header(&entries, store));
+        validate_rpm_header_claims(&bytes, &bounds)
+            .expect("legit large store fits the aggregate bound");
+        // The streaming pre-pass judges the same header clean.
+        let error = read_bytes(&bytes).expect_err("synthetic header is not a real package");
+        assert!(
+            !error.to_string().contains("in aggregate"),
+            "streaming pre-pass refused on aggregate: {error}"
+        );
+    }
+
+    #[test]
     fn trailer_prefixed_entry_name_is_not_the_trailer() {
         // Only the exact trailer name ends the claim scan: an
         // entry merely starting with it is a regular entry whose
@@ -3445,6 +3543,72 @@ mod tests {
         let (_, result) =
             validate_rpm_payload_claims(&payload, 0, rpm::CompressionType::None, &[2], &bounds);
         result.expect("exact trailer ends the scan");
+    }
+
+    #[test]
+    fn payload_claim_scan_covers_stripped_compressed_and_truncated() {
+        let bounds = RpmPayloadClaimBounds {
+            max_payload_bytes: 1024 * 1024,
+            max_path_bytes: 4096,
+        };
+        // Stripped entries: index, padding, header-sized
+        // content; the all-ones index is the trailer.
+        let mut stripped = Vec::new();
+        stripped.extend_from_slice(b"07070X00000000");
+        stripped.extend_from_slice(&[0, 0]);
+        stripped.extend_from_slice(b"hi");
+        stripped.extend_from_slice(&[0, 0]);
+        stripped.extend_from_slice(b"07070Xffffffff");
+        stripped.extend_from_slice(&[0, 0]);
+        let (_, result) =
+            validate_rpm_payload_claims(&stripped, 0, rpm::CompressionType::None, &[2], &bounds);
+        result.expect("stripped payload scans clean");
+        // A stripped index past the header entries refuses.
+        let mut past = stripped.clone();
+        past[6..14].copy_from_slice(b"00000005");
+        let (_, result) =
+            validate_rpm_payload_claims(&past, 0, rpm::CompressionType::None, &[2], &bounds);
+        assert!(result.is_err());
+        // Compressed payloads scan through the decompressor.
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&stripped).unwrap();
+        let gzipped = encoder.finish().unwrap();
+        let (_, result) =
+            validate_rpm_payload_claims(&gzipped, 0, rpm::CompressionType::Gzip, &[2], &bounds);
+        result.expect("gzip payload scans clean");
+        // EOF before the trailer is truncated, never a pass:
+        // empty, partial magic, and entries without a trailer.
+        for truncated in [&[][..], b"0707", &stripped[..20]] {
+            let (_, result) = validate_rpm_payload_claims(
+                truncated,
+                0,
+                rpm::CompressionType::None,
+                &[2],
+                &bounds,
+            );
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("before its cpio trailer"),
+                "{error}"
+            );
+        }
+        // Per-file tags beyond the classic file list carry the
+        // payload-file bound too (FILENAMES 5000 here).
+        let bounds = RpmClaimBounds {
+            max_header_bytes: 64 * 1024 * 1024,
+            max_claimed_parsed_bytes: 64 * 1024 * 1024,
+            max_payload_files: 8192,
+        };
+        let mut bytes = vec![0u8; 96];
+        bytes[..4].copy_from_slice(&RPM_LEAD_MAGIC);
+        bytes.extend(claim_header(&[], 0));
+        while !bytes.len().is_multiple_of(8) {
+            bytes.push(0);
+        }
+        bytes.extend(claim_header(&[(5000, 8, 0, 8193)], 16_384));
+        let error = validate_rpm_header_claims(&bytes, &bounds).unwrap_err();
+        assert!(error.to_string().contains("8193 payload files"), "{error}");
     }
 
     #[test]
