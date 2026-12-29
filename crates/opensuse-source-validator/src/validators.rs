@@ -13,8 +13,10 @@
 //! filename rule), the byte-content check (empty/non-validating
 //! patch, encrypted zip, signature verification over the bytes
 //! the view carries), the baselibs check (a `baselibs.conf`
-//! package reference the spec does not build refuses), the stale-changes check (a `.changes` file
-//! naming no built (sub)package refuses), the rust-service check (a rust build requirement with no
+//! package reference the spec does not build refuses), the
+//! stale-changes check (a `.changes` file naming no built
+//! (sub)package refuses), the rust-service check (a rust
+//! build requirement with no
 //! `_service`, or a `cargo_vendor` service whose `update`
 //! param is set to something other than `true`, warns), the
 //! service-mode check (a `_service` mode outside the run
@@ -26,7 +28,7 @@
 //! (`Name:`/`Version:` shape and the deprecated `rust-packaging`
 //! build requirement), the forbidden `%files` paths check
 //! (`/usr/man`, `/usr/info`, and `/usr/bin/X11` entries), the
-//! name-target check (the stem spec/changes and the stem
+//! name-target check (the stem spec and the stem
 //! spec's `Name:` against the filing package the run context
 //! names; none named reports skipped, never a pass), the
 //! version-downgrade guard (a filed EVR older than the
@@ -3531,6 +3533,11 @@ fn built_packages(view: &EffectivePackage) -> BuiltPackages {
                 "{file} carries a conditional Name: tag, so which packages it builds is unjudged"
             ));
         }
+        if deciding_tag_ambiguity(content).name.is_ambiguous() && unjudgeable.is_none() {
+            unjudgeable = Some(format!(
+                "{file} carries a guarded or duplicated Name: tag, so which packages it builds is unjudged"
+            ));
+        }
         let mut record = |name: &str, names: &mut HashSet<String>| {
             if name.contains('%') || name.contains('<') {
                 if unjudgeable.is_none() {
@@ -4581,7 +4588,10 @@ pub fn judge_service_listing<'a>(
         for name in generated {
             judgement.findings.push(Finding::error(
                 "generated-service-file-stray",
-                format!("{name} is a generated _service file committed to the checkout"),
+                format!(
+                    "{} is a generated _service file committed to the checkout",
+                    echo_spec_token(name)
+                ),
             ));
         }
         judgement.findings = dedupe_findings(judgement.findings);
@@ -4605,7 +4615,8 @@ pub fn judge_service_listing<'a>(
                     judgement.findings.push(Finding::error(
                         "generated-service-file-stray",
                         format!(
-                            "{name} is generated output of service {}, which _service does not define",
+                            "{} is generated output of service {}, which _service does not define",
+                            echo_spec_token(name),
                             echo_spec_token(service)
                         ),
                     ));
@@ -4613,7 +4624,10 @@ pub fn judge_service_listing<'a>(
             }
             None => judgement.findings.push(Finding::error(
                 "generated-service-file-stray",
-                format!("{name} is a generated _service file naming no service output"),
+                format!(
+                    "{} is a generated _service file naming no service output",
+                    echo_spec_token(name)
+                ),
             )),
         }
     }
@@ -8985,18 +8999,9 @@ fn name_target_outcome(
         ));
         return (findings, skipped);
     }
-    if !view
-        .names()
-        .iter()
-        .any(|name| stem_matches(name, ".changes"))
-    {
-        findings.push(Finding::error(
-            "changes-target-mismatch",
-            format!(
-                "no {target}.changes in the submission; a package submitted as {target} carries its stem changes file"
-            ),
-        ));
-    }
+    // A missing stem `.changes` is the changelog rule's
+    // judgement (`spec-has-changes-file` covers every spec),
+    // so the registry refuses it once, by that owner.
     // Every stem spelling judges: case-variant duplicates
     // (`foo.spec` beside `Foo.SPEC`) each carry a Name the
     // build could read.
@@ -22394,6 +22399,52 @@ mod baselibs_rust_tests {
     }
 
     #[test]
+    fn registry_judges_a_missing_stem_changes_file_once() {
+        // One registry owner for a missing stem `.changes`:
+        // the changelog rule refuses it once; name-target,
+        // judging the same stem, does not refuse it again.
+        let view = view(&[("foo.spec", SPEC)], &[]);
+        let ctx = ValidationCtx {
+            target_package: Some("foo"),
+            ..ValidationCtx::default()
+        };
+        let findings = ValidatorRegistry::new().run(&view, None, ctx);
+        let missing: Vec<&Finding> = findings
+            .iter()
+            .filter(|finding| {
+                finding.rule == "spec-has-changes-file" || finding.rule == "changes-target-mismatch"
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "{findings:?}");
+        assert_eq!(missing[0].rule, "spec-has-changes-file");
+    }
+
+    #[test]
+    fn stale_and_baselibs_duplicated_name_skips_never_refuses() {
+        // A duplicated unconditional Name: builds whichever
+        // tag the build reads last for `%name`, while the
+        // parsed name keeps the first: the built set is
+        // unjudged, so no `.changes` is refused as stale and
+        // no baselibs reference is refused against it.
+        let spec = "Name: foo\nName: bar\nVersion: 1.0\n%package -n %{name}-devel\n%changelog\n";
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", spec),
+                ("foo.changes", ""),
+                ("bar-devel.changes", ""),
+                ("gone.changes", ""),
+            ],
+            &[],
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("duplicated"), "{skipped:?}");
+        let (findings, skipped) = baselibs(spec, Some(b"bar-devel\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+    }
+
+    #[test]
     fn stale_changes_conditional_name_skips_never_refuses() {
         // A conditional main `Name:` builds whichever branch
         // holds: the built set is unjudged, so neither
@@ -23082,15 +23133,16 @@ BuildRequires: cargo
         let (findings, _) = name_target(&files, Some("foo"));
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].rule, "name-target-mismatch");
-        // Missing stem spec refuses; missing stem changes too.
+        // Missing stem spec refuses. A missing stem `.changes`
+        // is the changelog rule's judgement, not this one's.
         let files = [("bar.spec", "Name: bar\nVersion: 1.0\n")];
         let (findings, _) = name_target(&files, Some("foo"));
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].rule, "spec-target-mismatch");
         let files = [("foo.spec", "Name: foo\nVersion: 1.0\n")];
-        let (findings, _) = name_target(&files, Some("foo"));
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].rule, "changes-target-mismatch");
+        let (findings, skipped) = name_target(&files, Some("foo"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
     }
 
     #[test]
