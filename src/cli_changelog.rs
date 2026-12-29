@@ -395,25 +395,56 @@ fn load_from_git_ref(
     if !out.success {
         return Err(git_ref_error("ls-tree", &out.stderr));
     }
-    let listing = String::from_utf8_lossy(&out.stdout);
+    // Names parse as raw bytes: distinct non-UTF-8 paths
+    // decoding to one lossy spelling refuse here, as the
+    // directory reader refuses them, before the snapshot map
+    // can collapse two files into one entry. Ordinary source
+    // names get no content read, so no later lookup would
+    // catch the collapse. The check covers the whole listing,
+    // not only package candidates: `listed` below is the
+    // symlink-mode lookup for targets anywhere in the tree,
+    // and a colliding pair there would make that lookup
+    // ambiguous — fail closed on the exotic shape.
     let mut names: Vec<(String, String, bool)> = Vec::new();
     let mut listed: BTreeMap<String, String> = BTreeMap::new();
-    for line in listing.split('\0').filter(|field| !field.is_empty()) {
-        let Some((meta, path)) = line.split_once('\t') else {
+    let mut seen_paths: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut seen_names: HashMap<String, Vec<u8>> = HashMap::new();
+    for line in out
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+    {
+        let Some(tab) = line.iter().position(|byte| *byte == b'\t') else {
             continue;
         };
+        let (meta, raw_path) = (&line[..tab], &line[tab + 1..]);
+        let meta = String::from_utf8_lossy(meta);
         let mut fields = meta.split_whitespace();
         let mode = fields.next().unwrap_or("");
         let kind = fields.next().unwrap_or("");
         if kind != "blob" {
             continue;
         }
-        listed.insert(path.to_string(), mode.to_string());
-        let name = if rel.is_empty() {
+        let path = String::from_utf8_lossy(raw_path).into_owned();
+        if let Some(previous) = seen_paths.get(&path)
+            && previous.as_slice() != raw_path
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "git ls-tree names collide as {path}: distinct non-UTF-8 names decode to one name, so which file builds is unjudged"
+                ),
+            ));
+        }
+        seen_paths
+            .entry(path.clone())
+            .or_insert_with(|| raw_path.to_vec());
+        listed.insert(path.clone(), mode.to_string());
+        let (name, raw_name) = if rel.is_empty() {
             if path.contains('/') {
                 continue;
             }
-            path.to_string()
+            (path.clone(), raw_path)
         } else {
             let Some(rest) = path.strip_prefix(&format!("{rel}/")) else {
                 continue;
@@ -421,9 +452,25 @@ fn load_from_git_ref(
             if rest.contains('/') {
                 continue;
             }
-            rest.to_string()
+            // The whole raw path stands for the name: two
+            // entries in one package directory with one decoded
+            // name are the collision, whatever their raw bytes.
+            (rest.to_string(), raw_path)
         };
-        names.push((name, path.to_string(), mode == "120000"));
+        if let Some(previous) = seen_names.get(&name)
+            && previous.as_slice() != raw_name
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "git ls-tree names collide as {name}: distinct non-UTF-8 names decode to one name, so which file builds is unjudged"
+                ),
+            ));
+        }
+        seen_names
+            .entry(name.clone())
+            .or_insert_with(|| raw_name.to_vec());
+        names.push((name, path, mode == "120000"));
     }
     // Hidden files skip, except the judged ones a listing
     // would carry, like the directory reader: spec, changes,
@@ -3080,6 +3127,59 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got.as_deref(), Some("second copy"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_git_ref_refuses_lossy_name_collisions() {
+        // Two ordinary source names distinct in raw bytes but
+        // one lossy spelling: no content read would catch the
+        // collapse, so the listing itself refuses.
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let status = crate::env::command("git")
+                .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {} failed", args.join(" "));
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "--local", "user.name", "Git Author"]);
+        git(&["config", "--local", "user.email", "git@example.com"]);
+        git(&["add", "-A"]);
+        let sha_out = crate::env::command("git")
+            .args(["hash-object", "-w", "--stdin"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(sha_out.status.success(), "git hash-object failed");
+        let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+        let sha = sha.as_str();
+        for raw in [b"bad\xff.tar.gz".as_slice(), b"bad\xfe.tar.gz".as_slice()] {
+            let mut arg = format!("100644,{sha},").into_bytes();
+            arg.extend_from_slice(raw);
+            let status = crate::env::command("git")
+                .args(["update-index", "--add", "--cacheinfo"])
+                .arg(std::ffi::OsStr::from_bytes(&arg))
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "update-index setup");
+        }
+        git(&["commit", "--quiet", "-m", "base"]);
+        let err = load_from_git_ref(root, "HEAD").unwrap_err();
+        assert!(err.to_string().contains("collide"), "{err}");
     }
 
     #[test]

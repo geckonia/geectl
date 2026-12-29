@@ -3325,6 +3325,32 @@ fn split_nul(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// Decode one raw git path name, refusing when a distinct raw
+/// name already decoded to the same string: lossy UTF-8
+/// conversion maps distinct non-UTF-8 names onto one spelling,
+/// and a map keyed by that spelling would silently keep one
+/// file and drop the other. The same raw name repeated (index
+/// conflict stages) is one name, not a collision.
+fn decoded_git_name(
+    seen: &mut std::collections::HashMap<String, Vec<u8>>,
+    raw: &[u8],
+    what: &str,
+) -> Result<String, GeectlError> {
+    let decoded = String::from_utf8_lossy(raw).into_owned();
+    match seen.get(&decoded) {
+        Some(previous) if previous.as_slice() != raw => Err(GeectlError::new(
+            ErrorKind::WorkingCopyInconsistent,
+            format!(
+                "{what} names collide as {decoded}: distinct non-UTF-8 names decode to one name, so which file builds is unjudged"
+            ),
+        )),
+        _ => {
+            seen.entry(decoded.clone()).or_insert_with(|| raw.to_vec());
+            Ok(decoded)
+        }
+    }
+}
+
 /// Whether `name` is a service-generated file (`_service:` or
 /// `_service_*`): the file list skips these, since the server
 /// regenerates them. The `_service` file itself is committed.
@@ -3364,15 +3390,23 @@ fn ls_tree_entries(
     dir: &Path,
     base: &str,
 ) -> Result<Vec<(String, String, String, String)>, GeectlError> {
-    let out = git(dir, "ls-tree", &["-r", "-z", base], &[])?;
+    let out = git_bytes(dir, "ls-tree", &["-r", "-z", base], &[])?;
     let mut entries = Vec::new();
-    for field in split_nul(&out) {
-        let Some((meta, name)) = field.split_once('\t') else {
+    let mut seen_names: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    for field in out
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+    {
+        let Some(tab) = field.iter().position(|byte| *byte == b'\t') else {
             return Err(GeectlError::new(
                 ErrorKind::WorkingCopyInconsistent,
                 "git ls-tree output is malformed: an entry has no name",
             ));
         };
+        let (meta, raw_name) = (&field[..tab], &field[tab + 1..]);
+        let meta = String::from_utf8_lossy(meta);
+        let name = decoded_git_name(&mut seen_names, raw_name, "git ls-tree")?;
         let mut parts = meta.split_whitespace();
         let Some(mode) = parts.next() else {
             return Err(GeectlError::new(
@@ -3392,12 +3426,7 @@ fn ls_tree_entries(
                 "git ls-tree output is malformed: an entry has no blob SHA",
             ));
         };
-        entries.push((
-            name.to_string(),
-            mode.to_string(),
-            kind.to_string(),
-            sha.to_string(),
-        ));
+        entries.push((name, mode.to_string(), kind.to_string(), sha.to_string()));
     }
     Ok(entries)
 }
@@ -3449,23 +3478,39 @@ struct RawIndexEntry {
 /// record. The debug format is git's, not a stable API, so any
 /// unexpected shape fails hard instead of guessing: a future git
 /// that changes the layout breaks the gate loudly rather than
-/// silently staging a placeholder as a file.
-fn parse_ls_files_debug_output(out: &str) -> Result<Vec<RawIndexEntry>, GeectlError> {
+/// silently staging a placeholder as a file. Names parse as
+/// raw bytes: distinct non-UTF-8 names decoding to one lossy
+/// spelling refuse instead of collapsing in a later map.
+fn parse_ls_files_debug_output(out: &[u8]) -> Result<Vec<RawIndexEntry>, GeectlError> {
     let malformed = || {
         GeectlError::new(
             ErrorKind::WorkingCopyInconsistent,
             "git ls-files output is malformed",
         )
     };
+    fn split_once(bytes: &[u8], needle: u8) -> Option<(&[u8], &[u8])> {
+        bytes
+            .iter()
+            .position(|byte| *byte == needle)
+            .map(|index| (&bytes[..index], &bytes[index + 1..]))
+    }
     let mut entries = Vec::new();
+    let mut seen_names: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
     let mut rest = out;
     while !rest.is_empty() {
-        let Some((record, after_nul)) = rest.split_once('\0') else {
+        let Some((record, after_nul)) = split_once(rest, 0) else {
             return Err(malformed());
         };
-        let Some((meta, name)) = record.split_once('\t') else {
+        let Some((meta, raw_name)) = split_once(record, b'\t') else {
             return Err(malformed());
         };
+        // Distinct raw names decoding to one spelling refuse
+        // here, before any map keyed by the decoded name can
+        // drop one of them; conflict stages repeat the same
+        // raw name and pass.
+        let name = decoded_git_name(&mut seen_names, raw_name, "git ls-files")?;
+        let meta = String::from_utf8_lossy(meta);
         let mut parts = meta.split_whitespace();
         let Some(mode) = parts.next() else {
             return Err(malformed());
@@ -3482,24 +3527,26 @@ fn parse_ls_files_debug_output(out: &str) -> Result<Vec<RawIndexEntry>, GeectlEr
         let mut flags: Option<u32> = None;
         let mut debug = after_nul;
         loop {
-            let Some((line, next)) = debug.split_once('\n') else {
+            let Some((line, next)) = split_once(debug, b'\n') else {
                 if debug.is_empty() {
                     break;
                 }
                 // The output ends without a trailing newline: the
                 // last line is still a debug line.
-                if !debug.starts_with(' ') {
+                if !debug.starts_with(b" ") {
                     return Err(malformed());
                 }
-                if let Some(hex) = debug.split("flags: ").nth(1) {
+                let line = String::from_utf8_lossy(debug);
+                if let Some(hex) = line.split("flags: ").nth(1) {
                     flags = Some(u32::from_str_radix(hex.trim(), 16).map_err(|_| malformed())?);
                 }
-                debug = "";
+                debug = b"";
                 break;
             };
-            if !line.starts_with(' ') {
+            if !line.starts_with(b" ") {
                 break;
             }
+            let line = String::from_utf8_lossy(line);
             if let Some(hex) = line.split("flags: ").nth(1) {
                 flags = Some(u32::from_str_radix(hex.trim(), 16).map_err(|_| malformed())?);
             }
@@ -3509,7 +3556,7 @@ fn parse_ls_files_debug_output(out: &str) -> Result<Vec<RawIndexEntry>, GeectlEr
             return Err(malformed());
         };
         entries.push(RawIndexEntry {
-            name: name.to_string(),
+            name,
             mode: mode.to_string(),
             sha: sha.to_string(),
             stage: stage.to_string(),
@@ -3526,7 +3573,7 @@ fn parse_ls_files_debug_output(out: &str) -> Result<Vec<RawIndexEntry>, GeectlEr
 /// plain `-s` line cannot tell a placeholder from a genuinely
 /// staged empty file.
 fn ls_files_raw_entries(wc: &WorkingCopy) -> Result<Vec<RawIndexEntry>, GeectlError> {
-    let out = git(&wc.root, "ls-files", &["-s", "-z", "--debug"], &[])?;
+    let out = git_bytes(&wc.root, "ls-files", &["-s", "-z", "--debug"], &[])?;
     parse_ls_files_debug_output(&out)
 }
 
@@ -3562,7 +3609,21 @@ fn ls_files_index(
         if entry.intent_to_add {
             continue;
         }
-        entries.insert(entry.name, (entry.mode, entry.sha));
+        // A second stage-zero entry under one decoded name
+        // would overwrite the first in this map; refuse
+        // instead of judging whichever copy came last.
+        if entries
+            .insert(entry.name.clone(), (entry.mode, entry.sha))
+            .is_some()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                format!(
+                    "git ls-files names collide as {}: duplicate index entries decode to one name",
+                    entry.name
+                ),
+            ));
+        }
     }
     if !conflicted.is_empty() {
         conflicted.sort();
@@ -7412,7 +7473,11 @@ pub fn status(wc: &WorkingCopy) -> Result<Vec<StatusEntry>, GeectlError> {
     })?;
     // One map for the merged `XY` pair per path (a linear
     // find per entry is O(n^2) on a large checkout), one set
-    // for the entries already reported.
+    // for the entries already reported. Distinct non-UTF-8
+    // names decoding to one spelling merge into one reported
+    // entry here — reporting only: the commit path refuses
+    // the collision at the index parse, before anything is
+    // sent.
     let mut codes: std::collections::HashMap<String, (char, char)> =
         std::collections::HashMap::new();
     let put = |path: String,
@@ -23630,7 +23695,7 @@ mod tests {
         // The placeholder and the genuinely staged empty file
         // share mode and blob -- only the flag tells them apart.
         let out = "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tdraft\0  ctime: 0:0\n  mtime: 0:0\n  dev: 0\tino: 0\n  uid: 0\tgid: 0\n  size: 0\tflags: 20004000\n100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tempty\0  ctime: 1:2\n  mtime: 3:4\n  dev: 5\tino: 6\n  uid: 7\tgid: 8\n  size: 0\tflags: 0\n";
-        let entries = parse_ls_files_debug_output(out).unwrap();
+        let entries = parse_ls_files_debug_output(out.as_bytes()).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].name, "draft");
         assert!(entries[0].intent_to_add);
@@ -23639,7 +23704,7 @@ mod tests {
         assert_eq!(entries[1].sha, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
         // A missing flags line fails hard instead of guessing.
         let broken = "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tdraft\0  ctime: 0:0\n";
-        assert!(parse_ls_files_debug_output(broken).is_err());
+        assert!(parse_ls_files_debug_output(broken.as_bytes()).is_err());
     }
 
     #[test]
@@ -23679,6 +23744,66 @@ mod tests {
             index_diff_names(&index, &tree),
             vec!["a.spec".to_string(), "empty".to_string()]
         );
+        let _ = dir;
+    }
+
+    #[test]
+    fn parse_ls_files_debug_output_refuses_lossy_name_collisions() {
+        // Two distinct non-UTF-8 names decoding to one lossy
+        // spelling refuse at parse, before the index map can
+        // keep one blob and drop the other. The same raw name
+        // at conflict stages is one name and parses.
+        let sha = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let record = |raw: &[u8], stage: u8| -> Vec<u8> {
+            let mut out = format!("100644 {sha} {stage}\t").into_bytes();
+            out.extend_from_slice(raw);
+            out.push(0);
+            out.extend_from_slice(b"  size: 0\tflags: 0\n");
+            out
+        };
+        let mut colliding = record(b"bad\xff.spec", b'0');
+        colliding.extend(record(b"bad\xfe.spec", b'0'));
+        let err = match parse_ls_files_debug_output(&colliding) {
+            Ok(_) => panic!("colliding names must refuse"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("collide"), "{err}");
+        let mut stages = record(b"bad\xff.spec", b'1');
+        stages.extend(record(b"bad\xff.spec", b'2'));
+        assert_eq!(parse_ls_files_debug_output(&stages).unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ls_files_index_and_ls_tree_refuse_lossy_name_collisions() {
+        // Distinct non-UTF-8 index names decoding to one
+        // spelling: the index map and the tree read both
+        // refuse instead of leaving one blob for validation.
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = TempDirGuard::new("index-lossy-collision");
+        init_repo(&dir.path);
+        write_file(&dir.path, "a.spec", "Name: a v1\n");
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        let sha = git(&wc.root, "hash-object", &["-w", "a.spec"], &[]).unwrap();
+        let sha = sha.trim();
+        for raw in [b"bad\xff.spec".as_slice(), b"bad\xfe.spec".as_slice()] {
+            let mut arg = format!("100644,{sha},").into_bytes();
+            arg.extend_from_slice(raw);
+            let status = crate::env::command("git")
+                .arg("-C")
+                .arg(&dir.path)
+                .args(["update-index", "--add", "--cacheinfo"])
+                .arg(std::ffi::OsStr::from_bytes(&arg))
+                .status()
+                .unwrap();
+            assert!(status.success(), "update-index setup");
+        }
+        let err = ls_files_index(&wc).unwrap_err();
+        assert!(err.to_string().contains("collide"), "{err}");
+        let tree = git(&wc.root, "write-tree", &[], &[]).unwrap();
+        let err = ls_tree_entries(&wc.root, tree.trim()).unwrap_err();
+        assert!(err.to_string().contains("collide"), "{err}");
         let _ = dir;
     }
 
