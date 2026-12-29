@@ -84,25 +84,6 @@ pub fn read_source_package(path: &Path) -> Result<SourcePackage, GeectlError> {
         .get_name()
         .map_err(|e| invalid(format!("source RPM has no package name: {e}")))?
         .to_string();
-    let report = package
-        .check_digests()
-        .map_err(|e| invalid(format!("cannot verify the source RPM digests: {e}")))?;
-    // The uncompressed-payload (alt) digests are not checked:
-    // the rpm crate computes them over the compressed payload,
-    // so they mismatch on well-formed packages.
-    let statuses = [
-        &report.header_sha1,
-        &report.header_sha256,
-        &report.header_sha3_256,
-        &report.payload_sha256,
-        &report.payload_sha512,
-        &report.payload_sha3_256,
-    ];
-    if statuses.iter().any(|status| status.is_mismatch()) {
-        return Err(invalid(
-            "source RPM digest mismatch: the payload does not match its header".to_string(),
-        ));
-    }
     // Bound count and total size from the header before any
     // payload content is decompressed into memory.
     let header_entries = package
@@ -122,6 +103,47 @@ pub fn read_source_package(path: &Path) -> Result<SourcePackage, GeectlError> {
         return Err(invalid(format!(
             "source RPM payload is larger than {MAX_SRPM_BYTES} bytes"
         )));
+    }
+    // Payload claims before extraction: the crate's streaming
+    // reader allocates from a legacy cpio entry's claimed name
+    // size before checking it, so the shared claim scan judges
+    // entry names and claimed content against the source
+    // bounds first. Source file names are flat and short; the
+    // path bound is the cpio name bound, not a name policy.
+    let compressor = package
+        .metadata
+        .get_payload_compressor()
+        .map_err(|e| invalid(format!("cannot read the source RPM payload: {e}")))?;
+    let payload_sizes = crate::rpm::rpm_payload_sizes(&package.metadata, &header_entries);
+    let (_, payload_claims) = crate::rpm::validate_rpm_payload_claims(
+        &package.payload,
+        0,
+        compressor,
+        &payload_sizes,
+        &crate::rpm::RpmPayloadClaimBounds {
+            max_payload_bytes: MAX_SRPM_BYTES,
+            max_path_bytes: 4096,
+        },
+    );
+    payload_claims.map_err(|error| invalid(error.to_string()))?;
+    let report = package
+        .check_digests()
+        .map_err(|e| invalid(format!("cannot verify the source RPM digests: {e}")))?;
+    // The uncompressed-payload (alt) digests are not checked:
+    // the rpm crate computes them over the compressed payload,
+    // so they mismatch on well-formed packages.
+    let statuses = [
+        &report.header_sha1,
+        &report.header_sha256,
+        &report.header_sha3_256,
+        &report.payload_sha256,
+        &report.payload_sha512,
+        &report.payload_sha3_256,
+    ];
+    if statuses.iter().any(|status| status.is_mismatch()) {
+        return Err(invalid(
+            "source RPM digest mismatch: the payload does not match its header".to_string(),
+        ));
     }
     let summary = package.metadata.get_summary().ok().map(str::to_string);
     let description = package.metadata.get_description().ok().map(str::to_string);
@@ -686,6 +708,38 @@ mod tests {
             let path = build_srpm(&dir, &files);
             assert!(read_source_package(&path).is_err(), "{files:?}");
         }
+    }
+
+    #[test]
+    fn read_source_package_refuses_a_legacy_cpio_name_claim() {
+        // A legacy cpio entry claiming a 1 GiB name refuses in
+        // the payload claim scan, before the streaming reader
+        // allocates from the claim. The scan runs before digest
+        // verification, so the patched payload reports the claim,
+        // not the digest it also breaks.
+        let mut builder = rpm::PackageBuilder::new("foo", "1.0", "MIT", "src", "Foo summary");
+        builder.using_config(rpm::BuildConfig::v4().compression(rpm::CompressionType::None));
+        builder
+            .with_file_contents(b"Name: foo\n".to_vec(), rpm::FileOptions::new("./foo.spec"))
+            .unwrap();
+        let package = builder.build().unwrap();
+        let mut bytes = Vec::new();
+        package.write(&mut bytes).unwrap();
+        let payload = bytes
+            .windows(6)
+            .position(|window| window == b"07070X" || window == b"070701")
+            .expect("cpio magic");
+        bytes.truncate(payload);
+        bytes.extend_from_slice(b"070701");
+        for field in [1u32, 0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x4000_0000, 0] {
+            bytes.extend_from_slice(format!("{field:08x}").as_bytes());
+        }
+        let error = read_raw(&bytes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("entry name claims"),
+            "got: {error}"
+        );
     }
 
     /// Write raw RPM bytes to a file and read them through

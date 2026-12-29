@@ -1206,6 +1206,7 @@ version = "0.5.8"
 dependencies = [
  "argon2",
  "base64",
+ "bzip2",
  "caseless",
  "clap",
  "clap_complete",
@@ -1218,6 +1219,7 @@ dependencies = [
  "gix-url",
  "html2text",
  "libc",
+ "liblzma",
  "log",
  "md5",
  "opensuse-source-validator",

@@ -67,6 +67,12 @@ opensuse-source-validator = { version = "0.5.8", path = "crates/opensuse-source-
 # PHC string form and RNG are not needed, only the raw KDF.
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 base64 = "0.23"
+# Payload-claim scan decompressors (see `validate_rpm_payload_claims`
+# in `src/rpm.rs`): legacy cpio entry claims are scanned through the
+# decompressor before the streaming reader allocates from a claimed
+# entry name size. Same crates the `rpm` crate already pulls for its
+# compression features, no new transitive crate.
+bzip2 = "0.6"
 # Unicode case folding for file-name collision checks: lowercase
 # is not case folding (final sigma, long s, micro sign fold to
 # spellings lowercase keeps apart), and a case-insensitive
@@ -92,6 +98,7 @@ gix-url = "0.41.0"
 # `cargo deny check` is clean for this tree.
 html2text = "0.17"
 libc = "0.2"
+liblzma = "0.4"
 log = "0.4"
 md5 = "0.8"
 percent-encoding = "2.3"
