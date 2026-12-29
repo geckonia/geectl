@@ -1943,7 +1943,12 @@ pub struct PoolResolution {
 /// A maintained component project a Leap package is recorded in:
 /// the OBS project naming which codestream maintains it. Parsed
 /// from the project name the maintained set records; an unknown
-/// project is refused, never guessed to a branch.
+/// project is refused, never guessed to a branch. The variants
+/// are public, so a caller can construct one directly with an
+/// arbitrary version string — the `<major>.<minor>` version
+/// shape is therefore enforced again where the component is
+/// used ([`PoolComponent::branch`], and through it
+/// `pool_resolve_components`), never trusted from construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolComponent {
     /// `openSUSE:Leap:<version>` — tracks the `leap-<version>`
@@ -1964,46 +1969,82 @@ impl PoolComponent {
     /// bare release or branch name) is `InvalidInput` naming the
     /// accepted forms.
     pub fn parse(project: &str) -> Result<Self, GeectlError> {
-        let version = |v: &str| -> Option<String> {
-            let mut parts = v.split('.');
-            let major = parts.next()?;
-            let minor = parts.next()?;
-            if parts.next().is_some()
-                || major.is_empty()
-                || minor.is_empty()
-                || !major.bytes().all(|b| b.is_ascii_digit())
-                || !minor.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-            Some(v.to_string())
-        };
         let parsed = if let Some(v) = project.strip_prefix("openSUSE:Leap:") {
-            version(v).map(Self::Leap)
+            Self::Leap(v.to_string())
         } else if let Some(v) = project.strip_prefix("openSUSE:Backports:SLE-") {
-            version(v).map(Self::Backports)
+            Self::Backports(v.to_string())
         } else if let Some(v) = project.strip_prefix("SUSE:SLFO:") {
-            version(v).map(Self::Slfo)
+            Self::Slfo(v.to_string())
         } else {
-            None
+            return Err(Self::unknown_component(project));
         };
-        parsed.ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "unknown maintained component {project:?}: expected openSUSE:Leap:<version>, openSUSE:Backports:SLE-<version>, or SUSE:SLFO:<version>"
-                ),
-            )
-        })
+        // The version shape is the same constraint `branch`
+        // enforces for directly constructed components.
+        parsed
+            .branch()
+            .map(|_| parsed)
+            .map_err(|_| Self::unknown_component(project))
+    }
+
+    fn unknown_component(project: &str) -> GeectlError {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "unknown maintained component {project:?}: expected openSUSE:Leap:<version>, openSUSE:Backports:SLE-<version>, or SUSE:SLFO:<version>"
+            ),
+        )
+    }
+
+    /// The maintained component project name this component
+    /// records, for error messages naming the component as the
+    /// caller supplied it.
+    fn project(&self) -> String {
+        match self {
+            Self::Leap(v) => format!("openSUSE:Leap:{v}"),
+            Self::Backports(v) => format!("openSUSE:Backports:SLE-{v}"),
+            Self::Slfo(v) => format!("SUSE:SLFO:{v}"),
+        }
     }
 
     /// The pool branch this component's packages live on.
-    pub fn branch(&self) -> String {
-        match self {
-            Self::Leap(v) | Self::Backports(v) => format!("leap-{v}"),
-            Self::Slfo(v) => format!("slfo-{v}"),
+    /// `InvalidInput` when the version is not `<major>.<minor>`
+    /// digits: a directly constructed component
+    /// (`PoolComponent::Leap("foo".into())`) must not name the
+    /// feature branch `leap-foo` as a maintained target, so the
+    /// constraint `parse` applies is re-enforced here, at the
+    /// public boundary every resolution goes through.
+    pub fn branch(&self) -> Result<String, GeectlError> {
+        let (prefix, version) = match self {
+            Self::Leap(v) | Self::Backports(v) => ("leap", v),
+            Self::Slfo(v) => ("slfo", v),
+        };
+        if !is_pool_component_version(version) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid maintained component {:?}: version must be <major>.<minor>",
+                    self.project()
+                ),
+            ));
         }
+        Ok(format!("{prefix}-{version}"))
     }
+}
+
+/// True when `version` is a maintained component version:
+/// `<major>.<minor>`, both ASCII digits, nothing else. The one
+/// shape `PoolComponent::parse` accepts and
+/// `PoolComponent::branch` re-enforces for directly constructed
+/// components.
+fn is_pool_component_version(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !major.is_empty()
+        && !minor.is_empty()
+        && major.bytes().all(|b| b.is_ascii_digit())
+        && minor.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The pool branch a release lives on. Leap releases map to their
@@ -2043,15 +2084,21 @@ pub(crate) fn pool_branch_for_release(release: &str) -> Result<String, GeectlErr
     }
 }
 
-/// True when `branch` is a release branch: a codestream branch
-/// (`slfo-*` with a real suffix, or `factory`). The same notion of
-/// "codestream branch" `pool_branch_for_release` accepts as its own
-/// branch — a Leap release's codestream (`slfo-1.2` for leap-16.0,
-/// `slfo-1.3` for leap-16.1) is one, and so is any future codestream.
-/// The bare `slfo-` prefix names no codestream and is not a release
-/// branch. A default branch (`main`, `master`) or a feature branch
-/// is not a release branch: it is not a product, so it does not
-/// block deletion.
+/// True when `branch` is a release branch the pool-repo
+/// deletion guard protects: a codestream branch (`slfo-*` with a
+/// real suffix, or `factory`), or a Leap/Backports maintained
+/// branch (`leap-<major>.<minor>`, e.g. `leap-16.0` — the branch
+/// Backports-only and Leap-component packages live on). The
+/// Leap/Backports shape is deliberately wider than the branches
+/// `pool_branch_for_release` accepts unchanged: that lookup maps
+/// a Leap release to its codestream (`leap-16.0` to `slfo-1.2`),
+/// but the `leap-16.0` branch itself still carries shipped
+/// packages, so deleting its repo must be refused all the same.
+/// The bare `slfo-` / `leap-` prefixes name no release, and a
+/// feature branch (`leap-foo`) is not a release branch: the
+/// version shape is required. A default branch (`main`,
+/// `master`) is not a release branch either: it is not a
+/// product, so it does not block deletion.
 pub(crate) fn is_release_branch(branch: &str) -> bool {
     if branch == "factory" || (branch.starts_with("slfo-") && branch != "slfo-") {
         return true;
@@ -3992,7 +4039,12 @@ impl<'a> GiteaClient<'a> {
     /// (`InvalidInput` naming them) — filing must not guess which
     /// branch a maintenance update targets. Components resolving
     /// to the same branch (Leap + Backports of one release)
-    /// resolve once. An empty component list is refused.
+    /// resolve once. An empty component list is refused, and so
+    /// is a component whose version is not `<major>.<minor>`
+    /// (direct construction bypasses
+    /// [`PoolComponent::parse`]) — refused before any branch
+    /// lookup, so a matching feature branch cannot turn it into
+    /// a maintained target.
     pub fn pool_resolve_components(
         &self,
         package: &str,
@@ -4000,7 +4052,7 @@ impl<'a> GiteaClient<'a> {
     ) -> Result<PoolResolution, GeectlError> {
         let mut branches: Vec<String> = Vec::new();
         for component in components {
-            let branch = component.branch();
+            let branch = component.branch()?;
             if !branches.contains(&branch) {
                 branches.push(branch);
             }
@@ -11313,15 +11365,22 @@ mod tests {
         assert_eq!(
             PoolComponent::parse("openSUSE:Backports:SLE-16.0")
                 .unwrap()
-                .branch(),
+                .branch()
+                .unwrap(),
             "leap-16.0"
         );
         assert_eq!(
-            PoolComponent::parse("openSUSE:Leap:16.0").unwrap().branch(),
+            PoolComponent::parse("openSUSE:Leap:16.0")
+                .unwrap()
+                .branch()
+                .unwrap(),
             "leap-16.0"
         );
         assert_eq!(
-            PoolComponent::parse("SUSE:SLFO:1.2").unwrap().branch(),
+            PoolComponent::parse("SUSE:SLFO:1.2")
+                .unwrap()
+                .branch()
+                .unwrap(),
             "slfo-1.2"
         );
         for bad in [
@@ -11400,6 +11459,42 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn pool_resolve_components_directly_constructed_invalid_version_refuses() {
+        // Direct library construction bypasses `parse`, so
+        // resolution itself must enforce the version shape: a
+        // matching feature branch (`leap-foo` / `slfo-foo`) on the
+        // pool repo must not turn an invalid component into a
+        // maintained target.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        for (component, feature_branch) in [
+            (PoolComponent::Leap("foo".to_string()), "leap-foo"),
+            (PoolComponent::Backports("foo".to_string()), "leap-foo"),
+            (PoolComponent::Slfo("foo".to_string()), "slfo-foo"),
+            (PoolComponent::Leap(String::new()), "leap-"),
+            (PoolComponent::Backports("16".to_string()), "leap-16"),
+            (PoolComponent::Slfo("1.2.3".to_string()), "slfo-1.2.3"),
+        ] {
+            let http = FakeHttp::new().with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50",
+                &branch_list_json(&[branch_json(feature_branch, sha, "sync", false)]),
+            );
+            assert_eq!(
+                component.branch().unwrap_err().kind(),
+                ErrorKind::InvalidInput,
+                "{feature_branch}"
+            );
+            let err = client(&http)
+                .pool_resolve_components("systemd", &[component])
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidInput,
+                "{feature_branch}: {err}"
+            );
+        }
     }
 
     #[test]
