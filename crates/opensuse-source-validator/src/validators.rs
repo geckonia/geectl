@@ -1309,7 +1309,11 @@ fn is_signature_file(name: &str) -> bool {
 /// against and a keyring with no signature file verify
 /// nothing, where stock only warns about the first and
 /// says nothing about the second; neither half present is
-/// an unsigned package and is not judged here. The signing
+/// an unsigned package and is not judged here. The missing
+/// half is a listing fact: it refuses even when the
+/// present half's bytes are unread or its shape is
+/// unclassified, while a half already refusing on its own
+/// shape reports that refusal alone. The signing
 /// component must also be valid at the signature's creation
 /// time on the shallow expected surface: not revoked, and
 /// carrying the sign key flag in a verified self-signature
@@ -1419,6 +1423,21 @@ fn compute_byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutco
         && matches!(outcome, ByteOutcome::Unjudged(_))
     {
         *outcome = ByteOutcome::Findings(vec![keyring_without_signature(name)]);
+    }
+    // A signature with no keyring refuses on the listing
+    // alone, even when the signature outcome is unjudged
+    // (bytes the view does not carry, or a shape this
+    // check cannot classify): the missing half needs no
+    // bytes to judge. Every signature half refuses, like
+    // every judged signature does; a signature already
+    // refusing on its own shape reports that refusal
+    // alone.
+    if signatures.keyrings.is_empty() {
+        for (name, outcome) in outcomes.iter_mut() {
+            if is_signature_file(name) && matches!(outcome, ByteOutcome::Unjudged(_)) {
+                *outcome = ByteOutcome::Findings(vec![signature_without_keyring(name)]);
+            }
+        }
     }
     outcomes
 }
@@ -2317,10 +2336,7 @@ impl SignatureContext {
             _ => {}
         }
         if self.keyrings.is_empty() {
-            return ByteOutcome::Findings(vec![Finding::error(
-                "signature-without-keyring",
-                format!("signature file {name} has no keyring to verify against"),
-            )]);
+            return ByteOutcome::Findings(vec![signature_without_keyring(name)]);
         }
         if has_suffix_ci(name, ".minisig") {
             return self.judge_minisig(name, bytes, package);
@@ -2566,6 +2582,15 @@ enum VerifyOutcome {
     Verified,
     VerifiedExpiredKey,
     Failed,
+}
+
+/// The missing-keyring refusal for a signature with no
+/// keyring file in the package.
+fn signature_without_keyring(name: &str) -> Finding {
+    Finding::error(
+        "signature-without-keyring",
+        format!("signature file {name} has no keyring to verify against"),
+    )
 }
 
 /// The missing-signature refusal for a keyring with no
@@ -20983,8 +21008,18 @@ mod byte_content_tests {
             rules(&[("foo.keyring", b"\x99\x01\x02binary")]),
             ["keyring-unparsable"]
         );
-        // A binary .asc is unjudged, never a silent pass.
-        assert_eq!(skipped(&[("src.tar.gz.asc", b"\x89\x01\x02")]).len(), 1);
+        // A binary .asc beside a keyring is unjudged, never
+        // a silent pass; without the keyring the missing
+        // half refuses instead (see
+        // keyring_count_and_pair_absence_refuse).
+        assert_eq!(
+            skipped(&[
+                ("src.tar.gz.asc", b"\x89\x01\x02".as_slice()),
+                ("foo.keyring", ED_KEYRING),
+            ])
+            .len(),
+            1
+        );
     }
 
     #[test]
@@ -21147,22 +21182,26 @@ mod byte_content_tests {
             );
         }
 
-        // Complete blocks of unclassified types report unjudged:
-        // the shape closes, but a message is not a signature.
-        // A private key block refuses as private key material
-        // instead (see private_key_material_refuses).
+        // Complete blocks of unclassified types beside a
+        // keyring report unjudged: the shape closes, but a
+        // message is not a signature. Without the keyring
+        // the missing half refuses instead (see
+        // keyring_count_and_pair_absence_refuse). A private
+        // key block refuses as private key material instead
+        // (see private_key_material_refuses).
         let unjudged: Vec<(&str, Vec<u8>)> = vec![(
             "src.tar.gz.asc",
             b"-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----\n".to_vec(),
         )];
         for (name, bytes) in &unjudged {
+            let files: [(&str, &[u8]); 2] = [(name, bytes), ("foo.keyring", ED_KEYRING)];
             assert!(
-                rules(&[(name, bytes)]).is_empty(),
+                rules(&files).is_empty(),
                 "{name}: {}",
                 String::from_utf8_lossy(bytes)
             );
             assert_eq!(
-                skipped(&[(name, bytes)]).len(),
+                skipped(&files).len(),
                 1,
                 "{name}: {}",
                 String::from_utf8_lossy(bytes)
@@ -21764,6 +21803,62 @@ mod byte_content_tests {
         assert_eq!(
             rules(&[("foo.keyring", message)]),
             ["keyring-without-signature"]
+        );
+        // The mirror half: a signature with no keyring
+        // refuses on the listing alone, even when the
+        // signature outcome is unjudged — bytes the view
+        // does not carry, a complete block of a type this
+        // check does not classify, or an `.asc` carrying no
+        // armor at all. The signature name is half a pair
+        // whatever its bytes turn out to carry.
+        let view = EffectivePackage::new(vec![
+            ("src.tar.gz".to_string(), String::new()),
+            ("src.tar.gz.asc".to_string(), String::new()),
+        ]);
+        let findings = ByteContentValidator.validate(&view, None, ValidationCtx::default());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert_eq!(findings[0].rule, "signature-without-keyring");
+        assert!(
+            ByteContentValidator
+                .skipped(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+        for bytes in [message, b"\x89\x01\x02".as_slice()] {
+            let files = [("src.tar.gz.asc", bytes)];
+            assert_eq!(rules(&files), ["signature-without-keyring"]);
+            assert!(skipped(&files).is_empty());
+        }
+        // Every signature half refuses, not only the first:
+        // a judged signature beside an unjudged one reports
+        // the missing keyring for both.
+        let files = [
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("other.tar.gz.asc", message),
+        ];
+        assert_eq!(
+            rules(&files),
+            ["signature-without-keyring", "signature-without-keyring"]
+        );
+        assert!(skipped(&files).is_empty());
+        // A signature already refusing on its own shape
+        // reports that refusal alone, not the missing
+        // keyring beside it.
+        assert_eq!(rules(&[("src.tar.gz.asc", b"")]), ["signature-empty"]);
+        assert_eq!(
+            rules(&[(
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP SIGNATURE-----\nabc\n".as_slice()
+            )]),
+            ["signature-truncated"]
+        );
+        assert_eq!(
+            rules(&[(
+                "src.tar.gz.asc",
+                b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----\n"
+                    .as_slice()
+            )]),
+            ["private-key-material"]
         );
         // A signature for a file not in the package refuses.
         let files = [("src.tar.gz.asc", ED_SIG_ASC), ("foo.keyring", ED_KEYRING)];
