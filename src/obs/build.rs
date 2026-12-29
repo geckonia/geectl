@@ -10,6 +10,9 @@ use super::WipeBinariesOptions;
 use super::WipeCode;
 use super::common::malformed_xml_document;
 use super::common::open_xml_document;
+use super::common::refuse_duplicate_meta_flag_elements;
+use super::common::refuse_duplicate_meta_flag_elements_in_rendered;
+use super::parse_status_code;
 use super::parse_status_ok;
 use super::remote::is_md5;
 use super::single_element_text;
@@ -5043,10 +5046,20 @@ impl<'a> ObsClient<'a> {
         let (mut raw, mut doc) = self.read_project_meta_doc(project)?;
         let mut attempts = 0;
         loop {
+            // Judged on the fetched document, before the edit
+            // can collapse a duplicated flag element into
+            // one: a changed write carrying either copy into
+            // the PUT refuses, a no-change edit writes
+            // nothing and is not refused for it.
+            let duplicate = refuse_duplicate_meta_flag_elements(&doc).err();
             let changed = edit(&mut doc, attempts)?;
             if !changed {
                 return Ok(false);
             }
+            if let Some(err) = duplicate {
+                return Err(err);
+            }
+            refuse_duplicate_meta_flag_elements(&doc)?;
             let (fresh_raw, fresh_doc) = self.read_project_meta_doc(project)?;
             if fresh_raw == raw {
                 self.put_project_meta(project, &doc.render())?;
@@ -5096,9 +5109,24 @@ impl<'a> ObsClient<'a> {
 
     /// PUT the project meta of `project` back to the server, and fail
     /// closed when the server does not answer `<status code="ok"/>`.
+    /// A duplicated flag element refuses before the PUT. The
+    /// outcome rides as data, on `put_meta_doc`'s terms: a
+    /// non-ok status document definitively did not apply, a
+    /// body that is not a status document and an ambiguous
+    /// transport failure may have landed.
     fn put_project_meta(&self, project: &str, rendered: &str) -> Result<(), GeectlError> {
+        refuse_duplicate_meta_flag_elements_in_rendered(rendered)?;
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
-        let body = self.http.put(&url, rendered, &self.credentials)?;
+        let body = self
+            .http
+            .put(&url, rendered, &self.credentials)
+            .map_err(|err| {
+                if err.is_ambiguous_mutation_failure() {
+                    err.with_may_have_applied()
+                } else {
+                    err
+                }
+            })?;
         if parse_status_ok(&body) {
             Ok(())
         } else {
@@ -5108,12 +5136,17 @@ impl<'a> ObsClient<'a> {
             } else {
                 preview.as_str()
             };
-            Err(GeectlError::new(
+            let err = GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
                     "unexpected OBS project meta response for project {project}; received: {received}"
                 ),
-            ))
+            );
+            Err(if parse_status_code(&body).is_some() {
+                err.with_definitively_not_applied()
+            } else {
+                err.with_may_have_applied()
+            })
         }
     }
 }
@@ -15972,6 +16005,46 @@ mod tests {
                 )
             ]
         );
+    }
+
+    #[test]
+    fn add_repository_refuses_a_duplicate_flag_element() {
+        // A duplicated publish element must not ride into
+        // the project meta PUT, nor be silently collapsed
+        // by the publish-disable edit.
+        let meta = PROJECT_META.replace(
+            "</project>",
+            "<publish><disable/></publish><publish><enable/></publish></project>",
+        );
+        for disable_publish in [false, true] {
+            let http = FakeHttp::new()
+                .with_get("https://api.opensuse.org/source/test:factory/_meta", &meta)
+                .with_put(
+                    "https://api.opensuse.org/source/test:factory/_meta",
+                    "<status code=\"ok\" />",
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .add_repository(
+                    "test:factory",
+                    &new_repo(),
+                    disable_publish,
+                    &DryRun::new(false),
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate <publish>"),
+                "disable_publish={disable_publish}: {err}"
+            );
+            assert!(
+                !err.is_ambiguous_mutation_failure(),
+                "disable_publish={disable_publish}: {err}"
+            );
+            assert!(
+                http.put_calls().is_empty(),
+                "disable_publish={disable_publish}"
+            );
+        }
     }
 
     #[test]

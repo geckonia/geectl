@@ -7,11 +7,14 @@ use super::PackageMeta;
 use super::ProjectMeta;
 use super::Repository;
 use super::RoleGrant;
+use super::common::refuse_duplicate_meta_flag_elements;
+use super::common::refuse_duplicate_meta_flag_elements_in_rendered;
 use super::elements;
 use super::has_url_scheme;
 use super::maintenance::refuse_devel_project_target;
 use super::parse_package_meta;
 use super::parse_project_meta;
+use super::parse_status_code;
 use super::parse_status_ok;
 use super::repository_element;
 use super::tag_attr;
@@ -1725,7 +1728,12 @@ impl<'a> ObsClient<'a> {
         // No change, no PUT: writing the meta that is already there
         // writes nothing. The comparison is on the parsed documents,
         // so a prolog in the fetched meta does not read as a change.
+        // A changed write must not carry a duplicated flag
+        // element into the PUT.
         let changed = doc != before;
+        if changed {
+            refuse_duplicate_meta_flag_elements(&doc)?;
+        }
         Ok((doc, changed))
     }
 
@@ -1960,6 +1968,7 @@ impl<'a> ObsClient<'a> {
         desired: &XmlDoc,
         what: &str,
     ) -> Result<bool, GeectlError> {
+        refuse_duplicate_meta_flag_elements(desired)?;
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
         let Some(snapshot) = snapshot else {
             match self.http.get_with(&url, &self.credentials) {
@@ -2149,7 +2158,12 @@ impl<'a> ObsClient<'a> {
         // No change, no PUT: writing the meta that is already there
         // writes nothing. The comparison is on the parsed documents,
         // so a prolog in the fetched meta does not read as a change.
+        // A changed write must not carry a duplicated flag
+        // element into the PUT.
         let changed = doc != before;
+        if changed {
+            refuse_duplicate_meta_flag_elements(&doc)?;
+        }
         Ok((doc, changed))
     }
 
@@ -2865,8 +2879,23 @@ impl<'a> ObsClient<'a> {
 
     /// PUT a rendered meta document back to the server, and fail
     /// closed when the server does not answer `<status code="ok"/>`.
+    /// A duplicated flag element refuses before the PUT. The
+    /// outcome rides as data: a non-ok status document is the
+    /// server refusing (definitively not applied), a body that
+    /// is not a status document and an ambiguous transport
+    /// failure may have landed.
     fn put_meta_doc(&self, url: &str, rendered: &str, what: &str) -> Result<(), GeectlError> {
-        let body = self.http.put(url, rendered, &self.credentials)?;
+        refuse_duplicate_meta_flag_elements_in_rendered(rendered)?;
+        let body = self
+            .http
+            .put(url, rendered, &self.credentials)
+            .map_err(|err| {
+                if err.is_ambiguous_mutation_failure() {
+                    err.with_may_have_applied()
+                } else {
+                    err
+                }
+            })?;
         if parse_status_ok(&body) {
             Ok(())
         } else {
@@ -2876,10 +2905,15 @@ impl<'a> ObsClient<'a> {
             } else {
                 preview.as_str()
             };
-            Err(GeectlError::new(
+            let err = GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS {what} response; received: {received}"),
-            ))
+            );
+            Err(if parse_status_code(&body).is_some() {
+                err.with_definitively_not_applied()
+            } else {
+                err.with_may_have_applied()
+            })
         }
     }
 }
@@ -5240,6 +5274,78 @@ mod tests {
         assert!(rendered.contains("<scmsync>https://github.com/openSUSE/foo.git</scmsync>"));
         assert!(rendered.contains("<releasename>foo</releasename>"));
         assert!(rendered.contains("<lock><enable/></lock>"));
+    }
+
+    #[test]
+    fn meta_writes_refuse_a_duplicate_flag_element() {
+        // A duplicated publish element in the fetched meta
+        // must not ride into a typed package or project meta
+        // PUT, in dry-run detection or live.
+        let package_meta = PACKAGE_META.replace(
+            "</package>",
+            "<publish><disable/></publish><publish><enable/></publish></package>",
+        );
+        let project_meta = PROJECT_META.replace(
+            "</project>",
+            "<publish><disable/></publish><publish><enable/></publish></project>",
+        );
+        for dry in [false, true] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                    &package_meta,
+                )
+                .with_put(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                    "<status code=\"ok\" />",
+                );
+            let client = project_client(&http);
+            let mut meta = parse_package_meta(PACKAGE_META).unwrap();
+            meta.title = Some("New title".to_string());
+            let err = client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(dry),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate <publish>"),
+                "package dry={dry}: {err}"
+            );
+            assert!(
+                !err.is_ambiguous_mutation_failure(),
+                "package dry={dry}: {err}"
+            );
+            assert!(http.put_calls().is_empty(), "package dry={dry}");
+
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                    &project_meta,
+                )
+                .with_put(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                    "<status code=\"ok\" />",
+                );
+            let client = project_client(&http);
+            let mut meta = parse_project_meta(PROJECT_META).unwrap();
+            meta.title = Some("New title".to_string());
+            let err = client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(dry))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate <publish>"),
+                "project dry={dry}: {err}"
+            );
+            assert!(
+                !err.is_ambiguous_mutation_failure(),
+                "project dry={dry}: {err}"
+            );
+            assert!(http.put_calls().is_empty(), "project dry={dry}");
+        }
     }
 
     #[test]

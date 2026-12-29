@@ -16,6 +16,7 @@ use super::ObsClient;
 use super::RevisionSpec;
 use super::SourceFile;
 use super::common::map_maintenance_permission_denied;
+use super::common::refuse_duplicate_meta_flag_elements;
 use super::is_md5;
 use super::maintenance::{
     devel_write_guard_enabled, refuse_devel_project_target, refuse_maintained_product_target,
@@ -26,6 +27,7 @@ use super::parse_directory_rev;
 use super::parse_linkinfo;
 use super::parse_package_names;
 use super::parse_revision;
+use super::parse_status_code;
 use super::parse_status_invoked;
 use super::parse_status_ok;
 use super::prjconf::rpmcrab_stanza_present;
@@ -643,28 +645,6 @@ struct BranchSourceResolution {
     expected_sources: Vec<(String, String)>,
 }
 
-/// Refuse a package meta carrying a duplicated `build` or
-/// `publish` flag element: duplicated flag elements are
-/// malformed server data, and a meta write must not carry
-/// either copy into the PUT, whichever element the write
-/// edits.
-fn refuse_duplicate_meta_flag_elements(doc: &XmlDoc) -> Result<(), GeectlError> {
-    for element in ["build", "publish"] {
-        let count = doc
-            .child_names()
-            .iter()
-            .filter(|name| **name == element)
-            .count();
-        if count > 1 {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!("unexpected OBS package meta response: duplicate <{element}> in <package>"),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Disable a package-meta flag element (`build`/`publish`)
 /// without dropping its existing arch/repository flags: the
 /// bare `<disable/>` is appended after them, so it wins over
@@ -722,12 +702,28 @@ fn disable_meta_element(doc: &mut XmlDoc, element: &str) -> Result<(), GeectlErr
 
 /// The stopped-at context for a project link-revision set:
 /// earlier packages keep the set revision only when at least
-/// one was set; a failure on the first package set nothing.
-fn set_link_rev_project_stopped_context(project: &str, package: &str, set_count: usize) -> String {
-    if set_count == 0 {
-        format!("stopped at {project}/{package}; no packages were set")
-    } else {
-        format!("stopped at {project}/{package}; earlier packages keep the set revision")
+/// one was set, and an ambiguous `_link` PUT on the package
+/// it stopped at may have set that package too — only a
+/// failure before that PUT, or a definitive refusal of it,
+/// set nothing on the first package.
+fn set_link_rev_project_stopped_context(
+    project: &str,
+    package: &str,
+    set_count: usize,
+    may_have_been_set: bool,
+) -> String {
+    match (set_count, may_have_been_set) {
+        (0, false) => format!("stopped at {project}/{package}; no packages were set"),
+        (0, true) => {
+            format!("stopped at {project}/{package}; its link revision may have been set")
+        }
+        (_, false) => {
+            format!("stopped at {project}/{package}; earlier packages keep the set revision")
+        }
+        (_, true) => format!(
+            "stopped at {project}/{package}; earlier packages keep the set revision, \
+             and its link revision may have been set"
+        ),
     }
 }
 
@@ -2861,7 +2857,58 @@ impl<'a> ObsClient<'a> {
             None => doc.remove_elements("devel"),
         }
         let changed = doc != before;
+        if changed {
+            refuse_duplicate_meta_flag_elements(&doc)?;
+        }
         Ok((doc, changed))
+    }
+
+    /// PUT a `_link` document and judge the answer: success
+    /// is the backend's `<revision>` document. The outcome
+    /// rides as data: an ambiguous transport failure and a
+    /// body that is not a revision or status document may
+    /// have landed, a non-ok status document is the server
+    /// refusing and definitively did not, and a definitive
+    /// transport refusal carries no signal. Callers name
+    /// the partial apply around it; the signal is what
+    /// tells them whether the link may stand.
+    fn put_link_doc(
+        &self,
+        link_url: &str,
+        rendered: &str,
+        project: &str,
+        package: &str,
+    ) -> Result<(), GeectlError> {
+        let body = self
+            .http
+            .put_file(link_url, rendered, &self.credentials)
+            .map_err(|err| {
+                if err.is_ambiguous_mutation_failure() {
+                    err.with_may_have_applied()
+                } else {
+                    err
+                }
+            })?;
+        if parse_revision(&body).is_some() {
+            return Ok(());
+        }
+        let preview = crate::debug::format_body_preview(&body);
+        let received = if preview.is_empty() {
+            "<empty response>"
+        } else {
+            preview.as_str()
+        };
+        let err = GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected OBS link response for package {project}/{package}; received: {received}"
+            ),
+        );
+        Err(if parse_status_code(&body).is_some() {
+            err.with_definitively_not_applied()
+        } else {
+            err.with_may_have_applied()
+        })
     }
 
     /// Link package `source_package` in project `source_project` into
@@ -3155,30 +3202,11 @@ impl<'a> ObsClient<'a> {
         // link, so it is named as may-have-applied, never as
         // not established; only a definitive refusal proves
         // the link was not established.
-        let link_result = self
-            .http
-            .put_file(&link_url, &link, &self.credentials)
-            .and_then(|body| match parse_revision(&body) {
-                Some(_) => Ok(()),
-                None => {
-                    let preview = crate::debug::format_body_preview(&body);
-                    let received = if preview.is_empty() {
-                        "<empty response>"
-                    } else {
-                        preview.as_str()
-                    };
-                    Err(GeectlError::new(
-                        ErrorKind::ServerError,
-                        format!(
-                            "unexpected OBS link response for package {target_project}/{target_package}; received: {received}"
-                        ),
-                    ))
-                }
-            });
+        let link_result = self.put_link_doc(&link_url, &link, target_project, target_package);
         match link_result {
             Ok(()) => Ok(()),
             Err(err) => {
-                let ambiguous = err.is_ambiguous_mutation_failure();
+                let ambiguous = err.may_have_applied();
                 let detail = match (meta_written, ambiguous) {
                     (true, true) => format!(
                         "the meta of {target_project}/{target_package} was already created or changed, and its link may have been established"
@@ -3435,16 +3463,7 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        let body = self
-            .http
-            .put_file(&link_url, &doc.render(), &self.credentials)?;
-        if parse_revision(&body).is_none() {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!("unexpected OBS link response for package {project}/{package}"),
-            ));
-        }
-        Ok(())
+        self.put_link_doc(&link_url, &doc.render(), project, package)
     }
 
     /// Set the revision of the source link in `project`/`package` on
@@ -3475,7 +3494,10 @@ impl<'a> ObsClient<'a> {
     /// unset — and None in dry-run, where nothing is set. Success is
     /// the backend's `<revision>` document on
     /// the `_link` PUT; any other body is a server error, never
-    /// success. A missing link reads as `NotFound` from the
+    /// success — an ambiguous PUT failure may have set the
+    /// revision and carries that signal, a non-ok status
+    /// document definitively did not. A missing link reads
+    /// as `NotFound` from the
     /// `_link` GET, before anything is written; expanding a
     /// broken link reads as the server's 400, propagated.
     /// `bypass` bypasses the opt-in devel-project write guard
@@ -3544,7 +3566,9 @@ impl<'a> ObsClient<'a> {
     /// project frozen at the revisions that were reviewed. The
     /// operation applies per package and may partially apply: a
     /// failure leaves the earlier packages set and is reported
-    /// with the package it stopped at.
+    /// with the package it stopped at; an ambiguous `_link`
+    /// PUT on that package may have set it too, and the
+    /// report says so instead of claiming nothing was set.
     ///
     /// Returns the packages whose links were set, in project
     /// order, with the revision now on each link (or None when
@@ -3684,10 +3708,12 @@ impl<'a> ObsClient<'a> {
                 let rev = self
                     .set_link_rev_with_link(project, &package, revision, &link_body)
                     .map_err(|err| {
+                        let may_have_been_set = err.may_have_applied();
                         err.with_context(set_link_rev_project_stopped_context(
                             project,
                             &package,
                             set.len(),
+                            may_have_been_set,
                         ))
                     })?;
                 set.push((package, rev));
@@ -3710,16 +3736,19 @@ impl<'a> ObsClient<'a> {
                             project,
                             &package,
                             set.len(),
+                            false,
                         )));
                     }
                 };
                 let rev = self
                     .set_link_rev_with_link(project, &package, revision, &link_body)
                     .map_err(|err| {
+                        let may_have_been_set = err.may_have_applied();
                         err.with_context(set_link_rev_project_stopped_context(
                             project,
                             &package,
                             set.len(),
+                            may_have_been_set,
                         ))
                     })?;
                 set.push((package, rev));
@@ -3789,23 +3818,7 @@ impl<'a> ObsClient<'a> {
             &["source", project, package, "_link"],
             &[("comment", comment.as_str())],
         );
-        let body = self
-            .http
-            .put_file(&link_url, &doc.render(), &self.credentials)?;
-        if parse_revision(&body).is_none() {
-            let preview = crate::debug::format_body_preview(&body);
-            let received = if preview.is_empty() {
-                "<empty response>"
-            } else {
-                preview.as_str()
-            };
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected OBS link response for package {project}/{package}; received: {received}"
-                ),
-            ));
-        }
+        self.put_link_doc(&link_url, &doc.render(), project, package)?;
         Ok(new_rev)
     }
 
@@ -4656,6 +4669,115 @@ mod tests {
             "{err}"
         );
         assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_link_rev_project_ambiguous_put_may_have_set_the_package() {
+        // An ambiguous `_link` PUT on the first package may
+        // have set it: the stopped-at context must not claim
+        // no packages were set, and the signal rides along.
+        // The same failure after an earlier package names
+        // both the earlier set and the possible current one.
+        for earlier in [false, true] {
+            let http = FakeHttp::new()
+                .with_maintenance_search_empty("test:target")
+                .with_get(
+                    "https://api.opensuse.org/source/test:target",
+                    "<directory><entry name=\"aaa\"/><entry name=\"bbb\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/test:target/aaa/_link",
+                    "<link project=\"test:factory\" package=\"aaa\" rev=\"1\"/>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/test:target/bbb/_link",
+                    "<link project=\"test:factory\" package=\"bbb\" rev=\"1\"/>",
+                );
+            let http = if earlier {
+                http.with_put(
+                    "https://api.opensuse.org/source/test:target/aaa/_link?comment=Unset%20link%20revision",
+                    "<revision rev=\"2\" vrev=\"1\" srcmd5=\"abc\" />",
+                )
+                .with_put_error_sequence(
+                    "https://api.opensuse.org/source/test:target/bbb/_link?comment=Unset%20link%20revision",
+                    &[ErrorKind::ServerError],
+                )
+            } else {
+                http.with_put_error_sequence(
+                    "https://api.opensuse.org/source/test:target/aaa/_link?comment=Unset%20link%20revision",
+                    &[ErrorKind::ServerError],
+                )
+            };
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .set_link_rev_project(
+                    "test:target",
+                    &LinkRevision::Unset,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert!(err.may_have_applied(), "earlier={earlier}: {err}");
+            assert!(
+                !err.to_string().contains("no packages were set"),
+                "earlier={earlier}: {err}"
+            );
+            assert!(
+                err.to_string().contains("may have been set"),
+                "earlier={earlier}: {err}"
+            );
+            if earlier {
+                assert!(
+                    err.to_string()
+                        .contains("earlier packages keep the set revision"),
+                    "{err}"
+                );
+                assert!(err.to_string().contains("test:target/bbb"), "{err}");
+            } else {
+                assert!(err.to_string().contains("test:target/aaa"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn set_link_rev_put_body_outcome_is_classified() {
+        // A garbage success body may have landed; a non-ok
+        // status document is the server refusing, so the
+        // revision definitively was not set.
+        for (body, may_have) in [
+            ("<html>oops</html>", true),
+            (
+                "<status code=\"error\"><summary>nope</summary></status>",
+                false,
+            ),
+        ] {
+            let http = FakeHttp::new()
+                .with_maintenance_search_empty("test:target")
+                .with_get(
+                    "https://api.opensuse.org/source/test:target/aaa/_link",
+                    "<link project=\"test:factory\" package=\"aaa\" rev=\"1\"/>",
+                )
+                .with_put(
+                    "https://api.opensuse.org/source/test:target/aaa/_link?comment=Unset%20link%20revision",
+                    body,
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .set_link_rev(
+                    "test:target",
+                    "aaa",
+                    &LinkRevision::Unset,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert_eq!(err.may_have_applied(), may_have, "{body}: {err}");
+            assert_eq!(
+                err.is_ambiguous_mutation_failure(),
+                may_have,
+                "{body}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -13279,6 +13401,44 @@ mod tests {
         );
         assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_devel_project_refuses_a_duplicate_flag_element() {
+        // A meta carrying duplicated publish elements must
+        // not ride into the devel PUT, in dry-run detection
+        // or live, and the pre-write refusal is definitive.
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><publish><disable/></publish><publish><enable/></publish></package>";
+        for dry in [false, true] {
+            let http = FakeHttp::new()
+                .with_maintenance_search_empty("test:factory")
+                .with_get(
+                    "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                    meta,
+                )
+                .with_put(
+                    "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                    "<status code=\"ok\" />",
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .set_devel_project(
+                    "test:factory",
+                    "test-pkgA",
+                    Some("test:devel"),
+                    None,
+                    &DryRun::new(dry),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate <publish>"),
+                "dry={dry}: {err}"
+            );
+            assert!(!err.may_have_applied(), "dry={dry}: {err}");
+            assert!(!err.is_ambiguous_mutation_failure(), "dry={dry}: {err}");
+            assert!(http.put_calls().is_empty(), "dry={dry}");
+        }
     }
 
     #[test]
