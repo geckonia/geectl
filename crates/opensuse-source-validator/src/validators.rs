@@ -1272,11 +1272,20 @@ pub fn is_byte_judged_file(name: &str) -> bool {
 /// never to the signature verification judge. Suffixes match
 /// case-insensitively, like the rest of the view.
 fn is_byte_content_file(name: &str) -> bool {
-    [
-        ".patch", ".diff", ".dif", ".zip", ".sig", ".sign", ".asc", ".minisig", ".keyring",
-    ]
-    .iter()
-    .any(|suffix| has_suffix_ci(name, suffix))
+    [".patch", ".diff", ".dif", ".zip", ".keyring"]
+        .iter()
+        .any(|suffix| has_suffix_ci(name, suffix))
+        || is_signature_file(name)
+}
+
+/// Whether a file name is a signature file: a detached
+/// OpenPGP (`.sig`/`.sign`/`.asc`) or minisign (`.minisig`)
+/// signature, matched case-insensitively like the rest of
+/// the view.
+fn is_signature_file(name: &str) -> bool {
+    [".sig", ".sign", ".asc", ".minisig"]
+        .iter()
+        .any(|suffix| has_suffix_ci(name, suffix))
 }
 
 /// The byte-content check: the upstream source validator's
@@ -1284,8 +1293,8 @@ fn is_byte_content_file(name: &str) -> bool {
 /// non-validating patch and encrypted zip, `25-keyring-validate`
 /// signature verification) as typed checks over the bytes the
 /// view carries. Every finding is an error, matching upstream
-/// severity, except a signature with no keyring to verify
-/// against, which warns like upstream. A patch must carry a
+/// severity, except a signature verified by a key already
+/// expired at signing, which warns. A patch must carry a
 /// plausible diff (unified, context, normal, or git
 /// binary/mode/rename form) and a zip's central directory must
 /// show no encrypted entry. Signatures verify in full against
@@ -1295,7 +1304,12 @@ fn is_byte_content_file(name: &str) -> bool {
 /// keyring over the signed file's bytes, a clearsigned `.asc`
 /// must verify over its embedded text, and a signature or
 /// keyring that does not parse, or a signature that does not
-/// verify, refuses — never a silent pass. The signing
+/// verify, refuses — never a silent pass. Half a pair
+/// refuses too: a signature with no keyring to verify
+/// against and a keyring with no signature file verify
+/// nothing, where stock only warns about the first and
+/// says nothing about the second; neither half present is
+/// an unsigned package and is not judged here. The signing
 /// component must also be valid at the signature's creation
 /// time on the shallow expected surface: not revoked, and
 /// carrying the sign key flag in a verified self-signature
@@ -1378,6 +1392,33 @@ fn compute_byte_outcomes(new_files: &EffectivePackage) -> Vec<(String, ByteOutco
                 signatures.keyrings.join(", ")
             ),
         )]);
+    }
+    // A keyring with no signature file refuses on the
+    // listing alone, even when the keyring outcome is
+    // unjudged (bytes the view does not carry, or a shape
+    // this check cannot classify): the missing half needs
+    // no bytes to judge. A keyring already refusing on its
+    // own count, shape, or parse reports that refusal
+    // alone.
+    let keyring_refusal_reported = outcomes.iter().any(|(_, outcome)| {
+        matches!(outcome, ByteOutcome::Findings(findings)
+        if findings.iter().any(|finding| matches!(
+            finding.rule,
+            "keyring-without-signature"
+                | "keyring-multiple"
+                | "keyring-unparsable"
+                | "keyring-empty"
+        )))
+    });
+    if !signatures.keyrings.is_empty()
+        && signatures.signatures.is_empty()
+        && !keyring_refusal_reported
+        && let Some((name, outcome)) = outcomes
+            .iter_mut()
+            .find(|(name, _)| has_suffix_ci(name, ".keyring"))
+        && matches!(outcome, ByteOutcome::Unjudged(_))
+    {
+        *outcome = ByteOutcome::Findings(vec![keyring_without_signature(name)]);
     }
     outcomes
 }
@@ -2140,6 +2181,8 @@ fn judge_zip(name: &str, bytes: &[u8]) -> ByteOutcome {
 struct SignatureContext {
     /// Every `.keyring` file name in the package, in order.
     keyrings: Vec<String>,
+    /// Every signature file name in the package, in order.
+    signatures: Vec<String>,
     /// OpenPGP keys parsed from the keyring bytes (armored
     /// blocks and binary packets, several keys per file).
     pgp_keys: Vec<pgp::composed::SignedPublicKey>,
@@ -2156,6 +2199,12 @@ impl SignatureContext {
             .names()
             .into_iter()
             .filter(|name| has_suffix_ci(name, ".keyring"))
+            .map(str::to_string)
+            .collect();
+        let signatures: Vec<String> = package
+            .names()
+            .into_iter()
+            .filter(|name| is_signature_file(name))
             .map(str::to_string)
             .collect();
         let mut pgp_keys = Vec::new();
@@ -2210,6 +2259,7 @@ impl SignatureContext {
         }
         SignatureContext {
             keyrings,
+            signatures,
             pgp_keys,
             minisign_key,
             keyring_errors,
@@ -2217,11 +2267,13 @@ impl SignatureContext {
     }
 
     /// The keyring rules: empty refuses, more than one keyring
-    /// file refuses (upstream `25-keyring-validate`), and a
-    /// keyring carrying no parseable key refuses. The
-    /// multiple-keyring finding rides on every keyring and
-    /// dedupes to one report, so an unjudged keyring cannot
-    /// suppress the refusal.
+    /// file refuses (upstream `25-keyring-validate`), a
+    /// keyring carrying no parseable key refuses, and an
+    /// otherwise clean keyring with no signature file in
+    /// the package refuses — the pair is incomplete and
+    /// nothing was verified. The multiple-keyring finding
+    /// rides on every keyring and dedupes to one report, so
+    /// an unjudged keyring cannot suppress the refusal.
     fn judge_keyring(&self, name: &str, bytes: &[u8]) -> ByteOutcome {
         match judge_signature_shape(name, bytes) {
             ByteOutcome::Findings(findings) if findings.is_empty() => {}
@@ -2242,16 +2294,20 @@ impl SignatureContext {
                 findings.push(Finding::error("keyring-unparsable", error.clone()));
             }
         }
+        if findings.is_empty() && self.signatures.is_empty() {
+            findings.push(keyring_without_signature(name));
+        }
         ByteOutcome::Findings(findings)
     }
 
     /// The signature rules: shape first (empty and truncated
     /// armor refuse as before), then full verification against
-    /// the keyring. No keyring warns, like upstream; a
-    /// signature whose signed file is absent refuses; signed
-    /// bytes the view does not carry report skipped; a
-    /// signature that does not parse or does not verify
-    /// refuses.
+    /// the keyring. No keyring refuses: an unverifiable
+    /// signature is half a pair, where stock only warns and
+    /// exits clean. A signature whose signed file is absent
+    /// refuses; signed bytes the view does not carry report
+    /// skipped; a signature that does not parse or does not
+    /// verify refuses.
     fn judge_signature(&self, name: &str, bytes: &[u8], package: &EffectivePackage) -> ByteOutcome {
         match judge_signature_shape(name, bytes) {
             ByteOutcome::Findings(findings) if !findings.is_empty() => {
@@ -2261,7 +2317,7 @@ impl SignatureContext {
             _ => {}
         }
         if self.keyrings.is_empty() {
-            return ByteOutcome::Findings(vec![Finding::warning(
+            return ByteOutcome::Findings(vec![Finding::error(
                 "signature-without-keyring",
                 format!("signature file {name} has no keyring to verify against"),
             )]);
@@ -2510,6 +2566,15 @@ enum VerifyOutcome {
     Verified,
     VerifiedExpiredKey,
     Failed,
+}
+
+/// The missing-signature refusal for a keyring with no
+/// signature file in the package.
+fn keyring_without_signature(name: &str) -> Finding {
+    Finding::error(
+        "keyring-without-signature",
+        format!("keyring file {name} has no signature file to verify"),
+    )
 }
 
 /// The expired-key warning for a verified signature, or no
@@ -20906,8 +20971,14 @@ mod byte_content_tests {
             ["signature-truncated"]
         );
         let armored = b"-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
-        assert!(rules(&[("src.tar.gz.asc", armored)]).is_empty());
-        assert!(rules(&[("src.tar.gz.sig", b"\x89\x01\x02binary")]).is_empty());
+        assert_eq!(
+            rules(&[("src.tar.gz.asc", armored)]),
+            ["signature-without-keyring"]
+        );
+        assert_eq!(
+            rules(&[("src.tar.gz.sig", b"\x89\x01\x02binary")]),
+            ["signature-without-keyring"]
+        );
         assert_eq!(
             rules(&[("foo.keyring", b"\x99\x01\x02binary")]),
             ["keyring-unparsable"]
@@ -20930,7 +21001,10 @@ mod byte_content_tests {
         assert_eq!(rules(&[("foo.keyring", &keyring)]), ["keyring-unparsable"]);
         let mut sigs = sig.to_vec();
         sigs.extend_from_slice(sig);
-        assert!(rules(&[("src.tar.gz.asc", &sigs)]).is_empty());
+        assert_eq!(
+            rules(&[("src.tar.gz.asc", &sigs)]),
+            ["signature-without-keyring"]
+        );
         let mut mixed = key.to_vec();
         mixed.extend_from_slice(sig);
         assert_eq!(rules(&[("foo.keyring", &mixed)]), ["keyring-unparsable"]);
@@ -21101,7 +21175,10 @@ mod byte_content_tests {
             b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\ntext\n",
             sig,
         );
-        assert!(rules(&[("src.tar.gz.asc", &clearsigned)]).is_empty());
+        assert_eq!(
+            rules(&[("src.tar.gz.asc", &clearsigned)]),
+            ["signature-without-keyring"]
+        );
         assert!(skipped(&[("src.tar.gz.asc", &clearsigned)]).is_empty());
     }
 
@@ -21340,7 +21417,12 @@ mod byte_content_tests {
                 key.unwrap().to_writer(&mut binary).unwrap();
             }
         }
-        assert!(rules(&[("foo.keyring", &binary)]).is_empty());
+        // The binary public keyring parses: the only
+        // refusal is the missing signature half.
+        assert_eq!(
+            rules(&[("foo.keyring", &binary)]),
+            ["keyring-without-signature"]
+        );
         binary.extend_from_slice(&[0x94, 0x03, 0x04, 0x00, 0x00, 0x00]);
         assert_eq!(rules(&[("foo.keyring", &binary)]), ["keyring-unparsable"]);
     }
@@ -21595,7 +21677,7 @@ mod byte_content_tests {
     }
 
     #[test]
-    fn keyring_count_and_absence_follow_upstream() {
+    fn keyring_count_and_pair_absence_refuse() {
         // More than one keyring refuses, reported once.
         let files = [
             ("src.tar.gz", PAYLOAD),
@@ -21604,12 +21686,85 @@ mod byte_content_tests {
             ("b.keyring", RSA_KEYRING),
         ];
         assert_eq!(rules(&files), ["keyring-multiple"]);
-        // A signature with no keyring warns, never errors.
-        let files = [("src.tar.gz", PAYLOAD), ("src.tar.gz.asc", ED_SIG_ASC)];
+        // Half a pair refuses, either way round: a signature
+        // with no keyring verifies against nothing, and a
+        // keyring with no signature verifies nothing. Every
+        // signature suffix is the same half.
+        for (name, sig) in [
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("src.tar.gz.sig", ED_SIG_BIN),
+            ("src.tar.sign", ED_SIG_BIN),
+            (
+                "src.tar.gz.minisig",
+                b"untrusted comment: signature from minisign secret key\nAAAA\n".as_slice(),
+            ),
+            ("notes.asc", CLEARSIGNED),
+            ("SRC.TAR.GZ.ASC", ED_SIG_ASC),
+        ] {
+            let files = [("src.tar.gz", PAYLOAD), (name, sig)];
+            let findings =
+                ByteContentValidator.validate(&view(&files), None, ValidationCtx::default());
+            assert_eq!(findings.len(), 1, "{name}: {findings:?}");
+            assert_eq!(findings[0].severity, Severity::Error, "{name}");
+            assert_eq!(findings[0].rule, "signature-without-keyring", "{name}");
+        }
+        let files = [("src.tar.gz", PAYLOAD), ("foo.keyring", ED_KEYRING)];
         let findings = ByteContentValidator.validate(&view(&files), None, ValidationCtx::default());
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::Warning);
-        assert_eq!(findings[0].rule, "signature-without-keyring");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert_eq!(findings[0].rule, "keyring-without-signature");
+        // Case-variant keyring spelling is the same half, and
+        // several tarballs beside one keyring still report
+        // the missing signature once.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("other.tar.xz", PAYLOAD),
+            ("FOO.KEYRING", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["keyring-without-signature"]);
+        // Neither half present is not judged: an unsigned
+        // package carries no pair to complete.
+        assert!(rules(&[("src.tar.gz", PAYLOAD)]).is_empty());
+        // A valid pair beside a second, unsigned tarball
+        // passes: which sources upstream signs is not a
+        // judgement this byte view carries.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("other.tar.xz", PAYLOAD),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        // The missing signature is a listing fact: it
+        // refuses even when the view carries no keyring
+        // bytes to parse.
+        let view = EffectivePackage::new(vec![
+            ("src.tar.gz".to_string(), String::new()),
+            ("foo.keyring".to_string(), String::new()),
+        ]);
+        let findings = ByteContentValidator.validate(&view, None, ValidationCtx::default());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert_eq!(findings[0].rule, "keyring-without-signature");
+        assert!(
+            ByteContentValidator
+                .skipped(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+        // A keyring already refusing on its own shape or
+        // count reports that refusal alone, not the missing
+        // signature beside it.
+        let files = [("a.keyring", ED_KEYRING), ("b.keyring", RSA_KEYRING)];
+        assert_eq!(rules(&files), ["keyring-multiple"]);
+        // A keyring whose shape this check cannot classify
+        // still refuses on the missing signature alone: the
+        // keyring name is half a pair whatever its bytes
+        // turn out to carry.
+        let message: &[u8] = b"-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----\n";
+        assert_eq!(
+            rules(&[("foo.keyring", message)]),
+            ["keyring-without-signature"]
+        );
         // A signature for a file not in the package refuses.
         let files = [("src.tar.gz.asc", ED_SIG_ASC), ("foo.keyring", ED_KEYRING)];
         assert_eq!(rules(&files), ["signature-without-file"]);
