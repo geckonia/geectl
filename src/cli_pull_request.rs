@@ -149,8 +149,9 @@ pub enum PullRequestCommand {
     /// Validate a Gitea pull request's git trees with the
     /// source-vs-base validator registry: the head tree against
     /// the base tree. Copyright, changelog, source-files,
-    /// patches-applied, spec-shape, and forbidden-files-paths
-    /// run fully; byte-content, baselibs, and rust-service
+    /// patches-applied, spec-shape, forbidden-files-paths, and
+    /// name-target run fully; byte-content, baselibs, and
+    /// rust-service
     /// judge the head bytes the tree view carries;
     /// version-downgrade judges the full EVR against the base
     /// tree on every target kind;
