@@ -321,7 +321,7 @@ pub struct ValidationCtx<'a> {
     /// source/devel package identity, not the submission
     /// target package: a renamed devel package
     /// (`python-foo` submitted to `Factory/foo`) judges its
-    /// stem spec/changes and `Name:` against `python-foo`.
+    /// stem spec and `Name:` against `python-foo`.
     /// `None` when the call site names no filing identity;
     /// a spec-carrying view with none named reports the
     /// name-target rule skipped, never a silent pass.
@@ -3533,9 +3533,11 @@ fn built_packages(view: &EffectivePackage) -> BuiltPackages {
                 "{file} carries a conditional Name: tag, so which packages it builds is unjudged"
             ));
         }
-        if deciding_tag_ambiguity(content).name.is_ambiguous() && unjudgeable.is_none() {
+        let name_ambiguity = deciding_tag_ambiguity(content).name;
+        if name_ambiguity.is_ambiguous() && unjudgeable.is_none() {
             unjudgeable = Some(format!(
-                "{file} carries a guarded or duplicated Name: tag, so which packages it builds is unjudged"
+                "{file} Name: tag {}, so which packages it builds is unjudged",
+                name_ambiguity.reason()
             ));
         }
         let mut record = |name: &str, names: &mut HashSet<String>| {
