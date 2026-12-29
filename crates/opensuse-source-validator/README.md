@@ -4,7 +4,7 @@ Typed source-package validation for openSUSE packaging: the
 `.changes` validation rules and the validator registry, over the
 spec model in `opensuse-spec-model` (re-exported here)
 (copyright-holder, changelog, source-files, byte-content,
-baselibs, stale-changes, rust-service, patches-applied,
+baselibs, stale-changes, rust-service, service-mode, patches-applied,
 spec-shape, forbidden-files-paths, version-downgrade, and the
 fetching source-url check behind injected traits).
 

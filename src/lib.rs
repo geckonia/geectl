@@ -280,11 +280,13 @@ pub mod validators {
         BaselibsValidator, ByteContentValidator, ChangelogInputs, ChangelogValidator,
         CommittedFiles, CopyrightHolderValidator, DirCommitted, EffectivePackage, EvrDowngrade,
         EvrDowngradeJudgement, Finding, ForbiddenFilesPathsValidator, ListingCommitted,
-        PatchesAppliedValidator, RustServiceValidator, ServiceUrlOutcome, Severity,
+        PatchesAppliedValidator, RustServiceValidator, SUBMISSION_SERVICE_MODES, ServiceJudgement,
+        ServiceListingKind, ServiceModeValidator, ServicePolicy, ServiceUrlOutcome, Severity,
         SourceFilesValidator, SourceUrlValidator, SourceValidator, SpecIdentity,
         SpecShapeValidator, StaleChangesValidator, TargetKind, UrlDownloader, ValidationCtx,
-        ValidatorRegistry, ValidatorReport, VersionDowngradeValidator, has_pending_url_downloads,
-        is_byte_judged_file, judge_evr_downgrade, partition_findings, signed_file_name,
+        ValidatorRegistry, ValidatorReport, VersionDowngradeValidator,
+        generated_service_entry, has_pending_url_downloads, is_byte_judged_file,
+        judge_evr_downgrade, judge_service_listing, partition_findings, signed_file_name,
         target_kind_for,
     };
     #[doc(hidden)]

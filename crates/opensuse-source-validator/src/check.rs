@@ -22,7 +22,10 @@ use std::path::{Path, PathBuf};
 
 use crate::changelog::validate::PackageSnapshot;
 use crate::support::flatten_one_line;
-use crate::validators::{EffectivePackage, Severity, TargetKind, ValidationCtx, ValidatorRegistry};
+use crate::validators::{
+    EffectivePackage, ServiceListingKind, ServicePolicy, Severity, TargetKind, ValidationCtx,
+    ValidatorRegistry,
+};
 
 /// The options one check run carries. The service entry runs
 /// with the default: no base to compare against, no entry cap,
@@ -117,6 +120,16 @@ pub fn run_check(
     }
     let ctx = ValidationCtx {
         target_kind: options.target,
+        // A local package directory stands as the OBS listing
+        // it submits to: generated entries are stored service
+        // output, judged against the defined services. The
+        // submission allowlist judges only a named Factory
+        // target.
+        service_policy: Some(if options.target == Some(TargetKind::Tumbleweed) {
+            ServicePolicy::submission(ServiceListingKind::Obs)
+        } else {
+            ServicePolicy::listing_only(ServiceListingKind::Obs)
+        }),
         ..ValidationCtx::default()
     };
     let findings = registry.run(&package, base.as_ref(), ctx);

@@ -151,8 +151,10 @@ pub enum PullRequestCommand {
     /// the base tree. Copyright, changelog, source-files,
     /// patches-applied, spec-shape, and forbidden-files-paths
     /// run fully; byte-content, baselibs, stale-changes,
-    /// and rust-service judge the head bytes the tree view
-    /// carries;
+    /// rust-service, and service-mode (modes against the
+    /// submission allowlist for a Factory target, generated
+    ///  files stray in a git tree) judge the head
+    /// bytes the tree view carries;
     /// version-downgrade judges the full EVR against the base
     /// tree on every target kind;
     /// source-urls runs scan-only, with no downloader on a tree
