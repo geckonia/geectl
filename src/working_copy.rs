@@ -8606,7 +8606,10 @@ fn run_changelog_gate(
         );
     }
     let report = validate(
-        &PackageSnapshot { files },
+        &PackageSnapshot {
+            files,
+            ambiguous_names: Vec::new(),
+        },
         None,
         &ValidateOptions {
             now: Some(crate::changelog::validate::system_now()),

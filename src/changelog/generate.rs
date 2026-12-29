@@ -866,6 +866,7 @@ mod tests {
                 .iter()
                 .map(|(name, content)| ((*name).to_string(), (*content).to_string()))
                 .collect(),
+            ambiguous_names: Vec::new(),
         }
     }
 
