@@ -129,7 +129,8 @@ SCMSYNC_CONTAINER_NAME = os.environ.get(
 # same bound seed.py, the harness, and tests/e2e_flow.rs enforce).
 # A dotted/underscored name is not a hostname and a numeric/hex
 # name is an address spelling, never this stack's Gitea.
-if not re.fullmatch(r"(?=.*[A-Za-z-])[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?",
+if len(SCMSYNC_CONTAINER_NAME) > 63 \
+        or not re.fullmatch(r"(?=.*[A-Za-z-])[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?",
                     SCMSYNC_CONTAINER_NAME) \
         or re.fullmatch(r"0[xX][0-9a-fA-F]+", SCMSYNC_CONTAINER_NAME):
     raise RuntimeError(
@@ -142,18 +143,66 @@ def log(msg):
           flush=True)
 
 
+# Canonical dotted-quad loopback (127.0.0.0/8, the Rust harness
+# bound): decimal octets without leading zeros, so integer, hex,
+# and leading-zero spellings a resolver might reinterpret refuse.
+_LOOPBACK_IPV4_RE = re.compile(
+    r"127\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})")
+
+
+def _is_loopback_host(host):
+    if host in ("localhost", "::1"):
+        return True
+    return bool(_LOOPBACK_IPV4_RE.fullmatch(host)) and all(
+        int(part) <= 255 for part in host.split("."))
+
+
+def _bare_http_base(name, url):
+    """Return (cleaned base, host) or raise. Pure.
+
+    The same bound seed.py enforces: bare lowercase http://, an
+    explicit valid port, and no userinfo, path, query, or
+    fragment. The raw spelling is judged, not only the parsed
+    parts: an empty userinfo/query/fragment parses to empty
+    strings, and an uppercase scheme parses to lowercase, so
+    `@`, `?`, and `#` anywhere refuse outright.
+    """
+    cleaned = (url or "").strip().rstrip("/").strip()
+    if not cleaned.startswith("http://") \
+            or any(char in cleaned for char in "@?#"):
+        raise RuntimeError(
+            f"{name} must be a bare http:// base URL (no userinfo, "
+            f"path, query, or fragment); got {url!r}")
+    parsed = urlparse(cleaned)
+    if parsed.path:
+        raise RuntimeError(
+            f"{name} must be a bare http:// base URL (no userinfo, "
+            f"path, query, or fragment); got {url!r}")
+    try:
+        port = parsed.port
+    except ValueError as err:
+        raise RuntimeError(
+            f"{name} URL port is not a valid port: {err}") from err
+    if port is None or not 1 <= port <= 65535:
+        raise RuntimeError(
+            f"{name} must carry an explicit port in 1-65535; "
+            f"got {url!r}")
+    return cleaned, (parsed.hostname or "").lower()
+
+
 def require_local_url(name, url):
-    """Refuse anything but a loopback URL for a host-facing endpoint.
+    """Refuse anything but a bare loopback base; return it cleaned.
 
     The harness is local-instances-only: an OBS or Gitea URL that is
     not loopback is a wiring mistake, and failing fast here keeps a
     misconfigured run from ever touching a real instance.
     """
-    host = urlparse(url).hostname or ""
-    if host not in ("127.0.0.1", "::1", "localhost"):
+    cleaned, host = _bare_http_base(name, url)
+    if not _is_loopback_host(host):
         raise RuntimeError(
             f"{name} must be a loopback URL for the local instances; "
             f"got {url!r}")
+    return cleaned
 
 
 def require_scmsync_url(url):
@@ -162,16 +211,13 @@ def require_scmsync_url(url):
     On the shared compose network the backend reaches Gitea by the
     container name — the single label in SCMSYNC_CONTAINER_NAME. Any
     other dotless host would be an unrelated machine, which this
-    harness never targets.
+    harness never targets. Bare http:// with an explicit port,
+    like seed.py's scmsync bound; returns the cleaned base.
     """
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
-    if parsed.scheme not in ("http", "https"):
-        raise RuntimeError(
-            f"SCMSYNC_GITEA_URL must be http(s); got {url!r}")
-    if host in ("127.0.0.1", "::1", "localhost") \
-            or host == SCMSYNC_CONTAINER_NAME:
-        return
+    cleaned, host = _bare_http_base("SCMSYNC_GITEA_URL", url)
+    if _is_loopback_host(host) \
+            or host == SCMSYNC_CONTAINER_NAME.lower():
+        return cleaned
     raise RuntimeError(
         f"SCMSYNC_GITEA_URL must be loopback or "
         f"{SCMSYNC_CONTAINER_NAME}; got {url!r}")
@@ -190,7 +236,24 @@ def run(cmd, cwd=None, env=None, timeout=CALL_TIMEOUT):
 
 
 def geectl_env():
-    env = dict(os.environ)
+    # Pin the validated loopback bases into the subprocess: an
+    # unset GEECTL_OBS_URL/GEECTL_GITEA_URL otherwise falls
+    # through to geectl's production defaults (or a config file
+    # under the ambient HOME), and the --live creates would insert
+    # into live OBS. Ambient GEECTL_* state (alias credentials, a
+    # token, a format) and proxy variables are stripped; only the
+    # local instance's OBS username/password pass through, and
+    # they can only reach the pinned loopback bases.
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith("GEECTL_")
+        and key.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+    }
+    for key in ("GEECTL_OBS_USERNAME", "GEECTL_OBS_PASSWORD"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    env["GEECTL_OBS_URL"] = OBS_URL
+    env["GEECTL_GITEA_URL"] = GITEA_URL
     env["GEECTL_GITEA_TOKEN_FILE"] = GITEA_TOKEN_FILE
     env["GEECTL_FORMAT"] = "json"
     return env
@@ -206,8 +269,27 @@ def git(*args, cwd=None, env=None):
     # carry the askpass token, and a redirecting loopback endpoint
     # must not hop it to another host.
     pins = ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
-            "-c", "push.gpgsign=false", "-c", "http.followRedirects=false"]
-    return run(["git", *pins, *args], cwd=cwd, env=env or dict(os.environ))
+            "-c", "push.gpgsign=false", "-c", "credential.helper=",
+            "-c", "http.followRedirects=false"]
+    return run(["git", *pins, *args], cwd=cwd,
+               env=env if env is not None else _clean_git_env())
+
+
+def _clean_git_env(extra=None):
+    # Hermetic like seed.py: no inherited GIT_* state (GIT_DIR,
+    # GIT_CONFIG_* url rewrites, credential helpers) or proxy
+    # variables can retarget a loopback clone/push, and no
+    # system/global git config is read.
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith("GIT_")
+        and key.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+    }
+    env.update({"GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull})
+    if extra:
+        env.update(extra)
+    return env
 
 
 def parse_json(text):
@@ -405,10 +487,10 @@ class Harness:
         return h
 
     def git_env(self):
-        env = dict(os.environ)
-        env["GIT_ASKPASS"] = self.askpass
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        return env
+        return _clean_git_env({
+            "GIT_ASKPASS": self.askpass,
+            "GIT_TERMINAL_PROMPT": "0",
+        })
 
     def git_push(self):
         rc, out, err = git("push", "origin", self.branch,
@@ -817,9 +899,10 @@ def main(argv=None):
     # Local instances only: refuse a non-loopback OBS or Gitea URL
     # before anything runs, and require the token file the Gitea
     # provision step writes.
-    require_local_url("GEECTL_OBS_URL", OBS_URL)
-    require_local_url("GEECTL_GITEA_URL", GITEA_URL)
-    require_scmsync_url(SCMSYNC_GITEA_URL)
+    global OBS_URL, GITEA_URL, SCMSYNC_GITEA_URL
+    OBS_URL = require_local_url("GEECTL_OBS_URL", OBS_URL)
+    GITEA_URL = require_local_url("GEECTL_GITEA_URL", GITEA_URL)
+    SCMSYNC_GITEA_URL = require_scmsync_url(SCMSYNC_GITEA_URL)
     if not GITEA_TOKEN_FILE or not os.path.isfile(GITEA_TOKEN_FILE):
         print("GEECTL_GITEA_TOKEN_FILE must name the token file written "
               "by tests/gitea/provision.sh; got "

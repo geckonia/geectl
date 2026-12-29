@@ -43,11 +43,10 @@ while [ "${BASE_URL%/}" != "$BASE_URL" ]; do BASE_URL="${BASE_URL%/}"; done
 # `http://127.0.0.1@evil.com` both start with a loopback literal
 # but point at evil.com (the Rust harness guards the same forms;
 # see `is_loopback_url` in src/http.rs, shared with the transport
-# guard). The host must compare exactly after stripping scheme,
-# userinfo, port, path, query and fragment: an `@` in the query or
-# fragment is not a userinfo separator — `http://evil.com?@127.0.0.1`
-# points at evil.com, so the authority ends at the first of `/`, `?`,
-# `#` before the userinfo split, exactly like the Rust check.
+# guard). The base must be bare — no userinfo, path, query, or
+# fragment, empty or not — and the host must compare exactly
+# after stripping the port, the same bound the Rust harness and
+# seed.py enforce.
 case "$BASE_URL" in
     http://*) rest="${BASE_URL#http://}" ;;
     *)
@@ -61,20 +60,30 @@ esac
 # branch. Reject, do not strip — silently rewriting the operator's
 # URL would hide the mistake.
 case "$rest" in
-    *\?*|*#*)
-        echo "GEECTL_GITEA_URL must be a plain base URL without a query or fragment" >&2
+    *\?*|*#*|*@*|*/*)
+        echo "GEECTL_GITEA_URL must be a bare base URL without userinfo, path, query or fragment" >&2
         exit 1
         ;;
 esac
-host="${rest%%[/?#]*}"   # drop path, query and fragment
-host="${host##*@}"   # drop any userinfo (the last '@' wins)
+host="$rest"
 case "$host" in
     \[*\]) ;;                   # bare [::1]
     \[*\]:*) host="${host%%\]:*}]" ;;   # [::1]:3001 -> [::1]
     *) host="${host%%:*}" ;;     # drop :port
 esac
 case "$host" in
-    127.0.0.1|localhost|'[::1]') ;;
+    # DNS is case-insensitive: LOCALHOST is loopback too.
+    [Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|'[::1]') ;;
+    127.*)
+        # Canonical dotted quad only (127.0.0.0/8, the Rust bound).
+        if ! [[ "$host" =~ ^127\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] \
+            || [ "${BASH_REMATCH[1]}" -gt 255 ] \
+            || [ "${BASH_REMATCH[2]}" -gt 255 ] \
+            || [ "${BASH_REMATCH[3]}" -gt 255 ]; then
+            echo "GEECTL_GITEA_URL must be a loopback URL (http://127.0.0.1, http://localhost, or http://[::1])" >&2
+            exit 1
+        fi
+        ;;
     *)
         echo "GEECTL_GITEA_URL must be a loopback URL (http://127.0.0.1, http://localhost, or http://[::1])" >&2
         exit 1
@@ -99,20 +108,33 @@ if [ -z "$TOKEN" ]; then
     echo "Gitea token is empty" >&2
     exit 1
 fi
+# The token rides a 0600 curl config file, never argv
+# (ps-visible), and loopback calls never honour proxy variables.
+# shellcheck disable=SC1003 # the last alternative is a backslash
+case "$TOKEN" in
+    *$'\n'*|*'"'*|*'\'*)
+        echo "Gitea token carries characters a curl config cannot hold" >&2
+        exit 1
+        ;;
+esac
+curl_config="$(mktemp)"
+trap 'rm -f "$curl_config"' EXIT
+chmod 600 "$curl_config"
+printf 'header = "Authorization: token %s"\n' "$TOKEN" >"$curl_config"
+auth=(--config "$curl_config" --noproxy '*')
 
 # POST a JSON body; on an HTTP error curl -f exits non-zero and prints
 # only its own error line — the response body is suppressed, not
 # shown. On success the body is discarded (>/dev/null). The token is
 # in the header, never in the body.
 post_json() {
-    curl --max-time 10 -fsS \
-        -H "Authorization: token $TOKEN" \
+    curl --max-time 10 -fsS "${auth[@]}" \
         -H "Content-Type: application/json" \
         -d "$2" "$1" >/dev/null
 }
 
 # Status code only, no body: the token is in the header.
-org_code="$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" -H "Authorization: token $TOKEN" "$BASE_URL/api/v1/orgs/pool")" || org_code=000
+org_code="$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" "${auth[@]}" "$BASE_URL/api/v1/orgs/pool")" || org_code=000
 if [ "$org_code" = "000" ]; then
     echo "org pool check failed: transport error" >&2
     exit 1
@@ -125,7 +147,7 @@ else
 fi
 
 # Status code only, no body: the token is in the header.
-code="$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" -H "Authorization: token $TOKEN" "$BASE_URL/api/v1/repos/pool/systemd")" || code=000
+code="$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" "${auth[@]}" "$BASE_URL/api/v1/repos/pool/systemd")" || code=000
 if [ "$code" = "000" ]; then
     echo "repo pool/systemd check failed: transport error" >&2
     exit 1
@@ -134,7 +156,7 @@ if [ "$code" = "200" ]; then
     # The repo exists: its default branch must be the mirrored one.
     # A repo of the same name with another default branch is a
     # different fixture, not this one.
-    body="$(curl --max-time 10 -fsS -H "Authorization: token $TOKEN" "$BASE_URL/api/v1/repos/pool/systemd")"
+    body="$(curl --max-time 10 -fsS "${auth[@]}" "$BASE_URL/api/v1/repos/pool/systemd")"
     if grep -q '"default_branch"[[:space:]]*:[[:space:]]*"factory"' <<<"$body"; then
         echo "repo pool/systemd already exists (default branch factory)"
     else

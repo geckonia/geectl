@@ -40,6 +40,14 @@ if [[ "$CONTAINER_NAME" =~ ^[0-9]+$ || "$CONTAINER_NAME" =~ ^0[xX][0-9a-fA-F]+$ 
     echo "GITEA_CONTAINER_NAME must not be a numeric/hex IP spelling; got '$CONTAINER_NAME'" >&2
     exit 1
 fi
+if [ "${#CONTAINER_NAME}" -gt 63 ]; then
+    echo "GITEA_CONTAINER_NAME must be at most 63 chars (one DNS label); got '$CONTAINER_NAME'" >&2
+    exit 1
+fi
+if [ "${#VOLUME_NAME}" -gt 128 ]; then
+    echo "GITEA_VOLUME_NAME must be at most 128 chars; got '$VOLUME_NAME'" >&2
+    exit 1
+fi
 case "$VOLUME_NAME" in
     ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*)
         echo "GITEA_VOLUME_NAME must match ^[A-Za-z0-9][A-Za-z0-9_.-]*$: got '$VOLUME_NAME'" >&2
@@ -56,6 +64,39 @@ case "${CONTAINER:-}" in
         ;;
 esac
 TOKEN_FILE="${GITEA_TOKEN_FILE:-$SCRIPT_DIR/.gitea-token}"
+# The token file is removed on exit: only the harness shape may
+# name it, and an existing file that cannot be a token (a
+# symlink, a directory, oversized) refuses instead of being
+# deleted -- the same checks provision.sh applies before it
+# removes the file, run here before the removal trap is armed.
+case "$(basename "$TOKEN_FILE")" in
+    .gitea-token|.gitea-token-*) ;;
+    *)
+        echo "GITEA_TOKEN_FILE basename must be .gitea-token or .gitea-token-<stack>; got '$TOKEN_FILE'" >&2
+        exit 1
+        ;;
+esac
+if [ -L "$TOKEN_FILE" ] || { [ -e "$TOKEN_FILE" ] && [ ! -f "$TOKEN_FILE" ]; }; then
+    echo "GITEA_TOKEN_FILE exists and is not a regular token file; refusing to remove it: $TOKEN_FILE" >&2
+    exit 1
+fi
+if [ -f "$TOKEN_FILE" ]; then
+    # Stat, not wc: an unreadable oversized file must still
+    # refuse, and a size that cannot be told refuses too
+    # (fail closed, never delete on an empty size).
+    token_size="$(stat -c %s "$TOKEN_FILE" 2>/dev/null \
+        || stat -f %z "$TOKEN_FILE" 2>/dev/null || true)"
+    case "$token_size" in
+        ''|*[!0-9]*)
+            echo "GITEA_TOKEN_FILE size cannot be told; refusing to remove it: $TOKEN_FILE" >&2
+            exit 1
+            ;;
+    esac
+    if [ "$token_size" -gt 1024 ]; then
+        echo "GITEA_TOKEN_FILE exists and is too large to be a token file; refusing to remove it: $TOKEN_FILE" >&2
+        exit 1
+    fi
+fi
 # The token must not outlive the instance even if a step below fails
 # midway: remove it on any exit, not only on the happy path.
 trap 'rm -f "$TOKEN_FILE"' EXIT

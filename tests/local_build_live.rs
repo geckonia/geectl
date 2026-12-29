@@ -8,11 +8,32 @@
 //! cannot give.
 //!
 //! These tests are NOT part of the per-PR gate. They run only when
-//! `GEECTL_LOCAL_BUILD_LIVE=1` is set, inside the runner container
-//! (the `geectl-gate` image plus `podman`, `openssh`, and `git`,
-//! with `CONTAINER_HOST` pointing at the podman machine and the
-//! worktree mounted at its host path). They are skipped otherwise,
+//! `GEECTL_LOCAL_BUILD_LIVE=1` is set. They are skipped otherwise,
 //! so `cargo test` stays green without a container runtime.
+//!
+//! `.github/workflows/local-build-live.yml` runs the chroot tests
+//! and the three service tests that need no host file server
+//! (`live_set_version_recompress`, `live_source_validator`,
+//! `live_format_spec_file_and_spec_cleaner`) on pushes to main,
+//! weekly, and on demand, and its guard step names all eight
+//! tests so a rename fails instead of vanishing. The three
+//! file-server service tests
+//! (`live_mode_filter_with_download_url`,
+//! `live_tar_scm_obs_scm_and_servicedata_advances`,
+//! `live_precommit_runs_script_in_the_container`) run on the
+//! manual `geectl-gate` runner: inside the runner container (the
+//! `geectl-gate` image plus `podman`, `openssh`, and `git`, with
+//! `CONTAINER_HOST` pointing at the podman machine and the
+//! worktree mounted at its host path), where the nested service
+//! container reaches the test's file server at the bridge IP:
+//!
+//! ```text
+//! GEECTL_LOCAL_BUILD_LIVE=1 GEECTL_LOCAL_BUILD_LIVE_REQUIRED=true \
+//!   cargo test --locked --test local_build_live -- \
+//!   live_mode_filter_with_download_url \
+//!   live_tar_scm_obs_scm_and_servicedata_advances \
+//!   live_precommit_runs_script_in_the_container
+//! ```
 //!
 //! Fixture directories live under `target/live-fixtures`: the
 //! target directory is a host volume in the runner, so the nested

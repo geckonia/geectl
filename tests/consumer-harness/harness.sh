@@ -51,16 +51,32 @@
 #                                tests/gitea/provision.sh
 #   OBS_SOURCE_DIR               OBS checkout, default tests/live/obs-consumer
 #
-# Ambient environment is not trusted at this boundary: the OBS
-# provision runs with LIVE_WORKER/LIVE_ENABLE_DOD set exactly from
+# Ambient environment is not trusted at this boundary: COMPOSE,
+# DOCKER_HOST/CONTAINER_HOST, and DOCKER_CONTEXT/
+# CONTAINER_CONNECTION are cleared before the first
+# probe, so probes, provisions, and teardowns share one local
+# daemon view and surrounding CI tooling cannot retarget the
+# stack at a remote daemon. The OBS provision additionally runs
+# with LIVE_WORKER/LIVE_ENABLE_DOD set exactly from
 # CONSUMER_HARNESS_WORKER (unset when it is 0) and the cache
-# opt-ins (LIVE_CACHE, DOD_CACHE) stripped; the Gitea provision
-# runs with the fixture user pinned and ambient password/email/
-# GITHUB_ENV stripped. The instances are loopback-only and
-# ephemeral; the env file is written 0600 and carries the OBS
+# opt-ins (LIVE_CACHE, DOD_CACHE), the obs-build tarball pair,
+# and the readiness/lock timeouts stripped; the Gitea provision
+# runs with the fixture user pinned and ambient
+# password/email/GITHUB_ENV stripped. The instances are
+# loopback-only and ephemeral; the env file is written 0600 and
+# carries the OBS
 # development-default credentials plus the Gitea token file path
 # (never the token itself).
 set -euo pipefail
+
+# Ambient daemon/compose overrides never retarget this stack:
+# clear them before the first runtime probe so the name and
+# ownership probes, both provisions, and both teardowns all see
+# the same local daemon environment. (The provision subprocesses
+# below also strip them explicitly; this makes the whole
+# lifecycle consistent, not only provisioning.)
+unset COMPOSE DOCKER_HOST CONTAINER_HOST DOCKER_CONTEXT \
+    CONTAINER_CONNECTION
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -99,15 +115,33 @@ validate_port() {
     case "$2" in
         ''|*[!0-9]*) fail "$1 must be a number, got: $2" ;;
     esac
-    if [ "${#2}" -gt 5 ] || [ "$2" -lt 1024 ] || [ "$2" -gt 65535 ]; then
+    if [ "${#2}" -gt 5 ] || [ "$((10#$2))" -lt 1024 ] || [ "$((10#$2))" -gt 65535 ]; then
         fail "$1 must be in 1024-65535, got: $2"
     fi
+    # Normalised spelling: 03120 and 3120 are one port, and the
+    # equality check and every consumer below see the number,
+    # not the spelling.
+    printf '%s\n' "$((10#$2))"
 }
 
 validate_inputs() {
-    validate_port CONSUMER_HARNESS_OBS_PORT "$OBS_PORT"
-    validate_port CONSUMER_HARNESS_GITEA_PORT "$GITEA_PORT"
+    OBS_PORT="$(validate_port CONSUMER_HARNESS_OBS_PORT "$OBS_PORT")"
+    GITEA_PORT="$(validate_port CONSUMER_HARNESS_GITEA_PORT "$GITEA_PORT")"
+    OBS_URL="http://127.0.0.1:$OBS_PORT"
+    GITEA_URL="http://127.0.0.1:$GITEA_PORT"
     [ "$OBS_PORT" != "$GITEA_PORT" ] || fail "OBS and Gitea ports must differ"
+    # Length bounds fail here, not late at provision: the project
+    # derives the Gitea container name (<project>-gitea, one DNS
+    # label of at most 63 chars), so the project caps at 57.
+    if [ "${#PROJECT}" -gt 57 ]; then
+        fail "CONSUMER_HARNESS_PROJECT must be at most 57 chars (the derived Gitea container name is a DNS label), got: $PROJECT"
+    fi
+    if [ "${#GITEA_CONTAINER}" -gt 63 ]; then
+        fail "CONSUMER_HARNESS_GITEA_CONTAINER must be at most 63 chars (one DNS label), got: $GITEA_CONTAINER"
+    fi
+    if [ "${#GITEA_VOLUME}" -gt 128 ]; then
+        fail "CONSUMER_HARNESS_GITEA_VOLUME must be at most 128 chars, got: $GITEA_VOLUME"
+    fi
     # No underscore: the project names the Gitea container, which
     # is a DNS label on the compose network, and foo_bar/foo-bar
     # would otherwise collide on one container name.
@@ -147,6 +181,13 @@ validate_inputs() {
     esac
     [ ! -d "$ENV_FILE" ] || fail "CONSUMER_HARNESS_ENV_FILE names a directory: $ENV_FILE"
     [ ! -d "$GITEA_TOKEN_FILE" ] || fail "CONSUMER_HARNESS_GITEA_TOKEN_FILE names a directory: $GITEA_TOKEN_FILE"
+    # The token file is removed and rewritten by provision and
+    # removed by teardown: only the harness shape may name it, so
+    # a mistyped override cannot delete an unrelated file.
+    case "$(basename "$GITEA_TOKEN_FILE")" in
+        .gitea-token|.gitea-token-*) ;;
+        *) fail "CONSUMER_HARNESS_GITEA_TOKEN_FILE basename must be .gitea-token or .gitea-token-<stack>, got: $GITEA_TOKEN_FILE" ;;
+    esac
 }
 
 port_in_use() {
@@ -280,18 +321,31 @@ EOF
 }
 
 # OBS compose-project state for down: 0 present, 1 absent on every
-# reachable runtime, 2 unknown (no runtime could list). The live
-# teardown verifies checkout ownership itself; this only decides
-# whether a partial `up` left anything for it to remove.
+# runtime that could hold it, 2 unknown. An installed but
+# unreachable runtime (or a failed listing) makes absence
+# unproven even when another runtime lists empty: the stack may
+# live on the unreachable one, and down must keep the ownership
+# marker rather than orphan it. The live teardown verifies
+# checkout ownership itself; this only decides whether a partial
+# `up` left anything for it to remove.
 obs_project_state() {
-    local runtime names rc listed=0
+    local runtime names rc listed=0 unknown=0
     while IFS= read -r runtime; do
-        command -v "$runtime" >/dev/null 2>&1 || continue
-        "$runtime" info >/dev/null 2>&1 || continue
+        if ! command -v "$runtime" >/dev/null 2>&1; then
+            [ "$runtime" = "${CONTAINER:-}" ] && unknown=1
+            continue
+        fi
+        if ! "$runtime" info >/dev/null 2>&1; then
+            unknown=1
+            continue
+        fi
         rc=0
         names="$("$runtime" ps -a --format '{{.Names}}' \
             --filter "label=com.docker.compose.project=$PROJECT" 2>/dev/null)" || rc=$?
-        [ "$rc" -ne 0 ] && continue
+        if [ "$rc" -ne 0 ]; then
+            unknown=1
+            continue
+        fi
         listed=1
         if [ -n "$names" ]; then
             return 0
@@ -299,6 +353,9 @@ obs_project_state() {
     done <<EOF
 $(runtimes)
 EOF
+    if [ "$unknown" -eq 1 ]; then
+        return 2
+    fi
     if [ "$listed" -eq 1 ]; then
         return 1
     fi
@@ -350,11 +407,16 @@ geectl_bin() {
 
 seed() {
     # Never overwrite another stack's env file: if an ownership
-    # marker sits beside it naming a different stack, refuse.
+    # marker sits beside it naming a different stack, refuse, and
+    # an existing env file with no marker at all is not ours to
+    # replace either.
     local rc=0
     owner_runtime >/dev/null || rc=$?
     if [ "$rc" -eq 2 ]; then
         fail "ownership marker $OWNER_FILE belongs to another stack ($(cat "$OWNER_FILE")); refusing to seed over it (set CONSUMER_HARNESS_ENV_FILE)"
+    fi
+    if [ "$rc" -eq 1 ] && [ -e "$ENV_FILE" ]; then
+        fail "env file $ENV_FILE already exists with no ownership marker; refusing to overwrite it (move it aside or set CONSUMER_HARNESS_ENV_FILE)"
     fi
     local bin seed_json
     bin="$(geectl_bin)"
@@ -429,6 +491,12 @@ seed() {
 
 up() {
     validate_inputs
+    # A pre-existing env file is another stack's (or the
+    # operator's): refuse before provisioning, not at seed time
+    # after the stack is up. The marker case refuses below too.
+    if [ -e "$ENV_FILE" ] && [ ! -f "$OWNER_FILE" ]; then
+        fail "env file $ENV_FILE already exists with no ownership marker; refusing to provision over it (move it aside or set CONSUMER_HARNESS_ENV_FILE)"
+    fi
     # Fail closed on a busy port: whatever answers there is not this
     # harness's stack, and seeding it would write foreign state.
     if port_in_use "$OBS_PORT"; then
@@ -449,7 +517,10 @@ up() {
     # Ambient LIVE_*/cache opt-ins never decide this stack: the
     # worker and DoD flags are exactly CONSUMER_HARNESS_WORKER,
     # unset when it is 0, and the cache overrides are stripped.
-    local live_env=(-u LIVE_CACHE -u DOD_CACHE -u DOD_CACHE_DIR)
+    local live_env=(-u LIVE_CACHE -u DOD_CACHE -u DOD_CACHE_DIR
+        -u COMPOSE -u DOCKER_HOST -u CONTAINER_HOST
+        -u OBS_BUILD_TARBALL_URL -u OBS_BUILD_TARBALL_SHA256
+        -u READINESS_TIMEOUT_SECONDS -u PROVISION_LOCK_TIMEOUT_SECONDS)
     if [ "$WORKER" = "1" ]; then
         live_env+=(LIVE_WORKER=1 LIVE_ENABLE_DOD=1)
     else
@@ -459,7 +530,8 @@ up() {
         FRONTEND_PORT="$OBS_PORT" OBS_SOURCE_DIR="$OBS_SOURCE_DIR" \
         bash "$REPO_DIR/tests/live/provision.sh"
     env -u GITHUB_ENV -u GITEA_PASSWORD -u GITEA_EMAIL \
-        -u READINESS_TIMEOUT_SECONDS \
+        -u READINESS_TIMEOUT_SECONDS -u COMPOSE \
+        -u DOCKER_HOST -u CONTAINER_HOST \
         GITEA_USER=geectl \
         GITEA_PORT="$GITEA_PORT" GITEA_NETWORK="${PROJECT}_default" \
         GITEA_CONTAINER_NAME="$GITEA_CONTAINER" \
@@ -523,8 +595,11 @@ down() {
     fi
     rc=0
     obs_project_state || rc=$?
-    if [ "$rc" -eq 1 ]; then
-        echo "consumer-harness: no $PROJECT containers on any reachable runtime; skipping OBS teardown (partial up left nothing to remove)"
+    if [ "$rc" -eq 2 ]; then
+        echo "consumer-harness: cannot prove whether $PROJECT containers exist (a runtime is unreachable); skipping OBS teardown and keeping env/marker" >&2
+        status=1
+    elif [ "$rc" -eq 1 ]; then
+        echo "consumer-harness: no $PROJECT containers on any runtime; skipping OBS teardown (partial up left nothing to remove)"
     else
         COMPOSE_PROJECT_NAME="$PROJECT" OBS_SOURCE_DIR="$OBS_SOURCE_DIR" \
             bash "$REPO_DIR/tests/live/teardown.sh" || status=1

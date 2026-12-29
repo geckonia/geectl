@@ -52,6 +52,23 @@
 # PROVISION_LOCK_TIMEOUT_SECONDS defaults to 1800s when the
 # caller does not set it (teardown does not).
 PROVISION_LOCK_TIMEOUT_SECONDS="${PROVISION_LOCK_TIMEOUT_SECONDS:-1800}"
+# The timeout reaches bash arithmetic in the acquire loop, where
+# a non-numeric value is evaluated, not compared: digits only,
+# bounded, normalised at source time (provision.sh validates its
+# own copy too; teardown relies on this one).
+case "$PROVISION_LOCK_TIMEOUT_SECONDS" in
+    ''|*[!0-9]*)
+        echo "PROVISION_LOCK_TIMEOUT_SECONDS must be a number of seconds (1-86400); got '$PROVISION_LOCK_TIMEOUT_SECONDS'" >&2
+        exit 1
+        ;;
+esac
+if [ "${#PROVISION_LOCK_TIMEOUT_SECONDS}" -gt 5 ] \
+    || [ "$((10#$PROVISION_LOCK_TIMEOUT_SECONDS))" -lt 1 ] \
+    || [ "$((10#$PROVISION_LOCK_TIMEOUT_SECONDS))" -gt 86400 ]; then
+    echo "PROVISION_LOCK_TIMEOUT_SECONDS must be a number of seconds (1-86400); got '$PROVISION_LOCK_TIMEOUT_SECONDS'" >&2
+    exit 1
+fi
+PROVISION_LOCK_TIMEOUT_SECONDS="$((10#$PROVISION_LOCK_TIMEOUT_SECONDS))"
 
 # The physical checkout path for the lock identity: the real
 # directory when it exists (or when the final component does), else

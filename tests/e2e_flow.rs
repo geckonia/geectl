@@ -345,6 +345,7 @@ fn scmsync_container_name() -> String {
 /// Gitea. The same bound seed.py and the harness enforce. Pure.
 fn valid_container_name(name: &str) -> bool {
     let label = !name.is_empty()
+        && name.len() <= 63
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         && name
             .chars()
@@ -5130,14 +5131,8 @@ fn push_newer_head(
     let remote = format!("{gitea_base}/{owner}/{repo}.git");
     let mut head = String::new();
     for _ in 0..600 {
-        let output = Command::new("git")
+        let output = common::git_hermetic()
             .args(["ls-remote", &remote, "HEAD"])
-            .env_remove("ALL_PROXY")
-            .env_remove("all_proxy")
-            .env_remove("HTTP_PROXY")
-            .env_remove("http_proxy")
-            .env_remove("HTTPS_PROXY")
-            .env_remove("https_proxy")
             .output()
             .map_err(|err| format!("git ls-remote failed to run: {err}"))?;
         if output.status.success()
@@ -5155,7 +5150,7 @@ fn push_newer_head(
         return Err(format!("the pushed head never appeared on {owner}/{repo}"));
     }
     let dir = std::env::temp_dir().join(format!("geectl-e2e-pusher-{}", unique_suffix()));
-    let clone = Command::new("git")
+    let clone = common::git_hermetic()
         .args([
             "clone",
             "--depth",
@@ -5163,12 +5158,6 @@ fn push_newer_head(
             &remote,
             dir.to_str().expect("temp dir is UTF-8"),
         ])
-        .env_remove("ALL_PROXY")
-        .env_remove("all_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("https_proxy")
         .output()
         .map_err(|err| format!("git clone failed to run: {err}"))?;
     if !clone.status.success() {
@@ -5194,16 +5183,8 @@ fn push_newer_head(
             "Update to version 2.0",
         ],
     ] {
-        let run = Command::new("git")
+        let run = common::git_hermetic()
             .current_dir(&dir)
-            .args([
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "tag.gpgsign=false",
-                "-c",
-                "push.gpgsign=false",
-            ])
             .args(&args)
             .output()
             .map_err(|err| format!("git {} failed to run: {err}", args.join(" ")))?;
@@ -5215,29 +5196,17 @@ fn push_newer_head(
             ));
         }
     }
-    let push = Command::new("git")
+    // The token rides the environment scoped to the instance
+    // base, never argv.
+    let mut push_cmd = common::git_hermetic();
+    common::git_token_header(
+        &mut push_cmd,
+        gitea_base,
+        &format!("Authorization: token {token}"),
+    );
+    let push = push_cmd
         .current_dir(&dir)
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "tag.gpgsign=false",
-            "-c",
-            "push.gpgsign=false",
-        ])
-        .args([
-            "-c",
-            &format!("http.extraHeader=Authorization: token {token}"),
-            "push",
-            "origin",
-            "main",
-        ])
-        .env_remove("ALL_PROXY")
-        .env_remove("all_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("https_proxy")
+        .args(["push", "origin", "main"])
         .output()
         .map_err(|err| format!("git push failed to run: {err}"))?;
     if !push.status.success() {
@@ -5590,6 +5559,8 @@ mod tests {
         for name in [
             "",
             "stack.gitea",
+            // Over the 63-char DNS label bound.
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "stack_gitea",
             "-stack",
             "stack-",

@@ -6,7 +6,8 @@ container setup, the bootstrap, and the teardown.
 
 ## What it is
 
-A throwaway Gitea: a single container (`gitea/gitea:1.24.7`, pinned),
+A throwaway Gitea: a single container (`gitea/gitea:1.24.7`, pinned
+by digest in `provision.sh`),
 SQLite, loopback-only. No separate database, no backend/frontend split
 — that is the whole point: Gitea is one container where OBS needs four
 services and a source checkout.

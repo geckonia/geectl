@@ -98,13 +98,52 @@ fn gitea_url() -> Option<String> {
             return None;
         }
     };
-    let url = url.trim_end_matches('/').to_string();
-    assert!(
-        is_loopback_url(&url),
-        "GEECTL_GITEA_URL must be a loopback URL (http://127.0.0.1, http://localhost, or http://[::1]); got {}",
-        geectl::url::sanitize_url_for_error(&url)
-    );
-    Some(url)
+    match validate_gitea_base(&url) {
+        Ok(url) => Some(url),
+        Err(reason) => panic!("GEECTL_GITEA_URL {reason}"),
+    }
+}
+
+/// Validate a Gitea base URL: trim whitespace, strip trailing
+/// slashes, require a bare base (no userinfo, path, query, or
+/// fragment), and require a loopback host. Returns the cleaned
+/// URL, or the reason it is invalid. Pure, so it is
+/// unit-testable; `gitea_url` turns the error into a panic at
+/// the boundary. The same bound `tests/e2e_flow.rs` enforces:
+/// the tests append paths themselves (`{base}/api/v1/...`), so a
+/// base carrying a path would double it and userinfo would ride
+/// every request.
+fn validate_gitea_base(raw: &str) -> Result<String, String> {
+    let url = raw.trim().trim_end_matches('/').trim().to_string();
+    if !url.starts_with("http://") {
+        return Err(format!(
+            "must be an http:// URL (the Gitea instance is plain HTTP on loopback); got {}",
+            geectl::url::sanitize_url_for_error(&url)
+        ));
+    }
+    let after_scheme = url.strip_prefix("http://").unwrap_or(&url);
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if after_scheme[..authority_end].contains('@') {
+        return Err(format!(
+            "must not contain userinfo (credentials go through the auth provider, not the URL); got {}",
+            geectl::url::sanitize_url_for_error(&url)
+        ));
+    }
+    if after_scheme.contains(['/', '?', '#']) {
+        return Err(format!(
+            "must be a bare base URL (http://127.0.0.1:3001), with no path, query, or fragment; got {}",
+            geectl::url::sanitize_url_for_error(&url)
+        ));
+    }
+    if !is_loopback_url(&url) {
+        return Err(format!(
+            "must be a loopback URL (http://127.0.0.1, http://localhost, or http://[::1]); got {}",
+            geectl::url::sanitize_url_for_error(&url)
+        ));
+    }
+    Ok(url)
 }
 
 /// A client for the Gitea instance, authenticated through geectl's own
@@ -2073,9 +2112,10 @@ fn live_submit_from_checkout_files_a_gitea_pull_request() {
         },
     );
     assert_eq!(forked.full_name, format!("{org}/{fork}"));
-    // Clone the fork with the token as a Basic auth header: the
-    // header travels with the clone and the push, and no credential
-    // lands in the clone's config. The header value is never
+    // Clone the fork with the token as a Basic auth header,
+    // carried through the environment scoped to the instance
+    // base, never argv: no credential lands in the clone's
+    // config or the process list. The header value is never
     // printed: assertions name only the command and its status.
     let auth_header = format!(
         "Authorization: Basic {}",
@@ -2083,21 +2123,9 @@ fn live_submit_from_checkout_files_a_gitea_pull_request() {
     );
     let dir = TempDir::new();
     let git_in = |dir: &PathBuf, args: &[&str]| {
-        Command::new("git")
-            .args([
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "tag.gpgsign=false",
-                "-c",
-                "push.gpgsign=false",
-            ])
-            .arg("-c")
-            .arg(format!("http.extraHeader={auth_header}"))
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .expect("run git")
+        let mut cmd = common::git_hermetic();
+        common::git_token_header(&mut cmd, &base, &auth_header);
+        cmd.current_dir(dir).args(args).output().expect("run git")
     };
     let run = |dir: &PathBuf, args: &[&str]| {
         let out = git_in(dir, args);
@@ -3616,6 +3644,34 @@ mod tests {
         assert!(!is_loopback_url("http://user:pass@127.0.0.1.evil.com"));
         assert!(!is_loopback_url("http://user@evil.com"));
         assert!(!is_loopback_url("http://[::1]evil.com"));
+    }
+
+    #[test]
+    fn validate_gitea_base_accepts_loopback_bases() {
+        assert_eq!(
+            validate_gitea_base("http://127.0.0.1:3001").unwrap(),
+            "http://127.0.0.1:3001"
+        );
+        assert_eq!(
+            validate_gitea_base(" http://localhost:3001/ ").unwrap(),
+            "http://localhost:3001"
+        );
+    }
+
+    #[test]
+    fn validate_gitea_base_rejects_non_bare_bases() {
+        for url in [
+            "https://127.0.0.1:3001",
+            "HTTP://127.0.0.1:3001",
+            "http://user:pass@127.0.0.1:3001",
+            "http://@127.0.0.1:3001",
+            "http://127.0.0.1:3001/path",
+            "http://127.0.0.1:3001?",
+            "http://127.0.0.1:3001#",
+            "http://127.0.0.1.evil.com:3001",
+        ] {
+            assert!(validate_gitea_base(url).is_err(), "{url}");
+        }
     }
 
     #[test]

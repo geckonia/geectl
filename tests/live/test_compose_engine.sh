@@ -71,7 +71,6 @@ SCENARIOS=0
 cleanup() {
     # Remove the test projects' record files from the real tests/live.
     rm -f "$LIVE_DIR"/.compose-engine-geectl-live-test-*
-    rm -f "$REPO_ROOT/tests/gitea/.gitea-token"
     chmod -R u+w "$TEMP_ROOT" 2>/dev/null || true
     rm -rf "$TEMP_ROOT"
 }
@@ -113,6 +112,26 @@ expect_not_contains() {
 # scenario sets the ones it needs. Call at the start of each scenario.
 reset_scenario_env() {
     unset COMPOSE CONTAINER
+    # The real gitea provision runs in Part C: ambient GITEA_*
+    # state must not retarget it, and its token file is the
+    # scenario's, never the developer's real default token.
+    unset GITEA_CONTAINER_NAME GITEA_VOLUME_NAME GITEA_USER \
+        GITEA_PASSWORD GITEA_EMAIL GITEA_NETWORK GITEA_PORT
+    export GITEA_TOKEN_FILE="$SCENARIO_DIR/.gitea-token"
+    # Same for the other ambient inputs the real live/gitea/
+    # fixture scripts read: GITHUB_ENV would collect stub
+    # credentials into the CI environment, a garbage timeout
+    # would fail scenarios for an ambient reason, and daemon
+    # overrides would retarget the stubbed runtimes.
+    unset GITHUB_ENV READINESS_TIMEOUT_SECONDS \
+        PROVISION_LOCK_TIMEOUT_SECONDS LIVE_WORKER LIVE_ENABLE_DOD \
+        LIVE_CACHE DOD_CACHE DOD_CACHE_DIR FRONTEND_PORT \
+        OBS_BUILD_VERSION OBS_REPO FIXTURE_ARCH \
+        FIXTURE_POLL_TIMEOUT_SECONDS \
+        FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS \
+        GEECTL_LIVE_OBS_USERNAME GEECTL_LIVE_OBS_PASSWORD \
+        DOCKER_HOST CONTAINER_HOST DOCKER_CONTEXT \
+        CONTAINER_CONNECTION
     export STUB_PODMAN_PS_EXIT=1 STUB_PODMAN_VERSION=1
     export STUB_DOCKER_PS_EXIT=1 STUB_DOCKER_VERSION=1
     export STUB_PODMAN_PS="$SCENARIO_DIR/podman.ps"
@@ -148,7 +167,7 @@ reset_scenario_env() {
     : > "$CALL_LOG"
     rm -f "$SCENARIO_DIR/cookie.count"
     rm -f "$LIVE_DIR"/.compose-engine-geectl-live-test-*
-    rm -f "$REPO_ROOT/tests/gitea/.gitea-token"
+    rm -f "$GITEA_TOKEN_FILE"
     rm -f "$STUBS/docker-compose" "$STUBS/podman-compose"
     export SCENARIO_DIR CALL_LOG
 }
@@ -1381,7 +1400,8 @@ expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B25 down must not run"
 # The gitea provision runs the real script with stubbed runtimes:
 # podman/docker answer stop/rm/volume/pull/run/network/exec, and the
 # stub curl answers the health check. The token file lands in
-# tests/gitea/.gitea-token; the trap removes it.
+# the scenario dir (GITEA_TOKEN_FILE, reset per scenario); the
+# real default token file is never touched.
 run_gitea() {
     # $1 = network name (empty for no network); env CONTAINER
     # (optional) and STUB_* already set.

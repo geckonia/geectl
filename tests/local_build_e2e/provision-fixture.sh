@@ -37,6 +37,105 @@ set -euo pipefail
 
 : "${GEECTL_LIVE_URL:?GEECTL_LIVE_URL must be set to the local OBS instance base URL}"
 BASE_URL="$GEECTL_LIVE_URL"
+# Local instances only, validated before the backend probe and
+# any curl: the same bare-http loopback bound seed.py and the
+# Rust harness enforce. A production or otherwise foreign base
+# refuses here instead of receiving authenticated fixture PUTs.
+# The raw spelling is judged: empty userinfo/query/fragment and
+# an uppercase scheme refuse, as does a path.
+validate_loopback_base() {
+    local url="$1" rest host port octet
+    while [ "${url%/}" != "$url" ]; do url="${url%/}"; done
+    case "$url" in
+        http://*) ;;
+        *)
+            echo "GEECTL_LIVE_URL must be a bare http:// loopback base URL (http://127.0.0.1:3000); got '$1'" >&2
+            exit 1
+            ;;
+    esac
+    case "$url" in
+        *@*|*'?'*|*'#'*|*' '*)
+            echo "GEECTL_LIVE_URL must be a bare http:// loopback base URL (no userinfo, path, query, or fragment); got '$1'" >&2
+            exit 1
+            ;;
+    esac
+    rest="${url#http://}"
+    case "$rest" in
+        */*)
+            echo "GEECTL_LIVE_URL must be a bare http:// loopback base URL (no userinfo, path, query, or fragment); got '$1'" >&2
+            exit 1
+            ;;
+    esac
+    case "$rest" in
+        '[::1]:'*) host="::1"; port="${rest#'[::1]:'}" ;;
+        *:*)
+            host="${rest%:*}"
+            port="${rest##*:}"
+            case "$host" in
+                *:*)
+                    echo "GEECTL_LIVE_URL must be a bare http:// loopback base URL; got '$1'" >&2
+                    exit 1
+                    ;;
+            esac
+            ;;
+        *)
+            echo "GEECTL_LIVE_URL must carry an explicit port; got '$1'" >&2
+            exit 1
+            ;;
+    esac
+    case "$port" in
+        ''|*[!0-9]*)
+            echo "GEECTL_LIVE_URL port must be a number (1-65535); got '$1'" >&2
+            exit 1
+            ;;
+    esac
+    if [ "${#port}" -gt 5 ] || [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
+        echo "GEECTL_LIVE_URL port must be a number (1-65535); got '$1'" >&2
+        exit 1
+    fi
+    case "$host" in
+        # DNS is case-insensitive: LOCALHOST is loopback too
+        # (the Rust harness bound).
+        [Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|::1) ;;
+        127.*)
+            # Canonical dotted quad only: decimal octets without
+            # leading zeros, each at most 255 (127.0.0.0/8).
+            if ! [[ "$host" =~ ^127\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]; then
+                echo "GEECTL_LIVE_URL host is not loopback; got '$1'" >&2
+                exit 1
+            fi
+            for octet in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"; do
+                if [ "$octet" -gt 255 ]; then
+                    echo "GEECTL_LIVE_URL host is not loopback; got '$1'" >&2
+                    exit 1
+                fi
+            done
+            ;;
+        *)
+            echo "GEECTL_LIVE_URL host is not loopback; got '$1'" >&2
+            exit 1
+            ;;
+    esac
+    printf '%s\n' "$url"
+}
+BASE_URL="$(validate_loopback_base "$BASE_URL")"
+# A timeout reaches bash arithmetic ($((SECONDS + VAR))), where a
+# non-numeric value is evaluated, not compared: digits only,
+# bounded, normalised before any arithmetic. Prints the number.
+validate_timeout_seconds() {
+    case "$2" in
+        ''|*[!0-9]*)
+            echo "$1 must be a number of seconds (1-86400); got '$2'" >&2
+            exit 1
+            ;;
+    esac
+    if [ "${#2}" -gt 5 ] || [ "$((10#$2))" -lt 1 ] || [ "$((10#$2))" -gt 86400 ]; then
+        echo "$1 must be a number of seconds (1-86400); got '$2'" >&2
+        exit 1
+    fi
+    printf '%s\n' "$((10#$2))"
+}
+
 ADMIN_USER="${GEECTL_LIVE_OBS_USERNAME:-Admin}"
 ADMIN_PASS="${GEECTL_LIVE_OBS_PASSWORD:-opensuse}"
 PROJECT="geectl:e2e"
@@ -59,7 +158,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # The download-on-demand daemon retries a failed repository fetch
 # after 600s, so the poll outlasts one failed fetch plus its retry.
-POLL_TIMEOUT_SECONDS="${FIXTURE_POLL_TIMEOUT_SECONDS:-900}"
+POLL_TIMEOUT_SECONDS="$(validate_timeout_seconds FIXTURE_POLL_TIMEOUT_SECONDS "${FIXTURE_POLL_TIMEOUT_SECONDS:-900}")"
+# Validated here, before the backend probe, not at the wait below.
+DOD_RECHECK_TIMEOUT_SECONDS="$(validate_timeout_seconds FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS "${FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS:-1200}")"
 # Compose command resolution (see tests/live/compose-engine.sh):
 # an explicit COMPOSE wins; otherwise reuse the engine provision
 # recorded for this project, so the fixture execs into the backend
@@ -80,7 +181,26 @@ if [ -z "${COMPOSE:-}" ]; then
     fi
 fi
 
-auth=(-u "$ADMIN_USER:$ADMIN_PASS")
+# Credentials ride a 0600 curl config file, never argv (ps-visible),
+# and loopback calls never honour proxy environment variables.
+case "$ADMIN_USER$ADMIN_PASS" in
+    *$'\n'*)
+        echo "GEECTL_LIVE_OBS_USERNAME/PASSWORD must not contain a newline" >&2
+        exit 1
+        ;;
+esac
+curl_config="$(mktemp)"
+body_file=""
+trap 'rm -f "$curl_config" ${body_file:+"$body_file"}' EXIT
+chmod 600 "$curl_config"
+curl_escape() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    printf '%s' "$value"
+}
+printf 'user = "%s:%s"\n' "$(curl_escape "$ADMIN_USER")" "$(curl_escape "$ADMIN_PASS")" >"$curl_config"
+auth=(--config "$curl_config" --noproxy '*')
 dod_cookie="/srv/obs/build/$PROJECT/$REPO/$ARCH/:full/doddata.cookie"
 # The recheck marker is taken from the backend clock, the same
 # clock that writes the cookie: the host clock can skew against
@@ -173,7 +293,6 @@ curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octe
 #     that skews against the host.
 # The daemon scans at most 10s after the scheduler registers the
 # repository, and the first metadata fetch takes minutes at most.
-DOD_RECHECK_TIMEOUT_SECONDS="${FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS:-1200}"
 echo "Waiting for the download-on-demand daemon to recheck $PROJECT/$REPO ..."
 deadline=$((SECONDS + DOD_RECHECK_TIMEOUT_SECONDS))
 while true; do
@@ -212,7 +331,6 @@ echo "Waiting for the buildinfo to resolve ..."
 buildinfo_url="$BASE_URL/build/$PROJECT/$REPO/$ARCH/$PACKAGE/_buildinfo"
 deadline=$((SECONDS + POLL_TIMEOUT_SECONDS))
 body_file="$(mktemp)"
-trap 'rm -f "$body_file"' EXIT
 attempt=0
 while true; do
     attempt=$((attempt + 1))
