@@ -52,7 +52,6 @@ use crate::xml::find_attr_raw;
 use crate::xml::scan_tag;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_attr_names;
-use crate::xml::xml_descendant_spans;
 use crate::xml::xml_element_span;
 use crate::xml::xml_escape;
 use crate::xml::xml_root_element;
@@ -233,10 +232,37 @@ fn attr_value(attrs: &str, name: &str) -> Option<String> {
     valid_entity_refs(raw).then(|| xml_unescape(raw))
 }
 
-/// An optional attribute value with the empty spelling normalised
-/// to absent: `rev=""` names no revision, like a missing `rev`.
+/// An optional attribute value with a blank spelling normalised
+/// to absent: `rev=""` and `rev=" "` name no revision, like a
+/// missing `rev`.
 fn attr_value_opt(attrs: &str, name: &str) -> Option<String> {
-    attr_value(attrs, name).filter(|value| !value.is_empty())
+    attr_value(attrs, name).filter(|value| !value.trim().is_empty())
+}
+
+/// A present-but-blank optional value as absent, for the values
+/// whose presence is judged before the blank normalisation (a
+/// `repository` on an action that carries one, a source `rev`).
+fn blank_to_none(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+/// Escape a value for an XML attribute: the five specials, plus
+/// tab and newline as character references. A literal tab or
+/// newline in an attribute value normalises to a space in a
+/// real XML parser, so the reference spelling is the one that
+/// round-trips through the server; a carriage return already
+/// escapes as a reference in [`xml_escape`].
+fn xml_attr_escape(value: &str) -> String {
+    xml_escape(value)
+        .replace('\t', "&#9;")
+        .replace('\n', "&#10;")
+}
+
+/// An id as the server renders it: canonical decimal digits, no
+/// sign, padding, or leading zero, and positive. A `042` or `+42`
+/// spelling is not a server rendering of an id.
+fn canonical_id(value: &str) -> Option<u64> {
+    canonical_count(value).filter(|id| *id > 0)
 }
 
 /// The text of a leaf element's inner XML, unescaped. The inner XML
@@ -1366,7 +1392,7 @@ impl Request {
         let mut out = String::new();
         out.push_str(&format!(
             "<request creator=\"{}\" id=\"{}\">\n",
-            xml_escape(&self.creator),
+            xml_attr_escape(&self.creator),
             self.id
         ));
         for (index, action) in self.actions.iter().enumerate() {
@@ -1612,7 +1638,10 @@ impl ForwardHop {
 /// whole document (None), never a partial request. An old-style
 /// `<request type="submit"><submit>…` document parses to the modern
 /// action form, and re-serialises as `<action>`; the `type`
-/// attribute on the root is dropped on the way out.
+/// attribute on the root is dropped on the way out. The root
+/// `type` and the legacy `<submit>` element belong together: a
+/// root type beside the modern `<action>` form, or a legacy
+/// `<submit>` with no root type, is neither shape and fails.
 pub fn parse_request(xml: &str) -> Option<Request> {
     let xml = xml.trim();
     let root = parse_root(xml, "request")?;
@@ -1621,19 +1650,19 @@ pub fn parse_request(xml: &str) -> Option<Request> {
     }
     // The legacy root `type` is modelled only as `submit`; any
     // other value names a shape this parser does not carry.
-    if attr_value(root.attrs, "type").is_some_and(|value| value != "submit") {
+    let root_type = attr_value(root.attrs, "type");
+    if root_type.as_deref().is_some_and(|value| value != "submit") {
         return None;
     }
-    let id = attr_value(root.attrs, "id")?;
-    let id = id.parse::<u64>().ok().filter(|id| *id > 0)?;
+    let id = canonical_id(&attr_value(root.attrs, "id")?)?;
     let creator = attr_value(root.attrs, "creator")?;
-    if creator.is_empty() {
+    if creator.trim().is_empty() {
         return None;
     }
     let mut actions = Vec::new();
     let mut action_diffs: Vec<Option<RequestActionDiff>> = Vec::new();
     let mut has_action_element = false;
-    let mut has_submit_element = false;
+    let mut submit_elements = 0usize;
     let mut state: Option<RequestStateInfo> = None;
     let mut reviews = Vec::new();
     let mut history = Vec::new();
@@ -1651,7 +1680,7 @@ pub fn parse_request(xml: &str) -> Option<Request> {
                 action_diffs.push(diff);
             }
             "submit" => {
-                has_submit_element = true;
+                submit_elements += 1;
                 actions.push(parse_legacy_submit(&child)?);
                 action_diffs.push(None);
             }
@@ -1706,10 +1735,16 @@ pub fn parse_request(xml: &str) -> Option<Request> {
             _ => return None,
         }
     }
-    // The legacy form carries its submit action as `<submit>` and no
-    // `<action>` at all; a document mixing the two shapes is neither,
-    // so it fails rather than guessing which half to keep.
-    if has_action_element && has_submit_element {
+    // The legacy form carries exactly one `<submit>` element, no
+    // `<action>` at all, and the root `type="submit"` naming it;
+    // the modern form carries actions and no root type. A
+    // document mixing the two shapes, or carrying only half of
+    // the legacy shape, is neither, so it fails rather than
+    // guessing which half to keep.
+    if has_action_element && submit_elements > 0 {
+        return None;
+    }
+    if (submit_elements > 0) != root_type.is_some() || submit_elements > 1 {
         return None;
     }
     if actions.is_empty() {
@@ -2248,7 +2283,10 @@ fn parse_sourcediff_file_side(element: &Element<'_>) -> Option<RequestActionDiff
 
 /// Parse the `<source>` child of an action element: the project and
 /// package are required, the revision optional. Exactly one source;
-/// a missing or duplicated one fails.
+/// a missing or duplicated one fails. The revision keeps its
+/// presence: a present-but-blank `rev` reads as `Some("")` here,
+/// so a variant that carries no revision refuses it instead of
+/// seeing it normalised away; carriers normalise it to absent.
 fn action_source(element: &Element<'_>) -> Option<(String, String, Option<String>)> {
     let mut source: Option<(String, String, Option<String>)> = None;
     for child in child_elements(element.inner)? {
@@ -2263,10 +2301,10 @@ fn action_source(element: &Element<'_>) -> Option<(String, String, Option<String
         }
         let project = attr_value(child.attrs, "project")?;
         let package = attr_value(child.attrs, "package")?;
-        if project.is_empty() || package.is_empty() {
+        if project.trim().is_empty() || package.trim().is_empty() {
             return None;
         }
-        source = Some((project, package, attr_value_opt(child.attrs, "rev")));
+        source = Some((project, package, attr_value(child.attrs, "rev")));
     }
     source
 }
@@ -2292,7 +2330,7 @@ fn action_source_opt_package(
             return None;
         }
         let project = attr_value(child.attrs, "project")?;
-        if project.is_empty() {
+        if project.trim().is_empty() {
             return None;
         }
         source = Some((
@@ -2312,8 +2350,11 @@ type TargetRef = (String, Option<String>, Option<String>, Option<String>);
 /// Parse the `<target>` child of an action element: the project is
 /// required, the package, repository, and release project
 /// optional. At most one target; a duplicated one fails. None
-/// when the action carries no target. An empty release project is
-/// malformed, never a destination to preserve.
+/// when the action carries no target. The repository and release
+/// project keep their presence, blank included, so a variant
+/// that carries neither refuses a present-but-blank spelling
+/// instead of seeing it normalised away; a carrier judges the
+/// blank spelling itself.
 fn action_target(element: &Element<'_>) -> Option<Option<TargetRef>> {
     let mut target: Option<TargetRef> = None;
     for child in child_elements(element.inner)? {
@@ -2330,35 +2371,33 @@ fn action_target(element: &Element<'_>) -> Option<Option<TargetRef>> {
             return None;
         }
         let project = attr_value(child.attrs, "project")?;
-        if project.is_empty() {
-            return None;
-        }
-        let release_project = attr_value(child.attrs, "releaseproject");
-        if release_project.as_deref() == Some("") {
+        if project.trim().is_empty() {
             return None;
         }
         target = Some((
             project,
             attr_value_opt(child.attrs, "package"),
-            attr_value_opt(child.attrs, "repository"),
-            release_project,
+            attr_value(child.attrs, "repository"),
+            attr_value(child.attrs, "releaseproject"),
         ));
     }
     Some(target)
 }
 
 /// A target's release project belongs to the source-target
-/// actions alone: an action of any other type carrying one names
-/// a destination this library does not model for it, so the
-/// document is refused instead of dropping the attribute.
+/// actions alone: an action of any other type carrying one, even
+/// blank, names a destination this library does not model for
+/// it, so the document is refused instead of dropping the
+/// attribute.
 fn refuse_release_project(release_project: &Option<String>) -> Option<()> {
     release_project.is_none().then_some(())
 }
 
 /// A target repository belongs to a delete action and the
-/// source-target actions alone: any other action carrying one
-/// names a destination this library does not model for it, so
-/// the document is refused instead of dropping the attribute.
+/// source-target actions alone: any other action carrying one,
+/// even blank, names a destination this library does not model
+/// for it, so the document is refused instead of dropping the
+/// attribute.
 fn refuse_repository(repository: &Option<String>) -> Option<()> {
     repository.is_none().then_some(())
 }
@@ -2380,7 +2419,7 @@ fn parse_acceptinfo(element: &Element<'_>) -> Option<AcceptInfo> {
     }
     let rev = attr_value(element.attrs, "rev")?;
     let srcmd5 = attr_value(element.attrs, "srcmd5")?;
-    if rev.is_empty() || srcmd5.is_empty() {
+    if rev.trim().is_empty() || srcmd5.trim().is_empty() {
         return None;
     }
     // The hashes are checksums, not free text: a value that is
@@ -2389,9 +2428,9 @@ fn parse_acceptinfo(element: &Element<'_>) -> Option<AcceptInfo> {
     if !is_md5(&srcmd5) {
         return None;
     }
-    let osrcmd5 = attr_value(element.attrs, "osrcmd5");
-    let xsrcmd5 = attr_value(element.attrs, "xsrcmd5");
-    let oxsrcmd5 = attr_value(element.attrs, "oxsrcmd5");
+    let osrcmd5 = attr_value_opt(element.attrs, "osrcmd5");
+    let xsrcmd5 = attr_value_opt(element.attrs, "xsrcmd5");
+    let oxsrcmd5 = attr_value_opt(element.attrs, "oxsrcmd5");
     for value in [&osrcmd5, &xsrcmd5, &oxsrcmd5].into_iter().flatten() {
         if !is_md5(value) {
             return None;
@@ -2487,7 +2526,7 @@ fn parse_submit_action(element: &Element<'_>) -> Option<RequestAction> {
     Some(RequestAction::Submit {
         source_project,
         source_package,
-        source_rev,
+        source_rev: blank_to_none(source_rev),
         target_project,
         target_package,
         sourceupdate,
@@ -2534,7 +2573,7 @@ fn parse_delete_action(element: &Element<'_>) -> Option<RequestAction> {
     Some(RequestAction::Delete {
         target_project,
         target_package,
-        target_repository,
+        target_repository: blank_to_none(target_repository),
     })
 }
 
@@ -2556,7 +2595,7 @@ fn parse_add_role_action(element: &Element<'_>) -> Option<RequestAction> {
                 }
                 let name = attr_value(child.attrs, "name")?;
                 let role = attr_value(child.attrs, "role")?;
-                if name.is_empty() || role.is_empty() {
+                if name.trim().is_empty() || role.trim().is_empty() {
                     return None;
                 }
                 person = Some((name, role));
@@ -2570,7 +2609,7 @@ fn parse_add_role_action(element: &Element<'_>) -> Option<RequestAction> {
                 }
                 let name = attr_value(child.attrs, "name")?;
                 let role = attr_value(child.attrs, "role")?;
-                if name.is_empty() || role.is_empty() {
+                if name.trim().is_empty() || role.trim().is_empty() {
                     return None;
                 }
                 group = Some((name, role));
@@ -2609,7 +2648,7 @@ fn parse_set_bugowner_action(element: &Element<'_>) -> Option<RequestAction> {
                     return None;
                 }
                 let name = attr_value(child.attrs, "name")?;
-                if name.is_empty() {
+                if name.trim().is_empty() {
                     return None;
                 }
                 person_name = Some(name);
@@ -2622,7 +2661,7 @@ fn parse_set_bugowner_action(element: &Element<'_>) -> Option<RequestAction> {
                     return None;
                 }
                 let name = attr_value(child.attrs, "name")?;
-                if name.is_empty() {
+                if name.trim().is_empty() {
                     return None;
                 }
                 group_name = Some(name);
@@ -2729,6 +2768,16 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
     let (source_project, source_package, source_rev) = action_source_opt_package(element)?;
     let (target_project, target_package, target_repository, target_release_project) =
         action_target(element)??;
+    // A blank repository names no repository, but a blank
+    // release project is a malformed destination, never one to
+    // preserve or drop.
+    if target_release_project
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return None;
+    }
+    let target_repository = blank_to_none(target_repository);
     match action_type {
         "maintenance_incident" => Some(RequestAction::MaintenanceIncident {
             source_project,
@@ -2794,7 +2843,7 @@ fn parse_legacy_submit(element: &Element<'_>) -> Option<RequestAction> {
     Some(RequestAction::Submit {
         source_project,
         source_package,
-        source_rev,
+        source_rev: blank_to_none(source_rev),
         target_project,
         target_package,
         sourceupdate: None,
@@ -2824,19 +2873,17 @@ fn parse_state(element: &Element<'_>) -> Option<RequestStateInfo> {
     let name = RequestState::parse(&attr_value(element.attrs, "name")?)?;
     let who = attr_value(element.attrs, "who")?;
     let when = attr_value(element.attrs, "when")?;
-    if who.is_empty() || when.is_empty() {
+    if who.trim().is_empty() || when.trim().is_empty() {
         return None;
     }
     let created = attr_value_opt(element.attrs, "created");
     let superseded_by = match attr_value_opt(element.attrs, "superseded_by") {
         // The server writes 0 when no request superseded this one;
-        // that reads as absent, not as a malformed id, and the
-        // empty spelling reads as absent like every other empty
-        // optional.
-        Some(value) => {
-            let id = value.parse::<u64>().ok()?;
-            Some(id).filter(|id| *id > 0)
-        }
+        // that reads as absent, not as a malformed id. A blank
+        // spelling reads as absent too, like every other blank
+        // optional; a present id is spelled canonically.
+        Some(value) if value.trim().is_empty() => None,
+        Some(value) => Some(canonical_count(&value)?).filter(|id| *id > 0),
         None => None,
     };
     let approver = attr_value_opt(element.attrs, "approver");
@@ -2938,7 +2985,7 @@ fn parse_request_history(element: &Element<'_>) -> Option<RequestHistory> {
     }
     let who = attr_value(element.attrs, "who")?;
     let when = attr_value(element.attrs, "when")?;
-    if who.is_empty() || when.is_empty() {
+    if who.trim().is_empty() || when.trim().is_empty() {
         return None;
     }
     let mut description = String::new();
@@ -2985,8 +3032,8 @@ fn parse_request_history(element: &Element<'_>) -> Option<RequestHistory> {
 fn acceptinfo_to_xml(info: &AcceptInfo) -> String {
     let mut out = format!(
         "    <acceptinfo rev=\"{}\" srcmd5=\"{}\"",
-        xml_escape(&info.rev),
-        xml_escape(&info.srcmd5)
+        xml_attr_escape(&info.rev),
+        xml_attr_escape(&info.srcmd5)
     );
     for (name, value) in [
         ("oproject", &info.oproject),
@@ -2996,7 +3043,7 @@ fn acceptinfo_to_xml(info: &AcceptInfo) -> String {
         ("oxsrcmd5", &info.oxsrcmd5),
     ] {
         if let Some(value) = value {
-            out.push_str(&format!(" {name}=\"{}\"", xml_escape(value)));
+            out.push_str(&format!(" {name}=\"{}\"", xml_attr_escape(value)));
         }
     }
     out.push_str(" />\n");
@@ -3007,15 +3054,15 @@ fn acceptinfo_to_xml(info: &AcceptInfo) -> String {
 /// the server injects: the same elements and attributes
 /// `parse_sourcediff` reads, so the round-trip is structural.
 fn sourcediff_to_xml(diff: &RequestActionDiff) -> String {
-    let mut out = format!("    <sourcediff key=\"{}\">\n", xml_escape(&diff.key));
+    let mut out = format!("    <sourcediff key=\"{}\">\n", xml_attr_escape(&diff.key));
     for (name, endpoint) in [("old", &diff.old), ("new", &diff.new)] {
         if let Some(endpoint) = endpoint {
             out.push_str(&format!(
                 "      <{name} project=\"{}\" package=\"{}\" rev=\"{}\" srcmd5=\"{}\"/>\n",
-                xml_escape(&endpoint.project),
-                xml_escape(&endpoint.package),
-                xml_escape(&endpoint.rev),
-                xml_escape(&endpoint.srcmd5),
+                xml_attr_escape(&endpoint.project),
+                xml_attr_escape(&endpoint.package),
+                xml_attr_escape(&endpoint.rev),
+                xml_attr_escape(&endpoint.srcmd5),
             ));
         }
     }
@@ -3023,14 +3070,14 @@ fn sourcediff_to_xml(diff: &RequestActionDiff) -> String {
     for file in &diff.files {
         out.push_str(&format!(
             "        <file state=\"{}\">\n",
-            xml_escape(&file.state)
+            xml_attr_escape(&file.state)
         ));
         for (name, side) in [("old", &file.old), ("new", &file.new)] {
             if let Some(side) = side {
                 out.push_str(&format!(
                     "          <{name} name=\"{}\" md5=\"{}\" size=\"{}\"/>\n",
-                    xml_escape(&side.name),
-                    xml_escape(&side.md5),
+                    xml_attr_escape(&side.name),
+                    xml_attr_escape(&side.md5),
                     side.size,
                 ));
             }
@@ -3052,11 +3099,11 @@ fn sourcediff_to_xml(diff: &RequestActionDiff) -> String {
         for issue in &diff.issues {
             out.push_str(&format!(
                 "        <issue state=\"{}\" tracker=\"{}\" name=\"{}\" label=\"{}\" url=\"{}\"/>\n",
-                xml_escape(&issue.state),
-                xml_escape(&issue.tracker),
-                xml_escape(&issue.name),
-                xml_escape(&issue.label),
-                xml_escape(&issue.url),
+                xml_attr_escape(&issue.state),
+                xml_attr_escape(&issue.tracker),
+                xml_attr_escape(&issue.name),
+                xml_attr_escape(&issue.label),
+                xml_attr_escape(&issue.url),
             ));
         }
         out.push_str("      </issues>\n");
@@ -3144,15 +3191,15 @@ fn action_to_xml(action: &RequestAction) -> String {
             if let Some((name, role)) = person {
                 out.push_str(&format!(
                     "    <person name=\"{}\" role=\"{}\" />\n",
-                    xml_escape(name),
-                    xml_escape(role)
+                    xml_attr_escape(name),
+                    xml_attr_escape(role)
                 ));
             }
             if let Some((name, role)) = group {
                 out.push_str(&format!(
                     "    <group name=\"{}\" role=\"{}\" />\n",
-                    xml_escape(name),
-                    xml_escape(role)
+                    xml_attr_escape(name),
+                    xml_attr_escape(role)
                 ));
             }
             out.push_str("  </action>\n");
@@ -3171,10 +3218,16 @@ fn action_to_xml(action: &RequestAction) -> String {
                 None,
             ));
             if let Some(name) = person_name {
-                out.push_str(&format!("    <person name=\"{}\" />\n", xml_escape(name)));
+                out.push_str(&format!(
+                    "    <person name=\"{}\" />\n",
+                    xml_attr_escape(name)
+                ));
             }
             if let Some(name) = group_name {
-                out.push_str(&format!("    <group name=\"{}\" />\n", xml_escape(name)));
+                out.push_str(&format!(
+                    "    <group name=\"{}\" />\n",
+                    xml_attr_escape(name)
+                ));
             }
             out.push_str("  </action>\n");
         }
@@ -3285,12 +3338,12 @@ fn action_to_xml(action: &RequestAction) -> String {
 /// Render a `<source>` element: `project`, then `package` and
 /// `rev`, each only when present.
 fn source_to_xml(project: &str, package: Option<&str>, rev: Option<&str>) -> String {
-    let mut out = format!("    <source project=\"{}\"", xml_escape(project));
+    let mut out = format!("    <source project=\"{}\"", xml_attr_escape(project));
     if let Some(package) = package {
-        out.push_str(&format!(" package=\"{}\"", xml_escape(package)));
+        out.push_str(&format!(" package=\"{}\"", xml_attr_escape(package)));
     }
     if let Some(rev) = rev {
-        out.push_str(&format!(" rev=\"{}\"", xml_escape(rev)));
+        out.push_str(&format!(" rev=\"{}\"", xml_attr_escape(rev)));
     }
     out.push_str(" />\n");
     out
@@ -3304,17 +3357,17 @@ fn target_to_xml(
     repository: Option<&str>,
     release_project: Option<&str>,
 ) -> String {
-    let mut out = format!("    <target project=\"{}\"", xml_escape(project));
+    let mut out = format!("    <target project=\"{}\"", xml_attr_escape(project));
     if let Some(package) = package {
-        out.push_str(&format!(" package=\"{}\"", xml_escape(package)));
+        out.push_str(&format!(" package=\"{}\"", xml_attr_escape(package)));
     }
     if let Some(repository) = repository {
-        out.push_str(&format!(" repository=\"{}\"", xml_escape(repository)));
+        out.push_str(&format!(" repository=\"{}\"", xml_attr_escape(repository)));
     }
     if let Some(release_project) = release_project {
         out.push_str(&format!(
             " releaseproject=\"{}\"",
-            xml_escape(release_project)
+            xml_attr_escape(release_project)
         ));
     }
     out.push_str(" />\n");
@@ -3329,17 +3382,17 @@ fn state_to_xml(state: &RequestStateInfo) -> String {
     let mut out = format!(
         "  <state name=\"{}\" who=\"{}\" when=\"{}\"",
         state.name.as_str(),
-        xml_escape(&state.who),
-        xml_escape(&state.when)
+        xml_attr_escape(&state.who),
+        xml_attr_escape(&state.when)
     );
     if let Some(created) = &state.created {
-        out.push_str(&format!(" created=\"{}\"", xml_escape(created)));
+        out.push_str(&format!(" created=\"{}\"", xml_attr_escape(created)));
     }
     if let Some(superseded_by) = state.superseded_by {
         out.push_str(&format!(" superseded_by=\"{superseded_by}\""));
     }
     if let Some(approver) = &state.approver {
-        out.push_str(&format!(" approver=\"{}\"", xml_escape(approver)));
+        out.push_str(&format!(" approver=\"{}\"", xml_attr_escape(approver)));
     }
     if state.comment.is_empty() {
         out.push_str(" />\n");
@@ -3358,22 +3411,22 @@ fn state_to_xml(state: &RequestStateInfo) -> String {
 fn review_to_xml(review: &RequestReview) -> String {
     let mut out = format!("  <review state=\"{}\"", review.state.as_str());
     if let Some(when) = &review.when {
-        out.push_str(&format!(" when=\"{}\"", xml_escape(when)));
+        out.push_str(&format!(" when=\"{}\"", xml_attr_escape(when)));
     }
     if let Some(who) = &review.who {
-        out.push_str(&format!(" who=\"{}\"", xml_escape(who)));
+        out.push_str(&format!(" who=\"{}\"", xml_attr_escape(who)));
     }
     if let Some(by_group) = &review.by_group {
-        out.push_str(&format!(" by_group=\"{}\"", xml_escape(by_group)));
+        out.push_str(&format!(" by_group=\"{}\"", xml_attr_escape(by_group)));
     }
     if let Some(by_user) = &review.by_user {
-        out.push_str(&format!(" by_user=\"{}\"", xml_escape(by_user)));
+        out.push_str(&format!(" by_user=\"{}\"", xml_attr_escape(by_user)));
     }
     if let Some(by_package) = &review.by_package {
-        out.push_str(&format!(" by_package=\"{}\"", xml_escape(by_package)));
+        out.push_str(&format!(" by_package=\"{}\"", xml_attr_escape(by_package)));
     }
     if let Some(by_project) = &review.by_project {
-        out.push_str(&format!(" by_project=\"{}\"", xml_escape(by_project)));
+        out.push_str(&format!(" by_project=\"{}\"", xml_attr_escape(by_project)));
     }
     out.push_str(">\n");
     if !review.comment.is_empty() {
@@ -3398,14 +3451,14 @@ fn history_to_xml(entry: &RequestHistory, indent: usize) -> String {
     if entry.description.is_empty() && entry.comment.is_empty() {
         return format!(
             "{pad}<history who=\"{}\" when=\"{}\" />\n",
-            xml_escape(&entry.who),
-            xml_escape(&entry.when)
+            xml_attr_escape(&entry.who),
+            xml_attr_escape(&entry.when)
         );
     }
     let mut out = format!(
         "{pad}<history who=\"{}\" when=\"{}\">\n",
-        xml_escape(&entry.who),
-        xml_escape(&entry.when)
+        xml_attr_escape(&entry.who),
+        xml_attr_escape(&entry.when)
     );
     if !entry.description.is_empty() {
         out.push_str(&format!(
@@ -3461,10 +3514,15 @@ pub(crate) fn parse_request_collection_page(body: &str, limit: usize) -> Option<
 
 /// The shared collection parse: `exact` requires exactly
 /// `min(matches, limit)` rows, the page form accepts up to that
-/// many. The collection is judged as the root document and its
-/// request rows read through the shared descendant walk, so a
-/// request hidden in a comment is not a row and a request nested
-/// in a request reads as the outer row whole.
+/// many. The envelope is modelled in full: the root carries
+/// `matches` and no other attribute, and its children are the
+/// request rows and nothing else — an unknown child, a request
+/// nested in another element, stray text, or a duplicated
+/// request id is a shape change the typed read would otherwise
+/// drop or double-count, so it fails like an unmodelled field
+/// of a request document. A request hidden in a comment is not
+/// a row, and a comment inside a row is misc the row parse
+/// strips, as before.
 fn parse_request_collection_checked(
     body: &str,
     limit: Option<usize>,
@@ -3477,28 +3535,45 @@ fn parse_request_collection_checked(
         return None;
     }
     let root = xml_root_element(body, "collection")?;
-    if tag_has_duplicate_attr(root.open_tag) {
+    // A self-closing root's open tag still carries its slash;
+    // the attribute text is what stands before it.
+    let root_attrs = if root.self_closing {
+        root.open_tag
+            .trim_end()
+            .strip_suffix('/')
+            .unwrap_or(root.open_tag)
+    } else {
+        root.open_tag
+    };
+    let root_element = Element {
+        name: "collection",
+        attrs: root_attrs,
+        inner: "",
+    };
+    if !attrs_within(&root_element, &["matches"]) {
         return None;
     }
-    let matches = parse_search_matches(body)?;
+    let matches = u32::try_from(canonical_count(&attr_value(root_attrs, "matches")?)?).ok()?;
     let inner = root.inner.unwrap_or_default();
-    let spans = xml_descendant_spans(inner, "request").ok()?;
     let mut requests = Vec::new();
-    for &(start, tag_end, _, elem_end, self_closing) in &spans {
-        let tag = &inner[start + 1 + "request".len()..tag_end - 1];
-        if tag_has_duplicate_attr(tag) {
-            return None;
-        }
-        if self_closing {
-            // Self-closing: no children, so not a whole request.
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    for child in child_elements(inner)? {
+        if child.name != "request" {
             return None;
         }
         // Comments inside a request are not elements the request
         // parser carries; the shared strip removes them as the
         // walk classifies them, and a construct inside a tag
-        // stands as written for the parser to refuse.
-        let element = strip_xml_comments(&inner[start..elem_end]);
-        requests.push(parse_request(&element)?);
+        // stands as written for the parser to refuse. A
+        // self-closing row reconstructs as an empty request and
+        // fails the row parse: it is not a whole request.
+        let element = format!("<request{}>{}</request>", child.attrs, child.inner);
+        let element = strip_xml_comments(&element);
+        let request = parse_request(&element)?;
+        if !seen_ids.insert(request.id) {
+            return None;
+        }
+        requests.push(request);
     }
     let parsed = requests.len();
     let expected = match limit {
@@ -3974,19 +4049,23 @@ pub struct RequestComment {
 }
 
 /// Parse a `<comments>` document — the shape the comment list returns
-/// — into the comments it carries, in document order. An empty
-/// document reads as an empty list: a request with no comments is a
-/// normal request. Anything the parser does not recognise — an
-/// unknown child element, a missing required attribute — fails the
-/// whole document.
+/// — into the comments it carries, in document order. The root
+/// names its request (`request="…"`), as the server renders it;
+/// a document naming none is not a comment list this parser
+/// reads. An empty document reads as an empty list: a request
+/// with no comments is a normal request. Anything the parser
+/// does not recognise — an unknown child element, a missing
+/// required attribute, a reply whose parent is not in the
+/// document, a parent cycle — fails the whole document.
 pub fn parse_comments(body: &str) -> Option<Vec<RequestComment>> {
     parse_comments_document(body).map(|(_, comments)| comments)
 }
 
-/// Parse a `<comments>` document with the request id it names,
-/// when it names one: the list leaf judges that identity
-/// against the request it asked for.
-fn parse_comments_document(body: &str) -> Option<(Option<u64>, Vec<RequestComment>)> {
+/// Parse a `<comments>` document with the request id it names:
+/// the list leaf judges that identity against the request it
+/// asked for, so a document naming no request — or another
+/// one — never reads as the asked request's comments.
+fn parse_comments_document(body: &str) -> Option<(u64, Vec<RequestComment>)> {
     if !body.contains("<comments") {
         return None;
     }
@@ -3994,39 +4073,27 @@ fn parse_comments_document(body: &str) -> Option<(Option<u64>, Vec<RequestCommen
     if !attrs_within(&root, &["request"]) {
         return None;
     }
-    let document_id = if let Some(request) = attr_value_opt(root.attrs, "request") {
-        Some(request.parse::<u64>().ok().filter(|id| *id > 0)?)
-    } else if find_attr_raw(root.attrs, "request").is_some_and(|raw| !raw.is_empty()) {
-        // Present but entity-malformed: unjudged, never unbound.
-        // The empty spelling reads as absent, like every other
-        // empty optional.
-        return None;
-    } else {
-        None
-    };
+    let document_id = canonical_id(&attr_value(root.attrs, "request")?)?;
     let mut comments = Vec::new();
     let mut seen_ids: HashSet<u64> = HashSet::new();
     for child in child_elements(root.inner)? {
         if child.name != "comment" || !attrs_within(&child, &["id", "who", "when", "parent"]) {
             return None;
         }
-        let id = attr_value(child.attrs, "id")?;
-        let id = id.parse::<u64>().ok().filter(|id| *id > 0)?;
+        let id = canonical_id(&attr_value(child.attrs, "id")?)?;
         let who = attr_value(child.attrs, "who")?;
         let when = attr_value(child.attrs, "when")?;
-        if who.is_empty() || when.is_empty() {
+        if who.trim().is_empty() || when.trim().is_empty() {
             return None;
         }
-        let parent_id = match attr_value_opt(child.attrs, "parent") {
-            Some(value) => Some(value.parse::<u64>().ok().filter(|id| *id > 0)?),
+        let parent_id = match attr_value(child.attrs, "parent") {
+            // A blank parent names no parent, like every other
+            // blank optional.
+            Some(value) if value.trim().is_empty() => None,
+            Some(value) => Some(canonical_id(&value)?),
             None => None,
         };
-        // A reply threads onto an earlier comment in the same
-        // document: a parent naming no earlier comment — a
-        // dangling id, the comment itself, a cycle, or a comment
-        // that only appears later — is malformed, and duplicate
-        // ids are malformed the same way.
-        if parent_id.is_some_and(|parent| !seen_ids.contains(&parent)) || !seen_ids.insert(id) {
+        if !seen_ids.insert(id) {
             return None;
         }
         let body = leaf_text(child.inner)?;
@@ -4042,6 +4109,41 @@ fn parse_comments_document(body: &str) -> Option<(Option<u64>, Vec<RequestCommen
             body: body.to_string(),
             diff,
         });
+    }
+    // Every reply threads onto a comment in the document, and
+    // the threading is acyclic: a dangling parent or a cycle is
+    // a shape a consumer walking the thread cannot judge, so
+    // the document fails rather than handing it over.
+    {
+        use std::collections::HashMap;
+        let parents: HashMap<u64, Option<u64>> = comments
+            .iter()
+            .map(|comment| (comment.id, comment.parent_id))
+            .collect();
+        if comments.iter().any(|comment| {
+            comment
+                .parent_id
+                .is_some_and(|parent| !parents.contains_key(&parent))
+        }) {
+            return None;
+        }
+        let mut settled: HashSet<u64> = HashSet::new();
+        for comment in &comments {
+            let mut path: Vec<u64> = Vec::new();
+            let mut seen: HashSet<u64> = HashSet::new();
+            let mut current = Some(comment.id);
+            while let Some(id) = current {
+                if settled.contains(&id) {
+                    break;
+                }
+                if !seen.insert(id) {
+                    return None;
+                }
+                path.push(id);
+                current = parents.get(&id).copied().flatten();
+            }
+            settled.extend(path);
+        }
     }
     Some((document_id, comments))
 }
@@ -4066,9 +4168,9 @@ pub struct ReviewTarget {
 
 impl ReviewTarget {
     /// Build a review target from its parts. Each part is optional;
-    /// an empty string for a part is refused rather than silently
-    /// dropped, and a project or package name must be a valid OBS
-    /// name.
+    /// a blank string for a part is refused rather than silently
+    /// dropped, a user must be a valid OBS login, a group a valid
+    /// OBS name, and a project or package name a valid OBS name.
     pub fn new(
         by_user: Option<&str>,
         by_group: Option<&str>,
@@ -4144,15 +4246,32 @@ impl ReviewTarget {
     }
 }
 
-/// Validate one review party (a user or a group login): absent is
-/// fine, present must be non-empty.
+/// Validate one review party: absent is fine; a user must be a
+/// valid OBS login and a group a valid OBS name. A blank or
+/// padded spelling names nobody the server holds — a login may
+/// carry an internal space, but never only spaces, and a padded
+/// login is a different name than the one asked for.
 fn validate_review_party(label: &str, value: Option<&str>) -> Result<Option<String>, GeectlError> {
     match value {
-        Some("") => Err(GeectlError::new(
+        Some(value) if value.trim().is_empty() => Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!("a review {label} name must not be empty"),
         )),
-        Some(value) => Ok(Some(value.to_string())),
+        Some(value) => {
+            let valid = if label == "user" {
+                valid_obs_login(value) && value.trim() == value
+            } else {
+                valid_obs_name(value)
+            };
+            if valid {
+                Ok(Some(value.to_string()))
+            } else {
+                Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS review {label} name: {value:?}"),
+                ))
+            }
+        }
         None => Ok(None),
     }
 }
@@ -8221,9 +8340,7 @@ impl<'a> ObsClient<'a> {
                 format!("unexpected OBS comments response for submit request {id}"),
             )
         })?;
-        if let Some(document_id) = document_id
-            && document_id != id
-        {
+        if document_id != id {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!("OBS comments document names request {document_id} where {id} was asked"),
@@ -8406,6 +8523,31 @@ impl<'a> ObsClient<'a> {
         self.http.post_text(&url, "", &self.credentials)
     }
 
+    /// Judge a search response against the ids the search asked
+    /// for: a response carrying a request outside the requested
+    /// id set is not the answer to this search, however well
+    /// formed, and never reads as a match.
+    fn refuse_unrequested_ids(
+        search: &RequestSearch,
+        requests: &[Request],
+    ) -> Result<(), GeectlError> {
+        if search.request_ids.is_empty() {
+            return Ok(());
+        }
+        for request in requests {
+            if !search.request_ids.contains(&request.id) {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "OBS request search returned request {} outside the requested ids",
+                        request.id
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// List the submit requests matching `search` (`GET
     /// /search/request`): the typed list-my-requests operation. An
     /// agent lists requests to triage — its own open requests, the open
@@ -8498,12 +8640,14 @@ impl<'a> ObsClient<'a> {
                     Some(limit) => parse_request_collection_limited(&body, Some(limit)),
                     None => parse_request_collection(&body),
                 };
-                parsed.ok_or_else(|| {
+                let requests = parsed.ok_or_else(|| {
                     GeectlError::new(
                         ErrorKind::ServerError,
                         "unexpected OBS request search response",
                     )
-                })
+                })?;
+                Self::refuse_unrequested_ids(search, &requests)?;
+                Ok(requests)
             }
             Err(err) if err.kind() == ErrorKind::ResultLimitExceeded => {
                 self.search_requests_paged(search, &match_expr)
@@ -8544,6 +8688,7 @@ impl<'a> ObsClient<'a> {
         let cap = search.limit_value().unwrap_or(usize::MAX);
         let page_size = cap.min(Self::SEARCH_PAGE_SIZE);
         let mut requests = Vec::new();
+        let mut seen_ids: HashSet<u64> = HashSet::new();
         let mut offset = 0usize;
         let mut pages = 0usize;
         loop {
@@ -8582,6 +8727,20 @@ impl<'a> ObsClient<'a> {
             };
             pages += 1;
             let page_len = page.len();
+            // A request repeated across pages is not a longer
+            // result list: the pages overlap, so the read cannot
+            // prove it holds every match once.
+            for request in &page {
+                if !seen_ids.insert(request.id) {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "OBS request search returned request {} more than once",
+                            request.id
+                        ),
+                    ));
+                }
+            }
             requests.extend(page);
             if requests.len() >= matches as usize || requests.len() >= cap {
                 break;
@@ -8636,6 +8795,7 @@ impl<'a> ObsClient<'a> {
                 "unexpected OBS request search response",
             )
         })?;
+        Self::refuse_unrequested_ids(search, &requests)?;
         Ok((requests, matches))
     }
 
@@ -8780,6 +8940,18 @@ mod tests {
         "<request id=\"42\" creator=\"alice\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" rev=\"1\"/><target project=\"devel:example\" package=\"foo\"/><options><sourceupdate>cleanup</sourceupdate></options><acceptinfo rev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"><comment>hi</comment></state><review state=\"new\" by_user=\"bob\"><comment>please</comment></review><history who=\"alice\" when=\"2026-12-19T00:00:00\"><description>created</description></history><title>Update foo</title><description>Update foo to 2.0</description></request>".to_string()
     }
 
+    /// `count` minimal request rows with distinct ids starting
+    /// at `first`: a collection never repeats an id.
+    fn request_rows(first: u64, count: u64) -> String {
+        (first..first + count)
+            .map(|id| {
+                format!(
+                    "<request creator=\"alice\" id=\"{id}\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\"/><target project=\"devel:example\" package=\"foo\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>"
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn show_request_refuses_a_document_naming_another_request() {
         let http = FakeHttp::new().with_get(
@@ -8907,49 +9079,356 @@ mod tests {
     fn parse_comments_refuses_self_parent_and_line_zero_anchor() {
         assert_eq!(
             parse_comments(
-                "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"5\">hi</comment></comments>"
+                "<comments request=\"42\"><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"5\">hi</comment></comments>"
             ),
             None
         );
-        let comments = parse_comments("<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\">Inline comment for target: 'devel:example/foo', file: 'foo.spec', and line: 0:\n\nhi</comment></comments>").unwrap();
+        let comments = parse_comments("<comments request=\"42\"><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\">Inline comment for target: 'devel:example/foo', file: 'foo.spec', and line: 0:\n\nhi</comment></comments>").unwrap();
         assert_eq!(comments[0].diff, None);
         assert!(comments[0].body.contains("line: 0"));
         // Unknown attributes are unmodelled content, refused.
-        assert_eq!(parse_comments("<comments foo=\"x\"></comments>"), None);
+        assert_eq!(
+            parse_comments("<comments request=\"42\" foo=\"x\"></comments>"),
+            None
+        );
         assert_eq!(
             parse_comments(
-                "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" foo=\"x\">hi</comment></comments>"
+                "<comments request=\"42\"><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" foo=\"x\">hi</comment></comments>"
             ),
             None
         );
         // A duplicate comment id is malformed.
         assert_eq!(
             parse_comments(
-                "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\">a</comment><comment id=\"5\" who=\"bob\" when=\"2026-12-19T00:00:00\">b</comment></comments>"
+                "<comments request=\"42\"><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\">a</comment><comment id=\"5\" who=\"bob\" when=\"2026-12-19T00:00:00\">b</comment></comments>"
             ),
             None
         );
         // A parent naming no comment in the document is
-        // malformed, as is a parent cycle and a parent that only
-        // appears later: a reply threads onto an earlier comment.
+        // malformed, as is a parent cycle.
         for doc in [
-            "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"99\">a</comment></comments>",
-            "<comments><comment id=\"1\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"2\">a</comment><comment id=\"2\" who=\"bob\" when=\"2026-12-19T00:00:00\" parent=\"1\">b</comment></comments>",
-            "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"6\">a</comment><comment id=\"6\" who=\"bob\" when=\"2026-12-19T00:00:00\">b</comment></comments>",
+            "<comments request=\"42\"><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"99\">a</comment></comments>",
+            "<comments request=\"42\"><comment id=\"1\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"2\">a</comment><comment id=\"2\" who=\"bob\" when=\"2026-12-19T00:00:00\" parent=\"1\">b</comment></comments>",
         ] {
             assert_eq!(parse_comments(doc), None, "{doc}");
         }
         // An empty parent reads as absent, like every other
         // empty optional.
         let comments = parse_comments(
-            "<comments><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"\">a</comment></comments>",
+            "<comments request=\"42\"><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"\">a</comment></comments>",
         )
         .unwrap();
         assert_eq!(comments[0].parent_id, None);
-        // An empty document request id reads as unbound.
-        let (document_id, _) =
-            parse_comments_document("<comments request=\"\"></comments>").unwrap();
-        assert_eq!(document_id, None);
+        // A document naming no request id is unbound and refused.
+        assert_eq!(
+            parse_comments_document("<comments request=\"\"></comments>"),
+            None
+        );
+    }
+
+    #[test]
+    fn search_requests_refuses_a_response_outside_the_requested_ids() {
+        let collection = format!(
+            "<collection matches=\"1\">{}</collection>",
+            REQUEST1_XML.replace("id=\"42\"", "id=\"43\"")
+        );
+        let search = RequestSearch::new().request_ids(vec![42]);
+        let url = build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", &search.match_expr().unwrap())],
+        );
+        let http = FakeHttp::new().with_get(&url, &collection);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs.search_requests(&search).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("43"), "{err}");
+    }
+
+    #[test]
+    fn parse_request_collection_refuses_unmodelled_envelope_and_duplicate_ids() {
+        for (label, doc) in [
+            (
+                "root attribute",
+                format!("<collection matches=\"1\" foo=\"x\">{REQUEST1_XML}</collection>"),
+            ),
+            (
+                "unknown child",
+                format!("<collection matches=\"1\">{REQUEST1_XML}<note/></collection>"),
+            ),
+            (
+                "nested request",
+                format!("<collection matches=\"1\"><wrapper>{REQUEST1_XML}</wrapper></collection>"),
+            ),
+            (
+                "stray text",
+                format!("<collection matches=\"1\">stray{REQUEST1_XML}</collection>"),
+            ),
+            (
+                "duplicate id",
+                format!("<collection matches=\"2\">{REQUEST1_XML}{REQUEST1_XML}</collection>"),
+            ),
+            (
+                "matches spelling",
+                format!("<collection matches=\"01\">{REQUEST1_XML}</collection>"),
+            ),
+        ] {
+            assert_eq!(parse_request_collection(&doc), None, "{label}: {doc}");
+        }
+        assert_eq!(
+            parse_request_collection("<collection matches=\"0\"/>"),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn list_comments_refuses_a_document_without_a_request_id() {
+        assert_eq!(parse_comments("<comments></comments>"), None);
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/comments/request/42",
+            "<comments></comments>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs.list_comments("42").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn parse_request_refuses_present_but_blank_unmodelled_attributes() {
+        let base = whole_c_request_doc();
+        for (label, doc) in [
+            (
+                "submit repository empty",
+                base.replace(
+                    "<target project=\"devel:example\" package=\"foo\"/>",
+                    "<target project=\"devel:example\" package=\"foo\" repository=\"\"/>",
+                ),
+            ),
+            (
+                "submit repository blank",
+                base.replace(
+                    "<target project=\"devel:example\" package=\"foo\"/>",
+                    "<target project=\"devel:example\" package=\"foo\" repository=\" \"/>",
+                ),
+            ),
+            (
+                "change_devel rev empty",
+                "<request id=\"42\" creator=\"alice\"><action type=\"change_devel\"><source project=\"devel:example\" package=\"foo\" rev=\"\"/><target project=\"devel:other\" package=\"foo\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string(),
+            ),
+            (
+                "change_devel rev blank",
+                "<request id=\"42\" creator=\"alice\"><action type=\"change_devel\"><source project=\"devel:example\" package=\"foo\" rev=\" \"/><target project=\"devel:other\" package=\"foo\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string(),
+            ),
+            (
+                "add_role repository empty",
+                "<request id=\"42\" creator=\"alice\"><action type=\"add_role\"><target project=\"devel:example\" package=\"foo\" repository=\"\"/><person name=\"bob\" role=\"maintainer\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string(),
+            ),
+            (
+                "add_role releaseproject blank",
+                "<request id=\"42\" creator=\"alice\"><action type=\"add_role\"><target project=\"devel:example\" package=\"foo\" releaseproject=\" \"/><person name=\"bob\" role=\"maintainer\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string(),
+            ),
+        ] {
+            assert_eq!(parse_request(&doc), None, "{label}: {doc}");
+        }
+        // On a variant that carries the attribute, a blank value
+        // names nothing and reads as absent.
+        let delete = parse_request(
+            "<request id=\"42\" creator=\"alice\"><action type=\"delete\"><target project=\"devel:example\" package=\"foo\" repository=\" \"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>",
+        )
+        .unwrap();
+        match &delete.actions[0] {
+            RequestAction::Delete {
+                target_repository, ..
+            } => assert_eq!(*target_repository, None),
+            other => panic!("unexpected action {other:?}"),
+        }
+        let incident = parse_request(
+            "<request id=\"42\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice\" package=\"foo\"/><target project=\"openSUSE:Maintenance\" repository=\" \"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>",
+        )
+        .unwrap();
+        match &incident.actions[0] {
+            RequestAction::MaintenanceIncident {
+                target_repository,
+                target_release_project,
+                ..
+            } => {
+                assert_eq!(*target_repository, None);
+                assert_eq!(*target_release_project, None);
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_request_binds_the_root_type_to_the_legacy_submit_shape() {
+        let base = whole_c_request_doc();
+        // A root type beside the modern action form is neither
+        // shape, whatever the action is.
+        assert_eq!(
+            parse_request(&base.replace("<request ", "<request type=\"submit\" ")),
+            None
+        );
+        assert_eq!(
+            parse_request(
+                "<request id=\"42\" creator=\"alice\" type=\"submit\"><action type=\"delete\"><target project=\"devel:example\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>"
+            ),
+            None
+        );
+        // The legacy form needs its root type, and carries one
+        // submit element.
+        let legacy = "<request creator=\"olduser\" id=\"1234\" type=\"submit\"><submit><source package=\"baz\" project=\"foobar\"/><target package=\"baz\" project=\"foo\"/></submit><state name=\"new\" when=\"2010-12-30T02:11:22\" who=\"olduser\"/></request>";
+        assert!(parse_request(legacy).is_some());
+        assert_eq!(parse_request(&legacy.replace(" type=\"submit\"", "")), None);
+        assert_eq!(
+            parse_request(&legacy.replace(
+                "</submit>",
+                "</submit><submit><source package=\"baz\" project=\"foobar\"/></submit>"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_request_normalises_whitespace_only_optionals() {
+        let doc = whole_c_request_doc()
+            .replace(
+                "<target project=\"devel:example\" package=\"foo\"/>",
+                "<target project=\"devel:example\" package=\" \"/>",
+            )
+            .replace("by_user=\"bob\"", "by_user=\" \"")
+            .replace(
+                "<state name=\"new\"",
+                "<state approver=\" \" created=\" \" name=\"new\"",
+            );
+        let request = parse_request(&doc).unwrap();
+        match &request.actions[0] {
+            RequestAction::Submit { target_package, .. } => {
+                assert_eq!(*target_package, None);
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+        assert_eq!(request.reviews[0].by_user, None);
+        assert_eq!(request.state.approver, None);
+        assert_eq!(request.state.created, None);
+        // A whitespace-only required name names nothing either.
+        assert_eq!(
+            parse_request(&whole_c_request_doc().replace("creator=\"alice\"", "creator=\" \"")),
+            None
+        );
+        assert_eq!(
+            parse_request(
+                &whole_c_request_doc().replace("project=\"home:alice\"", "project=\" \"")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn review_target_refuses_blank_or_malformed_parties() {
+        assert!(ReviewTarget::new(Some(" "), None, None, None).is_err());
+        assert!(ReviewTarget::new(Some(" alice"), None, None, None).is_err());
+        assert!(ReviewTarget::new(None, Some(" "), None, None).is_err());
+        assert!(ReviewTarget::new(None, Some("a b"), None, None).is_err());
+        let field_built = ReviewTarget {
+            by_user: Some(" ".to_string()),
+            by_group: None,
+            by_project: None,
+            by_package: None,
+        };
+        assert!(field_built.validate().is_err());
+        // A server login may carry an internal space; only blank
+        // or padded spellings refuse.
+        assert!(ReviewTarget::new(Some("a b"), None, None, None).is_ok());
+    }
+
+    #[test]
+    fn parse_comments_refuses_dangling_and_cyclic_parents() {
+        assert_eq!(
+            parse_comments(
+                "<comments request=\"42\"><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"99\">hi</comment></comments>"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_comments(
+                "<comments request=\"42\"><comment id=\"1\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"2\">a</comment><comment id=\"2\" who=\"bob\" when=\"2026-12-19T00:00:00\" parent=\"1\">b</comment></comments>"
+            ),
+            None
+        );
+        // A parent named before it appears still threads, as
+        // long as it is in the document and acyclic.
+        let comments = parse_comments(
+            "<comments request=\"42\"><comment id=\"2\" who=\"bob\" when=\"2026-12-19T00:00:00\" parent=\"1\">b</comment><comment id=\"1\" who=\"alice\" when=\"2026-12-19T00:00:00\">a</comment></comments>",
+        )
+        .unwrap();
+        assert_eq!(comments[0].parent_id, Some(1));
+    }
+
+    #[test]
+    fn to_xml_escapes_tab_and_newline_in_attributes_as_references() {
+        let doc =
+            whole_c_request_doc().replace("creator=\"alice\"", "creator=\"a&#9;b&#10;c&#13;d\"");
+        let request = parse_request(&doc).unwrap();
+        assert_eq!(request.creator, "a\tb\nc\rd");
+        let xml = request.to_xml();
+        assert!(xml.contains("creator=\"a&#9;b&#10;c&#13;d\""), "{xml}");
+        assert_eq!(parse_request(&xml), Some(request));
+    }
+
+    #[test]
+    fn parse_request_judges_id_spellings_and_blank_optionals_consistently() {
+        let base = whole_c_request_doc();
+        assert_eq!(
+            parse_request(&base.replace("id=\"42\"", "id=\"042\"")),
+            None
+        );
+        assert_eq!(
+            parse_request(&base.replace("id=\"42\"", "id=\"+42\"")),
+            None
+        );
+        assert_eq!(
+            parse_request(&base.replace(
+                "<state name=\"new\"",
+                "<state superseded_by=\"042\" name=\"new\""
+            )),
+            None
+        );
+        // Blank optional values read as absent across the
+        // document: state fields and acceptinfo hashes alike.
+        let doc = base
+            .replace(
+                "<state name=\"new\"",
+                "<state created=\"\" superseded_by=\"\" approver=\"\" name=\"new\"",
+            )
+            .replace(
+                "<acceptinfo rev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/>",
+                "<acceptinfo rev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" osrcmd5=\"\" xsrcmd5=\" \"/>",
+            );
+        let request = parse_request(&doc).unwrap();
+        assert_eq!(request.state.created, None);
+        assert_eq!(request.state.superseded_by, None);
+        assert_eq!(request.state.approver, None);
+        match &request.actions[0] {
+            RequestAction::Submit { acceptinfo, .. } => {
+                let info = acceptinfo.as_ref().unwrap();
+                assert_eq!(info.osrcmd5, None);
+                assert_eq!(info.xsrcmd5, None);
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+        // Comment ids follow the same spelling rule, and a blank
+        // parent names no parent.
+        assert_eq!(
+            parse_comments(
+                "<comments request=\"42\"><comment id=\"05\" who=\"alice\" when=\"2026-12-19T00:00:00\">hi</comment></comments>"
+            ),
+            None
+        );
+        let comments = parse_comments(
+            "<comments request=\"42\"><comment id=\"5\" who=\"alice\" when=\"2026-12-19T00:00:00\" parent=\"\">hi</comment></comments>",
+        )
+        .unwrap();
+        assert_eq!(comments[0].parent_id, None);
     }
 
     #[test]
@@ -18923,8 +19402,8 @@ description</description>
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/42",
                 &[
-                    "<comments></comments>",
-                    "<comments><comment id=\"9\" who=\"scarabeus_iv\" when=\"2026-11-22T19:53:58Z\">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 42:\n\nplease fix</comment></comments>",
+                    "<comments request=\"42\"></comments>",
+                    "<comments request=\"42\"><comment id=\"9\" who=\"scarabeus_iv\" when=\"2026-11-22T19:53:58Z\">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 42:\n\nplease fix</comment></comments>",
                 ],
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18956,8 +19435,8 @@ description</description>
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/42",
                 &[
-                    "<comments></comments>",
-                    "<comments><comment id=\"9\" who=\"scarabeus_iv\" when=\"2026-11-22T19:53:58Z\">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 1:\n\nnit</comment></comments>",
+                    "<comments request=\"42\"></comments>",
+                    "<comments request=\"42\"><comment id=\"9\" who=\"scarabeus_iv\" when=\"2026-11-22T19:53:58Z\">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 1:\n\nnit</comment></comments>",
                 ],
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -19003,8 +19482,8 @@ description</description>
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/42",
                 &[
-                    "<comments></comments>",
-                    "<comments><comment id=\"9\" who=\"scarabeus_iv\" when=\"2026-11-22T19:53:58Z\">please fix</comment></comments>",
+                    "<comments request=\"42\"></comments>",
+                    "<comments request=\"42\"><comment id=\"9\" who=\"scarabeus_iv\" when=\"2026-11-22T19:53:58Z\">please fix</comment></comments>",
                 ],
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -20092,9 +20571,8 @@ description</description>
     fn search_requests_pages_past_the_result_limit() {
         // A search too broad for the server's configured result
         // limit is re-read page by page instead of failing: the
-        // first round trip is refused, then two 1000-row pages
-        // carry the 1001 matches. The row count is what pins the
-        // paging — the rows repeat one fixture.
+        // first round trip is refused, then a full page and a
+        // one-row page carry the 1001 matches.
         let match_expr = "state%5B%40name%3D%27declined%27%5D";
         let first = format!("https://api.opensuse.org/search/request?match={match_expr}");
         let page0 = format!(
@@ -20105,9 +20583,12 @@ description</description>
         );
         let page0_body = format!(
             "<collection matches=\"1001\">{}</collection>",
-            REQUEST1_XML.repeat(1000)
+            request_rows(1, 1000)
         );
-        let page1_body = format!("<collection matches=\"1001\">{REQUEST1_XML}</collection>");
+        let page1_body = format!(
+            "<collection matches=\"1001\">{}</collection>",
+            request_rows(1001, 1)
+        );
         let http = FakeHttp::new()
             .with_get_error(&first, ErrorKind::ResultLimitExceeded)
             .with_get(&page0, &page0_body)
@@ -20172,15 +20653,15 @@ description</description>
         );
         let page0_body = format!(
             "<collection matches=\"2500\">{}</collection>",
-            REQUEST1_XML.repeat(1000)
+            request_rows(1, 1000)
         );
         let page1_body = format!(
             "<collection matches=\"2500\">{}</collection>",
-            REQUEST1_XML.repeat(500)
+            request_rows(1001, 500)
         );
         let page1_overshoot_body = format!(
             "<collection matches=\"2500\">{}</collection>",
-            REQUEST1_XML.repeat(1000)
+            request_rows(1001, 1000)
         );
         let http = FakeHttp::new()
             .with_get_error(&first, ErrorKind::ResultLimitExceeded)
@@ -20216,11 +20697,11 @@ description</description>
         );
         let page0_body = format!(
             "<collection matches=\"2000\">{}</collection>",
-            REQUEST1_XML.repeat(1000)
+            request_rows(1, 1000)
         );
         let page1_body = format!(
             "<collection matches=\"2000\">{}</collection>",
-            REQUEST1_XML.repeat(1000)
+            request_rows(1001, 1000)
         );
         let http = FakeHttp::new()
             .with_get_error(&first, ErrorKind::ResultLimitExceeded)
@@ -20255,7 +20736,7 @@ description</description>
             );
             let body = format!(
                 "<collection matches=\"200000\">{}</collection>",
-                REQUEST1_XML.repeat(1000)
+                request_rows(offset as u64 + 1, 1000)
             );
             http = http.with_get(&url, &body);
             pages.push((url, true));
@@ -20313,11 +20794,11 @@ description</description>
         );
         let page0_body = format!(
             "<collection matches=\"2500\">{}</collection>",
-            REQUEST1_XML.repeat(1000)
+            request_rows(1, 1000)
         );
         let page1_body = format!(
             "<collection matches=\"2500\">{}</collection>",
-            REQUEST1_XML.repeat(300)
+            request_rows(1001, 300)
         );
         let http = FakeHttp::new()
             .with_get_error(&first, ErrorKind::ResultLimitExceeded)
@@ -20385,7 +20866,8 @@ description</description>
         );
         // More rows than the window asks for still fails.
         let over = format!(
-            "<collection matches=\"3\">\n{REQUEST1_XML}\n{REQUEST2_XML}\n{REQUEST1_XML}\n</collection>"
+            "<collection matches=\"3\">\n{REQUEST1_XML}\n{REQUEST2_XML}\n{}\n</collection>",
+            request_rows(999, 1)
         );
         assert_eq!(parse_request_collection_page(&over, 2), None);
     }
@@ -20427,10 +20909,10 @@ description</description>
     fn parse_request_collection_limited_refuses_over_return_and_zero_limit() {
         // Three rows against a limit of 2: the server returned more
         // than asked for, so the collection is not the limited
-        // result. (The third row repeats the first fixture; the row
-        // count is what this pins.)
+        // result.
         let three = format!(
-            "<collection matches=\"3\">\n{REQUEST1_XML}\n{REQUEST2_XML}\n{REQUEST1_XML}\n</collection>"
+            "<collection matches=\"3\">\n{REQUEST1_XML}\n{REQUEST2_XML}\n{}\n</collection>",
+            request_rows(999, 1)
         );
         assert_eq!(parse_request_collection_limited(&three, Some(2)), None);
         // A zero limit parses as nothing, even for an empty collection.
