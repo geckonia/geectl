@@ -383,13 +383,20 @@ pub enum RpmClaimError {
     LeadDoesNotParse,
     /// A header intro does not parse.
     HeaderDoesNotParse,
-    /// A header claims more bytes than the bound, or more than
-    /// the input carries.
+    /// A header claims more bytes than the bound.
     HeaderTooLarge {
         /// The claimed header size in bytes.
         claimed: u64,
         /// The bound it exceeded.
         bound: u64,
+    },
+    /// A header claim fits the bound but runs past the bytes
+    /// present: the input is truncated inside the header.
+    HeaderTruncated {
+        /// The claimed header size in bytes.
+        claimed: u64,
+        /// The bytes present from the header start.
+        available: u64,
     },
     /// An entry offset lies outside its header's data section.
     EntryOffsetOutsideStore {
@@ -462,6 +469,10 @@ impl std::fmt::Display for RpmClaimError {
             Self::HeaderTooLarge { claimed, bound } => write!(
                 f,
                 "RPM header claims {claimed} bytes, over the {bound}-byte bound"
+            ),
+            Self::HeaderTruncated { claimed, available } => write!(
+                f,
+                "RPM header claims {claimed} bytes, but only {available} bytes are present"
             ),
             Self::EntryOffsetOutsideStore { .. } => {
                 write!(f, "RPM header entry offset outside its data section")
@@ -682,12 +693,16 @@ pub fn validate_rpm_header_claims(
         let entries = read_u32(offset + 8);
         let data_bytes = read_u32(offset + 12);
         let header_bytes = 16 + entries * 16 + data_bytes;
-        if header_bytes > bounds.max_header_bytes
-            || offset as u64 + header_bytes > bytes.len() as u64
-        {
+        if header_bytes > bounds.max_header_bytes {
             return Err(RpmClaimError::HeaderTooLarge {
                 claimed: header_bytes,
                 bound: bounds.max_header_bytes,
+            });
+        }
+        if offset as u64 + header_bytes > bytes.len() as u64 {
+            return Err(RpmClaimError::HeaderTruncated {
+                claimed: header_bytes,
+                available: (bytes.len() - offset) as u64,
             });
         }
         let store_start = offset + 16 + entries as usize * 16;
@@ -807,8 +822,19 @@ pub fn validate_rpm_payload_claims(
     );
     let mut scanned: u64 = 0;
     let result = (|| -> Result<(), RpmClaimError> {
-        let unreadable =
-            |error: std::io::Error| RpmClaimError::PayloadUnreadable(error.to_string());
+        // EOF inside an entry is truncated wherever the exact
+        // read hits it — magic, stripped index, legacy header
+        // or name — never unreadable; content ending early is
+        // past-end, the verdict a clean short copy already
+        // gives on an uncompressed payload.
+        let exact_read = |error: std::io::Error| match error.kind() {
+            std::io::ErrorKind::UnexpectedEof => RpmClaimError::PayloadTruncated,
+            _ => RpmClaimError::PayloadUnreadable(error.to_string()),
+        };
+        let content_read = |error: std::io::Error| match error.kind() {
+            std::io::ErrorKind::UnexpectedEof => RpmClaimError::PayloadEntryPastEnd,
+            _ => RpmClaimError::PayloadUnreadable(error.to_string()),
+        };
         let expected = payload_sizes.iter().filter(|size| size.is_some()).count();
         let mut seen = 0usize;
         let mut seen_indexes = vec![false; payload_sizes.len()];
@@ -821,20 +847,15 @@ pub fn validate_rpm_payload_claims(
                 });
             }
             let mut magic = [0u8; 6];
-            match stream.read_exact(&mut magic) {
-                Ok(()) => scanned += 6,
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Err(RpmClaimError::PayloadTruncated);
-                }
-                Err(error) => return Err(unreadable(error)),
-            }
+            stream.read_exact(&mut magic).map_err(exact_read)?;
+            scanned += 6;
             if &magic == b"07070X" {
                 // Stripped entry: 8-byte hex index plus padding,
                 // then header-sized content. Scanning continues
                 // past it: a legacy entry after a stripped one
                 // carries the same name claim.
                 let mut index_text = [0u8; 10];
-                stream.read_exact(&mut index_text).map_err(unreadable)?;
+                stream.read_exact(&mut index_text).map_err(exact_read)?;
                 scanned += 10;
                 let index = u64::from_str_radix(
                     std::str::from_utf8(&index_text[..8])
@@ -865,7 +886,7 @@ pub fn validate_rpm_payload_claims(
                     return Err(RpmClaimError::PayloadScannedOverBound { scanned });
                 }
                 let skipped = std::io::copy(&mut stream.by_ref().take(skip), &mut std::io::sink())
-                    .map_err(unreadable)?;
+                    .map_err(content_read)?;
                 if skipped != skip {
                     return Err(RpmClaimError::PayloadEntryPastEnd);
                 }
@@ -876,7 +897,7 @@ pub fn validate_rpm_payload_claims(
             }
             let mut header = [0u8; 110];
             header[..6].copy_from_slice(&magic);
-            stream.read_exact(&mut header[6..]).map_err(unreadable)?;
+            stream.read_exact(&mut header[6..]).map_err(exact_read)?;
             scanned += 104;
             let field = |index: usize| -> Result<u64, RpmClaimError> {
                 let text = std::str::from_utf8(&header[6 + index * 8..6 + (index + 1) * 8])
@@ -908,7 +929,7 @@ pub fn validate_rpm_payload_claims(
             let mut chunk = [0u8; 8192];
             while remaining > 0 {
                 let want = remaining.min(chunk.len() as u64) as usize;
-                stream.read_exact(&mut chunk[..want]).map_err(unreadable)?;
+                stream.read_exact(&mut chunk[..want]).map_err(exact_read)?;
                 for byte in &chunk[..want] {
                     if position < name_size {
                         trailer &= if position < 10 {
@@ -936,7 +957,7 @@ pub fn validate_rpm_payload_claims(
                 return Err(RpmClaimError::PayloadScannedOverBound { scanned });
             }
             let skipped = std::io::copy(&mut stream.by_ref().take(skip), &mut std::io::sink())
-                .map_err(unreadable)?;
+                .map_err(content_read)?;
             if skipped != skip {
                 return Err(RpmClaimError::PayloadEntryPastEnd);
             }
@@ -3797,6 +3818,172 @@ mod tests {
         bytes.extend(claim_header(&[(5000, 8, 0, 8193)], 16_384));
         let error = validate_rpm_header_claims(&bytes, &bounds).unwrap_err();
         assert!(error.to_string().contains("8193 payload files"), "{error}");
+    }
+
+    #[test]
+    fn truncated_header_claim_fitting_the_bound_is_not_over_bound() {
+        // A header claiming 1 KiB with only 200 bytes present
+        // under a 64 MiB bound is truncated, not over the bound:
+        // the short-input verdict must not print the configured
+        // limit as if the claim exceeded it. Both headers judge
+        // the same way.
+        let bounds = RpmClaimBounds {
+            max_header_bytes: 64 * 1024 * 1024,
+            max_claimed_parsed_bytes: 64 * 1024 * 1024,
+            max_payload_files: 8192,
+        };
+        let mut signature = vec![0u8; 96];
+        signature[..4].copy_from_slice(&RPM_LEAD_MAGIC);
+        signature.extend(claim_header(&[], 1008));
+        signature.truncate(96 + 200);
+        let mut main = vec![0u8; 96];
+        main[..4].copy_from_slice(&RPM_LEAD_MAGIC);
+        main.extend(claim_header(&[], 0));
+        main.extend(claim_header(&[], 1008));
+        main.truncate(96 + 16 + 200);
+        for bytes in [signature, main] {
+            let error = validate_rpm_header_claims(&bytes, &bounds).unwrap_err();
+            assert_eq!(
+                error,
+                RpmClaimError::HeaderTruncated {
+                    claimed: 1024,
+                    available: 200
+                }
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("claims 1024 bytes, but only 200 bytes are present"),
+                "{error}"
+            );
+            assert!(!error.to_string().contains("67108864"), "{error}");
+        }
+        // A claim past the configured bound still reports the
+        // bound, whether the input carries it or not.
+        let tight = RpmClaimBounds {
+            max_header_bytes: 512,
+            ..bounds
+        };
+        let full = claim_rpm_bytes(claim_header(&[], 1008));
+        let error = validate_rpm_header_claims(&full, &tight).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("1024 bytes, over the 512-byte bound"),
+            "{error}"
+        );
+        let mut short = full;
+        short.truncate(96 + 200);
+        let error = validate_rpm_header_claims(&short, &tight).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("1024 bytes, over the 512-byte bound"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn payload_eof_inside_an_entry_is_truncated_not_unreadable() {
+        // EOF inside an entry — stripped index, legacy header,
+        // legacy name — is the same truncated verdict as EOF
+        // inside the magic, never unreadable. Content cut short
+        // is entry-past-end in both shapes, compressed or not.
+        let bounds = RpmPayloadClaimBounds {
+            max_payload_bytes: 1024 * 1024,
+            max_path_bytes: 4096,
+        };
+        fn legacy(name: &str, content: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"070701");
+            for field in [
+                1,
+                0o100644,
+                0,
+                0,
+                1,
+                0,
+                content.len() as u32,
+                0,
+                0,
+                0,
+                0,
+                name.len() as u32 + 1,
+                0,
+            ] {
+                out.extend_from_slice(format!("{field:08x}").as_bytes());
+            }
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(content);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out
+        }
+        let entry = legacy("./usr/share/doc/readme", b"hi");
+        for cut in [
+            &b"07070X"[..],
+            b"07070X0000",
+            b"070701",
+            &entry[..60],
+            &entry[..115],
+        ] {
+            let (_, result) = validate_rpm_payload_claims(
+                cut,
+                0,
+                rpm::CompressionType::None,
+                &[Some(2)],
+                &bounds,
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                RpmClaimError::PayloadTruncated,
+                "cut at {} bytes",
+                cut.len()
+            );
+        }
+        // Content cut short: stripped and legacy alike.
+        let mut stripped = Vec::new();
+        stripped.extend_from_slice(b"07070X00000000");
+        stripped.extend_from_slice(&[0, 0]);
+        stripped.extend_from_slice(b"h");
+        for cut in [&stripped[..], &entry[..137]] {
+            let (_, result) = validate_rpm_payload_claims(
+                cut,
+                0,
+                rpm::CompressionType::None,
+                &[Some(2)],
+                &bounds,
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                RpmClaimError::PayloadEntryPastEnd,
+                "content cut at {} bytes",
+                cut.len()
+            );
+        }
+        // The same content cut through a decompressor: the
+        // gzip stream ends mid-content, which is entry-past-end,
+        // not unreadable.
+        use std::io::Write as _;
+        let content: Vec<u8> = (0..8192u32).map(|i| (i * 31 % 251) as u8).collect();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"07070X00000000");
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend_from_slice(&content);
+        payload.extend_from_slice(b"07070Xffffffff");
+        payload.extend_from_slice(&[0, 0]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&payload).unwrap();
+        let gzipped = encoder.finish().unwrap();
+        let cut = &gzipped[..gzipped.len() / 2];
+        let (_, result) =
+            validate_rpm_payload_claims(cut, 0, rpm::CompressionType::Gzip, &[Some(8192)], &bounds);
+        assert_eq!(result.unwrap_err(), RpmClaimError::PayloadEntryPastEnd);
     }
 
     #[test]
