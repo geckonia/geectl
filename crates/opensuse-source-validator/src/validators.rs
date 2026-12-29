@@ -14,9 +14,9 @@
 //! patch, encrypted zip, signature verification over the bytes
 //! the view carries), the baselibs check (a `baselibs.conf`
 //! package reference the spec does not build refuses), the stale-changes check (a `.changes` file
-//! naming no built (sub)package refuses), the rust-service check (a rust build requirement without
-//! `cargo_audit` in `_service` refuses; no `_service`, and
-//! `cargo_vendor` without `update=true`, warn), the
+//! naming no built (sub)package refuses), the rust-service check (a rust build requirement with no
+//! `_service`, or a `cargo_vendor` service whose `update`
+//! param is set to something other than `true`, warns), the
 //! service-mode check (a `_service` mode outside the run
 //! context's allowlist — an absent mode runs server-side —
 //! and a stray generated `_service:*` file refuse, judged
@@ -3640,12 +3640,13 @@ impl SourceValidator for StaleChangesValidator {
 
 /// The rust `_service` check: the upstream
 /// `80-rust-enforce-audit-capability` rule. A spec build-
-/// requiring `rust`, `cargo`, `cargo-packaging`, or
-/// `rust+cargo` needs the
-/// audit capability configured: no `_service` file warns (the
-/// audit cannot run), a `_service` carrying no `cargo_audit`
-/// service refuses, and any `cargo_vendor` service without
-/// `update=true` warns. A spec whose context turns inexact
+ /// requiring `rust`, `cargo`, `cargo-packaging`, or
+/// `rust+cargo` warns when no `_service` file is carried,
+/// and any `cargo_vendor` service whose `update` param is
+/// set to something other than `true` warns; a missing
+/// `update` param counts as true, and `cargo_audit`
+/// presence is not judged, matching stock. A spec whose
+/// context turns inexact
 /// before a rust requirement is read reports skipped, since
 /// one may sit in the unread suffix. The deprecated
 /// `rust-packaging` requirement is the spec-shape check's
@@ -3653,7 +3654,7 @@ impl SourceValidator for StaleChangesValidator {
 /// is judged by name, like upstream; the service mode is not judged. A `_service` the
 /// view carries without bytes reports skipped; a `_service`
 /// that does not parse as the services document refuses,
-/// because `cargo_audit` presence is then unproven — fail
+ /// because the cargo_vendor update setting is then unproven — fail
 /// closed, never a silent pass. Duplicate spec copies with
 /// differing bytes and unread (empty) spec content report
 /// skipped: no finding is claimed from an ambiguous copy.
@@ -3741,7 +3742,7 @@ fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) 
                     Finding::warning(
                         "rust-service-missing",
                         format!(
-                            "{spec}: rust build requirement but the package carries no _service file, so cargo_audit cannot run"
+                            "{spec}: rust build requirement but the package carries no _service file, so cargo services cannot run"
                         ),
                     )
                 })
@@ -3761,44 +3762,35 @@ fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) 
             return (
                 vec![Finding::error(
                     "rust-service-unparsable",
-                    format!("_service: {reason}, so cargo_audit presence cannot be judged"),
+                    format!(
+                        "_service: {reason}, so the cargo_vendor update setting cannot be judged"
+                    ),
                 )],
                 skipped,
             );
         }
     };
-    let has_audit = services.iter().any(|service| service.name == "cargo_audit");
-    // Any vendor service without update=true warns: one
-    // updating vendor service does not cover another that
-    // does not update, and inside one service update is
-    // proven only when at least one update param exists and
-    // every update param is true — a true beside a false is
+    // Any vendor service with an update param set to
+    // something other than true warns: a missing update
+    // param defaults to true in stock, one updating vendor
+    // service does not cover another that does not update,
+    // and inside one service a true beside a false is
     // ambiguous, not updating.
     let vendor_lacks_update = services
         .iter()
         .filter(|service| service.name == "cargo_vendor")
         .any(|service| {
-            let mut updates = service
-                .params
-                .iter()
-                .filter(|(name, _)| name == "update")
-                .peekable();
-            updates.peek().is_none() || updates.any(|(_, value)| value.trim() != "true")
+            let mut updates = service.params.iter().filter(|(name, _)| name == "update");
+            updates.any(|(_, value)| value.trim() != "true")
         });
     let mut findings = Vec::new();
     for spec in &rust_specs {
-        if !has_audit {
-            findings.push(Finding::error(
-                "rust-cargo-audit-missing",
-                format!(
-                    "{spec}: rust build requirement but _service carries no cargo_audit service"
-                ),
-            ));
-        }
         if vendor_lacks_update {
             findings.push(Finding::warning(
                 "rust-cargo-vendor-update",
-                format!("{spec}: cargo_vendor service in _service does not set update=true"),
+                format!(
+                    "{spec}: cargo_vendor service in _service does not update (update is not true)"
+                ),
             ));
         }
     }
@@ -3823,11 +3815,11 @@ struct ServiceEntry {
 /// is `quick-xml`'s, configured strict (end names and comments
 /// checked, no dangling `&`, no unmatched end tags); comments
 /// and processing instructions are ignored, so a commented-out
-/// `cargo_audit` never counts. Anything else — a DOCTYPE, a
+/// service never counts. Anything else — a DOCTYPE, a
 /// namespace-qualified name, a missing service or param name,
 /// stray text, a second root, non-UTF-8 content — is an error
 /// naming the construct, never a partial list: the caller
-/// refuses on it instead of guessing the audit state.
+/// refuses on it instead of guessing the service state.
 fn parse_service_entries(bytes: &[u8]) -> Result<Vec<ServiceEntry>, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "content is not UTF-8 text".to_string())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -22081,30 +22073,31 @@ mod baselibs_rust_tests {
     }
 
     #[test]
-    fn rust_service_without_audit_refuses() {
-        let service = b"<services><service name=\"cargo_vendor\"><param name=\"update\">true</param></service></services>";
-        let (findings, _) = rust(RUST_SPEC, Some(Some(service)));
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].rule, "rust-cargo-audit-missing");
-        assert_eq!(findings[0].severity, Severity::Error);
-        // A commented-out audit service is not an audit service.
-        let commented = b"<services><!-- <service name=\"cargo_audit\"/> --></services>";
-        let (findings, _) = rust(RUST_SPEC, Some(Some(commented)));
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].rule, "rust-cargo-audit-missing");
+    fn rust_service_without_audit_passes() {
+        // Stock does not judge cargo_audit presence.
+        for service in [
+            &b"<services><service name=\"cargo_vendor\"><param name=\"update\">true</param></service></services>"[..],
+            &b"<services><!-- <service name=\"cargo_audit\"/> --></services>"[..],
+            &b"<services/>"[..],
+        ] {
+            let (findings, skipped) = rust(RUST_SPEC, Some(Some(service)));
+            assert!(findings.is_empty(), "{findings:?}");
+            assert!(skipped.is_empty(), "{skipped:?}");
+        }
     }
 
     #[test]
-    fn rust_vendor_without_update_warns() {
-        for service in [
-            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"/></services>"[..],
-            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\">false</param></service></services>"[..],
-        ] {
-            let (findings, _) = rust(RUST_SPEC, Some(Some(service)));
-            assert_eq!(findings.len(), 1, "{findings:?}");
-            assert_eq!(findings[0].rule, "rust-cargo-vendor-update");
-            assert_eq!(findings[0].severity, Severity::Warning);
-        }
+    fn rust_vendor_without_update_passes_and_non_true_warns() {
+        // A missing update param defaults to true in stock.
+        let service = b"<services><service name=\"cargo_vendor\"/></services>";
+        let (findings, skipped) = rust(RUST_SPEC, Some(Some(service)));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let service = b"<services><service name=\"cargo_vendor\"><param name=\"update\">false</param></service></services>";
+        let (findings, _) = rust(RUST_SPEC, Some(Some(service)));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "rust-cargo-vendor-update");
+        assert_eq!(findings[0].severity, Severity::Warning);
         // update=true, CDATA-spelled, passes clean with audit.
         let service = b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\"><![CDATA[true]]></param></service></services>";
         let (findings, skipped) = rust(RUST_SPEC, Some(Some(service)));
@@ -22113,11 +22106,11 @@ mod baselibs_rust_tests {
         let (findings, _) = rust(RUST_SPEC, Some(Some(AUDIT_SERVICE)));
         assert!(findings.is_empty(), "{findings:?}");
         // A mixed pair: one vendor service updating does not
-        // cover the other — any vendor service without
-        // update=true warns, in either order.
+        // cover the other — any vendor service with update
+        // set non-true warns, in either order.
         for service in [
-            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\">true</param></service><service name=\"cargo_vendor\"/></services>"[..],
-            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"/><service name=\"cargo_vendor\"><param name=\"update\">true</param></service></services>"[..],
+            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\">true</param></service><service name=\"cargo_vendor\"><param name=\"update\">false</param></service></services>"[..],
+            &b"<services><service name=\"cargo_audit\"/><service name=\"cargo_vendor\"><param name=\"update\">false</param></service><service name=\"cargo_vendor\"><param name=\"update\">true</param></service></services>"[..],
         ] {
             let (findings, _) = rust(RUST_SPEC, Some(Some(service)));
             assert_eq!(findings.len(), 1, "{findings:?}");
@@ -22216,8 +22209,7 @@ mod baselibs_rust_tests {
             &b"<services><service/></services>"[..],
             &b"<!DOCTYPE services><services/>"[..],
             &b"<services><link/></services>"[..],
-            // A duplicated name attribute cannot spoof the
-            // audit service past the parser.
+            // A duplicated name attribute is refused.
             &b"<services><service name=\"cargo_audit\" name=\"x\"/></services>"[..],
         ] {
             let (findings, _) = rust(RUST_SPEC, Some(Some(service)));
