@@ -7939,6 +7939,18 @@ impl<'a> GiteaClient<'a> {
         // delete the landed work with it, so it stays, named
         // in the error — unless the caller proved the work
         // absent first.
+        // Auth failure: deleting is another credential
+        // presentation after credentials were refused, so the
+        // project stays, named in the error.
+        if matches!(err.status(), Some(401 | 403))
+            || err.kind() == crate::error::ErrorKind::AuthFailed
+        {
+            let context = format!(
+                "{}; leaving the just-created {kind} {target} in place: authentication failed, cleanup not attempted",
+                err.context
+            );
+            return err.with_context(context).with_may_have_applied();
+        }
         if err.may_have_applied() && !proven_absent {
             let context = format!(
                 "{}; leaving the just-created {kind} {target} in place: the failed step may have landed in it",
@@ -23258,6 +23270,32 @@ mod tests {
                 true
             )]
         );
+    }
+
+    #[test]
+    fn delete_created_target_project_never_deletes_after_auth_failure() {
+        // The shared orphan cleanup is a credential
+        // presentation too: on 401/403 it leaves the project,
+        // named in the error, and sends no DELETE.
+        for status in [401, 403] {
+            let obs_http = FakeHttp::new();
+            let err = GiteaClient::delete_created_target_project(
+                &obs_client(&obs_http),
+                "home:fbui:test:descent3",
+                "test project",
+                &DryRun::new(false),
+                GeectlError::new(ErrorKind::AuthFailed, "refused").with_status(status),
+                false,
+            );
+            assert_eq!(err.status(), Some(status));
+            assert!(err.may_have_applied(), "{err}");
+            assert!(
+                err.context.contains("home:fbui:test:descent3"),
+                "{}",
+                err.context
+            );
+            assert!(obs_http.delete_calls().is_empty());
+        }
     }
 
     #[test]

@@ -846,7 +846,9 @@ impl<'a> ObsClient<'a> {
                     // (another credential presentation), no
                     // re-POST. Uncertainty from an earlier
                     // retryable POST is preserved.
-                    if err.status() == Some(401) {
+                    if matches!(err.status(), Some(401 | 403))
+                        || (err.kind() == ErrorKind::AuthFailed && !err.may_have_applied())
+                    {
                         let err = if saw_retryable {
                             err.with_may_have_applied()
                         } else {
@@ -855,6 +857,14 @@ impl<'a> ObsClient<'a> {
                         return Err(map_err(err));
                     }
                     if !eligible || (!retryable && !saw_retryable) {
+                        // An ineligible ambiguous POST may still
+                        // have landed: flag the uncertainty even
+                        // though no probe can verify it.
+                        let err = if retryable {
+                            err.with_may_have_applied()
+                        } else {
+                            err
+                        };
                         return Err(map_err(err));
                     }
                     if retryable {
@@ -4104,6 +4114,40 @@ mod tests {
     }
 
     #[test]
+    fn branch_package_403_after_a_500_stops_without_probe_or_repost() {
+        // 403 is an auth refusal like 401: after a retryable
+        // 500 it stops everything — no probe, no re-POST — and
+        // keeps the may-have-applied uncertainty.
+        let http = branch_retry_http(&[Err(ErrorKind::NotFound), Err(ErrorKind::NotFound)])
+            .with_post_error_status_sequence(
+                BRANCH_POST_URL,
+                &[(ErrorKind::ServerError, 500), (ErrorKind::AuthFailed, 403)],
+            );
+        let (client, clock) = branch_retry_client(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(403));
+        assert!(err.may_have_applied(), "{err}");
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+        // Pre-probe + post-500 probe only: the 403 fired no probe.
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .filter(|(url, _)| url.contains("branches:test:factory/test-pkgA"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn branch_package_extend_and_maintenance_do_not_probe_or_retry_a_500() {
         // `extend_package_names` renames the target package
         // with the source project and a maintenance branch
@@ -4149,7 +4193,7 @@ mod tests {
             assert!(
                 http.get_calls()
                     .iter()
-                    .all(|(url, _)| !url.ends_with("/branches:test:factory/test-pkgA")),
+                    .all(|(url, _)| !url.contains("branches:test:factory/test-pkgA")),
                 "{label} makes no target probe: {:?}",
                 http.get_calls()
             );
@@ -4256,6 +4300,7 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.status(), Some(500));
+        assert!(err.may_have_applied(), "{err}");
         assert_eq!(http.post_calls().len(), 1);
         assert_eq!(clock.slept(), std::time::Duration::ZERO);
     }
