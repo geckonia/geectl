@@ -1461,12 +1461,15 @@ fn sanitise_provides(
 /// encoding in the buffered copy (the file on disk is untouched)
 /// so the crate takes its lossy path, the way it does for a
 /// header with no encoding tag at all. Only the declaration is
-/// changed, from "utf-8" to "utf-9": no string is rewritten, and
-/// the tag is never read by geectl, so no output changes for a
-/// header whose strings are valid UTF-8. Every ENCODING entry is
-/// checked: the tag may be duplicated, and the crate treats the
-/// header as utf-8 when any entry declares it, so stopping at
-/// the first would leave a later declaration in force.
+/// changed, its `8` to `9`: no string is rewritten, and the tag
+/// is never read by geectl, so no output changes for a header
+/// whose strings are valid UTF-8. Every spelling of the
+/// declaration is neutralised — any case, with or without the
+/// hyphen — so no spelling leaves a strict path in force. Every
+/// ENCODING entry is checked: the tag may be duplicated, and
+/// the crate treats the header as utf-8 when any entry declares
+/// it, so stopping at the first would leave a later declaration
+/// in force.
 fn neutralise_encoding(buf: &mut [u8], index_start: usize, nindex: u32, hsize: u32) {
     let store_start = buf.len() - hsize as usize;
     for entry_index in 0..nindex as usize {
@@ -1484,8 +1487,24 @@ fn neutralise_encoding(buf: &mut [u8], index_start: usize, nindex: u32, hsize: u
         // offset, so this slice is in bounds; a value shorter
         // than "utf-8\0" simply does not match.
         let value = &mut buf[store_start + offset as usize..];
-        if value.starts_with(b"utf-8\0") {
-            value[4] = b'9';
+        let digit = if value.len() >= 6
+            && value[..3].eq_ignore_ascii_case(b"utf")
+            && value[3] == b'-'
+            && value[4] == b'8'
+            && value[5] == 0
+        {
+            Some(4)
+        } else if value.len() >= 5
+            && value[..3].eq_ignore_ascii_case(b"utf")
+            && value[3] == b'8'
+            && value[4] == 0
+        {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(digit) = digit {
+            value[digit] = b'9';
         }
     }
 }
@@ -1826,10 +1845,10 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
                 path.display()
             ))
         })?;
-    // A non-UTF-8 name is no name: the old reader errored, and
-    // the crate's lossy fallback would otherwise read it with
-    // U+FFFD.
-    if main_name_is_valid_utf8(&bytes) == Some(false) {
+    // An empty or non-UTF-8 name is no name: the old reader
+    // errored on the latter, and the crate's lossy fallback
+    // would otherwise read it with U+FFFD.
+    if name.is_empty() || main_name_is_valid_utf8(&bytes) == Some(false) {
         return Err(invalid(format!(
             "{}: RPM header has no package name",
             path.display()
@@ -5410,31 +5429,65 @@ mod tests {
     }
 
     #[test]
+    fn neutralise_encoding_covers_utf8_spellings() {
+        // Every spelling of the utf-8 declaration is
+        // neutralised, not only the exact lowercase form: a
+        // case-insensitive or hyphenless declaration must not
+        // leave the crate's strict filename path in force.
+        // Other declarations, and values that merely start
+        // with a spelling, stay untouched.
+        let neutralised = |value: &[u8]| {
+            let mut buf = vec![0u8; 16 + value.len()];
+            buf[0..4].copy_from_slice(&TAG_ENCODING.to_be_bytes());
+            buf[4..8].copy_from_slice(&RPM_TYPE_STRING.to_be_bytes());
+            buf[16..].copy_from_slice(value);
+            neutralise_encoding(&mut buf, 0, 1, value.len() as u32);
+            buf[16..].to_vec()
+        };
+        for (value, expected) in [
+            (&b"utf-8\0"[..], &b"utf-9\0"[..]),
+            (&b"UTF-8\0"[..], &b"UTF-9\0"[..]),
+            (&b"Utf-8\0"[..], &b"Utf-9\0"[..]),
+            (&b"utf8\0"[..], &b"utf9\0"[..]),
+            (&b"UTF8\0"[..], &b"UTF9\0"[..]),
+            (&b"latin-1\0"[..], &b"latin-1\0"[..]),
+            (&b"utf-8x\0"[..], &b"utf-8x\0"[..]),
+            (&b"utf8x\0"[..], &b"utf8x\0"[..]),
+        ] {
+            assert_eq!(neutralised(value), expected, "value {value:?}");
+        }
+    }
+
+    #[test]
     fn read_rpm_reads_non_utf8_file_names_lossily_with_an_encoding_tag() {
         // A header declaring RPMTAG_ENCODING=utf-8 — what modern
         // rpmbuild writes — must still read a non-UTF-8 filename
         // lossily: geectl reads filenames lossily unconditionally,
         // and the crate's getters go strict on a utf-8-declared
-        // header.
-        let main = build_header(&[
-            name_tag(),
-            (TAG_ENCODING, TYPE_STRING, b"utf-8\0".to_vec()),
-            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
-            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"\xff\0".to_vec()),
-            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
-            (
-                TAG_FILEMODES,
-                TYPE_INT16,
-                0o100644u16.to_be_bytes().to_vec(),
-            ),
-            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
-            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
-        ]);
-        let package = read_bytes(&build_rpm_with_main(&main)).unwrap();
-        assert_eq!(
-            package.files,
-            vec![entry_full("/usr/bin/\u{fffd}", 0o100644, 0, "", "", "")]
-        );
+        // header. The uppercase and hyphenless spellings read
+        // the same way.
+        for encoding in [&b"utf-8\0"[..], &b"UTF-8\0"[..], &b"utf8\0"[..]] {
+            let main = build_header(&[
+                name_tag(),
+                (TAG_ENCODING, TYPE_STRING, encoding.to_vec()),
+                (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+                (TAG_BASENAMES, TYPE_STRING_ARRAY, b"\xff\0".to_vec()),
+                (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+                (
+                    TAG_FILEMODES,
+                    TYPE_INT16,
+                    0o100644u16.to_be_bytes().to_vec(),
+                ),
+                (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+                (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+            ]);
+            let package = read_bytes(&build_rpm_with_main(&main)).unwrap();
+            assert_eq!(
+                package.files,
+                vec![entry_full("/usr/bin/\u{fffd}", 0o100644, 0, "", "", "")],
+                "encoding {encoding:?}"
+            );
+        }
     }
 
     #[test]
@@ -5576,6 +5629,20 @@ mod tests {
         // old reader errored, and the crate's lossy fallback
         // would otherwise read it with U+FFFD.
         let main = build_header(&[(TAG_NAME, TYPE_STRING, b"\xff\0".to_vec())]);
+        let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("has no package name"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_an_empty_package_name() {
+        // An empty NAME is no name, the same refusal a missing
+        // or non-UTF-8 name gets: an empty package name would
+        // alias every other empty-named package downstream.
+        let main = build_header(&[(TAG_NAME, TYPE_STRING, b"\0".to_vec())]);
         let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(
