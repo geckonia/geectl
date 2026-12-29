@@ -9521,8 +9521,8 @@ mod tests {
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    "<comments></comments>",
-                    r#"<comments><comment id="9" parent="1" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                    r#"<comments><comment id="1" who="alice" when="2026-11-22T19:00:00Z">Please review.</comment></comments>"#,
+                    r#"<comments><comment id="1" who="alice" when="2026-11-22T19:00:00Z">Please review.</comment><comment id="9" parent="1" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
                 ],
             );
         let obs = obs_client(&http);

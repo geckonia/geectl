@@ -1638,20 +1638,28 @@ fn planned_identity_matches(
 
 /// Canonicalize `path`, falling back to the nearest existing
 /// ancestor when the path itself does not exist yet: the ancestor
-/// canonicalizes, the remainder re-appends. A build-roots base
-/// under a fresh cache may not exist, and a bare `absolute()`
-/// would keep a `/tmp` symlink unresolved on macOS, breaking the
-/// containment comparison.
+/// canonicalizes, the remainder re-appends with its `..`
+/// segments resolved lexically against the missing components
+/// they follow. A build-roots base under a fresh cache may not
+/// exist, and a bare `absolute()` would keep a `/tmp` symlink
+/// unresolved on macOS, breaking the containment comparison.
 fn canonicalize_or_absolute(path: &Path) -> PathBuf {
     if let Ok(canonical) = fs::canonicalize(path) {
         return canonical;
     }
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
-            let base = canonicalize_or_absolute(parent);
-            match path.file_name() {
-                Some(name) => base.join(name),
-                None => base,
+            let mut base = canonicalize_or_absolute(parent);
+            match path.components().next_back() {
+                Some(std::path::Component::Normal(name)) => base.join(name),
+                // A trailing `..` past a missing component pops
+                // that component; at the filesystem root it
+                // stays there.
+                Some(std::path::Component::ParentDir) => {
+                    base.pop();
+                    base
+                }
+                _ => base,
             }
         }
         _ => std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
@@ -36983,6 +36991,36 @@ exit 0
             std::os::unix::fs::symlink(roots.join("otherproject"), roots.join("testproject"))
                 .unwrap();
             assert!(vertical.roots_for_package("testproject", "foo").is_err());
+        }
+
+        #[test]
+        fn canonicalize_or_absolute_normalises_dotdot_past_a_missing_component() {
+            // A `..` past a component that does not exist yet
+            // resolves lexically against that component: the
+            // remainder must not keep the missing name, or a
+            // containment comparison judges a sibling tree as
+            // inside the base.
+            let dir = TempDir::new();
+            let base = fs::canonicalize(dir.path()).unwrap();
+            assert_eq!(
+                canonicalize_or_absolute(&dir.path().join("nope").join("..").join("outside")),
+                base.join("outside")
+            );
+            assert_eq!(
+                canonicalize_or_absolute(
+                    &dir.path()
+                        .join("a")
+                        .join("b")
+                        .join("..")
+                        .join("..")
+                        .join("outside")
+                ),
+                base.join("outside")
+            );
+            assert_eq!(
+                canonicalize_or_absolute(&dir.path().join("nope").join("..")),
+                base
+            );
         }
 
         #[test]
