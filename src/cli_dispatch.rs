@@ -286,17 +286,21 @@ fn resolve_format_local_only(
             .as_ref()
             .and_then(|map| map.get(config::FORMAT_VAR).cloned())
     });
-    match from_env.as_deref() {
-        Some("json") => Ok((Format::Json, "environment")),
-        Some("text") => Ok((Format::Text, "environment")),
-        Some(value) => Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!(
-                "{}: invalid output format {value:?}; expected \"json\" or \"text\"",
-                config::FORMAT_VAR
-            ),
-        )),
-        None => Ok((Format::Json, "default")),
+    format_from_env_value(from_env.as_deref())
+}
+
+/// One `GEECTL_FORMAT` value as the local-only resolution judges
+/// it, with the strict path's normalization: surrounding
+/// whitespace is trimmed, an empty value is unset, and the rest
+/// validates through the shared [`config::validate_format`], so
+/// the same value resolves the same way on every command.
+fn format_from_env_value(value: Option<&str>) -> Result<(Format, &'static str), GeectlError> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok((Format::Json, "default"));
+    };
+    match config::validate_format(value, config::FORMAT_VAR)?.as_str() {
+        "text" => Ok((Format::Text, "environment")),
+        _ => Ok((Format::Json, "environment")),
     }
 }
 
@@ -1865,6 +1869,34 @@ mod tests {
         let (format, source) = resolve_format(Some(Format::Text)).unwrap();
         assert_eq!(format, Format::Text);
         assert_eq!(source, "flag");
+    }
+
+    #[test]
+    fn local_only_format_shares_the_strict_normalization() {
+        // Empty and whitespace-only are unset, padded values trim,
+        // and anything else fails — exactly as the strict path
+        // resolves the same variable.
+        assert_eq!(
+            format_from_env_value(None).unwrap(),
+            (Format::Json, "default")
+        );
+        assert_eq!(
+            format_from_env_value(Some("")).unwrap(),
+            (Format::Json, "default")
+        );
+        assert_eq!(
+            format_from_env_value(Some("  ")).unwrap(),
+            (Format::Json, "default")
+        );
+        assert_eq!(
+            format_from_env_value(Some(" json ")).unwrap(),
+            (Format::Json, "environment")
+        );
+        assert_eq!(
+            format_from_env_value(Some("text")).unwrap(),
+            (Format::Text, "environment")
+        );
+        assert!(format_from_env_value(Some("yaml")).is_err());
     }
 
     #[test]

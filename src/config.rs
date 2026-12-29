@@ -504,7 +504,7 @@ pub fn obs_endpoint(
 /// secret, so the error names the value — the user typed it, and the
 /// fix is to spell it right. `source` names where the value came
 /// from (an env var or the config file).
-fn validate_format(value: &str, source: &str) -> Result<String, GeectlError> {
+pub(crate) fn validate_format(value: &str, source: &str) -> Result<String, GeectlError> {
     let value = value.trim();
     match value {
         "json" | "text" => Ok(value.to_string()),
