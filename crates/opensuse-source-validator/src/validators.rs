@@ -1313,9 +1313,18 @@ fn is_signature_file(name: &str) -> bool {
 /// half is a listing fact: it refuses even when the
 /// present half's bytes are unread or its shape is
 /// unclassified, while a half already refusing on its own
-/// shape reports that refusal alone. The signing
+/// shape reports that refusal alone. A parsed keyring of
+/// the other kind refuses too: an OpenPGP signature beside
+/// a minisign keyring (or the reverse) cannot verify
+/// against it, and a bare-suffix signature naming no
+/// signed file verifies nothing; only an unread or
+/// unparsable keyring leaves the signature unjudged. A
+/// legacy (non-prehashed) minisign signature verifies
+/// like stock accepts it. The signing
 /// component must also be valid at the signature's creation
-/// time on the shallow expected surface: not revoked, and
+/// time on the shallow expected surface: not revoked by a
+/// revocation that verifies against the primary (a foreign
+/// or corrupt revocation packet revokes nothing), and
 /// carrying the sign key flag in a verified self-signature
 /// or subkey binding — or, on an old key whose self-signature
 /// carries no key-flags subpacket at all, a signing
@@ -2210,6 +2219,11 @@ struct SignatureContext {
     minisign_key: Option<minisign_verify::PublicKey>,
     /// Keyrings present that yielded no usable key, by name.
     keyring_errors: Vec<(String, String)>,
+    /// A keyring's bytes are unread, blank, or unparsable:
+    /// which key kind it carries cannot be judged, so a
+    /// signature needing the absent kind stays unjudged
+    /// instead of refusing as a type mismatch.
+    keyring_unjudged: bool,
 }
 
 impl SignatureContext {
@@ -2229,11 +2243,14 @@ impl SignatureContext {
         let mut pgp_keys = Vec::new();
         let mut minisign_key = None;
         let mut keyring_errors = Vec::new();
+        let mut keyring_unjudged = false;
         for name in &keyrings {
             let Some(bytes) = package.file_bytes(name) else {
+                keyring_unjudged = true;
                 continue;
             };
             if bytes_blank(bytes) {
+                keyring_unjudged = true;
                 continue;
             }
             // A minisign keyring is comment-plus-base64 text;
@@ -2281,7 +2298,28 @@ impl SignatureContext {
             signatures,
             pgp_keys,
             minisign_key,
+            keyring_unjudged: keyring_unjudged || !keyring_errors.is_empty(),
             keyring_errors,
+        }
+    }
+
+    /// The outcome for a signature whose key kind the
+    /// keyring does not carry: a parsed keyring of the
+    /// other kind definitively cannot verify it, so it
+    /// refuses; an unread or unparsable keyring might
+    /// carry the kind, so the signature stays unjudged.
+    fn missing_key_kind(&self, name: &str, kind: &str, other_parsed: bool) -> ByteOutcome {
+        if other_parsed && !self.keyring_unjudged {
+            ByteOutcome::Findings(vec![Finding::error(
+                "signature-invalid",
+                format!(
+                    "signature file {name} cannot verify against the keyring: it carries no {kind} key"
+                ),
+            )])
+        } else {
+            ByteOutcome::Unjudged(format!(
+                "the keyring carries no {kind} key to verify against"
+            ))
         }
     }
 
@@ -2332,7 +2370,20 @@ impl SignatureContext {
             ByteOutcome::Findings(findings) if !findings.is_empty() => {
                 return ByteOutcome::Findings(findings);
             }
-            ByteOutcome::Unjudged(reason) => return ByteOutcome::Unjudged(reason),
+            ByteOutcome::Unjudged(reason) => {
+                // An unclassified OpenPGP-suffix shape beside
+                // a parsed minisign keyring still cannot
+                // verify against it: the mismatch refuses
+                // instead of skipping.
+                if !has_suffix_ci(name, ".minisig")
+                    && self.pgp_keys.is_empty()
+                    && self.minisign_key.is_some()
+                    && !self.keyring_unjudged
+                {
+                    return self.missing_key_kind(name, "OpenPGP", true);
+                }
+                return ByteOutcome::Unjudged(reason);
+            }
             _ => {}
         }
         if self.keyrings.is_empty() {
@@ -2347,8 +2398,14 @@ impl SignatureContext {
             return self.judge_clearsigned(name, bytes);
         }
         let Some(payload_name) = signed_file_name(name) else {
-            return ByteOutcome::Unjudged(format!("cannot derive the signed file of {name}"));
+            return ByteOutcome::Findings(vec![Finding::error(
+                "signature-unparsable",
+                format!("signature file {name} names no signed file"),
+            )]);
         };
+        if self.pgp_keys.is_empty() {
+            return self.missing_key_kind(name, "OpenPGP", self.minisign_key.is_some());
+        }
         // The signed file itself, or — stock's kernel.org
         // convention — every compressed form of it present
         // when the file itself is absent, verified over the
@@ -2365,11 +2422,6 @@ impl SignatureContext {
                     "signature file {name} signs {payload_name}, which is not in the package in plain or compressed form"
                 ),
             )]);
-        }
-        if self.pgp_keys.is_empty() {
-            return ByteOutcome::Unjudged(
-                "the keyring carries no OpenPGP key to verify against".to_string(),
-            );
         }
         let signatures = match parse_detached_signatures(bytes) {
             Ok(signatures) if !signatures.is_empty() => signatures,
@@ -2443,9 +2495,7 @@ impl SignatureContext {
     /// any keyring key (primary or subkey).
     fn judge_clearsigned(&self, name: &str, bytes: &[u8]) -> ByteOutcome {
         if self.pgp_keys.is_empty() {
-            return ByteOutcome::Unjudged(
-                "the keyring carries no OpenPGP key to verify against".to_string(),
-            );
+            return self.missing_key_kind(name, "OpenPGP", self.minisign_key.is_some());
         }
         // The parser error debug-echoes parsed packet
         // contents (a secret-key packet in the signature
@@ -2508,7 +2558,13 @@ impl SignatureContext {
     /// keyring over the signed file's bytes.
     fn judge_minisig(&self, name: &str, bytes: &[u8], package: &EffectivePackage) -> ByteOutcome {
         let Some(payload_name) = signed_file_name(name) else {
-            return ByteOutcome::Unjudged(format!("cannot derive the signed file of {name}"));
+            return ByteOutcome::Findings(vec![Finding::error(
+                "signature-unparsable",
+                format!("signature file {name} names no signed file"),
+            )]);
+        };
+        let Some(key) = &self.minisign_key else {
+            return self.missing_key_kind(name, "minisign", !self.pgp_keys.is_empty());
         };
         if !package.names().contains(&payload_name.as_str()) {
             return ByteOutcome::Findings(vec![Finding::error(
@@ -2520,11 +2576,6 @@ impl SignatureContext {
             return ByteOutcome::Unjudged(format!(
                 "the view carries no bytes for signed file {payload_name}"
             ));
-        };
-        let Some(key) = &self.minisign_key else {
-            return ByteOutcome::Unjudged(
-                "the keyring carries no minisign key to verify against".to_string(),
-            );
         };
         let Ok(text) = std::str::from_utf8(bytes) else {
             return ByteOutcome::Findings(vec![Finding::error(
@@ -2560,7 +2611,9 @@ impl SignatureContext {
                 )]);
             }
         };
-        match key.verify(payload, &signature, false) {
+        // Legacy (non-prehashed) signatures verify like
+        // stock minisign accepts them.
+        match key.verify(payload, &signature, true) {
             Ok(()) => ByteOutcome::Findings(Vec::new()),
             Err(_) => ByteOutcome::Findings(vec![Finding::error(
                 "signature-invalid",
@@ -2631,8 +2684,11 @@ fn expired_key_warning(name: &str, expired_key: bool) -> Vec<Finding> {
 /// expired-key warning, the shape of upstreams that keep
 /// signing with a lapsed key), so it verifies and warns.
 /// The validity surface is deliberately shallow: the
-/// primary key carries no revocation created at or before
-/// signing, its self-signatures verify, and the component
+/// primary key carries no revocation that verifies
+/// against it and was created at or before signing (a
+/// foreign or corrupt revocation packet revokes nothing,
+/// like stock ignores it), its self-signatures verify,
+/// and the component
 /// that verifies the data — the primary key or a subkey,
 /// upstream signers commonly sign with a subkey — carries
 /// the sign key flag at signature time (or, on an old key
@@ -2684,7 +2740,8 @@ fn signature_verifies(
 }
 
 /// The primary key's state at `at` (Unix seconds): `None`
-/// when the key is revoked at or before `at`, created
+/// when a revocation that verifies against the primary
+/// was created at or before `at`, the key was created
 /// after `at`, or carries no verifiable self-signature;
 /// otherwise whether the self-signature governing at `at`
 /// grants signing, and whether the key is expired at `at`
@@ -2702,7 +2759,13 @@ fn signature_verifies(
 /// skipped.
 fn primary_state_at(key: &pgp::composed::SignedPublicKey, at: u64) -> Option<(bool, bool)> {
     use pgp::types::KeyDetails as _;
-    if revoked_at_or_before(&key.details.revocation_signatures, at) {
+    if revoked_at_or_before(
+        key.details
+            .revocation_signatures
+            .iter()
+            .filter(|signature| signature.verify_key(&key.primary_key).is_ok()),
+        at,
+    ) {
         return None;
     }
     let created = u64::from(key.primary_key.created_at().as_secs());
@@ -2741,14 +2804,16 @@ fn primary_state_at(key: &pgp::composed::SignedPublicKey, at: u64) -> Option<(bo
 
 /// Whether a subkey may sign at `at`, and whether it is
 /// expired at `at` (`None` when it may not sign): no
-/// subkey revocation created at or before `at` (a later
-/// revocation does not refuse a signature made before it),
-/// the subkey bindings verify against the primary key (one
-/// library call, including the embedded primary-key
-/// binding signature a signing subkey carries), and the
-/// binding signature governing at `at` grants signing. An
-/// encryption-only subkey — key flags present without the
-/// sign flag — never signs.
+/// subkey revocation that verifies against the primary
+/// was created at or before `at` (a later revocation does
+/// not refuse a signature made before it, and a foreign
+/// or corrupt revocation packet revokes nothing), the
+/// subkey bindings verify against the primary key
+/// (including the embedded primary-key binding signature
+/// a signing subkey carries), and the binding signature
+/// governing at `at` grants signing. An encryption-only
+/// subkey — key flags present without the sign flag —
+/// never signs.
 fn subkey_signing_valid_at(
     key: &pgp::composed::SignedPublicKey,
     subkey: &pgp::composed::SignedPublicSubKey,
@@ -2758,13 +2823,39 @@ fn subkey_signing_valid_at(
     if revoked_at_or_before(
         subkey.signatures.iter().filter(|signature| {
             signature.typ() == Some(pgp::packet::SignatureType::SubkeyRevocation)
+                && signature
+                    .verify_subkey_binding(&key.primary_key, &subkey.key)
+                    .is_ok()
         }),
         at,
     ) {
         return None;
     }
-    if subkey.verify_bindings(&key.primary_key).is_err() {
+    // The bindings verify against the primary, with the
+    // embedded back-signature a signing subkey carries.
+    // Revocations are judged above: one that does not
+    // verify against the primary is ignored, never a
+    // blanket binding failure. Any other signature type
+    // on the subkey is outside the surface and refuses.
+    if subkey.signatures.is_empty() {
         return None;
+    }
+    for signature in &subkey.signatures {
+        match signature.typ() {
+            Some(pgp::packet::SignatureType::SubkeyBinding) => {
+                signature
+                    .verify_subkey_binding(&key.primary_key, &subkey.key)
+                    .ok()?;
+                if signature.key_flags().sign() {
+                    signature
+                        .embedded_signature()?
+                        .verify_primary_key_binding(&subkey.key, &key.primary_key)
+                        .ok()?;
+                }
+            }
+            Some(pgp::packet::SignatureType::SubkeyRevocation) => {}
+            _ => return None,
+        }
     }
     let created = u64::from(subkey.key.created_at().as_secs());
     if at < created {
@@ -22094,6 +22185,183 @@ mod byte_content_tests {
             ("foo.keyring", &key),
         ];
         assert_eq!(rules(&files), ["keyring-unparsable"]);
+    }
+
+    #[test]
+    fn signature_keyring_type_mismatch_refuses() {
+        // Both halves present and parsed, of different kinds:
+        // the signature cannot verify against that keyring, so
+        // it refuses instead of reporting skipped beside a
+        // clean exit. A transition package carrying both
+        // signature kinds beside a one-kind keyring refuses on
+        // the kind the keyring cannot verify.
+        const MINI_KEY: &[u8] =
+            b"untrusted comment: minisign public key\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n";
+        const MINI_SIG: &[u8] = b"untrusted comment: signature from minisign secret key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: timestamp:1633700835\tfile:test\tprehashed\nwLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==\n";
+        // OpenPGP signature beside a minisign keyring.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", MINI_KEY),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
+        assert!(skipped(&files).is_empty(), "{:?}", skipped(&files));
+        // Clearsigned message beside a minisign keyring.
+        let files = [("notes.asc", CLEARSIGNED), ("foo.keyring", MINI_KEY)];
+        assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
+        assert!(skipped(&files).is_empty(), "{:?}", skipped(&files));
+        // Minisign signature beside an OpenPGP keyring.
+        let files = [
+            ("src.tar.gz", b"test".as_slice()),
+            ("src.tar.gz.minisig", MINI_SIG),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
+        assert!(skipped(&files).is_empty(), "{:?}", skipped(&files));
+        // Both kinds beside an OpenPGP-only keyring: the
+        // OpenPGP half verifies, the minisign half refuses.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("src.tar.gz.minisig", MINI_SIG),
+            ("foo.keyring", ED_KEYRING),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
+        // A bare-suffix signature beside a clean keyring
+        // signs no derivable file: it refuses, never skips.
+        for name in [".sig", ".minisig"] {
+            let sig: &[u8] = if name == ".sig" { ED_SIG_BIN } else { MINI_SIG };
+            let files = [
+                ("src.tar.gz", PAYLOAD),
+                (name, sig),
+                ("foo.keyring", ED_KEYRING),
+            ];
+            assert_eq!(
+                rules(&files),
+                ["signature-unparsable"],
+                "{name}: {:?}",
+                rules(&files)
+            );
+            assert!(skipped(&files).is_empty(), "{name}: {:?}", skipped(&files));
+        }
+        // A bare detached .asc names no signed file either.
+        let files = [(".asc", ED_SIG_ASC), ("foo.keyring", ED_KEYRING)];
+        assert_eq!(
+            rules(&files),
+            ["signature-unparsable"],
+            "{:?}",
+            rules(&files)
+        );
+        // An unclassified .asc shape beside a parsed
+        // minisign keyring refuses as a mismatch, not a skip.
+        let files = [
+            ("notes.asc", b"not armor at all".as_slice()),
+            ("foo.keyring", MINI_KEY),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"], "{:?}", rules(&files));
+        assert!(skipped(&files).is_empty(), "{:?}", skipped(&files));
+        // An unread keyring stays unjudged: the mismatch
+        // cannot be judged from bytes the view does not carry.
+        let view = EffectivePackage::new(vec![
+            ("src.tar.gz".to_string(), String::new()),
+            ("src.tar.gz.asc".to_string(), String::new()),
+            ("foo.keyring".to_string(), String::new()),
+        ])
+        .with_file_bytes([
+            ("src.tar.gz".to_string(), PAYLOAD.to_vec()),
+            ("src.tar.gz.asc".to_string(), ED_SIG_ASC.to_vec()),
+        ]);
+        assert!(
+            ByteContentValidator
+                .validate(&view, None, ValidationCtx::default())
+                .is_empty()
+        );
+        assert_eq!(
+            ByteContentValidator
+                .skipped(&view, None, ValidationCtx::default())
+                .len(),
+            2
+        );
+        // An unparsable keyring refuses on its own shape; the
+        // signature beside it stays unjudged, not mismatched.
+        let files = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", b"not a keyring".as_slice()),
+        ];
+        assert_eq!(rules(&files), ["keyring-unparsable"], "{:?}", rules(&files));
+    }
+
+    #[test]
+    fn foreign_revocation_packets_are_ignored() {
+        // A revocation packet spliced in from another key
+        // does not revoke this one: only a revocation that
+        // verifies against the primary counts, primary and
+        // subkey alike. The genuine revocations in the
+        // validity vectors still refuse.
+        use pgp::composed::Deserializable as _;
+        use pgp::ser::Serialize as _;
+        let parse = |bytes: &[u8]| {
+            let (many, _headers) = pgp::composed::SignedPublicKey::from_armor_many(bytes).unwrap();
+            many.into_iter().next().unwrap().unwrap()
+        };
+        // Foreign primary revocation spliced into the
+        // verifying keyring.
+        let foreign = parse(REVPRIM_KEYRING);
+        let mut key = parse(ED_KEYRING);
+        key.details
+            .revocation_signatures
+            .extend(foreign.details.revocation_signatures.iter().cloned());
+        let mut keyring = Vec::new();
+        key.to_writer(&mut keyring).unwrap();
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", ED_SIG_ASC),
+            ("foo.keyring", &keyring),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        assert!(skipped(&files).is_empty(), "{:?}", skipped(&files));
+        // Foreign subkey revocation spliced onto the signing
+        // subkey of a verifying keyring.
+        let foreign = parse(REVSUBBEFORE_KEYRING);
+        let foreign_revocation = foreign.public_subkeys[0]
+            .signatures
+            .iter()
+            .find(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyRevocation))
+            .expect("the vector carries a subkey revocation")
+            .clone();
+        let mut key = parse(VALIDSUB_KEYRING);
+        key.public_subkeys[0].signatures.push(foreign_revocation);
+        let mut keyring = Vec::new();
+        key.to_writer(&mut keyring).unwrap();
+        let files: [(&str, &[u8]); 3] = [
+            ("src.tar.gz", PAYLOAD),
+            ("src.tar.gz.asc", VALIDSUB_SIG),
+            ("foo.keyring", &keyring),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        assert!(skipped(&files).is_empty(), "{:?}", skipped(&files));
+    }
+
+    #[test]
+    fn legacy_minisign_signatures_verify() {
+        // A legacy (non-prehashed) minisign signature from an
+        // older minisign verifies like stock accepts it.
+        const KEY: &[u8] =
+            b"untrusted comment: minisign public key\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n";
+        const SIG: &[u8] = b"untrusted comment: signature from minisign secret key\nRWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\ntrusted comment: timestamp:1555779966\tfile:test\nQtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==\n";
+        let files = [
+            ("src.tar.gz", b"test".as_slice()),
+            ("src.tar.gz.minisig", SIG),
+            ("foo.keyring", KEY),
+        ];
+        assert!(rules(&files).is_empty(), "{:?}", rules(&files));
+        let files = [
+            ("src.tar.gz", b"tampered".as_slice()),
+            ("src.tar.gz.minisig", SIG),
+            ("foo.keyring", KEY),
+        ];
+        assert_eq!(rules(&files), ["signature-invalid"]);
     }
 
     #[test]
