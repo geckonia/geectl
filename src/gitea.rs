@@ -7400,9 +7400,15 @@ impl<'a> GiteaClient<'a> {
                 {
                     let target_package =
                         options.target_package.as_deref().unwrap_or(&source_package);
-                    if obs.fork_target_probe(&source_package, target, target_package, &fork_scmsync)
-                        == BranchTargetProbe::Absent
-                    {
+                    if matches!(
+                        obs.fork_target_probe(
+                            &source_package,
+                            target,
+                            target_package,
+                            &fork_scmsync
+                        ),
+                        BranchTargetProbe::Absent
+                    ) {
                         return Err(Self::delete_created_target_project(
                             obs,
                             target,

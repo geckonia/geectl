@@ -565,21 +565,29 @@ fn refuse_if_commented_copy_target_moved(
 /// (some but not all of what the branch creates stands, or
 /// the target stands without verifying as this branch's), or
 /// unknown (the probe read itself failed another way, or its
-/// body did not verify). Only a proven-absent target makes a
-/// branch POST eligible for the 5xx retry: a target that
+/// body did not verify). The failing probe carries its own
+/// error, so a caller stopping on it reports the server's
+/// actual answer — a 403 permission denial stays a 403 with
+/// its summary, never a synthetic 401. Only a proven-absent
+/// target makes a branch POST eligible for the 5xx retry: a target that
 /// already exists, or whose existence cannot be proven either
 /// way, keeps today's behaviour — one POST, its error
 /// propagated as-is. A partial landing is terminal: the
 /// branch is neither re-POSTed into it nor reported as a
 /// success it did not prove.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum BranchTargetProbe {
     Absent,
     Present,
     Partial,
-    Unknown,
-    /// Probe answered 401/auth failure: stop, never POST/probe again.
-    AuthFailed,
+    /// The probe could not prove the target either way,
+    /// carrying the read's error when the read itself failed
+    /// (`None` when a body did not verify, or the landing
+    /// shape is not determinable here).
+    Unknown(Option<GeectlError>),
+    /// Probe answered 401/403 or another auth failure,
+    /// carrying that error: stop, never POST/probe again.
+    AuthFailed(GeectlError),
 }
 
 /// The outcome of a branch POST under the 5xx retry: the
@@ -667,13 +675,13 @@ impl<'a> ObsClient<'a> {
                 {
                     (BranchTargetProbe::Present, Some(listing))
                 }
-                _ => (BranchTargetProbe::Unknown, None),
+                _ => (BranchTargetProbe::Unknown(None), None),
             },
             Err(err) if err.status() == Some(404) => (BranchTargetProbe::Absent, None),
             Err(err) if err.status() == Some(401) || err.kind() == ErrorKind::AuthFailed => {
-                (BranchTargetProbe::AuthFailed, None)
+                (BranchTargetProbe::AuthFailed(err), None)
             }
-            Err(_) => (BranchTargetProbe::Unknown, None),
+            Err(err) => (BranchTargetProbe::Unknown(Some(err)), None),
         }
     }
 
@@ -742,9 +750,9 @@ impl<'a> ObsClient<'a> {
                 Ok(_) => BranchTargetProbe::Partial,
                 Err(err) if err.status() == Some(404) => BranchTargetProbe::Absent,
                 Err(err) if err.status() == Some(401) || err.kind() == ErrorKind::AuthFailed => {
-                    BranchTargetProbe::AuthFailed
+                    BranchTargetProbe::AuthFailed(err)
                 }
-                Err(_) => BranchTargetProbe::Unknown,
+                Err(err) => BranchTargetProbe::Unknown(Some(err)),
             };
         }
         if target_package == "_project" {
@@ -753,7 +761,7 @@ impl<'a> ObsClient<'a> {
             // if one reaches the probe anyway, its landing
             // shape is not determinable here — unknown, never
             // absent, so nothing retries into or deletes it.
-            return BranchTargetProbe::Unknown;
+            return BranchTargetProbe::Unknown(None);
         }
         match self.package_meta(target_project, target_package) {
             // A meta naming another project is the package
@@ -768,9 +776,9 @@ impl<'a> ObsClient<'a> {
             Ok(_) => BranchTargetProbe::Partial,
             Err(err) if err.status() == Some(404) => BranchTargetProbe::Absent,
             Err(err) if err.status() == Some(401) || err.kind() == ErrorKind::AuthFailed => {
-                BranchTargetProbe::AuthFailed
+                BranchTargetProbe::AuthFailed(err)
             }
-            Err(_) => BranchTargetProbe::Unknown,
+            Err(err) => BranchTargetProbe::Unknown(Some(err)),
         }
     }
 
@@ -825,6 +833,19 @@ impl<'a> ObsClient<'a> {
                 mapped.context
             );
             mapped.with_context(context).with_may_have_applied()
+        };
+        // The verification-refused error: the probe's own
+        // refusal (a 403 stays a 403, with the server's
+        // summary) is the diagnosis, the POST failure rides
+        // in its context, and may-have-applied is set before
+        // mapping so no fallback route is named for a branch
+        // that may already stand.
+        let verification_refused = |post_err: GeectlError, probe_err: GeectlError| {
+            let context = format!(
+                "{}; verification of the branch landing was refused after the branch POST failed ({}), so the branch may have applied and stands unverified",
+                probe_err.context, post_err.context
+            );
+            map_err(probe_err.with_context(context).with_may_have_applied())
         };
         let deadline = self.retry_clock.now() + BUDGET;
         let mut saw_retryable = false;
@@ -910,9 +931,9 @@ impl<'a> ObsClient<'a> {
                                     return Err(partial_err(err));
                                 }
                                 BranchTargetProbe::Absent => "target absent, re-posting",
-                                BranchTargetProbe::Unknown => "target unknown, re-posting",
-                                BranchTargetProbe::AuthFailed => {
-                                    return Err(map_err(err.with_may_have_applied()));
+                                BranchTargetProbe::Unknown(_) => "target unknown, re-posting",
+                                BranchTargetProbe::AuthFailed(probe_err) => {
+                                    return Err(verification_refused(err, probe_err));
                                 }
                             };
                             self.debug.emit(&format!(
@@ -934,9 +955,24 @@ impl<'a> ObsClient<'a> {
                         }
                         BranchTargetProbe::Partial => return Err(partial_err(err)),
                         BranchTargetProbe::Absent => {}
+                        BranchTargetProbe::AuthFailed(probe_err) => {
+                            return Err(verification_refused(err, probe_err));
+                        }
                         // Unknown final probe: an earlier POST
-                        // may have landed — flag uncertainty.
-                        BranchTargetProbe::Unknown | BranchTargetProbe::AuthFailed => {
+                        // may have landed — flag uncertainty,
+                        // naming the probe failure when the
+                        // read itself failed.
+                        BranchTargetProbe::Unknown(probe_err) => {
+                            let err = match probe_err {
+                                Some(probe_err) => {
+                                    let context = format!(
+                                        "{}; the verification probe failed ({}), so the branch landing stands unverified",
+                                        err.context, probe_err.context
+                                    );
+                                    err.with_context(context)
+                                }
+                                None => err,
+                            };
                             return Err(map_err(err.with_may_have_applied()));
                         }
                     }
@@ -1011,6 +1047,16 @@ impl<'a> ObsClient<'a> {
         } else {
             match self.package_meta(&source_project, &source_package) {
                 Ok(devel_meta) => {
+                    // The devel package may itself be inherited
+                    // through a project link: its meta then
+                    // names the owning project, and a landed
+                    // branch's linkinfo names that pair, not
+                    // the registered devel pair — both are
+                    // legitimate original sources.
+                    let resolved = (devel_meta.project.clone(), devel_meta.name.clone());
+                    if !expected_sources.contains(&resolved) {
+                        expected_sources.push(resolved);
+                    }
                     self.package_scmsync(devel_meta.scmsync, &source_project, &source_package)?
                 }
                 Err(err) if err.status() == Some(404) => {
@@ -1364,12 +1410,16 @@ impl<'a> ObsClient<'a> {
             Some((target_project, target_package)) => {
                 match self.branch_target_probe(target_project, target_package) {
                     BranchTargetProbe::Absent => true,
-                    BranchTargetProbe::AuthFailed => {
-                        return Err(GeectlError::new(
-                            ErrorKind::AuthFailed,
-                            "branch target probe authentication failed; not posting",
-                        )
-                        .with_status(401));
+                    BranchTargetProbe::AuthFailed(err) => {
+                        // The probe's own error propagates — a
+                        // 403 stays a 403 with the server's
+                        // summary. (A maintenance branch never
+                        // pre-probes: its target is not
+                        // determinable here, so no `:Update`
+                        // fallback mapping applies at this site.)
+                        let context =
+                            format!("branch target probe failed, not posting: {}", err.context);
+                        return Err(err.with_context(context));
                     }
                     _ => false,
                 }
@@ -1387,7 +1437,7 @@ impl<'a> ObsClient<'a> {
                 Some((target_project, target_package)) => {
                     client.branch_landed_probe(target_project, target_package, &expected_sources)
                 }
-                None => BranchTargetProbe::Unknown,
+                None => BranchTargetProbe::Unknown(None),
             },
             &|| {
                 let (target_project, target_package) = retry_target
@@ -1543,12 +1593,13 @@ impl<'a> ObsClient<'a> {
             Some((target_project, target_package)) => {
                 match self.fork_target_probe(package, target_project, target_package, scmsync) {
                     BranchTargetProbe::Absent => true,
-                    BranchTargetProbe::AuthFailed => {
-                        return Err(GeectlError::new(
-                            ErrorKind::AuthFailed,
-                            "fork target probe authentication failed; not posting",
-                        )
-                        .with_status(401));
+                    BranchTargetProbe::AuthFailed(err) => {
+                        // The probe's own error propagates — a
+                        // 403 stays a 403 with the server's
+                        // summary.
+                        let context =
+                            format!("fork target probe failed, not posting: {}", err.context);
+                        return Err(err.with_context(context));
                     }
                     _ => false,
                 }
@@ -1562,7 +1613,7 @@ impl<'a> ObsClient<'a> {
                 Some((target_project, target_package)) => {
                     client.fork_target_probe(package, target_project, target_package, scmsync)
                 }
-                None => BranchTargetProbe::Unknown,
+                None => BranchTargetProbe::Unknown(None),
             },
             &|| {
                 let (target_project, target_package) = retry_target
@@ -4148,6 +4199,201 @@ mod tests {
     }
 
     #[test]
+    fn branch_package_target_probe_403_stays_403_without_posting() {
+        // A forbidden target listing is a permission denial,
+        // not bad credentials: the probe's own 403 and server
+        // summary propagate, and no branch POST follows.
+        let http = branch_retry_http(&[]).with_get_error_text_status(
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/test-pkgA",
+            ErrorKind::AuthFailed,
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/test-pkgA returned 403: no permission to list the target",
+            403,
+        );
+        let (client, clock) = branch_retry_client(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.status(), Some(403));
+        assert!(
+            err.context.contains("no permission to list the target"),
+            "{}",
+            err.context
+        );
+        assert!(err.context.contains("not posting"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn branch_package_500_verification_probe_403_keeps_may_have_applied() {
+        // The POST answered 500 and the verification read is
+        // forbidden: the refusal is the diagnosis, the POST
+        // failure rides in its context, and may-have-applied
+        // survives so no caller treats the target as absent.
+        let http = branch_retry_http(&[Err(ErrorKind::NotFound)])
+            .with_get_error_text_status(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/test-pkgA",
+                ErrorKind::AuthFailed,
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/test-pkgA returned 403: no permission to verify the target",
+                403,
+            )
+            .with_post_error_status_sequence(BRANCH_POST_URL, &[(ErrorKind::ServerError, 500)]);
+        let (client, clock) = branch_retry_client(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.status(), Some(403));
+        assert!(err.may_have_applied(), "{err}");
+        assert!(
+            err.context.contains("no permission to verify the target"),
+            "{}",
+            err.context
+        );
+        assert!(err.context.contains("canned POST error"), "{}", err.context);
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn branch_package_final_probe_403_keeps_may_have_applied() {
+        // A definitive error after a retryable 500 probes once
+        // before propagating; that final probe's 403 refusal
+        // is reported with the POST failure in context, never
+        // dropped behind the definitive error alone.
+        let http = branch_retry_http(&[Err(ErrorKind::NotFound), Err(ErrorKind::NotFound)])
+            .with_get_error_text_status(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/test-pkgA",
+                ErrorKind::AuthFailed,
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/test-pkgA returned 403: no permission to verify the target",
+                403,
+            )
+            .with_post_error_status_sequence(
+                BRANCH_POST_URL,
+                &[(ErrorKind::ServerError, 500), (ErrorKind::InvalidInput, 400)],
+            );
+        let (client, clock) = branch_retry_client(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.status(), Some(403));
+        assert!(err.may_have_applied(), "{err}");
+        assert!(
+            err.context.contains("no permission to verify the target"),
+            "{}",
+            err.context
+        );
+        assert!(err.context.contains("canned POST error"), "{}", err.context);
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn branch_package_final_probe_failure_rides_the_post_error() {
+        // The final probe failing another way is unknown, not
+        // absent: the POST error propagates with the probe
+        // failure named and may-have-applied kept.
+        let http = branch_retry_http(&[Err(ErrorKind::NotFound), Err(ErrorKind::NotFound)])
+            .with_get_error_status(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/test-pkgA",
+                ErrorKind::ServerError,
+                502,
+            )
+            .with_post_error_status_sequence(
+                BRANCH_POST_URL,
+                &[
+                    (ErrorKind::ServerError, 500),
+                    (ErrorKind::InvalidInput, 400),
+                ],
+            );
+        let (client, _clock) = branch_retry_client(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(400));
+        assert!(err.may_have_applied(), "{err}");
+        assert!(
+            err.context.contains("verification probe failed"),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
+    #[test]
+    fn branch_package_500_landed_via_an_inherited_devel_owner() {
+        // The registered devel package is itself inherited
+        // through a project link, so the landed target's
+        // linkinfo names the owning project, not the
+        // registered devel pair: that resolved pair is a
+        // legitimate original source for the landed probe.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><devel project=\"test:devel\" package=\"test-pkgA\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:devel/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:owner\"><title>Devel</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:devel/test-pkgA/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/test-pkgA",
+                &[
+                    Err(ErrorKind::NotFound),
+                    Ok("<directory name=\"test-pkgA\"><linkinfo project=\"test:owner\" package=\"test-pkgA\"/></directory>"),
+                ],
+            )
+            .with_post_error_status_sequence(BRANCH_POST_URL, &[(ErrorKind::ServerError, 500)]);
+        let (client, clock) = branch_retry_client(&http);
+        let result = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap()
+            .expect("a landed branch returns a result");
+        assert_eq!(
+            result.target_project,
+            "home:scarabeus_iv:branches:test:factory"
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
     fn branch_package_extend_and_maintenance_do_not_probe_or_retry_a_500() {
         // `extend_package_names` renames the target package
         // with the source project and a maintenance branch
@@ -5435,6 +5681,40 @@ mod tests {
                 true
             )]
         );
+    }
+
+    #[test]
+    fn fork_package_target_probe_403_stays_403_without_posting() {
+        // A forbidden fork-target meta read is a permission
+        // denial, not bad credentials: the probe's own 403
+        // and server summary propagate, and no fork POST
+        // follows.
+        let scmsync = "https://src.opensuse.org/alice/foo#main";
+        let http = FakeHttp::new().with_get_error_text_status(
+            "https://api.opensuse.org/source/home:alice:branches:test:factory/foo/_meta",
+            ErrorKind::AuthFailed,
+            "https://api.opensuse.org/source/home:alice:branches:test:factory/foo/_meta returned 403: no permission to read the target",
+            403,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .fork_package(
+                "test:factory",
+                "foo",
+                scmsync,
+                Some("home:alice:branches:test:factory"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.status(), Some(403));
+        assert!(
+            err.context.contains("no permission to read the target"),
+            "{}",
+            err.context
+        );
+        assert!(err.context.contains("not posting"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]

@@ -1337,11 +1337,16 @@ fn merge_package_meta_doc_three_way(
         }
         changed_any = true;
         if fresh_segments == base_segments || fresh_segments == desired_segments {
-            // The segments came out of a parsed document, so
-            // they re-parse as single elements of this name.
-            merged
-                .replace_elements(name, &desired_segments)
-                .expect("parsed meta segments re-parse");
+            // A segment of a parsed document does not always
+            // re-parse as a single element of this name: the
+            // scanner tolerates an unmatched nested close
+            // inside a child (`<title>a</x></title>`), which
+            // the single-element re-parse rejects. That edit
+            // cannot be carried into the merged document, so
+            // it conflicts — nothing PUT — never a panic.
+            if merged.replace_elements(name, &desired_segments).is_err() {
+                conflicts.push(name.to_string());
+            }
         } else {
             conflicts.push(name.to_string());
         }
@@ -5330,6 +5335,29 @@ mod tests {
             puts[0].1.contains("<lock><enable/></lock>"),
             "{}",
             puts[0].1
+        );
+    }
+
+    #[test]
+    fn merge_package_meta_doc_conflicts_on_an_unreparseable_desired_segment() {
+        // The document scanner tolerates an unmatched nested
+        // close inside a child, so this desired title parses
+        // as a segment of the package document but does not
+        // re-parse as a title element of its own. The merge
+        // must report the title as a conflict, never panic
+        // on the failed replacement.
+        let base = XmlDoc::parse(
+            "<package name=\"foo\" project=\"test:factory\"><title>Old</title></package>",
+        )
+        .unwrap();
+        let desired = XmlDoc::parse(
+            "<package name=\"foo\" project=\"test:factory\"><title>a</x></title></package>",
+        )
+        .unwrap();
+        let fresh = base.clone();
+        assert_eq!(
+            merge_package_meta_doc_three_way(&base, &desired, &fresh),
+            Err(vec!["title".to_string()])
         );
     }
 
