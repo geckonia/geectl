@@ -167,7 +167,8 @@ fn require_patchinfo_status_ok(body: &str, what: &str, may_have: &str) -> Result
             Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS {what} response; received: {received}"),
-            ))
+            )
+            .with_definitively_not_applied())
         }
         None => {
             let preview = crate::debug::format_body_preview(body);
@@ -1498,6 +1499,11 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::ServerError, "create {body}: {err}");
             assert!(!err.creation_proven(), "create {body}: {err}");
             assert_eq!(err.may_have_applied(), may_have, "create {body}: {err}");
+            assert_eq!(
+                err.is_ambiguous_mutation_failure(),
+                may_have,
+                "create {body}: {err}"
+            );
             // No re-list after a create that did not prove landed:
             // the one list read is the pre-create probe.
             let lists = http
@@ -1516,6 +1522,11 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServerError, "update {body}: {err}");
             assert_eq!(err.may_have_applied(), may_have, "update {body}: {err}");
+            assert_eq!(
+                err.is_ambiguous_mutation_failure(),
+                may_have,
+                "update {body}: {err}"
+            );
         }
     }
 

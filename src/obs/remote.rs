@@ -55,7 +55,7 @@ use super::collection_has_duplicate_attr;
 use super::collection_opening_tag;
 use super::common::{
     malformed_xml_document, open_xml_document, parse_obsinfo_commit, parse_obsinfo_scmsync,
-    validate_obs_names, validate_project_package,
+    refuse_duplicate_meta_flag_elements, validate_obs_names, validate_project_package,
 };
 use super::element_text;
 use super::elements;
@@ -9599,6 +9599,14 @@ impl<'a> ObsClient<'a> {
                 false,
             ),
         };
+        // A meta this call will PUT must not carry a
+        // duplicated flag element, and disabling publish
+        // must not silently collapse the copies into one:
+        // judged on the fetched or built document, before
+        // the publish edit.
+        if put_meta || options.disable_publish {
+            refuse_duplicate_meta_flag_elements(&doc)?;
+        }
         if options.disable_publish {
             doc.replace_or_insert_element("publish", "<publish><disable/></publish>")?;
         }
@@ -14314,6 +14322,70 @@ mod tests {
             puts[0].1,
             "<package name=\"dstpkg\" project=\"dstprj\"><title>Target</title><description>Target package</description><publish><disable/></publish></package>"
         );
+    }
+
+    #[test]
+    fn aggregate_package_refuses_a_duplicate_flag_element() {
+        // Disabling publish must not silently collapse a
+        // duplicated publish element in the target meta,
+        // and a created meta must not carry one either:
+        // refuse before any PUT.
+        let source_meta = "<package name=\"srcpkg\" project=\"srcprj\"><title>Source</title><description>Source package</description><publish><disable/></publish><publish><enable/></publish></package>";
+        let target_meta = "<package name=\"dstpkg\" project=\"dstprj\"><title>Target</title><description>Target package</description><publish><disable/></publish><publish><enable/></publish></package>";
+        for existing in [false, true] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/srcprj/srcpkg/_meta",
+                    source_meta,
+                )
+                .with_get_error(
+                    "https://api.opensuse.org/source/dstprj/dstpkg/_aggregate",
+                    ErrorKind::NotFound,
+                )
+                .with_put(
+                    "https://api.opensuse.org/source/dstprj/dstpkg/_meta",
+                    "<status code=\"ok\"/>",
+                )
+                .with_put(
+                    "https://api.opensuse.org/source/dstprj/dstpkg/_aggregate",
+                    "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
+                );
+            let http = if existing {
+                http.with_get(
+                    "https://api.opensuse.org/source/dstprj/dstpkg/_meta",
+                    target_meta,
+                )
+            } else {
+                http.with_get_error(
+                    "https://api.opensuse.org/source/dstprj/dstpkg/_meta",
+                    ErrorKind::NotFound,
+                )
+            };
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let options = AggregateOptions {
+                disable_publish: true,
+                ..AggregateOptions::default()
+            };
+            let err = client
+                .aggregate_package(
+                    "srcprj",
+                    "srcpkg",
+                    "dstprj",
+                    "dstpkg",
+                    &options,
+                    &DryRun::new(false),
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate <publish>"),
+                "existing={existing}: {err}"
+            );
+            assert!(
+                !err.is_ambiguous_mutation_failure(),
+                "existing={existing}: {err}"
+            );
+            assert!(http.put_calls().is_empty(), "existing={existing}");
+        }
     }
 
     #[test]

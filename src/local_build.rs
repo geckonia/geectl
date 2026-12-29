@@ -1647,12 +1647,10 @@ fn planned_identity_matches(
 /// planted intermediate link is caught from its existing
 /// ancestors before anything is created through it.
 fn derived_identity_matches(lexical_base: &Path, planned: &Path, canonical: &Path) -> bool {
-    planned_identity_matches(
-        lexical_base,
-        &crate::rpm::canonicalize_or_absolute(lexical_base),
-        planned,
-        canonical,
-    )
+    let Some(canonical_base) = crate::rpm::canonicalize_or_absolute(lexical_base) else {
+        return false;
+    };
+    planned_identity_matches(lexical_base, &canonical_base, planned, canonical)
 }
 
 /// The one derived-path identity gate for entering an existing
@@ -1675,12 +1673,11 @@ fn check_derived_identity(
         fs::symlink_metadata(planned),
         Ok(meta) if meta.file_type().is_symlink()
     );
+    let canonical = crate::rpm::canonicalize_or_absolute(planned);
     if leaf_is_link
-        || !derived_identity_matches(
-            lexical_base,
-            planned,
-            &crate::rpm::canonicalize_or_absolute(planned),
-        )
+        || canonical
+            .as_deref()
+            .is_none_or(|canonical| !derived_identity_matches(lexical_base, planned, canonical))
     {
         return Err(GeectlError::new(
             kind,
@@ -3318,7 +3315,7 @@ impl<'a> LocalBuild<'a> {
         });
     }
 
-    fn canonicalize_or_absolute(path: &Path) -> PathBuf {
+    fn canonicalize_or_absolute(path: &Path) -> Option<PathBuf> {
         crate::rpm::canonicalize_or_absolute(path)
     }
 
@@ -3677,7 +3674,13 @@ impl<'a> LocalBuild<'a> {
         }
         let canonical =
             fs::canonicalize(root).map_err(|e| refuse(format!("cannot resolve it: {e}")))?;
-        let base = Self::canonicalize_or_absolute(&self.cache_dir.join("build-roots"));
+        let lexical_base = self.cache_dir.join("build-roots");
+        let Some(base) = Self::canonicalize_or_absolute(&lexical_base) else {
+            return Err(refuse(format!(
+                "build-roots cache {} resolves through a link cycle or overlong chain",
+                lexical_base.display()
+            )));
+        };
         let depth = canonical
             .strip_prefix(&base)
             .map(|rest| rest.components().count())
@@ -3688,7 +3691,7 @@ impl<'a> LocalBuild<'a> {
                 base.display()
             )));
         }
-        if !planned_identity_matches(&self.cache_dir.join("build-roots"), &base, root, &canonical) {
+        if !planned_identity_matches(&lexical_base, &base, root, &canonical) {
             return Err(refuse(
                 "it resolves to a different root than the one named".to_string(),
             ));
@@ -10735,7 +10738,7 @@ impl<'a> LocalBuild<'a> {
             return None;
         }
         let canonical = fs::canonicalize(path).ok()?;
-        let base = Self::canonicalize_or_absolute(&self.cache_dir.join(area));
+        let base = Self::canonicalize_or_absolute(&self.cache_dir.join(area))?;
         if canonical
             .strip_prefix(&base)
             .map(|rest| rest.components().count())
@@ -11545,7 +11548,16 @@ impl<'a> LocalBuild<'a> {
                 ),
             ));
         }
-        let base = Self::canonicalize_or_absolute(&self.cache_dir.join("build-roots"));
+        let lexical_base = self.cache_dir.join("build-roots");
+        let Some(base) = Self::canonicalize_or_absolute(&lexical_base) else {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "build-roots cache {} resolves through a link cycle or overlong chain; refusing to wipe",
+                    lexical_base.display()
+                ),
+            ));
+        };
         if canonical == base || !canonical.starts_with(&base) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -36980,7 +36992,7 @@ exit 0
                 crate::rpm::canonicalize_or_absolute(
                     &dir.path().join("nope").join("..").join("outside")
                 ),
-                base.join("outside")
+                Some(base.join("outside"))
             );
             assert_eq!(
                 crate::rpm::canonicalize_or_absolute(
@@ -36991,11 +37003,11 @@ exit 0
                         .join("..")
                         .join("outside")
                 ),
-                base.join("outside")
+                Some(base.join("outside"))
             );
             assert_eq!(
                 crate::rpm::canonicalize_or_absolute(&dir.path().join("nope").join("..")),
-                base
+                Some(base)
             );
         }
 
@@ -37016,13 +37028,89 @@ exit 0
             .unwrap();
             assert_eq!(
                 crate::rpm::canonicalize_or_absolute(&dir.path().join("escape").join("child")),
-                base.join("missing-outside").join("child")
+                Some(base.join("missing-outside").join("child"))
             );
             assert!(!derived_identity_matches(
                 dir.path(),
                 &dir.path().join("escape").join("child"),
-                &crate::rpm::canonicalize_or_absolute(&dir.path().join("escape").join("child")),
+                &crate::rpm::canonicalize_or_absolute(&dir.path().join("escape").join("child"))
+                    .unwrap(),
             ));
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn derived_identity_judges_dotdot_after_a_symlink_component_by_target() {
+            // A `..` after a symlink component in a link
+            // target pops the target's parent, not the link
+            // spelling, and a cycle or overlong chain names
+            // no identity at all: creation through any of
+            // these must refuse before anything is created
+            // in the outside tree.
+            let dir = TempDir::new();
+            let canonical = fs::canonicalize(dir.path()).unwrap();
+            let base = canonical.join("base");
+            let outside = canonical.join("outside");
+            fs::create_dir_all(outside.join("deep")).unwrap();
+            fs::create_dir_all(outside.join("base-real")).unwrap();
+            fs::create_dir_all(&base).unwrap();
+            std::os::unix::fs::symlink(outside.join("deep"), base.join("hop")).unwrap();
+            std::os::unix::fs::symlink("hop/../missing-outside", base.join("link")).unwrap();
+            std::os::unix::fs::symlink("hop/../link3", base.join("link3")).unwrap();
+            std::os::unix::fs::symlink("loop", base.join("loop")).unwrap();
+            for index in 0..45 {
+                std::os::unix::fs::symlink(
+                    format!("chain{}", index + 1),
+                    base.join(format!("chain{index}")),
+                )
+                .unwrap();
+            }
+            for name in ["link", "link3", "loop", "chain0"] {
+                let planned = base.join(name).join("child");
+                let err = check_derived_identity(
+                    &base,
+                    &planned,
+                    "derived directory",
+                    ErrorKind::DerivedDirectoryRedirected,
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("different"), "{name}: {err}");
+                assert!(
+                    create_derived_dir(
+                        &base,
+                        &planned,
+                        "derived directory",
+                        ErrorKind::DerivedDirectoryRedirected,
+                    )
+                    .is_err(),
+                    "{name}"
+                );
+            }
+            assert!(!outside.join("missing-outside").exists());
+            assert!(!outside.join("link3").exists());
+            // The area base itself may be a link whose target
+            // hops through another link and back: relative
+            // identity still holds for a planned child.
+            std::os::unix::fs::symlink(outside.join("deep"), canonical.join("hop")).unwrap();
+            std::os::unix::fs::symlink("hop/../base-real", canonical.join("area")).unwrap();
+            let planned = canonical.join("area").join("pkg");
+            check_derived_identity(
+                &canonical.join("area"),
+                &planned,
+                "derived directory",
+                ErrorKind::DerivedDirectoryRedirected,
+            )
+            .unwrap();
+            assert_eq!(
+                create_derived_dir(
+                    &canonical.join("area"),
+                    &planned,
+                    "derived directory",
+                    ErrorKind::DerivedDirectoryRedirected,
+                )
+                .unwrap(),
+                outside.join("base-real").join("pkg")
+            );
         }
 
         #[test]

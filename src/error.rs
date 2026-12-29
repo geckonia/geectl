@@ -769,12 +769,14 @@ pub struct GeectlError {
     pub remediation: Option<String>,
     /// What this failure says about whether the mutation
     /// landed, when it says anything at all. One value only: a
-    /// request either may have applied, or is proven to have
-    /// created the resource — never both, so no consumer ever
-    /// has to pick a precedence between them. Rendered in the
-    /// JSON payload (`may_have_applied` / `creation_proven`,
-    /// only when set) so an agent deciding whether to retry
-    /// reads the outcome as data, not from the context string.
+    /// request either may have applied, is proven to have
+    /// created the resource, or definitively did not apply —
+    /// never more than one, so no consumer ever has to pick a
+    /// precedence between them. Rendered in the JSON payload
+    /// (`may_have_applied` / `creation_proven` /
+    /// `definitively_not_applied`, only when set) so an agent
+    /// deciding whether to retry reads the outcome as data,
+    /// not from the context string.
     mutation_signal: MutationSignal,
     /// The blocking reasons behind a delete-guard refusal, one
     /// entry per blocker: a guard that refuses names every reason
@@ -873,8 +875,8 @@ impl RetryAfterSignal {
 }
 
 /// Whether a failed mutating request left anything behind.
-/// One value only, so the two outcomes can never both be set
-/// on one error.
+/// One value only, so the outcomes can never both be set on
+/// one error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MutationSignal {
     /// No signal: the failure says nothing about whether the
@@ -891,6 +893,14 @@ enum MutationSignal {
     /// The caller returns it as-is, never wraps it again or
     /// downgrades it to "may have been created".
     CreationProven,
+    /// The mutation definitively did not apply: the server
+    /// answered with a refusal document, or the write was
+    /// refused before anything was sent. The kind alone
+    /// cannot say this — a refusal document and a pre-write
+    /// refusal both read as `ServerError`, which the
+    /// ambiguous classification would otherwise claim may
+    /// have landed.
+    DefinitivelyNotApplied,
 }
 
 /// Signal bit: an expanded listing whose link did not resolve.
@@ -975,8 +985,8 @@ impl GeectlError {
     /// Mark this error as one whose mutating request may have
     /// applied although its response was lost. The caller that
     /// sent the request sets this; a failure before the request
-    /// leaves it false. Setting it clears any creation-proven
-    /// signal: the two are one value, never both.
+    /// leaves it false. Setting it clears any other mutation
+    /// signal: they are one value, never both.
     pub fn with_may_have_applied(mut self) -> Self {
         self.mutation_signal = MutationSignal::MayHaveApplied;
         self
@@ -996,23 +1006,45 @@ impl GeectlError {
     /// timeout, or network failure (which also covers a
     /// malformed success body read as a server error), may
     /// have landed. A definitive refusal (a 4xx, an auth
-    /// failure, a rate limit) is not ambiguous. Callers that
-    /// act on the distinction stamp the returned error with
-    /// [`GeectlError::with_may_have_applied`] so the outcome
-    /// rides as data, not only as this classification.
+    /// failure, a rate limit) is not ambiguous, and neither
+    /// is a failure stamped definitively not applied,
+    /// whatever its kind or status: the stamp is proof the
+    /// mutation did not land, where the kind only suggests
+    /// it may have. Callers that act on the distinction
+    /// stamp the returned error with
+    /// [`GeectlError::with_may_have_applied`] or
+    /// [`GeectlError::with_definitively_not_applied`] so the
+    /// outcome rides as data, not only as this
+    /// classification.
     pub fn is_ambiguous_mutation_failure(&self) -> bool {
-        self.may_have_applied()
-            || matches!(self.status(), Some(500..=599))
-            || matches!(
-                self.kind(),
-                ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
-            )
+        !self.definitively_not_applied()
+            && (self.may_have_applied()
+                || matches!(self.status(), Some(500..=599))
+                || matches!(
+                    self.kind(),
+                    ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
+                ))
+    }
+
+    /// Mark this error as one whose mutation definitively
+    /// did not apply: the server answered with a refusal
+    /// document, or the write was refused before anything
+    /// was sent. Setting it clears any other mutation
+    /// signal: they are one value, never both.
+    pub fn with_definitively_not_applied(mut self) -> Self {
+        self.mutation_signal = MutationSignal::DefinitivelyNotApplied;
+        self
+    }
+
+    /// Whether this error proves the mutation did not apply.
+    pub fn definitively_not_applied(&self) -> bool {
+        self.mutation_signal == MutationSignal::DefinitivelyNotApplied
     }
 
     /// Mark this error as one that already proves the resource was
     /// created and already carries the remedy (a generate
-    /// read-back failure). Setting it clears any may-have-applied
-    /// signal: the two are one value, never both.
+    /// read-back failure). Setting it clears any other mutation
+    /// signal: they are one value, never both.
     pub fn with_creation_proven(mut self) -> Self {
         self.mutation_signal = MutationSignal::CreationProven;
         self
@@ -1121,9 +1153,10 @@ impl GeectlError {
     /// set: `status` (the HTTP status that produced the error),
     /// `retry_after_seconds` / `retry_after_unusable` (the
     /// response's `Retry-After`), and `may_have_applied` /
-    /// `creation_proven` (whether the mutation landed) — an agent
-    /// deciding whether to retry reads them as data instead of
-    /// parsing the context string.
+    /// `creation_proven` / `definitively_not_applied` (whether
+    /// the mutation landed) — an agent deciding whether to
+    /// retry reads them as data instead of parsing the
+    /// context string.
     pub fn to_json(&self) -> serde_json::Value {
         let mut error = serde_json::json!({
             "code": self.kind.code(),
@@ -1154,6 +1187,9 @@ impl GeectlError {
             }
             MutationSignal::CreationProven => {
                 error["creation_proven"] = serde_json::json!(true);
+            }
+            MutationSignal::DefinitivelyNotApplied => {
+                error["definitively_not_applied"] = serde_json::json!(true);
             }
             MutationSignal::None => {}
         }
@@ -1282,10 +1318,31 @@ mod tests {
         let rewrapped_proven = proven.with_context("create repo");
         assert!(rewrapped_proven.creation_proven());
         assert!(!rewrapped_proven.may_have_applied());
-        // No signal renders neither field.
+        let definitive =
+            GeectlError::new(ErrorKind::ServerError, "refused").with_definitively_not_applied();
+        assert!(definitive.definitively_not_applied());
+        assert!(!definitive.may_have_applied());
+        assert!(!definitive.creation_proven());
+        let rewrapped_definitive = definitive.with_context("create package");
+        assert!(rewrapped_definitive.definitively_not_applied());
+        assert_eq!(
+            rewrapped_definitive.to_json()["error"]["definitively_not_applied"],
+            true
+        );
+        assert!(
+            rewrapped_definitive.to_json()["error"]
+                .get("may_have_applied")
+                .is_none()
+        );
+        // No signal renders none of the fields.
         let plain = GeectlError::new(ErrorKind::ServerError, "put failed");
         assert!(plain.to_json()["error"].get("may_have_applied").is_none());
         assert!(plain.to_json()["error"].get("creation_proven").is_none());
+        assert!(
+            plain.to_json()["error"]
+                .get("definitively_not_applied")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1307,6 +1364,13 @@ mod tests {
         }
         // Definitive refusals prove the mutation did not land.
         for err in [
+            // A refusal document or a pre-write refusal reads
+            // as a server error: the definitive stamp, not
+            // the kind, is what proves nothing landed.
+            GeectlError::new(ErrorKind::ServerError, "x").with_definitively_not_applied(),
+            GeectlError::new(ErrorKind::ServerError, "x")
+                .with_status(500)
+                .with_definitively_not_applied(),
             GeectlError::new(ErrorKind::InvalidInput, "x").with_status(400),
             GeectlError::new(ErrorKind::AuthFailed, "x").with_status(401),
             GeectlError::new(ErrorKind::AuthFailed, "x").with_status(403),
@@ -1362,6 +1426,16 @@ mod tests {
             .with_may_have_applied();
         assert!(err.may_have_applied());
         assert!(!err.creation_proven());
+        let err = GeectlError::new(ErrorKind::ServerError, "put failed")
+            .with_may_have_applied()
+            .with_definitively_not_applied();
+        assert!(err.definitively_not_applied());
+        assert!(!err.may_have_applied());
+        let err = GeectlError::new(ErrorKind::ServerError, "put failed")
+            .with_definitively_not_applied()
+            .with_may_have_applied();
+        assert!(err.may_have_applied());
+        assert!(!err.definitively_not_applied());
     }
 
     #[test]

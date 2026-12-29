@@ -12,6 +12,7 @@ use crate::url::UrlBuilder;
 use crate::url::is_bare_authority;
 use crate::url::lowercase_scheme;
 use crate::url::normalize_authority;
+use crate::xml::XmlDoc;
 use crate::xml::find_attr_raw;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_attr_names;
@@ -844,6 +845,49 @@ pub(crate) fn parse_status_ok(body: &str) -> bool {
 /// carries no `code` attribute.
 pub(crate) fn parse_status_code(body: &str) -> Option<String> {
     status_code(body)
+}
+
+/// Refuse a meta document carrying a duplicated `build` or
+/// `publish` flag element: duplicated flag elements are
+/// malformed server data, and a meta write must not carry
+/// either copy into the PUT, whichever element the write
+/// edits — nor silently collapse the copies into one. The
+/// refusal is pre-write, so it is definitively not applied
+/// whatever the kind reads as. Every meta write guards
+/// through here: the document edits before they render,
+/// and the PUT funnels on the rendered document as the
+/// backstop no edit path can bypass.
+pub(crate) fn refuse_duplicate_meta_flag_elements(doc: &XmlDoc) -> Result<(), GeectlError> {
+    for element in ["build", "publish"] {
+        let count = doc
+            .child_names()
+            .iter()
+            .filter(|name| **name == element)
+            .count();
+        if count > 1 {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS {} meta response: duplicate <{element}> in <{}>",
+                    doc.root_name(),
+                    doc.root_name()
+                ),
+            )
+            .with_definitively_not_applied());
+        }
+    }
+    Ok(())
+}
+
+/// [`refuse_duplicate_meta_flag_elements`] on a rendered
+/// meta document, for the PUT funnels that hold only the
+/// rendered form. A rendered document that does not parse
+/// back is refused pre-write the same way, never sent.
+pub(crate) fn refuse_duplicate_meta_flag_elements_in_rendered(
+    rendered: &str,
+) -> Result<(), GeectlError> {
+    let doc = XmlDoc::parse(rendered).map_err(|err| err.with_definitively_not_applied())?;
+    refuse_duplicate_meta_flag_elements(&doc)
 }
 
 /// The opening-tag attribute text of the first `<name ...>`
