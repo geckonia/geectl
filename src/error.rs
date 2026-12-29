@@ -987,6 +987,28 @@ impl GeectlError {
         self.mutation_signal == MutationSignal::MayHaveApplied
     }
 
+    /// Whether this failure of a mutating request is ambiguous:
+    /// the mutation may have applied although the call failed.
+    /// The transport does not flag an ordinary 5xx, timeout, or
+    /// lost response with may-have-applied — only an unsigned
+    /// Signature refusal carries the flag — so the outcome is
+    /// classified by status and kind: a 5xx, or a server,
+    /// timeout, or network failure (which also covers a
+    /// malformed success body read as a server error), may
+    /// have landed. A definitive refusal (a 4xx, an auth
+    /// failure, a rate limit) is not ambiguous. Callers that
+    /// act on the distinction stamp the returned error with
+    /// [`GeectlError::with_may_have_applied`] so the outcome
+    /// rides as data, not only as this classification.
+    pub fn is_ambiguous_mutation_failure(&self) -> bool {
+        self.may_have_applied()
+            || matches!(self.status(), Some(500..=599))
+            || matches!(
+                self.kind(),
+                ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
+            )
+    }
+
     /// Mark this error as one that already proves the resource was
     /// created and already carries the remedy (a generate
     /// read-back failure). Setting it clears any may-have-applied
@@ -1264,6 +1286,36 @@ mod tests {
         let plain = GeectlError::new(ErrorKind::ServerError, "put failed");
         assert!(plain.to_json()["error"].get("may_have_applied").is_none());
         assert!(plain.to_json()["error"].get("creation_proven").is_none());
+    }
+
+    #[test]
+    fn ambiguous_mutation_failure_is_classified_by_status_and_kind() {
+        // The shapes the real transport produces for a mutation
+        // whose outcome is unknown, none of them flagged.
+        for err in [
+            GeectlError::new(ErrorKind::ServerError, "x").with_status(500),
+            GeectlError::new(ErrorKind::ServerError, "x").with_status(503),
+            GeectlError::new(ErrorKind::ServerError, "malformed ok body"),
+            GeectlError::new(ErrorKind::Timeout, "x"),
+            GeectlError::new(ErrorKind::Timeout, "x").with_status(408),
+            GeectlError::new(ErrorKind::NetworkError, "x"),
+            GeectlError::new(ErrorKind::AuthFailed, "x")
+                .with_status(500)
+                .with_may_have_applied(),
+        ] {
+            assert!(err.is_ambiguous_mutation_failure(), "{err}");
+        }
+        // Definitive refusals prove the mutation did not land.
+        for err in [
+            GeectlError::new(ErrorKind::InvalidInput, "x").with_status(400),
+            GeectlError::new(ErrorKind::AuthFailed, "x").with_status(401),
+            GeectlError::new(ErrorKind::AuthFailed, "x").with_status(403),
+            GeectlError::new(ErrorKind::NotFound, "x").with_status(404),
+            GeectlError::new(ErrorKind::AlreadyExists, "x").with_status(409),
+            GeectlError::new(ErrorKind::RateLimited, "x").with_status(429),
+        ] {
+            assert!(!err.is_ambiguous_mutation_failure(), "{err}");
+        }
     }
 
     #[test]
