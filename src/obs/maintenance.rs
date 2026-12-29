@@ -736,9 +736,9 @@ impl<'a> ObsClient<'a> {
             }
             Err(err) if err.status() == Some(404) => BranchTargetProbe::Absent,
             Err(err) if err.status() == Some(401) || err.kind() == ErrorKind::AuthFailed => {
-                BranchTargetProbe::AuthFailed
+                BranchTargetProbe::AuthFailed(err)
             }
-            Err(_) => BranchTargetProbe::Unknown,
+            Err(err) => BranchTargetProbe::Unknown(Some(err)),
         }
     }
 
@@ -760,9 +760,9 @@ impl<'a> ObsClient<'a> {
             Ok(names) => names,
             Err(err) if err.status() == Some(404) => return BranchTargetProbe::Absent,
             Err(err) if err.status() == Some(401) || err.kind() == ErrorKind::AuthFailed => {
-                return BranchTargetProbe::AuthFailed;
+                return BranchTargetProbe::AuthFailed(err);
             }
-            Err(_) => return BranchTargetProbe::Unknown,
+            Err(err) => return BranchTargetProbe::Unknown(Some(err)),
         };
         let standing = expected
             .iter()
@@ -794,10 +794,11 @@ impl<'a> ObsClient<'a> {
                 // Vanished or unreadable between the listing
                 // and the link read: completeness is unproven
                 // either way.
-                BranchTargetProbe::AuthFailed => return BranchTargetProbe::AuthFailed,
-                BranchTargetProbe::Absent | BranchTargetProbe::Unknown => {
-                    return BranchTargetProbe::Unknown;
+                BranchTargetProbe::AuthFailed(err) => {
+                    return BranchTargetProbe::AuthFailed(err);
                 }
+                BranchTargetProbe::Absent => return BranchTargetProbe::Unknown(None),
+                BranchTargetProbe::Unknown(err) => return BranchTargetProbe::Unknown(err),
             }
         }
         BranchTargetProbe::Present
@@ -912,15 +913,23 @@ impl<'a> ObsClient<'a> {
         let pre_probe = retry_target
             .as_ref()
             .map(|target| self.maintenance_branch_target_probe(target, package));
-        if pre_probe == Some(BranchTargetProbe::AuthFailed) {
-            return Err(GeectlError::new(
-                ErrorKind::AuthFailed,
-                "maintenance branch target probe authentication failed; not posting",
-            )
-            .with_status(401));
+        if let Some(BranchTargetProbe::AuthFailed(err)) = &pre_probe {
+            let err = err.clone();
+            // The probe's own error propagates through the
+            // permission-denied mapping — a 403 stays a 403
+            // with the server's summary, and the `:Update`
+            // fallback guidance rides along, like the POST's.
+            let context = format!(
+                "maintenance branch target probe failed, not posting: {}",
+                err.context
+            );
+            return Err(map_maintenance_permission_denied(
+                err.with_context(context),
+                &what,
+            ));
         }
         let expected_instances: Option<Vec<MaintainedInstance>> = match &retry_target {
-            Some(target) if pre_probe == Some(BranchTargetProbe::Absent) => {
+            Some(target) if matches!(&pre_probe, Some(BranchTargetProbe::Absent)) => {
                 match self.maintained_instances(package, options) {
                     Err(err)
                         if matches!(err.status(), Some(401 | 403))
@@ -955,7 +964,7 @@ impl<'a> ObsClient<'a> {
                 (Some(target), Some(expected)) => {
                     client.maintenance_branch_landed_probe(target, expected)
                 }
-                _ => BranchTargetProbe::Unknown,
+                _ => BranchTargetProbe::Unknown(None),
             },
             &|| {
                 // A single expected instance synthesizes the
@@ -1784,6 +1793,40 @@ mod tests {
         // The dry-run report plus the two live POSTs.
         assert_eq!(http.post_calls().len(), 3);
         assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn maintenance_branch_target_probe_403_preserves_the_permission_denial() {
+        // A forbidden target listing is a permission denial:
+        // the probe's own 403, the server summary, and the
+        // :Update fallback guidance all survive, and no
+        // branch POST follows.
+        let target_listing =
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let http = FakeHttp::new().with_get_error_text_status(
+            target_listing,
+            ErrorKind::AuthFailed,
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo returned 403: no permission to list the target",
+            403,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.status(), Some(403));
+        assert!(err.context.contains("permission denied"), "{}", err.context);
+        assert!(
+            err.context.contains("no permission to list the target"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.context.contains(":Update project instead"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
