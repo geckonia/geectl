@@ -6,6 +6,7 @@ use super::MaintenanceBranchOptions;
 use super::MaintenanceBranchResult;
 use super::MaintenanceIncidentResult;
 use super::ObsClient;
+use super::branch::{BranchPostOutcome, BranchTargetProbe};
 use super::common::map_maintenance_permission_denied;
 use super::find_element_tag;
 use super::parse_status_ok;
@@ -709,6 +710,92 @@ impl<'a> ObsClient<'a> {
         })
     }
 
+    /// Probe a maintenance branch target project: list its
+    /// packages authenticated. Present when the listing holds
+    /// `<package>` or a `<package>.*` instance (the live branch
+    /// names its packages per maintained project); absent when
+    /// the listing holds neither, or the project itself answers
+    /// 404; unknown on any other failure — the probe never
+    /// fails the branch by itself.
+    pub(crate) fn maintenance_branch_target_probe(
+        &self,
+        target_project: &str,
+        package: &str,
+    ) -> BranchTargetProbe {
+        match self.list_packages(target_project) {
+            Ok(names) => {
+                let instance_prefix = format!("{package}.");
+                if names
+                    .iter()
+                    .any(|name| name == package || name.starts_with(&instance_prefix))
+                {
+                    BranchTargetProbe::Present
+                } else {
+                    BranchTargetProbe::Absent
+                }
+            }
+            Err(err) if err.status() == Some(404) => BranchTargetProbe::Absent,
+            Err(_) => BranchTargetProbe::Unknown,
+        }
+    }
+
+    /// Probe whether a maintenance branch landed completely:
+    /// every expected instance (the dry-run branch report's
+    /// target packages) must stand in the target project,
+    /// each verified by its linkinfo naming the instance's
+    /// source (or devel) package. Some but not all standing
+    /// is a partial landing — one instance's presence proves
+    /// nothing about the rest, so it must not synthesize a
+    /// success — and none standing is absent. A listing or
+    /// link read that fails another way is unknown.
+    fn maintenance_branch_landed_probe(
+        &self,
+        target_project: &str,
+        expected: &[MaintainedInstance],
+    ) -> BranchTargetProbe {
+        let names = match self.list_packages(target_project) {
+            Ok(names) => names,
+            Err(err) if err.status() == Some(404) => return BranchTargetProbe::Absent,
+            Err(_) => return BranchTargetProbe::Unknown,
+        };
+        let standing = expected
+            .iter()
+            .filter(|instance| names.contains(&instance.target_package))
+            .count();
+        if standing == 0 {
+            return BranchTargetProbe::Absent;
+        }
+        if standing < expected.len() {
+            return BranchTargetProbe::Partial;
+        }
+        for instance in expected {
+            let mut expected_sources = vec![(
+                instance.source_project.clone(),
+                instance.source_package.clone(),
+            )];
+            if let (Some(devel_project), Some(devel_package)) =
+                (&instance.devel_project, &instance.devel_package)
+            {
+                expected_sources.push((devel_project.clone(), devel_package.clone()));
+            }
+            match self.branch_landed_probe(
+                target_project,
+                &instance.target_package,
+                &expected_sources,
+            ) {
+                BranchTargetProbe::Present => {}
+                BranchTargetProbe::Partial => return BranchTargetProbe::Partial,
+                // Vanished or unreadable between the listing
+                // and the link read: completeness is unproven
+                // either way.
+                BranchTargetProbe::Absent | BranchTargetProbe::Unknown => {
+                    return BranchTargetProbe::Unknown;
+                }
+            }
+        }
+        BranchTargetProbe::Present
+    }
+
     /// Branch `package` into its maintenance branch project and
     /// return where it landed. A mutation: the package name is
     /// validated first, then the DryRun guard — in dry-run nothing is
@@ -719,7 +806,22 @@ impl<'a> ObsClient<'a> {
     /// Requires credentials; an unexpected response is an error.
     /// The server refuses to branch a package whose sources live in
     /// scmsync ("Fork it instead") — that refusal surfaces as the
-    /// server's error.
+    /// server's error. A server 5xx (or an ambiguous
+    /// may-have-applied error) from the branch POST retries
+    /// for a bounded 30 s when the target (explicit, or the
+    /// server default above) is first proven by its package
+    /// listing to hold no `<package>` or `<package>.*`
+    /// instance and the dry-run branch report names the
+    /// expected instances landing there: after each
+    /// retryable error the target is probed again, all
+    /// expected instances standing with verified links
+    /// synthesizes the result, some but not all stops as
+    /// partially landed, and none or unknown re-POSTs on a
+    /// 5 s cadence honouring `Retry-After`. A target already
+    /// holding an instance, a probe that cannot prove
+    /// absence, or a dry-run report that cannot name the
+    /// expected instances keeps the single-POST behaviour —
+    /// completeness is never guessed from one instance.
     pub fn maintenance_branch(
         &self,
         package: &str,
@@ -775,15 +877,97 @@ impl<'a> ObsClient<'a> {
             &["source"],
             &self.branch_query(package, options, false),
         );
+        // The 5xx retry target: the explicit target, or the
+        // server default `home:<user>:branches:<attribute with
+        // `:` -> `_`>:<package>` when the credentials name a
+        // user. The pre-probe lists the target project: only a
+        // listing (or a 404) proving no `<package>` and no
+        // `<package>.*` instance there yet goes on to name the
+        // expected instances from the dry-run branch report,
+        // and only a report naming a non-empty set of
+        // instances all landing in the target makes the POST
+        // eligible — a landed branch is then told apart from
+        // a pre-existing or partial one by completeness, not
+        // by any single instance. A present instance, an
+        // unknown probe, or a report that fails, is empty,
+        // names another target, or repeats a target package
+        // keeps the single-POST behaviour; the live POST
+        // stays the authoritative error either way.
+        let retry_target: Option<String> = match &options.target_project {
+            Some(target) => Some(target.clone()),
+            None => self.credentials.username().map(|user| {
+                format!(
+                    "home:{user}:branches:{}:{package}",
+                    options.attribute.replace(':', "_")
+                )
+            }),
+        };
+        let expected_instances: Option<Vec<MaintainedInstance>> = match &retry_target {
+            Some(target)
+                if self.maintenance_branch_target_probe(target, package)
+                    == BranchTargetProbe::Absent =>
+            {
+                self.maintained_instances(package, options)
+                    .ok()
+                    .filter(|instances| {
+                        !instances.is_empty()
+                            && instances
+                                .iter()
+                                .all(|instance| &instance.target_project == target)
+                            && {
+                                let mut seen = std::collections::HashSet::new();
+                                instances
+                                    .iter()
+                                    .all(|instance| seen.insert(&instance.target_package))
+                            }
+                    })
+            }
+            _ => None,
+        };
+        let eligible = expected_instances.is_some();
         // A permission denial here names the `:Update` fallback:
         // branch the package from the `:Update` project instead.
-        let body = self
-            .http
-            .post(&url, "", &self.credentials)
-            .map_err(|err| map_maintenance_permission_denied(err, &what))?;
-        let result = parse_maintenance_branch_result(&body).ok_or_else(|| {
-            GeectlError::new(ErrorKind::ServerError, "unexpected OBS branch response")
-        })?;
+        let outcome = self.post_branch_with_5xx_retry(
+            &url,
+            eligible,
+            &|client: &Self| match (&retry_target, &expected_instances) {
+                (Some(target), Some(expected)) => {
+                    client.maintenance_branch_landed_probe(target, expected)
+                }
+                _ => BranchTargetProbe::Unknown,
+            },
+            &|| {
+                // A single expected instance synthesizes the
+                // full result the server would have named;
+                // several name only the target project, like
+                // the server's multi-package answer.
+                let single =
+                    expected_instances
+                        .as_ref()
+                        .and_then(|instances| match instances.as_slice() {
+                            [instance] => Some(instance),
+                            _ => None,
+                        });
+                MaintenanceBranchResult {
+                    target_project: retry_target
+                        .clone()
+                        .expect("a landed probe implies a determinable target"),
+                    target_package: single.map(|instance| instance.target_package.clone()),
+                    source_project: single.map(|instance| instance.source_project.clone()),
+                    source_package: single.map(|instance| instance.source_package.clone()),
+                }
+            },
+            &|err| map_maintenance_permission_denied(err, &what),
+            package,
+        )?;
+        let result = match outcome {
+            BranchPostOutcome::Body(body) => {
+                parse_maintenance_branch_result(&body).ok_or_else(|| {
+                    GeectlError::new(ErrorKind::ServerError, "unexpected OBS branch response")
+                })?
+            }
+            BranchPostOutcome::Landed(result) => result,
+        };
         Ok(Some(result))
     }
 
@@ -1028,7 +1212,9 @@ impl<'a> ObsClient<'a> {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{FakeHttp, basic_credentials, run_test_in_subprocess};
+    use crate::obs::test_support::{
+        ControllableRetryClock, FakeHttp, basic_credentials, run_test_in_subprocess,
+    };
 
     fn dry_run_report() -> &'static str {
         "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><devel project=\"devel:languages:python\" package=\"foo\" /><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\" /></package><package project=\"openSUSE:Leap:15.5:Update\" package=\"foo\"><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.5:Update\" /></package></collection>"
@@ -1539,6 +1725,234 @@ mod tests {
         );
         assert_eq!(posted[0].1, "");
         assert!(posted[0].2);
+    }
+
+    #[test]
+    fn maintenance_branch_retries_a_500_then_succeeds() {
+        // The default target listing proves no instance yet
+        // before the POST, the dry-run report names the one
+        // expected instance, and still none stands after the
+        // 500, so the branch re-POSTs on the cadence and
+        // succeeds.
+        let target_listing =
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let post_url = "https://api.opensuse.org/source?cmd=branch&attribute=OBS%3AMaintained&update_project_attribute=OBS%3AUpdateProject&package=foo";
+        let http = FakeHttp::new()
+            .with_get(target_listing, "<directory/>")
+            .with_post(
+                &format!("{post_url}&dryrun=1"),
+                "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><target project=\"home:scarabeus_iv:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\"/></package></collection>",
+            )
+            .with_post_error_status_sequence(post_url, &[(ErrorKind::ServerError, 500)])
+            .with_post(
+                post_url,
+                "<status code=\"ok\"><data name=\"target_project\">home:scarabeus_iv:branches:OBS_Maintained:foo</data><data name=\"target_package\">foo.openSUSE_Leap_15.6_Update</data></status>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let result = client
+            .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &DryRun::new(false))
+            .unwrap()
+            .expect("a live maintenance branch returns a result");
+        assert_eq!(
+            result.target_project,
+            "home:scarabeus_iv:branches:OBS_Maintained:foo"
+        );
+        // The dry-run report plus the two live POSTs.
+        assert_eq!(http.post_calls().len(), 3);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn maintenance_branch_500_that_landed_probes_success_without_a_second_post() {
+        // The 500 answered after the branch landed: the probe
+        // after the sleep finds every expected instance (the
+        // dry-run report's one) standing with its link
+        // verified, and the result is synthesized in full —
+        // no second live POST.
+        let target_listing =
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let post_url = "https://api.opensuse.org/source?cmd=branch&attribute=OBS%3AMaintained&update_project_attribute=OBS%3AUpdateProject&package=foo";
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                target_listing,
+                &[
+                    Ok("<directory/>"),
+                    Ok("<directory><entry name=\"foo.openSUSE_Leap_15.6_Update\"/></directory>"),
+                ],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo/foo.openSUSE_Leap_15.6_Update",
+                "<directory name=\"foo.openSUSE_Leap_15.6_Update\"><linkinfo project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"/></directory>",
+            )
+            .with_post(
+                &format!("{post_url}&dryrun=1"),
+                "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><target project=\"home:scarabeus_iv:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\"/></package></collection>",
+            )
+            .with_post_error_status_sequence(post_url, &[(ErrorKind::ServerError, 500)]);
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let result = client
+            .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &DryRun::new(false))
+            .unwrap()
+            .expect("a landed maintenance branch returns a result");
+        assert_eq!(
+            result,
+            MaintenanceBranchResult {
+                target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                target_package: Some("foo.openSUSE_Leap_15.6_Update".to_string()),
+                source_project: Some("openSUSE:Leap:15.6:Update".to_string()),
+                source_package: Some("foo".to_string()),
+            }
+        );
+        // The dry-run report plus the one live POST.
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn maintenance_branch_pre_existing_instance_does_not_retry_a_500() {
+        // An instance already stands in the target, so its
+        // presence after a 500 would prove nothing: one POST,
+        // its error as-is.
+        let target_listing =
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let post_url = "https://api.opensuse.org/source?cmd=branch&attribute=OBS%3AMaintained&update_project_attribute=OBS%3AUpdateProject&package=foo";
+        let http = FakeHttp::new()
+            .with_get(
+                target_listing,
+                "<directory><entry name=\"foo.openSUSE_Leap_15.6_Update\"/></directory>",
+            )
+            .with_post_error_status_sequence(post_url, &[(ErrorKind::ServerError, 500)]);
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn maintenance_branch_500_with_some_instances_is_partial_not_success() {
+        // Two instances are expected and one stands after
+        // the 500: any-instance presence is not completeness,
+        // so the branch is partially landed — no synthesized
+        // success, no re-POST into the standing instance.
+        let target_listing =
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let post_url = "https://api.opensuse.org/source?cmd=branch&attribute=OBS%3AMaintained&update_project_attribute=OBS%3AUpdateProject&package=foo";
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                target_listing,
+                &[
+                    Ok("<directory/>"),
+                    Ok("<directory><entry name=\"foo.openSUSE_Leap_15.6_Update\"/></directory>"),
+                ],
+            )
+            .with_post(
+                &format!("{post_url}&dryrun=1"),
+                "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><target project=\"home:scarabeus_iv:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\"/></package><package project=\"openSUSE:Leap:16.0:Update\" package=\"foo\"><target project=\"home:scarabeus_iv:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:16.0:Update\"/></package></collection>",
+            )
+            .with_post_error_status_sequence(post_url, &[(ErrorKind::ServerError, 500)]);
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        assert!(err.may_have_applied(), "{err}");
+        assert!(err.context.contains("partially landed"), "{}", err.context);
+        // The dry-run report plus the one live POST.
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn maintenance_branch_500_with_all_instances_landed_probes_success() {
+        // Every expected instance stands with its link
+        // verified after the 500: the multi-instance result
+        // names only the target project, with no second
+        // live POST.
+        let target_listing =
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let post_url = "https://api.opensuse.org/source?cmd=branch&attribute=OBS%3AMaintained&update_project_attribute=OBS%3AUpdateProject&package=foo";
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                target_listing,
+                &[
+                    Ok("<directory/>"),
+                    Ok("<directory><entry name=\"foo.openSUSE_Leap_15.6_Update\"/><entry name=\"foo.openSUSE_Leap_16.0_Update\"/></directory>"),
+                ],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo/foo.openSUSE_Leap_15.6_Update",
+                "<directory name=\"foo.openSUSE_Leap_15.6_Update\"><linkinfo project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo/foo.openSUSE_Leap_16.0_Update",
+                "<directory name=\"foo.openSUSE_Leap_16.0_Update\"><linkinfo project=\"openSUSE:Leap:16.0:Update\" package=\"foo\"/></directory>",
+            )
+            .with_post(
+                &format!("{post_url}&dryrun=1"),
+                "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><target project=\"home:scarabeus_iv:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\"/></package><package project=\"openSUSE:Leap:16.0:Update\" package=\"foo\"><target project=\"home:scarabeus_iv:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:16.0:Update\"/></package></collection>",
+            )
+            .with_post_error_status_sequence(post_url, &[(ErrorKind::ServerError, 500)]);
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let result = client
+            .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &DryRun::new(false))
+            .unwrap()
+            .expect("a landed maintenance branch returns a result");
+        assert_eq!(
+            result,
+            MaintenanceBranchResult {
+                target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                target_package: None,
+                source_project: None,
+                source_package: None,
+            }
+        );
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn maintenance_branch_without_an_expected_set_does_not_retry_a_500() {
+        // The target listing proves absence but the dry-run
+        // report fails, so the expected instances are
+        // unknown: completeness cannot be probed, and the
+        // live POST keeps the single-POST behaviour with its
+        // error as the authoritative one.
+        let target_listing =
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let post_url = "https://api.opensuse.org/source?cmd=branch&attribute=OBS%3AMaintained&update_project_attribute=OBS%3AUpdateProject&package=foo";
+        let http = FakeHttp::new()
+            .with_get(target_listing, "<directory/>")
+            .with_post_error_status(&format!("{post_url}&dryrun=1"), ErrorKind::ServerError, 500)
+            .with_post_error_status_sequence(post_url, &[(ErrorKind::ServerError, 500)]);
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.status(), Some(500));
+        // The failed dry-run report plus the one live POST.
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
     }
 
     #[test]

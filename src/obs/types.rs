@@ -1124,8 +1124,9 @@ pub struct BranchOptions {
     /// The branch project. None means the server default — usually
     /// `home:<user>:branches:<source project>`, but the server may
     /// pick another project (an incident project when branching as
-    /// maintenance), so the key is omitted and the client never
-    /// guesses it.
+    /// maintenance), so the key is omitted; the client derives
+    /// the usual default only to probe it for the branch 5xx
+    /// retry, never to name the target in the request.
     pub target_project: Option<String>,
     /// The branch package name. None means the source package name
     /// (the key is omitted and the server applies its default).

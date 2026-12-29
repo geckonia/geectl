@@ -718,10 +718,10 @@ mod tests {
         assert_eq!(set.target, target);
         assert_eq!(set.description.as_deref(), Some("New description"));
         assert_eq!(set.url, None);
-        // One read, on the authenticated endpoint: the read and the
-        // write share the snapshot, and the public endpoint is never
+        // The snapshot read and the guard re-read, both on the
+        // authenticated endpoint: the public endpoint is never
         // read on a write path.
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
@@ -842,10 +842,10 @@ mod tests {
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("Old description"));
         assert_eq!(set.url.as_deref(), Some("https://example.com/new"));
-        // One read, on the authenticated endpoint: the read and the
-        // write share the snapshot, and the public endpoint is never
+        // The snapshot read and the guard re-read, both on the
+        // authenticated endpoint: the public endpoint is never
         // read on a write path.
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
