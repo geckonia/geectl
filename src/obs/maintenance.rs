@@ -735,6 +735,9 @@ impl<'a> ObsClient<'a> {
                 }
             }
             Err(err) if err.status() == Some(404) => BranchTargetProbe::Absent,
+            Err(err) if err.status() == Some(401) || err.kind() == ErrorKind::AuthFailed => {
+                BranchTargetProbe::AuthFailed
+            }
             Err(_) => BranchTargetProbe::Unknown,
         }
     }
@@ -756,6 +759,9 @@ impl<'a> ObsClient<'a> {
         let names = match self.list_packages(target_project) {
             Ok(names) => names,
             Err(err) if err.status() == Some(404) => return BranchTargetProbe::Absent,
+            Err(err) if err.status() == Some(401) || err.kind() == ErrorKind::AuthFailed => {
+                return BranchTargetProbe::AuthFailed;
+            }
             Err(_) => return BranchTargetProbe::Unknown,
         };
         let standing = expected
@@ -788,9 +794,8 @@ impl<'a> ObsClient<'a> {
                 // Vanished or unreadable between the listing
                 // and the link read: completeness is unproven
                 // either way.
-                BranchTargetProbe::Absent
-                | BranchTargetProbe::Unknown
-                | BranchTargetProbe::AuthFailed => {
+                BranchTargetProbe::AuthFailed => return BranchTargetProbe::AuthFailed,
+                BranchTargetProbe::Absent | BranchTargetProbe::Unknown => {
                     return BranchTargetProbe::Unknown;
                 }
             }
@@ -904,25 +909,34 @@ impl<'a> ObsClient<'a> {
                 )
             }),
         };
+        let pre_probe = retry_target
+            .as_ref()
+            .map(|target| self.maintenance_branch_target_probe(target, package));
+        if pre_probe == Some(BranchTargetProbe::AuthFailed) {
+            return Err(GeectlError::new(
+                ErrorKind::AuthFailed,
+                "maintenance branch target probe authentication failed; not posting",
+            )
+            .with_status(401));
+        }
         let expected_instances: Option<Vec<MaintainedInstance>> = match &retry_target {
-            Some(target)
-                if self.maintenance_branch_target_probe(target, package)
-                    == BranchTargetProbe::Absent =>
-            {
-                self.maintained_instances(package, options)
-                    .ok()
-                    .filter(|instances| {
-                        !instances.is_empty()
-                            && instances
+            Some(target) if pre_probe == Some(BranchTargetProbe::Absent) => {
+                match self.maintained_instances(package, options) {
+                    Err(err) if err.status() == Some(401) => return Err(err),
+                    other => other.ok(),
+                }
+                .filter(|instances| {
+                    !instances.is_empty()
+                        && instances
+                            .iter()
+                            .all(|instance| &instance.target_project == target)
+                        && {
+                            let mut seen = std::collections::HashSet::new();
+                            instances
                                 .iter()
-                                .all(|instance| &instance.target_project == target)
-                            && {
-                                let mut seen = std::collections::HashSet::new();
-                                instances
-                                    .iter()
-                                    .all(|instance| seen.insert(&instance.target_package))
-                            }
-                    })
+                                .all(|instance| seen.insert(&instance.target_package))
+                        }
+                })
             }
             _ => None,
         };
