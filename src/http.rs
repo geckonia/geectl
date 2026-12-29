@@ -1439,7 +1439,7 @@ pub struct UreqClient {
 /// A malformed proxy URI is skipped in favour of the next variable
 /// (no proxy only when every set variable is malformed), never
 /// failing client construction.
-fn proxy_from_env() -> Option<ureq::Proxy> {
+pub(crate) fn proxy_from_env() -> Option<ureq::Proxy> {
     // `NO_PROXY` wins over `no_proxy` when set, even when
     // empty: the first set variable is the list, as in ureq's
     // own environment read.
@@ -1466,30 +1466,6 @@ fn proxy_from_env() -> Option<ureq::Proxy> {
     }
     None
 }
-
-/// Source mirrors follow redirects but never share OBS
-/// credentials or cookies. The config is the shared
-/// [`agent_config`] with redirects on: every other default —
-/// error statuses as responses, no credential forwarding, the
-/// resolve bound — is the one every agent gets.
-pub(crate) fn source_agent(total: Duration) -> ureq::Agent {
-    agent_config(
-        DEFAULT_CONNECT_TIMEOUT,
-        DEFAULT_READ_TIMEOUT,
-        Some(total),
-        proxy_from_env(),
-        Some(DEFAULT_CONNECT_TIMEOUT),
-        None,
-        false,
-        SOURCE_MAX_REDIRECTS,
-    )
-    .into()
-}
-
-/// Redirects a source mirror download follows: ureq's default,
-/// named so the shared config's redirect parameter reads as a
-/// decision at the call site.
-const SOURCE_MAX_REDIRECTS: u32 = 10;
 
 /// Rebuild a parsed proxy through the builder from its parsed
 /// parts — protocol, host, port, credentials, resolve target —
@@ -1601,7 +1577,6 @@ fn agent_config(
     resolve: Option<Duration>,
     recv_response: Option<Duration>,
     no_pooling: bool,
-    max_redirects: u32,
 ) -> ureq::config::Config {
     let builder = ureq::Agent::config_builder()
         .timeout_connect(Some(connect))
@@ -1609,19 +1584,17 @@ fn agent_config(
         .timeout_global(total)
         .timeout_resolve(resolve)
         .timeout_recv_response(recv_response)
-        // Redirects follow only where the caller asks for them
-        // (`max_redirects`): the OBS/Gitea agents pass 0 — a
-        // redirect would send the request (path, query) to a
-        // host geectl never validated, so a 3xx is an error
-        // instead (see redirect_error) and the caller retries
-        // or reports it. With max_redirects(0) ureq returns the
-        // 3xx as Ok(response), so get()/post_json() must refuse
-        // it explicitly — reading the body would return the
-        // redirect body as a success. The source-mirror agent
-        // passes a nonzero bound: a mirror's redirect is the
-        // download route, and it carries no credentials (see
-        // `redirect_auth_headers` below).
-        .max_redirects(max_redirects)
+        // Redirects never follow here: a redirect would send
+        // the request (path, query) to a host geectl never
+        // validated, so a 3xx is an error instead (see
+        // redirect_error) and the caller retries or reports
+        // it. With max_redirects(0) ureq returns the 3xx as
+        // Ok(response), so get()/post_json() must refuse it
+        // explicitly — reading the body would return the
+        // redirect body as a success. (The bounded source
+        // download follows redirects by hand in
+        // `crate::bounded_get`, judged hop by hop.)
+        .max_redirects(0)
         // No `Accept-Encoding` is declared here, so ureq's default
         // applies: the `gzip` feature is enabled for this crate
         // (see `Cargo.toml`), so ureq negotiates gzip and decodes
@@ -1673,16 +1646,7 @@ fn build_agent(
     recv_response: Option<Duration>,
 ) -> ureq::Agent {
     ureq::Agent::with_parts(
-        agent_config(
-            connect,
-            read,
-            total,
-            proxy,
-            resolve,
-            recv_response,
-            false,
-            0,
-        ),
+        agent_config(connect, read, total, proxy, resolve, recv_response, false),
         PhaseConnector {
             inner: connector_chain(),
         },
@@ -1712,7 +1676,7 @@ fn build_recording_agent(
     recv_response: Option<Duration>,
     slot: Arc<Mutex<Option<OriginalCoding>>>,
 ) -> ureq::Agent {
-    let config = agent_config(connect, read, total, proxy, resolve, recv_response, true, 0);
+    let config = agent_config(connect, read, total, proxy, resolve, recv_response, true);
     let input_size = config.input_buffer_size();
     let output_size = config.output_buffer_size();
     ureq::Agent::with_parts(
@@ -8266,26 +8230,6 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(body, data);
-    }
-
-    #[test]
-    fn source_agent_shares_the_agent_config_defaults() {
-        // Source mirrors follow redirects, but every other agent
-        // default is the shared config's: error statuses arrive
-        // as responses, credentials never ride a redirect, and
-        // hostname lookup is bounded like every other agent.
-        let agent = source_agent(Duration::from_secs(60));
-        let config = agent.config();
-        assert_eq!(config.max_redirects(), 10);
-        assert!(!config.http_status_as_error());
-        assert_eq!(
-            config.redirect_auth_headers(),
-            ureq::config::RedirectAuthHeaders::Never
-        );
-        assert_eq!(config.timeouts().resolve, Some(DEFAULT_CONNECT_TIMEOUT));
-        assert_eq!(config.timeouts().connect, Some(DEFAULT_CONNECT_TIMEOUT));
-        assert_eq!(config.timeout_per_read(), Some(DEFAULT_READ_TIMEOUT));
-        assert_eq!(config.timeouts().global, Some(Duration::from_secs(60)));
     }
 
     #[test]

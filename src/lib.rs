@@ -168,6 +168,7 @@
 pub mod auth;
 pub(crate) mod auth_breaker;
 pub mod backend;
+pub mod bounded_get;
 pub mod branch_marker;
 pub mod buildcrab;
 /// The capability grammar lives in `opensuse-spec-model`
