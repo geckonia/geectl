@@ -254,26 +254,32 @@ pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// The `Retry-After` a response names, delta-seconds form
 /// only: the HTTP-date form is not hand-parsed, it reads as
-/// [`RetryAfterSignal::Unusable`]. An overflowing digit
-/// string saturates to a wait past any cap, never wraps
-/// small.
-fn parse_retry_after(headers: &ureq::http::HeaderMap) -> RetryAfterSignal {
+/// [`RetryAfterSignal::Unusable`]. Repeated fields and the
+/// comma-combined form of them name the longest wait; a
+/// present but unusable field or piece (empty, non-digit,
+/// or not text) makes the whole signal unusable, so a
+/// usable sibling never understates the wait. An
+/// overflowing digit string saturates at a week — past
+/// every cap, without surfacing a duration a caller's
+/// arithmetic can overflow on — never wraps small. The one
+/// parser for every transport path, the bounded GET
+/// included, so the tri-state cannot drift between them.
+pub(crate) fn parse_retry_after(headers: &ureq::http::HeaderMap) -> RetryAfterSignal {
     let mut named: Option<Duration> = None;
-    for value in headers.get_all("retry-after") {
+    for value in headers.get_all(ureq::http::header::RETRY_AFTER) {
         let Ok(value) = value.to_str() else {
             return RetryAfterSignal::Unusable;
         };
-        let value = value.trim();
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-            return RetryAfterSignal::Unusable;
+        for piece in value.split(',') {
+            let piece = piece.trim();
+            if piece.is_empty() || !piece.bytes().all(|b| b.is_ascii_digit()) {
+                return RetryAfterSignal::Unusable;
+            }
+            let secs = piece.parse::<u64>().unwrap_or(u64::MAX).min(7 * 86_400);
+            named = Some(named.map_or(Duration::from_secs(secs), |prev: Duration| {
+                prev.max(Duration::from_secs(secs))
+            }));
         }
-        // Saturate at a week: past every cap, so the retry
-        // refuses, without surfacing a Duration a caller's
-        // arithmetic can overflow on.
-        let secs = value.parse::<u64>().unwrap_or(u64::MAX).min(7 * 86_400);
-        named = Some(named.map_or(Duration::from_secs(secs), |prev: Duration| {
-            prev.max(Duration::from_secs(secs))
-        }));
     }
     match named {
         Some(wait) => RetryAfterSignal::Wait(wait),
@@ -12783,6 +12789,45 @@ pub(crate) mod tests {
         // Overflow saturates past the cap, never wraps small.
         headers.insert("retry-after", "99999999999999999999999".parse().unwrap());
         assert_eq!(retry_delay(503, parse_retry_after(&headers), 0), None);
+        // Repeated fields name the longest wait, and an
+        // unusable field beside a usable one dominates: its
+        // unread wait could exceed the named one.
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.append("retry-after", "5".parse().unwrap());
+        headers.append("retry-after", "60".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers),
+            RetryAfterSignal::Wait(Duration::from_secs(60))
+        );
+        headers.append("retry-after", "soon".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), RetryAfterSignal::Unusable);
+        // The comma-combined form of repeated fields reads
+        // the same way: the longest named wait wins, an
+        // unusable or empty piece dominates, and saturation
+        // at a week is preserved.
+        for (value, expected) in [
+            ("5,120", RetryAfterSignal::Wait(Duration::from_secs(120))),
+            ("5, 120", RetryAfterSignal::Wait(Duration::from_secs(120))),
+            ("120,5", RetryAfterSignal::Wait(Duration::from_secs(120))),
+            ("60,soon", RetryAfterSignal::Unusable),
+            ("soon,60", RetryAfterSignal::Unusable),
+            ("5,,120", RetryAfterSignal::Unusable),
+            ("5,", RetryAfterSignal::Unusable),
+            (",5", RetryAfterSignal::Unusable),
+            ("", RetryAfterSignal::Unusable),
+            (
+                "5,999999999999999999999999999999",
+                RetryAfterSignal::Wait(Duration::from_secs(7 * 86_400)),
+            ),
+        ] {
+            let mut headers = ureq::http::HeaderMap::new();
+            headers.insert("retry-after", value.parse().unwrap());
+            assert_eq!(
+                parse_retry_after(&headers),
+                expected,
+                "Retry-After: {value}"
+            );
+        }
     }
 
     #[test]
