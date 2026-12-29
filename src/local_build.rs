@@ -13433,38 +13433,42 @@ impl UrlDownloader for InProcessDownloader {
         _workdir: &Path,
         urls: &[String],
     ) -> Result<Vec<ServiceUrlOutcome>, opensuse_source_validator::error::Error> {
-        let agent =
-            crate::http::source_agent(Duration::from_secs(SOURCE_URL_DOWNLOAD_TIMEOUT_SECS));
+        // The shared bounded GET under unrestricted egress:
+        // a local CLI fetches what its user named, internal
+        // mirror and environment proxy included, with the
+        // same connect/read bounds every geectl agent gets
+        // and ten redirects, as the source-mirror agent
+        // this replaces followed.
         Ok(urls
             .iter()
-            .map(|url| download_source(&agent, url))
+            .map(|url| {
+                match crate::bounded_get::fetch_md5(
+                    url,
+                    &crate::bounded_get::BoundedGetOptions {
+                        max_bytes: SOURCE_URL_MAX_BYTES,
+                        deadline: std::time::Instant::now()
+                            + Duration::from_secs(SOURCE_URL_DOWNLOAD_TIMEOUT_SECS),
+                        max_redirects: 10,
+                        egress: crate::bounded_get::BoundedGetEgress::Unrestricted {
+                            proxy_from_env: true,
+                        },
+                        user_agent: None,
+                        connect_timeout: Some(crate::http::DEFAULT_CONNECT_TIMEOUT),
+                        read_timeout: Some(crate::http::DEFAULT_READ_TIMEOUT),
+                    },
+                ) {
+                    crate::bounded_get::BoundedGetOutcome::Downloaded { md5, size, .. } => {
+                        ServiceUrlOutcome::Downloaded { md5, size }
+                    }
+                    crate::bounded_get::BoundedGetOutcome::TooLarge { .. } => {
+                        ServiceUrlOutcome::TooLarge
+                    }
+                    crate::bounded_get::BoundedGetOutcome::Unreachable { .. } => {
+                        ServiceUrlOutcome::Unreachable
+                    }
+                }
+            })
             .collect())
-    }
-}
-
-fn download_source(agent: &ureq::Agent, url: &str) -> ServiceUrlOutcome {
-    let Ok(response) = agent.get(url).header("Accept-Encoding", "identity").call() else {
-        return ServiceUrlOutcome::Unreachable;
-    };
-    if response.status() != ureq::http::StatusCode::OK {
-        return ServiceUrlOutcome::Unreachable;
-    }
-    let body = response.into_body();
-    if body
-        .content_length()
-        .is_some_and(|len| len > SOURCE_URL_MAX_BYTES)
-    {
-        return ServiceUrlOutcome::TooLarge;
-    }
-    let mut reader = body.into_reader().take(SOURCE_URL_MAX_BYTES + 1);
-    let mut digest = md5::Context::new();
-    match std::io::copy(&mut reader, &mut digest) {
-        Ok(size) if size > SOURCE_URL_MAX_BYTES => ServiceUrlOutcome::TooLarge,
-        Ok(size) => ServiceUrlOutcome::Downloaded {
-            md5: format!("{:x}", digest.finalize()),
-            size,
-        },
-        Err(_) => ServiceUrlOutcome::Unreachable,
     }
 }
 

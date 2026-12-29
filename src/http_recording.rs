@@ -70,6 +70,21 @@ impl OriginalCoding {
             .iter()
             .all(|value| value.trim().eq_ignore_ascii_case("identity"))
     }
+
+    /// Whether the recorded declaration is identity, or a
+    /// single `gzip`/`x-gzip` coding (case-insensitive) —
+    /// the one coding ureq decodes transparently to the
+    /// file bytes. A second field beside a leading gzip,
+    /// or a list naming gzip beside anything else, is not
+    /// the single coding: ureq decodes one layer and
+    /// strips every field, so only this recording can
+    /// refuse the rest.
+    pub fn is_identity_or_single_gzip(&self) -> bool {
+        self.is_identity()
+            || (self.values.len() == 1
+                && (self.values[0].trim().eq_ignore_ascii_case("gzip")
+                    || self.values[0].trim().eq_ignore_ascii_case("x-gzip")))
+    }
 }
 
 /// The largest response head the recorder accumulates: ureq refuses
