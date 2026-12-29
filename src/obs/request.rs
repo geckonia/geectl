@@ -12,6 +12,7 @@ use super::RevisionSpec;
 use super::SourceUpdate;
 use super::SrFiling;
 use super::SrPayload;
+use super::branch::clean_result_name;
 use super::common::map_maintenance_permission_denied;
 use super::common::status_data;
 use super::parse_created_request;
@@ -3937,6 +3938,13 @@ pub struct RequestComment {
 /// unknown child element, a missing required attribute — fails the
 /// whole document.
 pub fn parse_comments(body: &str) -> Option<Vec<RequestComment>> {
+    parse_comments_document(body).map(|(_, comments)| comments)
+}
+
+/// Parse a `<comments>` document with the request id it names,
+/// when it names one: the list leaf judges that identity
+/// against the request it asked for.
+fn parse_comments_document(body: &str) -> Option<(Option<u64>, Vec<RequestComment>)> {
     if !body.contains("<comments") {
         return None;
     }
@@ -3944,11 +3952,13 @@ pub fn parse_comments(body: &str) -> Option<Vec<RequestComment>> {
     if !attrs_within(&root, &["request"]) {
         return None;
     }
-    if let Some(request) = attr_value(root.attrs, "request") {
-        request.parse::<u64>().ok().filter(|id| *id > 0)?;
+    let document_id = if let Some(request) = attr_value(root.attrs, "request") {
+        Some(request.parse::<u64>().ok().filter(|id| *id > 0)?)
     } else if find_attr_raw(root.attrs, "request").is_some() {
         return None;
-    }
+    } else {
+        None
+    };
     let mut comments = Vec::new();
     let mut seen_ids: HashSet<u64> = HashSet::new();
     for child in child_elements(root.inner)? {
@@ -3983,7 +3993,7 @@ pub fn parse_comments(body: &str) -> Option<Vec<RequestComment>> {
             diff,
         });
     }
-    Some(comments)
+    Some((document_id, comments))
 }
 
 /// Who a review is asked of: a user, a group, a project, or a
@@ -7683,8 +7693,11 @@ impl<'a> ObsClient<'a> {
     /// request names into the caller's branch project. Requires
     /// credentials; dry-run records the plan, posts nothing, and
     /// returns `None` — the target project is the server's answer,
-    /// known only live. A response without a target project is a
-    /// server error, never an empty name.
+    /// known only live. A response without a usable target
+    /// project is a server error, never an empty name; when the
+    /// clone itself succeeded, that error carries the
+    /// creation-proven signal, and an ambiguous POST error names
+    /// that the branch project may already exist.
     pub fn clone_request(
         &self,
         id: &str,
@@ -7707,15 +7720,35 @@ impl<'a> ObsClient<'a> {
             &["source"],
             &[("cmd", "branch"), ("request", &id.to_string())],
         );
-        let body = self.http.post_text(&url, comment, &self.credentials)?;
-        let target = if parse_status_ok(&body) {
-            status_data(&body, "target_project").or_else(|| status_data(&body, "targetproject"))
+        let body = match self.http.post_text(&url, comment, &self.credentials) {
+            Ok(body) => body,
+            Err(err) if err.may_have_applied() => {
+                return Err(err.with_context(format!(
+                    "cloning submit request {id} may already have created \
+                     its branch project"
+                )));
+            }
+            Err(err) => return Err(err),
+        };
+        let status_ok = parse_status_ok(&body);
+        let target = if status_ok {
+            status_data(&body, "target_project")
+                .or_else(|| status_data(&body, "targetproject"))
+                .and_then(clean_result_name)
         } else {
             None
         };
         match target {
-            Some(project) if valid_obs_name(&project) => Ok(Some(project)),
-            _ => Err(GeectlError::new(
+            Some(project) => Ok(Some(project)),
+            None if status_ok => Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "clone of submit request {id} succeeded, but the response \
+                     names no usable target project; the branch project may now exist"
+                ),
+            )
+            .with_creation_proven()),
+            None => Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS clone response for submit request {id}"),
             )),
@@ -8126,17 +8159,27 @@ impl<'a> ObsClient<'a> {
     /// and the comments on its actions, in id order. Requires
     /// credentials (validated at client construction). A request with
     /// no comments reads as an empty list, not an error; a document the
-    /// parser does not recognise in full is a server error.
+    /// parser does not recognise in full, or one naming another
+    /// request, is a server error.
     pub fn list_comments(&self, id: &str) -> Result<Vec<RequestComment>, GeectlError> {
         let id = validate_request_id(id)?;
         let url = build_url(&self.base, &["comments", "request", &id.to_string()], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_comments(&body).ok_or_else(|| {
+        let (document_id, comments) = parse_comments_document(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS comments response for submit request {id}"),
             )
-        })
+        })?;
+        if let Some(document_id) = document_id
+            && document_id != id
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("OBS comments document names request {document_id} where {id} was asked"),
+            ));
+        }
+        Ok(comments)
     }
 
     /// Comment on submit request `id` (`POST /comments/request/:id`),
@@ -17680,6 +17723,41 @@ description</description>
     }
 
     #[test]
+    fn clone_request_cleans_the_reported_target_project() {
+        // The reported target is trimmed and unescaped like
+        // every other status-data result name, never returned
+        // padded or entity-raw for a caller to write into.
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source?cmd=branch&request=42",
+            "<status code=\"ok\"><data name=\"targetproject\"> home&#58;alice:branches:devel:example </data></status>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let target = obs
+            .clone_request("42", "", &DryRun::new(false))
+            .expect("clone posts");
+        assert_eq!(target.as_deref(), Some("home:alice:branches:devel:example"));
+    }
+
+    #[test]
+    fn clone_request_ambiguous_post_names_may_have_applied() {
+        // An ambiguous clone POST may already have created the
+        // branch project: the error says so and keeps the
+        // may-have-applied signal, so a retry is not blind.
+        let http = FakeHttp::new().with_post_error_status_may_have_applied(
+            "https://api.opensuse.org/source?cmd=branch&request=42",
+            ErrorKind::ServerError,
+            500,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs
+            .clone_request("42", "", &DryRun::new(false))
+            .unwrap_err();
+        assert!(err.may_have_applied(), "{err}");
+        assert!(err.to_string().contains("may already have"), "{err}");
+        assert!(err.to_string().contains("branch project"), "{err}");
+    }
+
+    #[test]
     fn clone_request_dry_run_returns_none_and_posts_nothing() {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18521,6 +18599,21 @@ description</description>
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "https://api.opensuse.org/comments/request/42");
         assert!(calls[0].1, "the list is credentialed");
+    }
+
+    #[test]
+    fn list_comments_refuses_a_document_naming_another_request() {
+        // A comments document naming a different request is
+        // not this request's comments, however well formed.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/comments/request/42",
+            "<comments request=\"43\"></comments>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs.list_comments("42").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("43"), "{err}");
+        assert!(err.to_string().contains("42"), "{err}");
     }
 
     #[test]
