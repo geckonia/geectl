@@ -19,7 +19,7 @@ _geectl() {
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '-V[Print version]' \
@@ -39,7 +39,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -50,7 +50,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__config_commands" \
@@ -70,7 +70,7 @@ _arguments "${_arguments_options[@]}" : \
 '--resolve-identity[Resolve the OBS identity over the network too, like \`changelog generate\` does. Without it, \`config show\` reports the local levels and \`obs (unresolved)\` when the OBS account might still identify the author; a misconfigured level reports \`env (unresolved)\` or \`obs (error)\` instead of failing the show]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -81,7 +81,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -96,7 +96,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Replace the alias when it already names another URL]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -143,7 +143,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__remote_commands" \
@@ -163,7 +163,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -179,7 +179,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -196,7 +196,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--include-deleted)--expand[List the expanded files\: a link package lists as its resolved files instead of its \`_link\` entry. The JSON \`srcmd5\` is the final expanded revision, \`link_lsrcmd5\` the unexpanded revision the expansion was computed from, and \`link_xsrcmd5\` the link-stage identity the link expansion produced (not the final identity when a service also expands). On the plain listing \`srcmd5\` is the unexpanded revision and \`link_xsrcmd5\` names the link expansion as of that read. For a service expansion, \`service_xsrcmd5\`, when present, names the final service output to compare with the expanded listing'\''s \`srcmd5\`\: on a service-only source \`link_xsrcmd5\` is absent and the plain \`srcmd5\` is unexpanded, so that comparison is the service pairing. The \`service_code\`, \`service_lsrcmd5\`, \`service_xsrcmd5\`, and \`service_error\` fields are null without \`<serviceinfo>\`. A link that did not resolve fails the read; the plain listing keeps its \`link_error\` for diagnostics. An authenticated read, like the plain listing]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -209,7 +209,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to list:_default' \
@@ -221,7 +221,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -234,7 +234,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-status[Leave out the overall state of each staging project]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The workflow project the staging projects belong to:_default' \
@@ -248,7 +248,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-status[Leave out the overall state of the staging project]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The workflow project the staging project belongs to:_default' \
@@ -263,7 +263,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -276,7 +276,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -290,7 +290,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to show:_default' \
@@ -311,7 +311,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ':project -- The project whose meta is written:_default' \
@@ -323,7 +323,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -336,7 +336,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -360,7 +360,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: write the meta into the package'\''s devel project directly. Without it, an opted-in guard refuses the write]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ':project -- The project the package lives in:_default' \
@@ -375,7 +375,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: update the meta into the package'\''s devel project directly. Without it, an opted-in guard refuses the update]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -396,7 +396,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for the scmsync meta write. Without it, an opted-in guard refuses the conversion of a package living in its devel project. It also confirms the org team grant for \`--org\` conversions]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -411,7 +411,7 @@ _arguments "${_arguments_options[@]}" : \
 '--exact[Only show packages whose name is exactly the term]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::term -- The search term; required unless `--devel-project` is given:_default' \
@@ -423,7 +423,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ':devel_project -- The devel project to list the Factory packages of:_default' \
@@ -436,7 +436,7 @@ _arguments "${_arguments_options[@]}" : \
 '--exact[Only show projects whose name is exactly the term]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':term -- The search term:_default' \
@@ -448,7 +448,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':userid -- The login to search projects for:_default' \
@@ -460,7 +460,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':userid -- The login to search packages for:_default' \
@@ -472,7 +472,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':url_prefix -- The git URL prefix to count projects for:_default' \
@@ -486,7 +486,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':url_prefix -- The git URL prefix to list projects for:_default' \
@@ -499,7 +499,7 @@ _arguments "${_arguments_options[@]}" : \
 '--verbose[Show each person as \`login (realname <email>)\`]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -513,7 +513,7 @@ _arguments "${_arguments_options[@]}" : \
 '--verbose[Show each person as \`login (realname <email>)\`]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':binary -- The binary package name:_default' \
@@ -526,7 +526,7 @@ _arguments "${_arguments_options[@]}" : \
 '--verbose[Show each person as \`login (realname <email>)\`]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':package -- The package name:_default' \
@@ -538,7 +538,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -551,7 +551,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to show the maintainers of:_default' \
@@ -563,7 +563,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -580,7 +580,7 @@ _arguments "${_arguments_options[@]}" : \
 '--bypass-devel-guard[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for a package grant. Without it, an opted-in guard refuses a devel-project target]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the role is granted on:_default' \
@@ -598,7 +598,7 @@ _arguments "${_arguments_options[@]}" : \
 '--bypass-devel-guard[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for a package removal. Without it, an opted-in guard refuses a devel-project target. Separate from \`--force\`, which confirms the removal itself]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the role is removed from:_default' \
@@ -615,7 +615,7 @@ _arguments "${_arguments_options[@]}" : \
 '--bypass-devel-guard[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for a package bugowner. Without it, an opted-in guard refuses a devel-project target. Separate from \`--force\`, which confirms the replacement itself]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project whose bugowner is set:_default' \
@@ -628,7 +628,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::login -- The login name to look up; without one, the authenticated user:_default' \
@@ -640,7 +640,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::login -- The login name to look up; without one, the authenticated user:_default' \
@@ -652,7 +652,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':group -- The group to list the members of:_default' \
@@ -668,7 +668,7 @@ _arguments "${_arguments_options[@]}" : \
 '--read[List read notifications instead of unread ones]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -679,7 +679,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -693,7 +693,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -709,7 +709,7 @@ _arguments "${_arguments_options[@]}" : \
 '--annotate-requests[Annotate differing packages with their open submit requests]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':old -- The old project:_default' \
@@ -722,7 +722,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':old_project -- The old project:_default' \
@@ -738,7 +738,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':package -- The package to look up:_default' \
@@ -750,7 +750,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':package -- The package to look up:_default' \
@@ -762,7 +762,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The target project (for example openSUSE\:Leap\:16.0):_default' \
@@ -776,7 +776,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project holding the repository:_default' \
@@ -793,7 +793,7 @@ _arguments "${_arguments_options[@]}" : \
 '--disable-publish[Disable publishing for the added repository]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to add the repository to:_default' \
@@ -806,7 +806,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to remove the repository from:_default' \
@@ -820,7 +820,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: write the meta into the package'\''s devel project directly. Without it, an opted-in guard refuses the write]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -835,7 +835,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: write the meta into the package'\''s devel project directly. Without it, an opted-in guard refuses the write]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -852,7 +852,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: upload into the package'\''s devel project directly. Without it, an opted-in guard refuses the upload]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -868,7 +868,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to create:_default' \
@@ -884,7 +884,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Overwrite the package when it already exists]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to create the package in:_default' \
@@ -905,7 +905,7 @@ workflow\:"Run SCM/CI workflows\: the \`workflow\` trigger"))' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 && ret=0
@@ -916,7 +916,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -927,7 +927,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The id of the token to delete:_default' \
@@ -942,7 +942,7 @@ _arguments "${_arguments_options[@]}" : \
 '--bypass-devel-guard[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: delete a package in the package'\''s devel project directly. Without it, an opted-in guard refuses the delete]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -956,7 +956,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: delete the link of a package in the package'\''s devel project directly. Without it, an opted-in guard refuses the delete]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -970,7 +970,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: delete from the package'\''s devel project directly. Without it, an opted-in guard refuses the delete]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -987,7 +987,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Ignore other projects depending on this one]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to delete:_default' \
@@ -1000,7 +1000,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: restore into the package'\''s devel project directly. Without it, an opted-in guard refuses the restore]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -1013,7 +1013,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to restore:_default' \
@@ -1029,7 +1029,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: aggregate into the package'\''s devel project directly. Without it, an opted-in guard refuses the aggregation]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':source_project -- The project the source package lives in:_default' \
@@ -1050,7 +1050,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-delay[Run the release immediately instead of queueing it as a job]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -1069,7 +1069,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-delay[Run the release immediately instead of queueing it as a job]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to release:_default' \
@@ -1082,7 +1082,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to lock:_default' \
@@ -1096,7 +1096,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to unlock:_default' \
@@ -1111,7 +1111,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--enable-all)--skip-disabled[Skip disabled channels\: add the channel packages but not their repositories. Cannot combine with \`--enable-all\`]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to add channels to:_default' \
@@ -1125,7 +1125,7 @@ _arguments "${_arguments_options[@]}" : \
 '--extend-package-names[Extend the package names with the container names]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -1426,7 +1426,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__request_commands" \
@@ -1445,7 +1445,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1457,7 +1457,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1488,7 +1488,7 @@ _arguments "${_arguments_options[@]}" : \
 '--with-full-history[Include the full history of each request]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1500,7 +1500,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1516,7 +1516,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1532,7 +1532,7 @@ _arguments "${_arguments_options[@]}" : \
 '--mine[Check every package your accepted requests landed in since \`--since\` (default 14 days ago). An action without a target package counts under its source package]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '*::packages -- The devel project and package\: `<project> <package>` or `project/package` words. Exactly one pair, or `--batch`, or `--mine`:_default' \
@@ -1546,7 +1546,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1558,7 +1558,7 @@ _arguments "${_arguments_options[@]}" : \
 '--xml[Render the request XML with the diff injected, instead of the unified diff — the OBS-only escape hatch]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1570,7 +1570,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1588,7 +1588,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-forward[Do not forward the request after accepting it\: by default an accepted request is forwarded to its link parent]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1601,7 +1601,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1614,7 +1614,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1628,7 +1628,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Force the change, overriding open reviews. Only honoured when changing to accepted]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1643,7 +1643,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Force the change, overriding open reviews. Only honoured when changing to accepted]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1661,7 +1661,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1678,7 +1678,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1701,7 +1701,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1727,7 +1727,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass source-vs-base validator refusals\: findings are reported as warnings and the filing proceeds. Other filing guards still apply]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1752,7 +1752,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass source-vs-base validator refusals\: findings are reported as warnings and the filing proceeds. Other filing guards still apply]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1763,7 +1763,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':old_id -- The open request being superseded:_default' \
@@ -1777,7 +1777,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1792,7 +1792,7 @@ _arguments "${_arguments_options[@]}" : \
 '--confirm-wipe[Confirm the deletion\: required, in dry-run as in live]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1805,7 +1805,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1819,7 +1819,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1831,7 +1831,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The request id:_default' \
@@ -1845,7 +1845,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the new requests target:_default' \
@@ -1864,7 +1864,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1880,7 +1880,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1897,7 +1897,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--package --repository)--whole-project[Delete the whole project\: required when neither \`--package\` nor \`--repository\` is given. A whole-project deletion is destructive, so omitting the target is not enough — the flag is the explicit confirmation]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1913,7 +1913,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1930,7 +1930,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass source-vs-base validator refusals on submit actions, as \`file --force\` does]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1948,7 +1948,7 @@ _arguments "${_arguments_options[@]}" : \
 '--with-cleanup[Delete the source branch when the incident is accepted. By default the branch survives the incident]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1967,7 +1967,7 @@ _arguments "${_arguments_options[@]}" : \
 '--with-cleanup[Delete the source branch when the incident is accepted. By default the branch survives the incident]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1984,7 +1984,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -1999,7 +1999,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2174,7 +2174,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__branch_commands" \
@@ -2202,7 +2202,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-devel-project[Ignore the devel project when resolving the fork source]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2231,7 +2231,7 @@ _arguments "${_arguments_options[@]}" : \
 '--with-rpmcrab[Inject rpmcrab as the default linter into the branch project'\''s prjconf after branching. When the stanza is already there, nothing is written]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2255,7 +2255,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: copy into the package'\''s devel project directly. Without it, an opted-in guard refuses the copy]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2276,7 +2276,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-delay[Run the copy synchronously instead of as a background job]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2292,7 +2292,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: set the devel project of a package in the package'\''s devel project directly. Without it, an opted-in guard refuses the change]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2315,7 +2315,7 @@ _arguments "${_arguments_options[@]}" : \
 '--disable-publish[Disable publishing the target package]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2329,7 +2329,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: repair the link of a package in the package'\''s devel project directly. Without it, an opted-in guard refuses the repair]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2344,7 +2344,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: set the link revision of a package in the package'\''s devel project directly. Without it, an opted-in guard refuses the change]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2358,7 +2358,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: set the link revision of every linked package in the project directly. Without it, an opted-in guard refuses the change]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2372,7 +2372,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: convert the link of a package in the package'\''s devel project into a branch directly. Without it, an opted-in guard refuses the conversion]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2386,7 +2386,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: detach into the package'\''s devel project directly. Without it, an opted-in guard refuses the detach]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -2465,7 +2465,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__build_commands" \
@@ -2493,7 +2493,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--oldstate)--all-instances[Merge the results from every configured instance into one view, instead of only the instance currently pointed at. Cannot combine with \`--oldstate\`\: a state hash is per instance. A partially-failing read still exits 0\: per-instance errors render in the view and payload, and only an every-instance failure is an error]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to read:_default' \
@@ -2513,7 +2513,7 @@ _arguments "${_arguments_options[@]}" : \
 '--last-build[The last build'\''s results instead of the current state]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to poll:_default' \
@@ -2529,7 +2529,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to read:_default' \
@@ -2550,7 +2550,7 @@ _arguments "${_arguments_options[@]}" : \
 '--event-bus[Wake the wait on the OBS event bus between polls]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2564,7 +2564,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2585,7 +2585,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--tail --start)--summarize[Summarize the fetched log instead of printing it\: the verdict over the build, the RPMLINT section, and the post-build check findings. The verdict is data in the payload (\`summary.verdict\`\: green, failed, no-verdict, no-log); the exit code stays 0 whenever the summary was produced — gate on the verdict, not the exit code. Refuses \`--tail\` and \`--start\`\: a summary over an arbitrary window can miss the verdict line itself and misreport the build as never concluded]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in — or a build-log URL, in which case the other coordinates are omitted. The URL form takes an API log URL (`http(s)\://<api-host>/build/<project>/<repository>/<arch>/<package>/_log`) or a web-UI live-build-log URL (`http(s)\://build.opensuse.org/package/live_build_log/<project>/<package>/<repository>/<arch>`), which is accepted only when the configured API host is `api.opensuse.org`:_default' \
@@ -2600,7 +2600,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2615,7 +2615,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2630,7 +2630,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2645,7 +2645,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2660,7 +2660,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2682,7 +2682,7 @@ _arguments "${_arguments_options[@]}" : \
 '--unresolvable[Wipe only binaries of packages with dependency errors]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to wipe binaries in:_default' \
@@ -2696,7 +2696,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2712,7 +2712,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to read the build configuration for:_default' \
@@ -2726,7 +2726,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2744,7 +2744,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the repository is in:_default' \
@@ -2759,7 +2759,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2775,7 +2775,7 @@ _arguments "${_arguments_options[@]}" : \
 '()--all[Download every built file into the \`--output\` directory; a file already there is skipped and reported, never re-downloaded and never deleted. The downloads are sequential, not atomic\: if one fails, the files already downloaded stay]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2792,7 +2792,7 @@ _arguments "${_arguments_options[@]}" : \
 '--ext[The \`fileinfo_ext\` view\: each dependency names the packages providing or requiring it]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2809,7 +2809,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the repository is in:_default' \
@@ -2823,7 +2823,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the repository is in:_default' \
@@ -2838,7 +2838,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the repository is in:_default' \
@@ -2854,7 +2854,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -2869,7 +2869,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to read:_default' \
@@ -2883,7 +2883,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::rpms -- RPM files to audit. Without `--build-root`, the newest local-build root'\''s built RPMs are audited instead:_files' \
@@ -3019,7 +3019,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__check_commands" \
@@ -3038,7 +3038,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project both packages are in:_default' \
@@ -3054,7 +3054,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package is in:_default' \
@@ -3067,7 +3067,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':target -- The source directory to check, or the project the package is in (with PACKAGE):_default' \
@@ -3116,7 +3116,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__local-build_commands" \
@@ -3139,7 +3139,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':directory -- The source directory carrying the `_service` file:_files' \
@@ -3153,7 +3153,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ':directory -- The source directory carrying the `_service` file and optionally `pre_checkin.sh`:_files' \
@@ -3166,7 +3166,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':directory -- The source directory carrying the spec:_files' \
@@ -3199,10 +3199,10 @@ _arguments "${_arguments_options[@]}" : \
 '--refresh-image[Force an image pull even when the local image is fresh]' \
 '--no-init[Skip the root initialization\: start the build immediately in the existing root. Needs an initialized root (a previous build wrote the rpmlist and buildconfig there)]' \
 '--preinstall-image[Use the preinstall image when the buildinfo offers one. Off by default\: extracting the image needs root. The engine always runs as container root, so the image is always selectable]' \
-'--privileged[Run the build container privileged\: the default is rootless, with a cap list only and the build root inside the disposable container]' \
+'--privileged[Run the build container privileged. The default is rootless podman, but still container root with \`SYS_ADMIN\` and \`MKNOD\` added, the cache and source directories bind-mounted read-write at their host paths, and the network open; only the build root sits inside the disposable container. See \`docs/local-build-design.md\` for the container shape]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ':directory -- The source directory (spec + sources):_files' \
@@ -3217,7 +3217,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::repo -- The repository the root was built for. Required unless `--root` names the root directly:_default' \
@@ -3232,7 +3232,7 @@ _arguments "${_arguments_options[@]}" : \
 '--apply[Delete what the plan lists]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3243,7 +3243,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3254,7 +3254,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3265,7 +3265,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3281,7 +3281,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':directory -- The source directory (spec + sources); the package comes from the spec file in it, like the build:_files' \
@@ -3299,7 +3299,7 @@ _arguments "${_arguments_options[@]}" : \
 '--full[Read the whole log without the 4 MiB cap]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':spec -- The source directory (spec + sources); the package comes from the spec file in it, like the build:_files' \
@@ -3379,7 +3379,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__maintenance_commands" \
@@ -3401,7 +3401,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3413,7 +3413,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3432,7 +3432,7 @@ _arguments "${_arguments_options[@]}" : \
 '--version[Print the version of the maintained package (osc \`mbranch --version\`)\: one line per maintained instance with the version from its source revision. A read-only form\: nothing is branched, and it cannot be combined with \`--live\`. OBS only]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3447,7 +3447,7 @@ _arguments "${_arguments_options[@]}" : \
 '--noaccess[Create a hidden incident project]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3473,7 +3473,7 @@ _arguments "${_arguments_options[@]}" : \
 '--draft[Open the pull request as a draft. Gitea only]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3486,7 +3486,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Force generation of a new patchinfo file, do not update the existing one]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3499,7 +3499,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3562,7 +3562,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__ptf_commands" \
@@ -3592,7 +3592,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':source_project -- OBS maintenance release project:_default' \
@@ -3612,7 +3612,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '::dir -- Package directory:_files' \
@@ -3656,7 +3656,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__service_commands" \
@@ -3675,7 +3675,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -3688,7 +3688,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -3702,7 +3702,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project the package lives in:_default' \
@@ -3751,7 +3751,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__gitea_commands" \
@@ -3770,7 +3770,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -3785,7 +3785,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3796,7 +3796,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':query -- The search keyword:_default' \
@@ -3808,7 +3808,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3819,7 +3819,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -3834,7 +3834,7 @@ _arguments "${_arguments_options[@]}" : \
 '--private[Create a private repository; public by default]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':name -- The repository name:_default' \
@@ -3848,7 +3848,7 @@ _arguments "${_arguments_options[@]}" : \
 '--i-know-this-destroys-shipped-history[Acknowledge the deletion destroys shipped history\: the deliberate override for the pool-repo deletion guard. \`--force\` alone never bypasses the guard; this flag is the separate acknowledgment that the deletion destroys shipped history / the audit trail]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -3863,7 +3863,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -3876,7 +3876,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -3889,7 +3889,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -3903,7 +3903,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -3918,7 +3918,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -3933,7 +3933,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':package -- The package to resolve:_default' \
@@ -3952,7 +3952,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':package -- The package to create\: the pool repository is `pool/<package>` (or `<org>/<package>` with `--org`), and the OBS package carries the same name:_default' \
@@ -3965,7 +3965,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -3980,7 +3980,7 @@ _arguments "${_arguments_options[@]}" : \
 '--recursive[List the whole tree, not just the top level]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -3994,7 +3994,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -4008,7 +4008,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -4024,7 +4024,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':owner -- The repository owner:_default' \
@@ -4045,7 +4045,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Force-push the group branch on the fork when it already exists there. Conflicts with \`--target\`]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::sources -- The source staging project pull requests, as `gitea\:<owner>/<repo>#<number>` handles. Omit with `--target-repo` and `--source-owner`:_default' \
@@ -4058,7 +4058,7 @@ _arguments "${_arguments_options[@]}" : \
 '--close-removed[Close each removed package pull request afterwards]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':target -- The staging project pull request\: `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4072,7 +4072,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -4083,7 +4083,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The team'\''s numeric id:_default' \
@@ -4095,7 +4095,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':id -- The team'\''s numeric id:_default' \
@@ -4109,7 +4109,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -4123,7 +4123,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `gitea\:<owner>/<repo>#<number>`. An OBS handle is refused\: the build link belongs on the Gitea pull request:_default' \
@@ -4259,7 +4259,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__pull-request_commands" \
@@ -4278,7 +4278,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4291,7 +4291,7 @@ _arguments "${_arguments_options[@]}" : \
 '--xml[Render the OBS request XML with the diff injected, instead of the bare diff — the OBS-only escape hatch. Refused on a Gitea ref]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4310,7 +4310,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -4327,7 +4327,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4345,7 +4345,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4367,7 +4367,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4381,7 +4381,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `gitea\:<owner>/<repo>#<number>`. An OBS handle is refused\: an OBS submit request has no title or body to edit:_default' \
@@ -4393,7 +4393,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4406,7 +4406,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `gitea\:<owner>/<repo>#<number>`. An OBS handle is refused\: the staging read is a Gitea pull-request read:_default' \
@@ -4418,7 +4418,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4430,7 +4430,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4444,7 +4444,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4459,7 +4459,7 @@ _arguments "${_arguments_options[@]}" : \
 '--all[Cancel every pending review request]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4479,7 +4479,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-forward[Do not forward the pull request after merging it\: by default a merged Gitea pull request is forwarded to its link parent. (Gitea only; refused on an OBS ref.)]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4492,7 +4492,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4505,7 +4505,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4517,7 +4517,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4545,7 +4545,7 @@ _arguments "${_arguments_options[@]}" : \
 '--allow-parallel-open[Open a second pull request for a base branch that already carries an open one by the caller\: without it the Gitea arm refuses, naming the open pull request. Gitea only]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -4556,7 +4556,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -4667,7 +4667,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__person_commands" \
@@ -4687,7 +4687,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':query -- The query\: an OBS login, a Gitea keyword:_default' \
@@ -4702,7 +4702,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':login -- The login to list memberships for:_default' \
@@ -4746,7 +4746,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__meta_commands" \
@@ -4773,7 +4773,7 @@ _arguments "${_arguments_options[@]}" : \
 '--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: write the meta into the package'\''s devel project directly. Without it, an opted-in guard refuses the write. OBS package arm only\: the project and Gitea arms carry no devel mapping]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -4812,7 +4812,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__changelog_commands" \
@@ -4840,7 +4840,7 @@ _arguments "${_arguments_options[@]}" : \
 '--submission[Scope the report to the submission\: only the \`.changes\` entries the local package adds over the target are judged, so frozen history never refuses. Old entries are left alone, except a foreign-style header (no timestamp shape), whose minimal repair is sanctioned. Needs a target (\`--target-project\`/\`--target-package\`, \`--target-git-ref\`, or \`--target-dir\`)]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::dir -- The package directory (default\: the current directory):_files' \
@@ -4858,7 +4858,7 @@ _arguments "${_arguments_options[@]}" : \
 '--write[Prepend the draft into the package'\''s \`.changes\` file instead of printing it. The global \`--live\` counts as \`--write\`, so a live \`generate\` rewrites the file too. The whole file is normalized on write\: trailing ASCII whitespace stripped, CRLF→LF, legacy encodings transcoded to UTF-8, a BOM stripped. The write is atomic and refuses a symlink destination, an unreadable file, or bytes no known encoding decodes. A file decoded from a guessed single-byte encoding is transcoded on the guess instead — a wrong guess cannot be detected — and the write warns about it, naming the encoding]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::dir -- The package directory (default\: the current directory):_files' \
@@ -4870,7 +4870,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::dir -- The package directory (default\: the current directory). The git level reads identity from here:_files' \
@@ -4886,7 +4886,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::dir -- The package directory (default\: the current directory):_files' \
@@ -4939,7 +4939,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The OBS project:_default' \
@@ -4952,7 +4952,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':reference -- The pull-request handle\: `gitea\:<owner>/<repo>#<number>`:_default' \
@@ -4965,7 +4965,7 @@ _arguments "${_arguments_options[@]}" : \
 '--recursive[Report over the tree of osc checkouts under the directory; convert the clean and changed ones when live]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::dir -- The directory holding the osc checkout. The current directory when omitted:_files' \
@@ -4980,7 +4980,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--rev --continue)--abort[Abandon a stopped rebase\: restore the pre-rebase tree]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -4991,7 +4991,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -5002,7 +5002,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -5013,7 +5013,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::files -- The files to stage, relative to the checkout root:_default' \
@@ -5025,7 +5025,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::files -- The files to remove, relative to the checkout root:_default' \
@@ -5037,7 +5037,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -5056,7 +5056,7 @@ _arguments "${_arguments_options[@]}" : \
 '--commit[Commit the staged import]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':srpm -- The local source RPM path:_files' \
@@ -5076,7 +5076,7 @@ _arguments "${_arguments_options[@]}" : \
 '--require-clean-worktree[Refuse the commit when the worktree holds unstaged changes or index-flagged files (assume-unchanged / skip-worktree)\: without it, the commit sends the index and leaves those edits behind. Untracked files are not covered\: the flag checks tracked worktree state only. The plan and the report list them either way]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -5087,7 +5087,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -5098,7 +5098,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -5109,7 +5109,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -5120,7 +5120,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ":: :_geectl__subcmd__prjconf_commands" \
@@ -5139,7 +5139,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':project -- The project to read the prjconf of:_default' \
@@ -5152,7 +5152,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ':project -- The project to set the prjconf of:_default' \
@@ -5164,7 +5164,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ':project -- The project to validate the prjconf of:_default' \
@@ -5177,7 +5177,7 @@ _arguments "${_arguments_options[@]}" : \
 '--include-path-dependent[Also remove lines proven dead only in this project'\''s own repository and architecture evaluations]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
-'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ':project -- The project to clean the prjconf of:_default' \
@@ -7112,7 +7112,7 @@ _geectl__subcmd__commit_commands() {
 _geectl__subcmd__config_commands() {
     local commands; commands=(
 'show:Show the effective config\: endpoint URLs with their source, and credential status (never a secret value)' \
-'init:Write the config template (endpoints only). Refuses if the file already exists. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
+'init:Write the config template (endpoint URLs, the output-format default, named instances, the changelog identity, and local-build settings; never credentials). Refuses if the file already exists. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'import-oscrc:Import instance mappings from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mappings into the config \`\[instances\]\` table\: every section carrying a username, one named instance each. The password is never stored and never printed\: set the printed \`GEECTL_OBS_SSH_KEY_<ALIAS>\` variable yourself (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings → Credentials → Keys, not on the OBS profile), or the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable as a Basic fallback only, never beside the SSH key. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -7122,7 +7122,7 @@ _geectl__subcmd__config_commands() {
 _geectl__subcmd__config__subcmd__help_commands() {
     local commands; commands=(
 'show:Show the effective config\: endpoint URLs with their source, and credential status (never a secret value)' \
-'init:Write the config template (endpoints only). Refuses if the file already exists. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
+'init:Write the config template (endpoint URLs, the output-format default, named instances, the changelog identity, and local-build settings; never credentials). Refuses if the file already exists. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'import-oscrc:Import instance mappings from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mappings into the config \`\[instances\]\` table\: every section carrying a username, one named instance each. The password is never stored and never printed\: set the printed \`GEECTL_OBS_SSH_KEY_<ALIAS>\` variable yourself (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings → Credentials → Keys, not on the OBS profile), or the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable as a Basic fallback only, never beside the SSH key. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -7842,7 +7842,7 @@ _geectl__subcmd__help__subcmd__commit_commands() {
 _geectl__subcmd__help__subcmd__config_commands() {
     local commands; commands=(
 'show:Show the effective config\: endpoint URLs with their source, and credential status (never a secret value)' \
-'init:Write the config template (endpoints only). Refuses if the file already exists. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
+'init:Write the config template (endpoint URLs, the output-format default, named instances, the changelog identity, and local-build settings; never credentials). Refuses if the file already exists. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'import-oscrc:Import instance mappings from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mappings into the config \`\[instances\]\` table\: every section carrying a username, one named instance each. The password is never stored and never printed\: set the printed \`GEECTL_OBS_SSH_KEY_<ALIAS>\` variable yourself (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings → Credentials → Keys, not on the OBS profile), or the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable as a Basic fallback only, never beside the SSH key. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
     )
     _describe -t commands 'geectl help config commands' commands "$@"

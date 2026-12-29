@@ -99,7 +99,10 @@ pub struct Cli {
     pub debug_body: bool,
 
     /// Actually perform mutations. Without it, only the plan is
-    /// printed: dry-run is the default for mutations.
+    /// printed: dry-run is the default for mutations. A leaf's
+    /// own confirmation flag performs that leaf's mutation
+    /// without `--live` where its help says so (for example
+    /// `local-build prune --apply`).
     #[arg(long, global = true)]
     pub live: bool,
 
@@ -402,7 +405,9 @@ pub enum ConfigCommand {
         #[arg(long)]
         resolve_identity: bool,
     },
-    /// Write the config template (endpoints only). Refuses if the
+    /// Write the config template (endpoint URLs, the output-format
+    /// default, named instances, the changelog identity, and
+    /// local-build settings; never credentials). Refuses if the
     /// file already exists. Dry-run is the default (only the plan
     /// is printed); `--live` writes the config.
     Init,

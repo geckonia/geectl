@@ -34,8 +34,9 @@
 //!   credential rejected with 401 trips a persisted circuit
 //!   breaker keyed by a salted fingerprint, never the secret
 //!   (see `auth_breaker`).
-//! - [`config`]: the XDG config file (endpoint URLs only, never
-//!   credentials) and the secure-write primitive.
+//! - [`config`]: the XDG config file (endpoint URLs and
+//!   non-credential settings, never credentials) and the
+//!   secure-write primitive.
 //! - the CLI layer (`cli`, the `cli_*` command groups, and
 //!   `cli_dispatch`): the clap definition for every command
 //!   group and the binary dispatch over it, internal to the

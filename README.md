@@ -210,12 +210,20 @@ forwarded to another instance; one configured URL keeps working
 exactly as before. The alias `file` is reserved — it would collide
 with the plain `GEECTL_GITEA_TOKEN_FILE` variable.
 
-The SSH key must be a PEM private key in a file mode 0600 or stricter;
-a group/world-readable key is a config error.
+A private SSH key file must be mode 0600 or stricter; a
+group/world-readable private key is a config error. A public key
+file whose private half an ssh-agent holds, and a `SHA256:`
+fingerprint naming an agent-held key, are accepted instead (see
+`GEECTL_OBS_SSH_KEY` above).
 
 The config file (`$XDG_CONFIG_HOME/geectl/config.toml`, default
-`~/.config/geectl/config.toml`) holds endpoint URLs only (`obs_url`,
-`gitea_url`). A credential-shaped key in it is a refusal to run.
+`~/.config/geectl/config.toml`) holds endpoint URLs (`obs_url`,
+`gitea_url`), the output-format default (`format`), named
+instances (`[instances]`), the changelog identity (`[identity]`),
+and local-build settings (`[build]`: cache directory and cap,
+SELinux relabeling, the repo fallback URL, and the buildcrab
+binary/distro/release). It never holds credentials: a
+credential-shaped key in it is a refusal to run.
 `config show` prints the effective URLs with their source and the
 credential status (username only for Basic auth, never a secret
 value; a Basic resolution carries a fallback-only warning naming
