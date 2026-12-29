@@ -813,8 +813,8 @@ pub fn rpm_payload_sizes(
 /// entry no stripped entry claimed: its claimed content size
 /// must equal that entry's payload size, and legacy names
 /// must be non-empty, NUL-terminated, and unique. The trailer
-/// must
-/// follow every present entry — an early trailer is truncated,
+/// must follow every present entry — an early trailer is
+/// truncated,
 /// never complete; claims only are judged, extraction stays
 /// with the crate. Returns the scanned decompressed bytes beside the
 /// verdict, on every exit, so a caller charging an extraction

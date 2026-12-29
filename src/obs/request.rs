@@ -1850,14 +1850,18 @@ fn action_sourcediff(element: &Element<'_>) -> Option<Option<RequestActionDiff>>
     Some(diff)
 }
 
-/// Whether `element` carries only attributes in `allowed`: an
-/// attribute the model does not carry is unmodelled content the
-/// typed read would drop silently, so it fails like an unknown
-/// child element.
+/// Whether `element` carries only attributes in `allowed`, each
+/// entity-well-formed when present: an attribute the model does
+/// not carry is unmodelled content the typed read would drop
+/// silently, and an entity-malformed optional value would read
+/// as absent, so both fail like an unknown child element.
 fn attrs_within(element: &Element<'_>, allowed: &[&str]) -> bool {
     xml_attr_names(element.attrs)
         .iter()
         .all(|name| allowed.contains(&name.as_str()))
+        && allowed
+            .iter()
+            .all(|name| find_attr_raw(element.attrs, name).is_none_or(valid_entity_refs))
 }
 
 /// Whether an attribute value names something: empty and
@@ -8766,6 +8770,9 @@ mod tests {
             ("add_role person attr", "<request id=\"42\" creator=\"alice\"><action type=\"add_role\"><target project=\"devel:example\" package=\"foo\"/><person name=\"bob\" role=\"maintainer\" foo=\"x\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string()),
             ("set_bugowner person role", "<request id=\"42\" creator=\"alice\"><action type=\"set_bugowner\"><target project=\"devel:example\" package=\"foo\"/><person name=\"bob\" role=\"bugowner\"/></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string()),
             ("legacy submit attr", "<request id=\"42\" creator=\"alice\" type=\"submit\"><submit foo=\"x\"><source project=\"home:alice\" package=\"foo\"/><target project=\"devel:example\" package=\"foo\"/></submit><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\"/></request>".to_string()),
+            ("root type entity", base.replace("<request ", "<request type=\"&bogus;\" ")),
+            ("source rev entity", base.replace("rev=\"1\"", "rev=\"&bogus;\"")),
+            ("review by_user entity", base.replace("by_user=\"bob\"", "by_user=\"&bogus;\"")),
         ] {
             assert_eq!(parse_request(&doc), None, "{label}: {doc}");
         }
