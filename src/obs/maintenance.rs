@@ -788,7 +788,9 @@ impl<'a> ObsClient<'a> {
                 // Vanished or unreadable between the listing
                 // and the link read: completeness is unproven
                 // either way.
-                BranchTargetProbe::Absent | BranchTargetProbe::Unknown => {
+                BranchTargetProbe::Absent
+                | BranchTargetProbe::Unknown
+                | BranchTargetProbe::AuthFailed => {
                     return BranchTargetProbe::Unknown;
                 }
             }
