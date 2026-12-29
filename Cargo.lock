@@ -2004,8 +2004,11 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 name = "opensuse-source-validator"
 version = "0.5.8"
 dependencies = [
+ "bzip2",
  "encoding_rs",
+ "flate2",
  "libc",
+ "liblzma",
  "md5",
  "minisign-verify",
  "opensuse-spec-model",
@@ -2017,6 +2020,7 @@ dependencies = [
  "time",
  "winapi-util",
  "zip",
+ "zstd",
 ]
 
 [[package]]
