@@ -3411,7 +3411,9 @@ impl SourceValidator for BaselibsValidator {
 /// because `cargo_audit` presence is then unproven — fail
 /// closed, never a silent pass. Duplicate spec copies with
 /// differing bytes and unread (empty) spec content report
-/// skipped: no finding is claimed from an ambiguous copy. A package proven to carry no
+/// skipped: no finding is claimed from an ambiguous copy.
+/// A guarded or duplicated Name: does not exempt a spec:
+/// the first tag is not proven to be the deciding one. A package proven to carry no
 /// rust build requirement is not judged here at all, malformed
 /// `_service` included.
 pub struct RustServiceValidator;
@@ -3455,10 +3457,14 @@ fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) 
             continue;
         }
         let parsed = parse_spec(content);
-        if parsed
-            .name
-            .as_deref()
-            .is_some_and(|name| EXEMPT.contains(&name))
+        // The exemption keys on the deciding Name: a guarded
+        // or duplicated first Name is not proven to be the
+        // package that builds, so it cannot exempt the spec.
+        if !deciding_tag_ambiguity(content).name.is_ambiguous()
+            && parsed
+                .name
+                .as_deref()
+                .is_some_and(|name| EXEMPT.contains(&name))
         {
             continue;
         }
@@ -8202,6 +8208,12 @@ fn name_target_outcome(
         if content.is_empty() {
             skipped.push(format!(
                 "skipped: name-target: {file}: the stem spec content was not read, so its Name is unjudged"
+            ));
+            continue;
+        }
+        if deciding_tag_ambiguity(content).name.is_ambiguous() {
+            skipped.push(format!(
+                "skipped: name-target: {file}: the Name tag is guarded or duplicated, so which Name builds is unjudged"
             ));
             continue;
         }
@@ -21326,6 +21338,31 @@ mod baselibs_rust_tests {
         assert_eq!(findings[0].rule, "rust-service-missing");
     }
 
+    #[test]
+    fn rust_guarded_or_duplicated_exempt_name_does_not_exempt() {
+        for spec in [
+            "%if 0
+Name: obs-service-cargo_audit
+%endif
+Name: foo
+Version: 1.0
+BuildRequires: cargo
+%changelog
+",
+            "Name: obs-service-cargo_audit
+Name: foo
+Version: 1.0
+BuildRequires: cargo
+%changelog
+",
+        ] {
+            let (findings, skipped) = rust(spec, None);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].rule, "rust-service-missing");
+            assert!(skipped.is_empty(), "{skipped:?}");
+        }
+    }
+
     fn name_target(files: &[(&str, &str)], target: Option<&str>) -> (Vec<Finding>, Vec<String>) {
         let view = view(files, &[]);
         let ctx = ValidationCtx {
@@ -21411,6 +21448,33 @@ mod baselibs_rust_tests {
         let (findings, skipped) = name_target(&files, Some("foo"));
         assert!(findings.is_empty(), "{findings:?}");
         assert_eq!(skipped.len(), 1, "{skipped:?}");
+        // Guarded or duplicated Name: skipped, never judged
+        // on the first tag alone.
+        for spec in [
+            "%if 0
+Name: bar
+%endif
+Name: foo
+Version: 1.0
+",
+            "Name: foo
+Name: bar
+Version: 1.0
+",
+        ] {
+            let files = [
+                ("foo.spec", spec),
+                (
+                    "foo.changes",
+                    "entry
+",
+                ),
+            ];
+            let (findings, skipped) = name_target(&files, Some("foo"));
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
+            assert!(skipped[0].contains("guarded or duplicated"), "{skipped:?}");
+        }
         // Spec-less view: not judged, even with no target.
         let files = [("Dockerfile", "FROM scratch\n")];
         let (findings, skipped) = name_target(&files, None);
