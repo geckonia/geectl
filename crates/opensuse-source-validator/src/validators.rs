@@ -13911,7 +13911,7 @@ mod tests {
         // A schemeless Source: with a credential in the query:
         // no `://`, no leading `//`, no bare userinfo, so the
         // gate leaves it verbatim and the finding echoes the
-        // credential (plusky CR on #1255). The complete finding
+        // credential. The complete finding
         // must omit the credential while ordinary file names
         // still render verbatim.
         let new = source_pair(

@@ -3894,11 +3894,11 @@ pub fn entry_has_todo_slot(entry: &Entry) -> bool {
 
 /// changes-file-format (file-global): the file ends with a newline, and
 /// at most one blank line after the last entry. That single trailing
-/// blank line is the last entry's closing blank line — optional at
-/// EOF (Tom, 2026-11-10), so keeping the target's is never a
-/// finding and trimming it is never required; forcing the trim put
-/// an unrelated deletion hunk at the bottom of every submission
-/// whose devel file ends blank (tmux 3.8a, 2026-12-18). A missing
+/// blank line is the last entry's closing blank line, optional at
+/// EOF: keeping the target's is never a finding and trimming it
+/// is never required, and forcing the trim would put an
+/// unrelated deletion hunk at the bottom of every submission
+/// whose devel file ends blank. A missing
 /// final newline and excess trailing blank lines are findings; a
 /// trailing line holding only ASCII whitespace counts as a blank
 /// line — the same definition `normalize_changes_content` strips
@@ -9608,7 +9608,7 @@ mod tests {
 
     #[test]
     fn target_rules_old_entries_do_not_compare_a_new_entry_against_a_removed_old_entry() {
-        // The plusky shape: the target holds a single entry and
+        // The target holds a single entry and
         // the submission replaces it with two new entries. The
         // removed entry is reported as removed — never by
         // comparing a new entry against it, which spuriously
@@ -11940,8 +11940,8 @@ mod tests {
         // is a changes-file-format finding, like an SR number — the entry ships in
         // the RPM and outlives the branch.
         for body in [
-            "- Update to 2.0 (from home:scarabeus_iv:branches:foo)",
-            "- Fix the build in home:scarabeus_iv",
+            "- Update to 2.0 (from home:packager:branches:foo)",
+            "- Fix the build in home:packager",
             "- Backport from openSUSE:Factory:branches:foo",
         ] {
             let local = snapshot(&[
