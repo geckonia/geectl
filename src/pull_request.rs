@@ -8763,7 +8763,7 @@ mod tests {
     }
 
     fn comments_xml() -> String {
-        r#"<comments><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Looks good.</comment></comments>"#
+        r#"<comments request="1398977"><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Looks good.</comment></comments>"#
             .to_string()
     }
 
@@ -9276,7 +9276,7 @@ mod tests {
             )
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
-                &["<comments></comments>", &comments_xml()],
+                &["<comments request=\"1398977\"></comments>", &comments_xml()],
             );
         let obs = obs_client(&http);
         let comment = act_client(Some(&obs), None)
@@ -9299,8 +9299,8 @@ mod tests {
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    "<comments></comments>",
-                    r#"<comments><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Something else.</comment></comments>"#,
+                    "<comments request=\"1398977\"></comments>",
+                    r#"<comments request="1398977"><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Something else.</comment></comments>"#,
                 ],
             );
         let obs = obs_client(&http);
@@ -9327,8 +9327,8 @@ mod tests {
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    r#"<comments><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Looks good.</comment></comments>"#,
-                    r#"<comments><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Looks good.</comment><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                    r#"<comments request="1398977"><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Looks good.</comment></comments>"#,
+                    r#"<comments request="1398977"><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Looks good.</comment><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
                 ],
             );
         let obs = obs_client(&http);
@@ -9354,8 +9354,8 @@ mod tests {
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    "<comments></comments>",
-                    r#"<comments><comment id="7" who="someone_else" when="2026-11-22T19:52:58Z">Looks good.</comment></comments>"#,
+                    "<comments request=\"1398977\"></comments>",
+                    r#"<comments request="1398977"><comment id="7" who="someone_else" when="2026-11-22T19:52:58Z">Looks good.</comment></comments>"#,
                 ],
             );
         let obs = ObsClient::with_credentials(
@@ -9384,8 +9384,8 @@ mod tests {
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    "<comments></comments>",
-                    r#"<comments><comment id="7" who="someone_else" when="2026-11-22T19:52:58Z">Something else.</comment></comments>"#,
+                    "<comments request=\"1398977\"></comments>",
+                    r#"<comments request="1398977"><comment id="7" who="someone_else" when="2026-11-22T19:52:58Z">Something else.</comment></comments>"#,
                 ],
             );
         let obs = ObsClient::with_credentials(
@@ -9419,8 +9419,8 @@ mod tests {
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
-                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                    r#"<comments request="1398977"><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                    r#"<comments request="1398977"><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
                 ],
             );
         let obs = obs_client(&http);
@@ -9521,8 +9521,8 @@ mod tests {
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    r#"<comments><comment id="1" who="alice" when="2026-11-22T19:00:00Z">Please review.</comment></comments>"#,
-                    r#"<comments><comment id="1" who="alice" when="2026-11-22T19:00:00Z">Please review.</comment><comment id="9" parent="1" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                    "<comments request=\"1398977\"></comments>",
+                    r#"<comments request="1398977"><comment id="1" who="someone_else" when="2026-11-22T19:52:58Z">Earlier.</comment><comment id="9" parent="1" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
                 ],
             );
         let obs = obs_client(&http);
@@ -9552,8 +9552,8 @@ mod tests {
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    "<comments></comments>",
-                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                    "<comments request=\"1398977\"></comments>",
+                    r#"<comments request="1398977"><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
                 ],
             );
         let obs = obs_client(&http);
@@ -9629,12 +9629,12 @@ mod tests {
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    "<comments></comments>",
-                    "<comments></comments>",
-                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 42:
+                    "<comments request=\"1398977\"></comments>",
+                    "<comments request=\"1398977\"></comments>",
+                    r#"<comments request="1398977"><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 42:
 
 please fix</comment></comments>"#,
-                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 42:
+                    r#"<comments request="1398977"><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 42:
 
 please fix</comment></comments>"#,
                 ],
@@ -9671,9 +9671,9 @@ please fix</comment></comments>"#,
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    "<comments></comments>",
-                    "<comments></comments>",
-                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">please fix</comment></comments>"#,
+                    "<comments request=\"1398977\"></comments>",
+                    "<comments request=\"1398977\"></comments>",
+                    r#"<comments request="1398977"><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">please fix</comment></comments>"#,
                 ],
             );
         let obs = obs_client(&http);
@@ -9705,8 +9705,8 @@ please fix</comment></comments>"#,
             .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
                 &[
-                    "<comments></comments>",
-                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">note</comment></comments>"#,
+                    "<comments request=\"1398977\"></comments>",
+                    r#"<comments request="1398977"><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">note</comment></comments>"#,
                 ],
             );
         let obs = obs_client(&http);
@@ -10154,7 +10154,7 @@ please fix</comment></comments>"#,
     fn comments_obs_surfaces_diff_comments() {
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/comments/request/1398977",
-            r#"<comments><comment id="9" who="jengelh" when="2025-09-23T07:58:24Z">Inline comment for target: 'openSUSE:Factory/vim', file: 'src/vim.c', and line: 42:
+            r#"<comments request="1398977"><comment id="9" who="jengelh" when="2025-09-23T07:58:24Z">Inline comment for target: 'openSUSE:Factory/vim', file: 'src/vim.c', and line: 42:
 
 please fix this</comment></comments>"#,
         );
