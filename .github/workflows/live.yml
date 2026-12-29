@@ -22,7 +22,7 @@
 #
 # This job gates PRs: it is a required status check. When it regresses,
 # it blocks the merge until fixed. It runs
-# on every pull request, on every push to main, weekly
+# on every non-draft pull request, on every push to main, weekly
 # (Mondays 06:00 UTC, the same slot as the freshness workflow),
 # and on demand.
 #
@@ -48,6 +48,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     # Weekly, Mondays 06:00 UTC.
     - cron: "0 6 * * 1"
@@ -75,6 +76,12 @@ concurrency:
 
 jobs:
   live:
+    # Draft pull requests skip the expensive OBS jobs without
+    # reporting the required check name, and ready_for_review
+    # runs them again; the name override keeps the skipped job
+    # distinct.
+    name: ${{ github.event.pull_request.draft && 'live (draft)' || 'live' }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
