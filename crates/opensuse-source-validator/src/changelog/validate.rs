@@ -130,7 +130,9 @@ impl ValidationReport {
 /// is all files-referenced-in-spec needs, and a source tarball is never read into memory
 /// as text. Only top-level regular files; the directory reader
 /// skips hidden files (`.`-prefixed) except the ones it judges
-/// (`.spec`/`.changes` and the byte-judged set), which a listing
+/// (`.spec`/`.changes`, the byte-judged set, and a signed
+/// payload a detached signature in the same listing signs),
+/// which a listing
 /// would carry and the local gate must not drop.
 #[derive(Debug, Clone, Default)]
 pub struct PackageSnapshot {
@@ -141,6 +143,10 @@ pub struct PackageSnapshot {
     /// Identical duplicates are one copy and never land
     /// here. The directory reader refuses name collisions
     /// outright, so only an API-built snapshot carries any.
+    /// Adding this field breaks exhaustive struct literals
+    /// downstream: construct with `..Default::default()` or
+    /// [`PackageSnapshot::from_pairs`] instead of naming
+    /// every field.
     pub ambiguous_names: Vec<String>,
 }
 
@@ -637,14 +643,17 @@ impl PackageSnapshot {
         // present in the directory signs, so the byte load
         // carries the bytes verification judges. Derived from
         // the listing alone, before any read.
-        let signed_payloads: std::collections::HashSet<String> = if collect_bytes {
+        // Derived from names alone on every load, not only a
+        // byte-collecting one: a hidden signed payload is
+        // present by name in the snapshot either way, like
+        // the git-ref reader, so files-referenced-in-spec
+        // judges the same package from both.
+        let signed_payloads: std::collections::HashSet<String> = {
             let names: Vec<String> = entries
                 .iter()
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .collect();
             crate::validators::signed_payload_names(names.iter().map(String::as_str))
-        } else {
-            std::collections::HashSet::new()
         };
         // Content bytes read so far, against the total cap:
         // every read below accounts before its bytes are
@@ -10042,6 +10051,7 @@ mod tests {
         std::fs::write(dir.path().join("foo.spec"), SPEC).unwrap();
         std::fs::write(dir.path().join(".foo.keyring"), "keyring").unwrap();
         std::fs::write(dir.path().join(".src.tar.gz.asc"), "signature").unwrap();
+        std::fs::write(dir.path().join(".src.tar.gz"), "payload").unwrap();
         std::fs::write(dir.path().join(".gitignore"), "target\n").unwrap();
         let (snapshot, bytes) = PackageSnapshot::from_dir_with_bytes(dir.path()).unwrap();
         assert!(
@@ -10061,6 +10071,17 @@ mod tests {
         );
         assert_eq!(bytes[".foo.keyring"], b"keyring");
         assert_eq!(bytes[".src.tar.gz.asc"], b"signature");
+        assert!(
+            snapshot.files.contains_key(".src.tar.gz"),
+            "{:?}",
+            snapshot.files
+        );
+        // The name-only load carries the hidden signed
+        // payload too: presence by name does not depend on
+        // collecting bytes.
+        let plain = PackageSnapshot::from_dir(dir.path()).unwrap();
+        assert!(plain.files.contains_key(".src.tar.gz"), "{:?}", plain.files);
+        assert!(!plain.files.contains_key(".gitignore"));
         // Two distinct non-UTF-8 names mapping to one lossy
         // spelling refuse instead of overwriting each other.
         // Linux only: the macOS filesystem refuses such names

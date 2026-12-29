@@ -423,17 +423,22 @@ fn load_from_git_ref(
             }
             rest.to_string()
         };
-        // Hidden files skip, except the judged ones a
-        // listing would carry, like the directory reader.
-        if name.starts_with('.')
-            && !crate::validators::is_byte_judged_file(&name)
-            && !has_suffix_ci(&name, ".spec")
-            && !has_suffix_ci(&name, ".changes")
-        {
-            continue;
-        }
         names.push((name, path.to_string(), mode == "120000"));
     }
+    // Hidden files skip, except the judged ones a listing
+    // would carry, like the directory reader: spec, changes,
+    // byte-judged files, and the payload a detached signature
+    // in the same listing signs. The payload set derives from
+    // the whole listing, so the filter runs after it.
+    let signed_payloads =
+        crate::validators::signed_payload_names(names.iter().map(|(name, _, _)| name.as_str()));
+    names.retain(|(name, _, _)| {
+        !name.starts_with('.')
+            || crate::validators::is_byte_judged_file(name)
+            || has_suffix_ci(name, ".spec")
+            || has_suffix_ci(name, ".changes")
+            || signed_payloads.contains(name)
+    });
     let mut files = BTreeMap::new();
     let mut service_text = None;
     for (name, full, is_link) in &names {
@@ -3370,6 +3375,36 @@ mod tests {
                 .unwrap()
                 .contains("Version:        2.0")
         );
+    }
+
+    #[test]
+    fn load_from_git_ref_judges_a_hidden_signed_payload() {
+        // A hidden payload beside its detached signature is
+        // present by name at a git ref, like the directory
+        // reader: dropping it would false-refuse a spec
+        // referencing it. An ordinary hidden file stays out.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        .src.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("foo.changes"), committed_changes()).unwrap();
+        std::fs::write(pkg.join(".src.tar.gz"), "payload").unwrap();
+        std::fs::write(pkg.join(".src.tar.gz.asc"), "signature").unwrap();
+        std::fs::write(pkg.join(".gitignore"), "target\n").unwrap();
+        commit_all(root);
+        let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        assert!(
+            snapshot.files.contains_key(".src.tar.gz"),
+            "{:?}",
+            snapshot.files
+        );
+        assert!(snapshot.files.contains_key(".src.tar.gz.asc"));
+        assert!(!snapshot.files.contains_key(".gitignore"));
     }
 
     #[test]
