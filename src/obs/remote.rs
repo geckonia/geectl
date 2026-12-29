@@ -9069,12 +9069,15 @@ impl<'a> ObsClient<'a> {
     /// Success is the `<status code="ok"/>` body; any other body is a
     /// server error, never success.
     ///
-    /// The POST retries a not-found or a server error for a bounded
-    /// 60 s: the server moves a deleted package to the deleted area
-    /// after replying to the delete, so a restore issued straight
-    /// after the delete can race the move and answer either error
-    /// until the move finishes. The retry lives here, not in callers,
-    /// so a sequential delete-then-restore gets it too; see
+    /// The POST retries a 404, a server error, a timeout, or a
+    /// network error for a bounded 60 s: the server moves a deleted
+    /// package to the deleted area after replying to the delete, so
+    /// a restore issued straight after the delete can race the move
+    /// and answer 404 or a server error until the move finishes,
+    /// and a timeout or network error can answer after the restore
+    /// landed. A 410 is gone for good and fails fast. The retry
+    /// lives here, not in callers, so a sequential
+    /// delete-then-restore gets it too; see
     /// [`ObsClient::post_undelete_with_retry`].
     ///
     /// `bypass` bypasses the opt-in devel-project write guard
@@ -9110,7 +9113,7 @@ impl<'a> ObsClient<'a> {
             &url,
             &format!("package {project}/{package}"),
             absent_before,
-            |client| client.package_meta(project, package).is_ok(),
+            |client| Self::undelete_probe(client.package_meta(project, package)),
             std::time::Duration::from_secs(60),
         )
     }
@@ -9143,12 +9146,15 @@ impl<'a> ObsClient<'a> {
     /// Success is the `<status code="ok"/>` body; any other body is a
     /// server error, never success.
     ///
-    /// The POST retries a not-found or a server error for a bounded
-    /// 60 s: the server moves the packages to the deleted area after
-    /// replying to the delete, so a restore issued straight after
-    /// the delete can race the move and answer either error until
-    /// the move finishes. The retry lives here, not in callers, so
-    /// a sequential delete-then-restore gets it too; see
+    /// The POST retries a 404, a server error, a timeout, or a
+    /// network error for a bounded 60 s: the server moves the
+    /// packages to the deleted area after replying to the delete, so
+    /// a restore issued straight after the delete can race the move
+    /// and answer 404 or a server error until the move finishes,
+    /// and a timeout or network error can answer after the restore
+    /// landed. A 410 is gone for good and fails fast. The retry
+    /// lives here, not in callers, so a sequential
+    /// delete-then-restore gets it too; see
     /// [`ObsClient::post_undelete_with_retry`].
     pub fn undelete_project(&self, project: &str, dry_run: &DryRun) -> Result<(), GeectlError> {
         if !Self::undelete_project_plan(project, dry_run)? {
@@ -9160,7 +9166,7 @@ impl<'a> ObsClient<'a> {
             &url,
             &format!("project {project}"),
             absent_before,
-            |client| client.project_meta(project).is_ok(),
+            |client| Self::undelete_probe(client.project_meta(project)),
             std::time::Duration::from_secs(60),
         )
     }
@@ -9168,70 +9174,158 @@ impl<'a> ObsClient<'a> {
     /// Whether an undelete target is absent before the first POST,
     /// from its meta read: only then can a later meta read prove
     /// the restore landed (a target that already existed must keep
-    /// the server's own refusal, never a probe-read success). An
-    /// auth or rate-limit probe failure returns at once — posting
-    /// anyway would spend a second attempt against the identity
-    /// provider or the throttle. Any other probe error proves
-    /// nothing either way and reads as present for the
-    /// probe-success decision; the POST itself still runs.
-    fn undelete_absent_before<T>(meta: Result<T, GeectlError>) -> Result<bool, GeectlError> {
+    /// the server's own refusal, never a probe-read success). Only
+    /// a 404 proves absence — a 410 is gone for good and returns
+    /// before any POST, as does a credential failure (an auth
+    /// failure with no status, or a 401/407) or a rate limit:
+    /// posting anyway would spend a second attempt against the
+    /// identity provider or the throttle. A 403 is an authorization
+    /// refusal, not a credential failure, and any other probe
+    /// error proves nothing either way: both read as present for
+    /// the probe-success decision, and the POST itself still runs
+    /// with the server as the authority. A meta error carrying a
+    /// `Retry-After` signal rides along with the guard, so the
+    /// first POST honours the named wait (or refuses an unusable
+    /// or past-cap one) instead of posting sooner than asked. No
+    /// POST has run yet, so an error returned here never carries
+    /// may-have-applied.
+    fn undelete_absent_before<T>(
+        meta: Result<T, GeectlError>,
+    ) -> Result<(bool, Option<GeectlError>), GeectlError> {
+        let carry = |absent: bool, err: GeectlError| {
+            let wait = match err.retry_after_signal() {
+                crate::error::RetryAfterSignal::Absent => None,
+                _ => Some(err),
+            };
+            Ok((absent, wait))
+        };
         match meta {
-            Ok(_) => Ok(false),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(true),
-            Err(err) if matches!(err.kind(), ErrorKind::AuthFailed | ErrorKind::RateLimited) => {
+            Ok(_) => Ok((false, None)),
+            Err(err) if err.status() == Some(404) => carry(true, err),
+            Err(err) if err.status() == Some(410) => Err(err),
+            Err(err)
+                if err.kind() == ErrorKind::RateLimited
+                    || (err.kind() == ErrorKind::AuthFailed
+                        && matches!(err.status(), None | Some(401 | 407))) =>
+            {
                 Err(err)
             }
-            Err(_) => Ok(false),
+            Err(err) => carry(false, err),
         }
     }
 
-    /// POST an undelete command at `url`, retrying a not-found or a
-    /// server error while `budget` lasts: the server replies to a
-    /// delete before it has moved the deleted tree to the deleted
-    /// area, so the restore that follows can race the move and
-    /// answer either error until the move finishes. Only those two
-    /// kinds retry — a deterministic refusal (bad credentials, a
-    /// restore the server refuses outright) fails fast instead of
-    /// burning the budget. A target that was never deleted, or was
-    /// deleted long ago and purged, answers not-found, so it takes
-    /// up to the budget to fail: the same tradeoff as
-    /// `create_package`'s genuinely-missing project. The retry
-    /// sleeps 2 s between attempts (floored by any named
-    /// `Retry-After` wait; an unusable or past-cap header refuses
-    /// the retry), admitted by the shared
-    /// [`crate::obs::client::admit_retry_delay`] decision on the
-    /// client's retry clock, so no POST starts past the deadline.
+    /// Whether an undelete target reads back after an ambiguous
+    /// POST, from its meta read: a read-back meta is present, and
+    /// any error is returned for the retry loop to judge — a 404
+    /// is still absent but carries its `Retry-After` signal with
+    /// it, an auth or rate-limit probe failure must stop the loop
+    /// rather than be swallowed into a re-POST, and a named wait
+    /// on the probe leg floors the re-post like the POST leg's
+    /// does.
+    fn undelete_probe<T>(meta: Result<T, GeectlError>) -> Result<bool, GeectlError> {
+        meta.map(|_| true)
+    }
+
+    /// POST an undelete command at `url`, retrying while `budget`
+    /// lasts: the server replies to a delete before it has moved
+    /// the deleted tree to the deleted area, so the restore that
+    /// follows can race the move and answer 404 or a server error
+    /// until the move finishes. Only a 404, a server error, a
+    /// timeout, or a network error retries — a 410 is gone for
+    /// good and will not become restorable, and a deterministic
+    /// refusal (bad credentials, a restore the server refuses
+    /// outright) fails fast instead of burning the budget. A
+    /// target that was never deleted, or was deleted long ago and
+    /// purged, answers 404, so it takes up to the budget to fail:
+    /// the same tradeoff as `create_package`'s genuinely-missing
+    /// project. The retry sleeps 2 s between attempts (floored by
+    /// any named `Retry-After` wait on either leg; an unusable or
+    /// past-cap header on either leg refuses the retry), admitted
+    /// by the shared [`crate::obs::client::admit_retry_delay`]
+    /// decision on the client's retry clock, so no POST starts
+    /// past the deadline.
     ///
-    /// A server error can also answer after the restore landed, so
-    /// before any re-issue the target is probed: when it was absent
-    /// before the first POST (`absent_before`) and the probe now
-    /// reads it back, the restore is already where the caller
-    /// wanted it and returns success without posting again. When
-    /// the target already existed before the first POST the probe
-    /// never manufactures success — the server's refusal of a
-    /// restore over an existing target stands. A failed probe is
-    /// just "state unknown" and the retry keeps going until the
-    /// deadline, which still fails loudly. Every error leaving the
-    /// loop after a server-error POST carries the may-have-applied
-    /// signal: that POST's response may have been lost after the
-    /// restore landed. A 200 with a non-ok body keeps the
-    /// fail-fast: the retry covers transport-level transient
-    /// failures, and a non-ok body is the server refusing the
-    /// restore. Callers pass the budget; both undelete operations
-    /// pass 60 s.
+    /// A server error, timeout, or network error can also answer
+    /// after the restore landed, so before any re-issue after
+    /// such an ambiguous POST the target is probed — but only
+    /// when it was absent before the first POST
+    /// (`absent_before`): then a probe that now reads it back
+    /// returns success without posting again. When the target
+    /// already existed before the first POST the probe never
+    /// manufactures success — the server's refusal of a restore
+    /// over an existing target stands — and after a plain 404,
+    /// which definitively restored nothing, a target that reads
+    /// back was restored or recreated by another actor, so no
+    /// probe runs and the re-issued POST meets the server's own
+    /// refusal. Confirmation is end-state-based, not
+    /// attribution-based: a probe success proves the target
+    /// exists, not that this call's POST restored it or that its
+    /// contents are the deleted ones — another actor restoring
+    /// or recreating it inside the window reads the same. There
+    /// is a narrow window between the probe and the re-POST: if
+    /// another actor restores the target in between, the re-POST
+    /// can fail fast even though the target is back; the window
+    /// is one sleep wide and the caller's flow is sequential, so
+    /// the retry documents it rather than closing it.
+    ///
+    /// A probe error is judged like the changestate read-back: a
+    /// rate limit or a credential failure (no status, or a
+    /// 401/407) stops the loop and returns that error, so the
+    /// re-POST never hammers the throttle or the identity
+    /// provider; a 410 probe is gone for good and stops likewise.
+    /// When the POST and the probe both fail with a network
+    /// error the server reads as unreachable for this attempt and
+    /// the POST error returns at once instead of burning the
+    /// budget — not proof the restore did not land, since a
+    /// response lost mid-transfer reads the same as a refused
+    /// connection, so the worst case is a loud false failure,
+    /// never a duplicate and never a false success. Any other
+    /// probe error is "state unknown" and the retry keeps going,
+    /// floored by the combined `Retry-After` signal of both
+    /// legs. Every error leaving the loop after an ambiguous
+    /// POST carries the may-have-applied signal: that POST's
+    /// response may have been lost after the restore landed. A
+    /// 200 with a non-ok body keeps the fail-fast: the retry
+    /// covers transport-level transient failures, and a non-ok
+    /// body is the server refusing the restore. Callers pass the
+    /// budget; both undelete operations pass 60 s.
     fn post_undelete_with_retry(
         &self,
         url: &str,
         label: &str,
-        absent_before: bool,
-        probe: impl Fn(&Self) -> bool,
+        absent_before: (bool, Option<GeectlError>),
+        probe: impl Fn(&Self) -> Result<bool, GeectlError>,
         budget: std::time::Duration,
     ) -> Result<(), GeectlError> {
         let deadline = self.retry_clock.now() + budget;
+        let (absent_before, initial_wait) = absent_before;
+        // A named wait on the absent-before read floors the first
+        // POST: honour it inside the budget, or return that read's
+        // error (carrying the signal, with nothing posted yet)
+        // instead of posting sooner than asked.
+        if let Some(wait_err) = initial_wait {
+            let admitted = crate::http::cadence_retry_delay(
+                wait_err.retry_after_signal(),
+                wait_err.kind(),
+                std::time::Duration::ZERO,
+            )
+            .is_some_and(|delay| {
+                delay.is_zero()
+                    || crate::obs::client::admit_retry_delay(
+                        self.retry_clock.as_ref(),
+                        deadline,
+                        delay,
+                    )
+            });
+            if !admitted {
+                return Err(wait_err);
+            }
+        }
         let mut attempts = 0;
         // Whether any POST in this loop failed ambiguously (its
         // response may have been lost after applying). Every later
-        // error return preserves that uncertainty.
+        // error return preserves that uncertainty, and only an
+        // ambiguous POST earns a probe before re-issuing.
         let mut ambiguous_post = false;
         let flag_uncertain = |err: GeectlError, ambiguous: bool| {
             if ambiguous {
@@ -9254,37 +9348,118 @@ impl<'a> ObsClient<'a> {
                         ambiguous_post,
                     ));
                 }
-                Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::ServerError) => {
-                    if err.kind() == ErrorKind::ServerError {
+                Err(err)
+                    if err.status() == Some(404)
+                        || matches!(
+                            err.kind(),
+                            ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
+                        ) =>
+                {
+                    if err.kind() != ErrorKind::NotFound || err.may_have_applied() {
                         ambiguous_post = true;
                     }
                     // The error can come after the restore landed,
-                    // so check before re-issuing — but only a
+                    // so check before re-issuing — but only an
+                    // ambiguous POST can have landed, and only a
                     // target absent before the first POST can be
                     // proven landed by the probe.
-                    if absent_before && probe(self) {
-                        self.debug.emit(&format!(
-                            "decision: undelete {label} already restored, not re-issuing"
-                        ));
-                        return Ok(());
+                    let mut read_back_signal = crate::error::RetryAfterSignal::Absent;
+                    if absent_before && ambiguous_post {
+                        match probe(self) {
+                            Ok(true) => {
+                                self.debug.emit(&format!(
+                                    "decision: undelete {label} already restored, not re-issuing"
+                                ));
+                                return Ok(());
+                            }
+                            Ok(false) => {}
+                            Err(read_err) if read_err.status() == Some(404) => {
+                                // Still absent: the retry keeps
+                                // going, floored by any wait the
+                                // probe leg named.
+                                read_back_signal = read_err.retry_after_signal();
+                            }
+                            Err(read_err) => {
+                                // A throttled or credential-failing
+                                // probe is the current state:
+                                // re-issuing the POST hammers the
+                                // throttle or the identity provider,
+                                // so that error returns instead. A
+                                // 410 probe is gone for good and
+                                // stops likewise. The returned
+                                // error carries the longer of the
+                                // two legs' named waits and the
+                                // ambiguous POST's uncertainty.
+                                if read_err.status() == Some(410)
+                                    || read_err.kind() == ErrorKind::RateLimited
+                                    || (read_err.kind() == ErrorKind::AuthFailed
+                                        && matches!(read_err.status(), None | Some(401 | 407)))
+                                {
+                                    self.debug.emit(&format!(
+                                        "decision: undelete {label} probe stopped the retry, not re-issuing"
+                                    ));
+                                    let signal = err
+                                        .retry_after_signal()
+                                        .combine(read_err.retry_after_signal());
+                                    return Err(flag_uncertain(
+                                        read_err.with_retry_after_signal(signal),
+                                        ambiguous_post,
+                                    ));
+                                }
+                                // Both legs failed with a network
+                                // error, so treat the server as
+                                // unreachable for this attempt:
+                                // return the POST error at once
+                                // instead of burning the budget
+                                // re-issuing into the void.
+                                if err.kind() == ErrorKind::NetworkError
+                                    && read_err.kind() == ErrorKind::NetworkError
+                                {
+                                    self.debug.emit(&format!(
+                                        "decision: undelete {label} state unknown, treating server as unreachable for this attempt, not re-issuing"
+                                    ));
+                                    let signal = err
+                                        .retry_after_signal()
+                                        .combine(read_err.retry_after_signal());
+                                    return Err(flag_uncertain(
+                                        err.with_retry_after_signal(signal),
+                                        ambiguous_post,
+                                    ));
+                                }
+                                read_back_signal = read_err.retry_after_signal();
+                            }
+                        }
                     }
-                    // The shared cadence admission: an unusable
-                    // `Retry-After` or a past-cap wait returns the
-                    // error instead of re-issuing sooner than
-                    // asked.
+                    // The shared cadence admission on the combined
+                    // signal: an unusable `Retry-After` or a
+                    // past-cap wait on either leg returns the POST
+                    // error (carrying the combined signal) instead
+                    // of re-issuing sooner than asked, and a named
+                    // wait on either leg floors the cadence.
+                    let signal = err.retry_after_signal().combine(read_back_signal);
                     let Some(delay) = crate::http::cadence_retry_delay(
-                        err.retry_after_signal(),
+                        signal,
                         err.kind(),
                         std::time::Duration::from_secs(2),
                     ) else {
-                        return Err(flag_uncertain(err, ambiguous_post));
+                        return Err(flag_uncertain(
+                            err.with_retry_after_signal(signal),
+                            ambiguous_post,
+                        ));
                     };
                     if !crate::obs::client::admit_retry_delay(
                         self.retry_clock.as_ref(),
                         deadline,
                         delay,
                     ) {
-                        return Err(flag_uncertain(err, ambiguous_post));
+                        // The budget cannot fit the delay: the
+                        // returned error still carries the combined
+                        // signal, so the caller schedules around
+                        // the longer leg.
+                        return Err(flag_uncertain(
+                            err.with_retry_after_signal(signal),
+                            ambiguous_post,
+                        ));
                     }
                     attempts += 1;
                     self.debug.emit(&format!(
@@ -12859,6 +13034,8 @@ mod tests {
             .undelete_project("test:factory", &DryRun::new(false))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(!err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
@@ -13005,8 +13182,11 @@ mod tests {
     fn undelete_project_existing_target_never_probe_succeeds() {
         // A project that already existed before the first POST
         // keeps the server's own refusal: the probe must not
-        // manufacture success from its mere existence. A
-        // deterministic refusal also fails fast, with no retry.
+        // manufacture success from its mere existence. The first
+        // POST answers a retryable server error, so the loop
+        // reaches the probe decision; the absent-before guard is
+        // what stops it succeeding there, and the re-issued POST
+        // meets the server's deterministic refusal instead.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/test:factory/_meta",
@@ -13014,22 +13194,27 @@ mod tests {
             )
             .with_post_error_sequence(
                 "https://api.opensuse.org/source/test:factory?cmd=undelete",
-                &[ErrorKind::InvalidInput],
+                &[ErrorKind::ServerError, ErrorKind::InvalidInput],
             )
             .with_post(
                 "https://api.opensuse.org/source/test:factory?cmd=undelete",
                 "<status code=\"ok\"/>",
             );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
         let err = client
             .undelete_project("test:factory", &DryRun::new(false))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert_eq!(http.post_calls().len(), 1);
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
     }
 
     #[test]
-    fn undelete_project_auth_probe_failure_never_posts() {
+    fn undelete_project_auth_absent_before_failure_never_posts() {
         // The absent-before meta probe failing auth returns at
         // once: posting anyway would spend a second attempt
         // against the identity provider.
@@ -13047,6 +13232,7 @@ mod tests {
             .undelete_project("test:factory", &DryRun::new(false))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(!err.may_have_applied());
         assert!(http.post_calls().is_empty());
     }
 
@@ -13076,8 +13262,8 @@ mod tests {
             .post_undelete_with_retry(
                 "https://api.opensuse.org/source/test:factory?cmd=undelete",
                 "project test:factory",
-                true,
-                |_| false,
+                (true, None),
+                |_| Ok(false),
                 std::time::Duration::from_secs(3),
             )
             .unwrap_err();
@@ -13111,7 +13297,669 @@ mod tests {
             .undelete_project("test:factory", &DryRun::new(false))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(
+            err.retry_after_signal(),
+            crate::error::RetryAfterSignal::Unusable
+        );
+        assert!(err.may_have_applied());
         assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn undelete_package_probe_auth_failure_stops_without_repost() {
+        // The probe after an ambiguous POST failing auth stops
+        // the loop: re-posting would spend a second attempt
+        // against the identity provider. The returned error
+        // keeps the ambiguous POST's may-have-applied signal.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                &[Err(ErrorKind::NotFound), Err(ErrorKind::AuthFailed)],
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=undelete",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .undelete_package(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn undelete_project_probe_rate_limit_stops_and_combines_retry_after() {
+        // A throttled probe stops the loop instead of re-posting
+        // into the throttle, and the returned error carries the
+        // longer of the two legs' named waits.
+        let http = FakeHttp::new()
+            .with_get_signal_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Err((ErrorKind::NotFound, crate::error::RetryAfterSignal::Absent)),
+                    Err((
+                        ErrorKind::RateLimited,
+                        crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(5)),
+                    )),
+                ],
+            )
+            .with_post_error_retry_after_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[(
+                    ErrorKind::ServerError,
+                    crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(120)),
+                )],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(120)));
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn undelete_project_probe_retry_after_floors_the_repost() {
+        // A probe error that does not stop the loop still names
+        // a wait: the re-post is floored by it, not sent on the
+        // plain 2 s cadence.
+        let http = FakeHttp::new()
+            .with_get_signal_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Err((ErrorKind::NotFound, crate::error::RetryAfterSignal::Absent)),
+                    Err((
+                        ErrorKind::ServerError,
+                        crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(5)),
+                    )),
+                ],
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        assert!(
+            client
+                .undelete_project("test:factory", &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn undelete_project_probe_unusable_retry_after_returns_without_repost() {
+        // An unusable Retry-After on the probe leg refuses the
+        // re-post: its unread wait could exceed the cadence.
+        // The POST error returns, carrying the combined signal.
+        let http = FakeHttp::new()
+            .with_get_signal_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Err((ErrorKind::NotFound, crate::error::RetryAfterSignal::Absent)),
+                    Err((
+                        ErrorKind::ServerError,
+                        crate::error::RetryAfterSignal::Unusable,
+                    )),
+                ],
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(
+            err.retry_after_signal(),
+            crate::error::RetryAfterSignal::Unusable
+        );
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn undelete_project_probe_runs_only_after_an_ambiguous_post() {
+        // A 404 POST definitively did not restore anything, so
+        // a target that now reads back was restored or recreated
+        // by another actor: the probe must not claim it as this
+        // call's success. The re-issued POST meets the server's
+        // own refusal instead.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Err(ErrorKind::NotFound),
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                ],
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::NotFound, ErrorKind::InvalidInput],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 2);
+        // Only the absent-before read ran; no probe after the 404.
+        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn undelete_project_timeout_probe_confirms_a_restore_that_landed() {
+        // A timeout can answer after the restore landed, like a
+        // 500: the probe reconciles it instead of failing fast
+        // or re-posting over the restored project.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Err(ErrorKind::NotFound),
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                ],
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::Timeout],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .undelete_project("test:factory", &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn undelete_project_network_error_retries_after_an_absent_probe() {
+        // A network error whose probe still reads absent is
+        // retried on the cadence, like the changestate loop.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::NetworkError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        assert!(
+            client
+                .undelete_project("test:factory", &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn undelete_project_both_legs_network_error_fails_fast() {
+        // POST and probe both failing with a network error
+        // reads as unreachable for this attempt: return at once
+        // instead of burning the budget, keeping the ambiguous
+        // signal — a lost response reads the same way.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[Err(ErrorKind::NotFound), Err(ErrorKind::NetworkError)],
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::NetworkError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn undelete_probe_410_stops_without_repost() {
+        // A 410 probe after an ambiguous POST is gone for good:
+        // the loop stops instead of re-posting for the budget,
+        // keeping the may-have-applied signal.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .post_undelete_with_retry(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "project test:factory",
+                (true, None),
+                |_| Err(GeectlError::new(ErrorKind::NotFound, "gone").with_status(410)),
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(410));
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn undelete_probe_403_keeps_retrying() {
+        // A 403 probe is an authorization refusal, not a
+        // credential failure: the state is unknown and the
+        // retry keeps going, like the changestate read-back.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        assert!(
+            client
+                .post_undelete_with_retry(
+                    "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                    "project test:factory",
+                    (true, None),
+                    |_| {
+                        Err(GeectlError::new(ErrorKind::AuthFailed, "forbidden").with_status(403))
+                    },
+                    std::time::Duration::from_secs(60),
+                )
+                .is_ok()
+        );
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn undelete_project_absent_before_410_never_posts() {
+        // A 410 meta is gone for good, not absent-and-restorable:
+        // it returns before any POST, with no may-have-applied.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(410));
+        assert!(!err.may_have_applied());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn undelete_project_post_410_never_retries() {
+        // Only a 404 races the delete move; a 410 POST is gone
+        // for good and fails fast instead of burning the budget.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_post_error_status_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[(ErrorKind::NotFound, 410)],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(410));
+        assert!(!err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn undelete_project_rate_limited_absent_before_never_posts() {
+        // A throttled absent-before read returns with its named
+        // wait; posting anyway would hammer the throttle.
+        let http = FakeHttp::new()
+            .with_get_error_retry_after_signal(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::RateLimited,
+                crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(30)),
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(30)));
+        assert!(!err.may_have_applied());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn undelete_project_absent_before_403_posts_anyway() {
+        // A 403 meta read is an authorization refusal, not a
+        // credential failure: it proves nothing about absence,
+        // and the server stays the authority on the POST.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::AuthFailed,
+                403,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .undelete_project("test:factory", &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn undelete_project_absent_before_server_error_posts_anyway() {
+        // Any other absent-before error proves nothing either
+        // way: it reads as present for the probe decision and
+        // the POST itself still runs.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::ServerError,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .undelete_project("test:factory", &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn undelete_absent_before_branches() {
+        // Every absent-before branch: present, proven absent
+        // (404 only), gone (410), credential/throttle stop,
+        // authorization and other errors prove nothing. A named
+        // wait on the meta error rides along for the first POST
+        // to honour; an absent signal carries nothing.
+        let absent = |meta: Result<(), GeectlError>| ObsClient::undelete_absent_before(meta);
+        let (guard, wait) = absent(Ok(())).unwrap();
+        assert!(!guard);
+        assert!(wait.is_none());
+        let (guard, wait) = absent(Err(
+            GeectlError::new(ErrorKind::NotFound, "gone").with_status(404)
+        ))
+        .unwrap();
+        assert!(guard);
+        assert!(wait.is_none());
+        let (guard, wait) = absent(Err(GeectlError::new(ErrorKind::NotFound, "gone")
+            .with_status(404)
+            .with_retry_after_signal(crate::error::RetryAfterSignal::Wait(
+                std::time::Duration::from_secs(5),
+            ))))
+        .unwrap();
+        assert!(guard);
+        assert_eq!(
+            wait.expect("named wait rides along").retry_after(),
+            Some(std::time::Duration::from_secs(5))
+        );
+        // A bare not-found kind carries no status and proves no
+        // absence: the transport always attaches 404/410.
+        let (guard, wait) = absent(Err(GeectlError::new(ErrorKind::NotFound, "gone"))).unwrap();
+        assert!(!guard);
+        assert!(wait.is_none());
+        let err = absent(Err(
+            GeectlError::new(ErrorKind::NotFound, "gone").with_status(410)
+        ))
+        .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(!err.may_have_applied());
+        for status in [None, Some(401), Some(407)] {
+            let mut meta_err = GeectlError::new(ErrorKind::AuthFailed, "bad credentials");
+            if let Some(status) = status {
+                meta_err = meta_err.with_status(status);
+            }
+            let err = absent(Err(meta_err)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AuthFailed);
+            assert!(!err.may_have_applied());
+        }
+        let (guard, wait) = absent(Err(
+            GeectlError::new(ErrorKind::AuthFailed, "forbidden").with_status(403)
+        ))
+        .unwrap();
+        assert!(!guard);
+        assert!(wait.is_none());
+        let err = absent(Err(GeectlError::new(ErrorKind::RateLimited, "throttled"))).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert!(!err.may_have_applied());
+        let (guard, wait) = absent(Err(GeectlError::new(ErrorKind::ServerError, "boom"))).unwrap();
+        assert!(!guard);
+        assert!(wait.is_none());
+    }
+
+    #[test]
+    fn undelete_project_non_ok_body_after_ambiguous_post_carries_may_have_applied() {
+        // A non-ok body still fails fast, but after an ambiguous
+        // POST its error keeps the may-have-applied signal: the
+        // earlier restore may have landed behind the 500.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn undelete_project_probe_404_retry_after_floors_the_repost() {
+        // A still-absent probe naming a wait floors the re-post
+        // by it: the 404 leg's signal is not swallowed.
+        let http = FakeHttp::new()
+            .with_get_signal_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Err((ErrorKind::NotFound, crate::error::RetryAfterSignal::Absent)),
+                    Err((
+                        ErrorKind::NotFound,
+                        crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(5)),
+                    )),
+                ],
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        assert!(
+            client
+                .undelete_project("test:factory", &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn undelete_project_absent_before_retry_after_floors_the_first_post() {
+        // A named wait on the absent-before read floors the
+        // first POST instead of posting sooner than asked.
+        let http = FakeHttp::new()
+            .with_get_error_retry_after_signal(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::NotFound,
+                crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(5)),
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        assert!(
+            client
+                .undelete_project("test:factory", &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn undelete_project_absent_before_unusable_retry_after_never_posts() {
+        // An unusable Retry-After on the absent-before read
+        // refuses the first POST: its unread wait could exceed
+        // any cadence, and nothing has posted yet.
+        let http = FakeHttp::new()
+            .with_get_error_retry_after_signal(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::NotFound,
+                crate::error::RetryAfterSignal::Unusable,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(
+            err.retry_after_signal(),
+            crate::error::RetryAfterSignal::Unusable
+        );
+        assert!(!err.may_have_applied());
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
