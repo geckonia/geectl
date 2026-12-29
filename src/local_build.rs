@@ -1636,36 +1636,6 @@ fn planned_identity_matches(
     }
 }
 
-/// Canonicalize `path`, falling back to the nearest existing
-/// ancestor when the path itself does not exist yet: the ancestor
-/// canonicalizes, the remainder re-appends with its `..`
-/// segments resolved lexically against the missing components
-/// they follow. A build-roots base under a fresh cache may not
-/// exist, and a bare `absolute()` would keep a `/tmp` symlink
-/// unresolved on macOS, breaking the containment comparison.
-fn canonicalize_or_absolute(path: &Path) -> PathBuf {
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return canonical;
-    }
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            let mut base = canonicalize_or_absolute(parent);
-            match path.components().next_back() {
-                Some(std::path::Component::Normal(name)) => base.join(name),
-                // A trailing `..` past a missing component pops
-                // that component; at the filesystem root it
-                // stays there.
-                Some(std::path::Component::ParentDir) => {
-                    base.pop();
-                    base
-                }
-                _ => base,
-            }
-        }
-        _ => std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
-    }
-}
-
 /// Whether the derived path `planned` under the lexical area base
 /// resolves to itself: the canonical components below the base
 /// are the planned spelling's. The area base itself may be a
@@ -1679,7 +1649,7 @@ fn canonicalize_or_absolute(path: &Path) -> PathBuf {
 fn derived_identity_matches(lexical_base: &Path, planned: &Path, canonical: &Path) -> bool {
     planned_identity_matches(
         lexical_base,
-        &canonicalize_or_absolute(lexical_base),
+        &crate::rpm::canonicalize_or_absolute(lexical_base),
         planned,
         canonical,
     )
@@ -1706,7 +1676,11 @@ fn check_derived_identity(
         Ok(meta) if meta.file_type().is_symlink()
     );
     if leaf_is_link
-        || !derived_identity_matches(lexical_base, planned, &canonicalize_or_absolute(planned))
+        || !derived_identity_matches(
+            lexical_base,
+            planned,
+            &crate::rpm::canonicalize_or_absolute(planned),
+        )
     {
         return Err(GeectlError::new(
             kind,
@@ -3345,7 +3319,7 @@ impl<'a> LocalBuild<'a> {
     }
 
     fn canonicalize_or_absolute(path: &Path) -> PathBuf {
-        canonicalize_or_absolute(path)
+        crate::rpm::canonicalize_or_absolute(path)
     }
 
     /// Read and parse the root marker. Missing marker: `None`.
@@ -37003,11 +36977,13 @@ exit 0
             let dir = TempDir::new();
             let base = fs::canonicalize(dir.path()).unwrap();
             assert_eq!(
-                canonicalize_or_absolute(&dir.path().join("nope").join("..").join("outside")),
+                crate::rpm::canonicalize_or_absolute(
+                    &dir.path().join("nope").join("..").join("outside")
+                ),
                 base.join("outside")
             );
             assert_eq!(
-                canonicalize_or_absolute(
+                crate::rpm::canonicalize_or_absolute(
                     &dir.path()
                         .join("a")
                         .join("b")
@@ -37018,9 +36994,35 @@ exit 0
                 base.join("outside")
             );
             assert_eq!(
-                canonicalize_or_absolute(&dir.path().join("nope").join("..")),
+                crate::rpm::canonicalize_or_absolute(&dir.path().join("nope").join("..")),
                 base
             );
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn canonicalize_or_absolute_judges_dangling_link_components_by_target() {
+            // A dangling intermediate link cannot canonicalize,
+            // but its target still names where the path leads:
+            // the remainder resolves through the link instead of
+            // keeping the planted spelling, so the identity gate
+            // sees the outside tree.
+            let dir = TempDir::new();
+            let base = fs::canonicalize(dir.path()).unwrap();
+            std::os::unix::fs::symlink(
+                dir.path().join("missing-outside"),
+                dir.path().join("escape"),
+            )
+            .unwrap();
+            assert_eq!(
+                crate::rpm::canonicalize_or_absolute(&dir.path().join("escape").join("child")),
+                base.join("missing-outside").join("child")
+            );
+            assert!(!derived_identity_matches(
+                dir.path(),
+                &dir.path().join("escape").join("child"),
+                &crate::rpm::canonicalize_or_absolute(&dir.path().join("escape").join("child")),
+            ));
         }
 
         #[test]

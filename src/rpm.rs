@@ -2990,43 +2990,86 @@ pub fn is_build_root(dir: &Path) -> Result<bool, GeectlError> {
     Ok(false)
 }
 
+/// The canonical form of `path`, or the nearest existing
+/// ancestor canonicalised with the remainder rejoined and its
+/// `..` segments resolved lexically. A symlink component is
+/// judged by its target even when the target does not exist
+/// yet — a dangling link still names where the path leads, so
+/// keeping its spelling would judge an outside tree as inside.
+/// Link cycles stop at a bounded depth and keep the lexical
+/// spelling, which no containment check then claims as inside
+/// a root it does not name.
+pub(crate) fn canonicalize_or_absolute(path: &Path) -> PathBuf {
+    fn resolve(path: &Path, depth: usize) -> PathBuf {
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            return canonical;
+        }
+        if depth > 40 {
+            return lexical_normalise_path(path);
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+            && let Ok(target) = std::fs::read_link(path)
+        {
+            let target = if target.is_absolute() {
+                target
+            } else {
+                path.parent()
+                    .map(|parent| parent.join(&target))
+                    .unwrap_or(target)
+            };
+            return resolve(&lexical_normalise_path(&target), depth + 1);
+        }
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                let mut base = resolve(parent, depth);
+                match path.components().next_back() {
+                    Some(std::path::Component::Normal(name)) => {
+                        let joined = base.join(name);
+                        // The appended component may itself be a
+                        // link the parent walk never named (a
+                        // `..` popped the missing component
+                        // before it): judge it by its target.
+                        if depth <= 40
+                            && std::fs::symlink_metadata(&joined)
+                                .is_ok_and(|meta| meta.file_type().is_symlink())
+                        {
+                            resolve(&joined, depth + 1)
+                        } else {
+                            joined
+                        }
+                    }
+                    // A trailing `..` past a missing component
+                    // pops that component; at the filesystem
+                    // root it stays there.
+                    Some(std::path::Component::ParentDir) => {
+                        base.pop();
+                        base
+                    }
+                    _ => base,
+                }
+            }
+            _ => std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+        }
+    }
+    resolve(path, 0)
+}
+
 /// True when the resolved RPMS directory sits inside the root
 /// tree the root scan covers, judging symlinks by their target:
 /// the nearest existing ancestor of the resolved path is
 /// canonicalised and the remaining components rejoined with
-/// their `..` segments resolved lexically, so a resolved path
-/// that links out of the root is external even when its name
-/// sits inside, the same root named through `..` components is
-/// still itself, and a `..` past a missing component cannot
-/// spell an external tree as an inside one.
+/// their `..` segments resolved lexically and any symlink
+/// component followed to its target, dangling included, so a
+/// resolved path that links out of the root is external even
+/// when its name sits inside, the same root named through `..`
+/// components is still itself, and a `..` past a missing
+/// component cannot spell an external tree as an inside one.
 fn resolved_inside_root(root: &Path, dir: &Path) -> bool {
     let Ok(canonical_root) = std::fs::canonicalize(root) else {
         return lexical_normalise_path(dir).starts_with(lexical_normalise_path(root));
     };
-    for ancestor in dir.ancestors() {
-        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
-            let Ok(remainder) = dir.strip_prefix(ancestor) else {
-                return false;
-            };
-            // Resolve the remainder against the canonical
-            // ancestor component by component, so the canonical
-            // prefix (a verbatim prefix on Windows) is carried
-            // through untouched.
-            let mut resolved = canonical;
-            for component in remainder.components() {
-                match component {
-                    std::path::Component::Normal(part) => resolved.push(part),
-                    std::path::Component::ParentDir => {
-                        resolved.pop();
-                    }
-                    std::path::Component::CurDir => {}
-                    _ => return false,
-                }
-            }
-            return resolved.starts_with(&canonical_root);
-        }
-    }
-    false
+    canonicalize_or_absolute(dir).starts_with(&canonical_root)
 }
 
 /// The directory to scan for a build root's RPMs: the resolved
@@ -5948,6 +5991,56 @@ mod tests {
                 .join(".build.packages")
                 .join("RPMS")
         ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolved_inside_root_judges_remainder_symlinks_by_target() {
+        // A symlink in the remainder past the nearest existing
+        // ancestor is judged by its target, dangling included:
+        // a link out of the root is external however it is
+        // spelled, and a link back inside stays inside.
+        let dir = test_dir();
+        let root = dir.join("root");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), root.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(root.join("sub"), root.join("inside")).unwrap();
+        std::os::unix::fs::symlink("../outside", root.join("relative")).unwrap();
+        for spelling in [
+            root.join("escape").join("RPMS"),
+            root.join("dangling").join("RPMS"),
+            root.join("relative").join("RPMS"),
+            root.join("nope").join("..").join("escape").join("RPMS"),
+            root.join("nope").join("..").join("dangling").join("RPMS"),
+        ] {
+            assert!(
+                !resolved_inside_root(&root, &spelling),
+                "{}",
+                spelling.display()
+            );
+        }
+        assert!(resolved_inside_root(
+            &root,
+            &root.join("inside").join("RPMS")
+        ));
+        assert!(resolved_inside_root(
+            &root,
+            &root.join("nope").join("..").join("inside").join("RPMS")
+        ));
+        // The same shapes through a BUILD_ROOT declaration: a
+        // dangling or escaping link names an external tree, so
+        // the root scan fallback must not claim it.
+        for name in ["escape", "dangling"] {
+            std::fs::write(
+                root.join(".build.log"),
+                format!("Using BUILD_ROOT={}/{name}\n", root.display()),
+            )
+            .unwrap();
+            assert!(rpmdir_of_or_root(&root).is_err(), "{name}");
+        }
     }
 
     #[test]
