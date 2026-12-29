@@ -7383,6 +7383,17 @@ impl<'a> GiteaClient<'a> {
                 // Auth failure: no cleanup probe (another
                 // credential presentation); leave project.
                 if created_target_project
+                    && (fork_err.status() == Some(401)
+                        || fork_err.kind() == crate::error::ErrorKind::AuthFailed)
+                    && let Some(target) = &target_project
+                {
+                    let context = format!(
+                        "{}; leaving the just-created test project {target} in place: authentication failed, cleanup not probed",
+                        fork_err.context
+                    );
+                    return Err(fork_err.with_context(context).with_may_have_applied());
+                }
+                if created_target_project
                     && fork_err.status() != Some(401)
                     && fork_err.kind() != crate::error::ErrorKind::AuthFailed
                     && let Some(target) = &target_project
