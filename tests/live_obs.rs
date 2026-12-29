@@ -8057,20 +8057,24 @@ fn live_service_state_missing_package_is_not_found() {
     );
 }
 
-/// Probe (P4): the project's own service state has no asserted
-/// expectation until observed — the outcome is printed for the run
-/// log, whatever it is. The probe uses the authed client: the
-/// project listing has no public route.
+/// The project's own service state on a fresh project: no service
+/// run recorded, so the state is none — the `_project` twin of
+/// `live_service_state_none_on_fresh_package`, through the authed
+/// listing route (the project listing has no public route).
 #[test]
-fn live_service_state_on_project_probe() {
+fn live_service_state_none_on_fresh_project() {
     let Some(base) = live_url() else {
         return;
     };
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    let outcome = authed.service_state(&source_project, "_project");
-    eprintln!("P4 probe: service_state on _project returned {outcome:?}");
+    assert_eq!(
+        authed
+            .service_state(&source_project, "_project")
+            .expect("read project service state on the live instance"),
+        None
+    );
 }
 
 /// The trigger batch live tests: the server-side trigger against the
