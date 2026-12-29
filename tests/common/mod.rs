@@ -30,13 +30,7 @@ pub fn git_hermetic() -> Command {
         "credential.helper=",
         "-c",
         "http.followRedirects=false",
-    ])
-    .env("GIT_CONFIG_NOSYSTEM", "1")
-    .env(
-        "GIT_CONFIG_GLOBAL",
-        if cfg!(windows) { "NUL" } else { "/dev/null" },
-    )
-    .env("GIT_TERMINAL_PROMPT", "0");
+    ]);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()
@@ -55,6 +49,14 @@ pub fn git_hermetic() -> Command {
     ] {
         cmd.env_remove(name);
     }
+    // Pins go after the removal loops: an ambient variable with
+    // one of these names would otherwise env_remove the pin.
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_TERMINAL_PROMPT", "0");
     cmd
 }
 
