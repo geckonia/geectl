@@ -87,7 +87,7 @@ same source the candidate side already reads.
    co-owned file judged from the cache stays undecided,
    fail-closed, until the consumer re-reads the merged cell.
    Storing identity at index build (a whole-repository fetch)
-   and a two-pass re-read leaf are both rejected for now.
+   and a two-pass re-read leaf are both rejected.
 4. **Digest algorithm is a stated precondition.**
    `RepoFile.digest` carries no algorithm tag and no group
    field on either side. Comparing candidate and survivor

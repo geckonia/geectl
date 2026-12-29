@@ -4173,7 +4173,7 @@ impl SourceValidator for StaleChangesValidator {
 /// differing bytes and unread (empty) spec content report
 /// skipped: no finding is claimed from an ambiguous copy.
 /// A guarded or duplicated Name: does not exempt a spec:
-/// the first tag is not proven to be the deciding one. A package proven to carry no
+/// the first tag is not shown to be the deciding one. A package proven to carry no
 /// rust build requirement is not judged here at all, malformed
 /// `_service` included.
 pub struct RustServiceValidator;
@@ -4218,7 +4218,7 @@ fn rust_service_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) 
         }
         let parsed = parse_spec(content);
         // The exemption keys on the deciding Name: a guarded
-        // or duplicated first Name is not proven to be the
+        // or duplicated first Name is not shown to be the
         // package that builds, so it cannot exempt the spec.
         if !deciding_tag_ambiguity(content).name.is_ambiguous()
             && parsed

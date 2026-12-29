@@ -1141,7 +1141,7 @@ fn text_has_credential_element(text: &str) -> bool {
 /// (percent, entity, escape, form `+` spacing — peeled by the
 /// shared [`crate::url::decode_name_spelling`], capped), carries
 /// a credential. A value still peelable past the cap is not
-/// proven benign and counts as carrying one; an unknown entity
+/// shown benign and counts as carrying one; an unknown entity
 /// fails closed through the unresolvable sentinel the peeling
 /// leaves behind.
 fn text_carries_credential(text: &str) -> bool {
@@ -1793,7 +1793,7 @@ fn redact_form_body(body: &str) -> BodyPreview {
 /// leaves joined carry a credential all suppress whole:
 /// `<body suppressed, N bytes>`. There is no raw-text scan:
 /// prose, YAML, header blocks, and malformed markup are not
-/// proven safe by spelling checks, so they do not print.
+/// shown safe by spelling checks, so they do not print.
 pub fn redact_body(body: &str) -> String {
     if body.trim().is_empty() {
         return String::new();
@@ -2825,7 +2825,7 @@ mod tests {
         assert!(redacted.contains("name=keep"), "{redacted}");
         // A benign value nested past the cap still redacts: past
         // the cap the layers are not peeled, so the value is not
-        // proven benign.
+        // shown benign.
         let mut nested = "hello%20world".to_string();
         for _ in 0..20 {
             nested = nested.replace('%', "%25");

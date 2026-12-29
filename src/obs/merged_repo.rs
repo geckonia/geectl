@@ -5729,7 +5729,7 @@ mod tests {
     }
     #[test]
     fn primary_row_retains_pkgid_binding_for_file_identity() {
-        // The bounded per-file identity read (#1541) binds a
+        // The bounded per-file identity read binds a
         // fetched survivor RPM to its snapshot row by the
         // primary checksum (type and pkgid value), the location
         // href it is fetched from, and the declared package

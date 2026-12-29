@@ -533,7 +533,7 @@ mod gitea_pin_tests {
 
     /// `obs` does not depend on `gitea`: no non-test line under
     /// `src/obs/` names `crate::gitea`, `super::gitea` or
-    /// `geectl::gitea` (#618), in any spelling —
+    /// `geectl::gitea`, in any spelling —
     /// a plain path, a grouped import, a path with whitespace
     /// between its parts, or one split across lines. The forward
     /// check reads its git side through `MaintainershipReader`,

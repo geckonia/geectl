@@ -931,7 +931,7 @@ impl SrPayload {
     pub(crate) fn action_xml_for_filer(&self, filer_login: Option<&str>) -> String {
         // `Update` renders no `<options>` element, except from the
         // filer's branch project for the target, where the explicit
-        // value blocks the server's cleanup backfill (#738).
+        // value blocks the server's cleanup backfill.
         let options = match self.source_update {
             SourceUpdate::Update if !self.is_filer_branch_source(filer_login) => String::new(),
             other => format!(
@@ -3684,7 +3684,7 @@ fn check_well_formed(xml: &str, required: &[&str]) -> Result<(), GeectlError> {
 /// The element paths a submit-request payload must carry, for
 /// [`check_well_formed`]. `<options>` is not one of them: `Update`
 /// renders no `<options>` element from a source that is not the
-/// filer's branch project for the target (#738).
+/// filer's branch project for the target.
 const SUBMIT_REQUIRED_PATHS: &[&str] = &[
     "request/action",
     "request/action/source",
@@ -4278,7 +4278,7 @@ struct RecordedDevelCheck<'a> {
     /// carries none.
     meta_mismatch_remediation: Option<String>,
     /// The remediation a git-index mismatch carries, when the
-    /// by-name Factory package is not proven to be the
+    /// by-name Factory package is not shown to be the
     /// intended one: the Factory-record check names the
     /// intended package, never a guessed
     /// `openSUSE:Factory/<devel-name>`. None names the read
@@ -11202,7 +11202,7 @@ mod tests {
         // target, so the server stores no value and keeps the
         // source — and an explicit
         // `<sourceupdate>update</sourceupdate>` would 403 for a
-        // filer who does not maintain the source package (#738).
+        // filer who does not maintain the source package.
         // The branch is still kept: the server updates it to the
         // accepted state instead of deleting it.
         let xml = payload().without_cleanup().to_xml();
@@ -11235,7 +11235,7 @@ mod tests {
         // which would delete the branch on accept — the exact
         // outcome `--without-cleanup` exists to prevent. The
         // explicit `update` blocks the backfill, and it is safe
-        // there: the filer maintains their own branch (#738).
+        // there: the filer maintains their own branch.
         let xml = branch_payload("home:alice:branches:devel:example", "devel:example")
             .to_xml_for_filer(Some("alice"));
         assert!(xml.contains("<options><sourceupdate>update</sourceupdate></options>"));
@@ -11299,7 +11299,7 @@ mod tests {
     fn validate_sr_xml_accepts_a_missing_sourceupdate() {
         // `Update` renders no `<options>` element from a source
         // that is not the filer's branch project for the target,
-        // so the validation must accept XML without one (#738).
+        // so the validation must accept XML without one.
         let xml = payload().without_cleanup().to_xml();
         assert!(!xml.contains("<sourceupdate>"));
         assert!(validate_sr_xml(&xml).is_ok());
@@ -12175,7 +12175,7 @@ mod tests {
         );
         // Well-formed SR XML without the options block is
         // accepted now: `Update` renders no `<options>` element
-        // from a non-branch source (#738).
+        // from a non-branch source.
         assert!(check_well_formed(
             "<request><action><source project=\"a\" package=\"b\" /><target project=\"c\" package=\"b\" /></action><description>x</description></request>",
             SUBMIT_REQUIRED_PATHS

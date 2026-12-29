@@ -75,11 +75,11 @@ pub fn is_patchinfo_project(project: &str) -> bool {
 /// `:Update`, `PTF:*`, `OBS_Maintained:*`, and the maintained
 /// shapes [`is_maintained_product`] names). Strict membership in
 /// the set of real devel projects is a server fact this shape
-/// does not claim (#1438). The Factory-record check only
+/// does not claim. The Factory-record check only
 /// runs for plausible devel targets: for any other target the
 /// Factory record cannot name it, so refusing on the record
 /// would name a change-devel command that records a non-devel
-/// project as the devel and corrupts the devel record (see #753).
+/// project as the devel and corrupts the devel record.
 pub fn is_plausible_devel_target(project: &str) -> bool {
     !is_home_project(project)
         && !project.starts_with("branches:")

@@ -81,7 +81,7 @@ use crate::url::{normalize_authority, sanitize_url_for_error, url_has_credential
 /// The most component projects one release composition may
 /// name, the Leap project itself included. The live shape
 /// is three; a composition naming more is a shape this read
-/// has not proven and fails closed instead of enumerating
+/// has not validated and fails closed instead of enumerating
 /// an unbounded project list.
 const MAX_COMPONENTS: usize = 8;
 
@@ -376,7 +376,7 @@ impl<'a> LeapMaintenanceClient<'a> {
             // symlinked blob, a kind/mode mismatch, or a
             // format drift to the unpadded git spelling
             // (`40000`, `644`) — is a shape this read has
-            // not proven and refuses loudly rather than
+            // not validated and refuses loudly rather than
             // guessing the mapping.
             let expected_mode = match entry.entry_type.as_str() {
                 "commit" => "160000",
