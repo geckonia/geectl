@@ -23,6 +23,12 @@ pub use crate::document::{DirectiveLine, TagLine, parse_directive_line, parse_ta
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpecInfo {
     pub name: Option<String>,
+    /// Whether the first `Name:` tag stands inside a
+    /// conditional: the spec builds whichever branch holds,
+    /// so `name` is one branch's spelling, never a definite
+    /// built package — a judge of built names reports the
+    /// set unjudged instead of refusing the other branch.
+    pub name_conditional: bool,
     pub version: Option<String>,
     /// The full remainder of the `Version:` line the version came
     /// from, for the version-tag rule: rpm rejects a multi-token
@@ -59,20 +65,30 @@ pub struct SpecInfo {
     /// Whether the spec carries a `%check` section.
     pub has_check: bool,
     /// Full subpackage names (the main package name included only
-    /// when a bare `%package` names it; see [`parse_spec`]).
+    /// when a bare `%package` names it; see [`parse_spec`]). A
+    /// `%package -n` name spelling the `%name` macro carries it
+    /// expanded as the macro stands at the declaration; a
+    /// redefinition the literal model cannot judge (conditional,
+    /// `%undefine`, an included file) leaves the name
+    /// macro-bearing, so a consumer reports it unjudged instead
+    /// of substituting the original `Name:` tag.
     pub subpackages: Vec<String>,
     /// `Source:` values and `%sourcelist` entries, in order.
     pub sources: Vec<String>,
     /// `Patch:` values and `%patchlist` entries, in order.
     pub patches: Vec<String>,
-    /// `Requires:` values (any qualifier), in order.
+    /// `Requires:` values (any qualifier), in order, with the
+    /// `%name` macro expanded as it stands where each value
+    /// is read; an unjudged redefinition leaves the value
+    /// macro-bearing.
     pub requires: Vec<String>,
     /// Whether each `Requires:` value sits inside a `%if` /
     /// `%ifarch` / `%ifnarch` / `%ifos` / `%ifnos` block, in the
     /// same order as `requires`: the condition is not evaluated
     /// (see [`parse_spec`]).
     pub requires_conditional: Vec<bool>,
-    /// `Provides:` values, in order.
+    /// `Provides:` values, in order, `%name` expanded as in
+    /// `requires`.
     pub provides: Vec<String>,
     /// `BuildRequires:` values, in order.
     pub build_requires: Vec<String>,
@@ -234,6 +250,12 @@ pub fn parse_spec(text: &str) -> SpecInfo {
     let mut info = SpecInfo::default();
     let mut seen_subpackages: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_name = false;
+    // The `%name` macro as it stands at each point: the
+    // `Name:` tag sets it, a `%define`/`%global name` after
+    // the tag redefines it for later `%package -n` lines,
+    // and a redefinition the literal model cannot judge
+    // makes it unknown, never the original tag by default.
+    let mut name_macro = NameMacro::Unset;
     let mut seen_version = false;
     let mut seen_license = false;
     // The document model owns the context — section,
@@ -270,7 +292,7 @@ pub fn parse_spec(text: &str) -> SpecInfo {
                 SectionKind::Package => {
                     let args: Vec<&str> = section.args.split_whitespace().collect();
                     let main = info.name.clone().unwrap_or_default();
-                    if let Some(sub) = subpackage_name(&main, &args)
+                    if let Some(sub) = subpackage_name(&main, &args, &name_macro)
                         && seen_subpackages.insert(sub.clone())
                     {
                         info.subpackages.push(sub);
@@ -279,6 +301,26 @@ pub fn parse_spec(text: &str) -> SpecInfo {
                 _ => {}
             }
             continue;
+        }
+        // A parser directive that can move the `%name` macro:
+        // rpm evaluates these before section parsing, so one
+        // inside a list or a later section still counts for
+        // the `%package` lines after it.
+        if let crate::document::LineKind::ParserDirective(parser) = &spec_line.kind {
+            name_macro.apply_parser_directive(parser.kind, line, spec_line.conditional_depth() > 0);
+            continue;
+        }
+        // An inline spelling that defines `name` where it
+        // stands — a brace definition, or an `%{expand:}`
+        // carrying one — moves the macro like a plain
+        // definition line; the value is not judged here, so
+        // the macro goes unknown, never definite under the
+        // original tag.
+        // Comment lines included: rpm expands macros in
+        // comments, so a commented-out redefinition still
+        // executes — only `%dnl` makes it inert.
+        if line_may_define_name_inline(line) {
+            name_macro = NameMacro::Unknown;
         }
         // `%sourcelist` / `%patchlist` entries name files one
         // per line. Conditional and parser directives inside
@@ -330,10 +372,17 @@ pub fn parse_spec(text: &str) -> SpecInfo {
         {
             continue;
         }
-        if !seen_name && let Some(value) = tag_value(line, "Name") {
-            seen_name = true;
-            if !value.is_empty() {
-                info.name = Some(value.to_string());
+        if let Some(value) = tag_value(line, "Name") {
+            // Every preamble `Name:` sets the `%name` macro,
+            // a subpackage preamble's included; only the
+            // first is the main package name.
+            name_macro.apply_name_tag(value, spec_line.conditional_depth() > 0);
+            if !seen_name {
+                seen_name = true;
+                info.name_conditional = spec_line.conditional_depth() > 0;
+                if !value.is_empty() {
+                    info.name = Some(value.to_string());
+                }
             }
         }
         if !seen_version && let Some(rest) = version_line_value(line) {
@@ -381,7 +430,7 @@ pub fn parse_spec(text: &str) -> SpecInfo {
             }
         }
         if let Some(value) = tag_value(line, "Provides") {
-            info.provides.push(value.to_string());
+            info.provides.push(name_macro.expand(value));
         }
         // Bare, numbered, and macro-numbered definitions all
         // reference their file, through the one definition-shape
@@ -395,7 +444,7 @@ pub fn parse_spec(text: &str) -> SpecInfo {
             info.patches.push(definition.value.to_string());
         }
         if let Some(value) = requires_value(line, "Requires") {
-            info.requires.push(value.to_string());
+            info.requires.push(name_macro.expand(value));
             info.requires_conditional
                 .push(spec_line.conditional_depth() > 0);
         }
@@ -413,16 +462,17 @@ impl SpecInfo {
     /// the lists concatenate, `Requires:` with its
     /// `requires_conditional` flags, subpackages deduplicated;
     /// the other spec's own `Name:` joins `other_names`, since
-    /// it builds its own main package. Name-macros in the
-    /// merged values are NOT re-expanded here: a caller merging
-    /// specs with different names pins each spec's `%{name}` /
-    /// `%name` with its own name first.
+    /// it builds its own main package. Subpackage names and
+    /// `Requires:`/`Provides:` values arrive already
+    /// expanded with each spec's own `%name` macro at their
+    /// read positions, so the union needs no re-expansion.
     pub fn merge(&mut self, other: SpecInfo) {
         // The other spec's name fills a missing `Name:` or joins
         // `other_names` below, never both.
         let mut other_name = other.name;
         if self.name.is_none() {
             self.name = other_name.take();
+            self.name_conditional = other.name_conditional;
         }
         if self.version.is_none() {
             self.version = other.version;
@@ -3531,32 +3581,209 @@ fn requires_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     if value.is_empty() { None } else { Some(value) }
 }
 
+/// The `%name` macro's standing while [`parse_spec`] walks
+/// the spec: unset before any `Name:` tag or definition,
+/// known while its value is one literal token, and unknown
+/// once a redefinition the literal model cannot judge could
+/// have moved it — a conditional definition, an
+/// `%undefine`, an `%include`/`%load` whose contents may
+/// define it, an option-carrying definition, or a body that
+/// is empty, multi-token, or continued. A known value may
+/// still carry other macros (`%global name %{nil}bar`):
+/// expansion then leaves a macro-bearing name, which a
+/// consumer reports unjudged.
+enum NameMacro {
+    Unset,
+    Known(String),
+    Unknown,
+}
+
+impl NameMacro {
+    fn apply_name_tag(&mut self, value: &str, conditional: bool) {
+        *self = if conditional || value.is_empty() || value.split_whitespace().count() != 1 {
+            NameMacro::Unknown
+        } else {
+            NameMacro::Known(value.to_string())
+        };
+    }
+
+    fn apply_parser_directive(&mut self, kind: ParserDirectiveKind, line: &str, conditional: bool) {
+        match kind {
+            ParserDirectiveKind::Define | ParserDirectiveKind::Global => {
+                match parse_macro_definition(line) {
+                    Some(definition) if definition.name == "name" => {
+                        let body = definition.body;
+                        *self = if conditional
+                            || body.is_empty()
+                            || body.split_whitespace().count() != 1
+                            || body.ends_with('\\')
+                        {
+                            NameMacro::Unknown
+                        } else {
+                            NameMacro::Known(body.to_string())
+                        };
+                    }
+                    Some(definition) => {
+                        // A definition whose body redefines
+                        // `name` when invoked: whether and
+                        // where it runs is not judged, so the
+                        // macro is unknown from here, never
+                        // definite under the original tag.
+                        if line_may_define_name_inline(definition.body) {
+                            *self = NameMacro::Unknown;
+                        }
+                    }
+                    // A definition this reader cannot parse
+                    // may define `name` under a spelling it
+                    // does not judge.
+                    None => *self = NameMacro::Unknown,
+                }
+            }
+            ParserDirectiveKind::Undefine => {
+                if parse_macro_undefinition(line).is_none_or(|name| name == "name") {
+                    *self = NameMacro::Unknown;
+                }
+            }
+            ParserDirectiveKind::Include | ParserDirectiveKind::Load => {
+                *self = NameMacro::Unknown;
+            }
+            ParserDirectiveKind::Bcond
+            | ParserDirectiveKind::BcondWith
+            | ParserDirectiveKind::BcondWithout
+            | ParserDirectiveKind::Dnl => {}
+        }
+    }
+
+    /// Expand the `%name` macro in one `-n` spelling as it
+    /// stands now; unset or unknown leaves the spelling
+    /// macro-bearing for the consumer to report unjudged.
+    fn expand(&self, text: &str) -> String {
+        match self {
+            NameMacro::Known(name) => expand_name_macro(text, name),
+            NameMacro::Unset | NameMacro::Unknown => text.to_string(),
+        }
+    }
+}
+
+/// Whether `text` carries an inline spelling that defines
+/// or undefines the `name` macro where it stands or when
+/// invoked: a brace definition (`%{global:name ...}`) or a
+/// plain definition spelling inside a macro body or an
+/// `%{expand:}`. The value is never judged here — a hit
+/// makes the macro unknown, so a later declaration is
+/// reported unjudged instead of definite.
+fn line_may_define_name_inline(text: &str) -> bool {
+    // A definition keyword, its separator (any run of
+    // space/tab, a brace colon included), an optional
+    // `-e`/`-g` option run on `%define`, then the macro
+    // name `name` at a word boundary.
+    for keyword in [
+        "%define",
+        "%global",
+        "%undefine",
+        "%{define",
+        "%{global",
+        "%{undefine",
+    ] {
+        let mut rest = text;
+        while let Some(at) = rest.find(keyword) {
+            // The separator: whitespace, or the brace
+            // form's colon (`%{global:name ...}` carries
+            // the keyword after `%{`).
+            let tail = rest[at + keyword.len()..].trim_start_matches([' ', '\t', ':']);
+            let tail = match tail.strip_prefix('-') {
+                Some(options) => {
+                    let run = options
+                        .find(|c: char| c != 'e' && c != 'g')
+                        .unwrap_or(options.len());
+                    if run == 0 {
+                        tail
+                    } else {
+                        options[run..].trim_start_matches([' ', '\t'])
+                    }
+                }
+                None => tail,
+            };
+            if let Some(after) = tail.strip_prefix("name")
+                && !after
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_')
+            {
+                return true;
+            }
+            rest = &rest[at + keyword.len()..];
+        }
+    }
+    false
+}
+
+/// Expand the name macro in one subpackage spelling:
+/// `%{name}` anywhere, and bare `%name` only where the
+/// macro name ends there — `%namefoo` and `%name_devel`
+/// are other macros and stay literal, so the caller's
+/// remaining-`%` check reads them unjudged. One pass: a
+/// value carrying `%{name}` itself is not rescanned.
+fn expand_name_macro(text: &str, name: &str) -> String {
+    let mut expanded = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('%') {
+        expanded.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if let Some(after) = tail.strip_prefix("%%") {
+            // An escaped percent: the name after it is
+            // literal text, never the macro.
+            expanded.push_str("%%");
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("%{name}") {
+            expanded.push_str(name);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("%name").filter(|after| {
+            !after
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_')
+        }) {
+            expanded.push_str(name);
+            rest = after;
+        } else {
+            expanded.push('%');
+            rest = &tail[1..];
+        }
+    }
+    expanded.push_str(rest);
+    expanded
+}
+
 /// The subpackage a `%package` line names: `-n <name>` is the full
-/// name, a bare argument is `<main>-<arg>`, no argument is the main
-/// package itself. Only the `-n` form names a subpackage by flag:
-/// `-f <file>` names the file list, so its value is skipped, never
-/// read as a name (`%package -f foo.lang devel` is `devel`, not
-/// `foo.lang`). `None` when the line carries only flags and no
+/// name, with the `%name` macro expanded as it stands at the
+/// declaration; a bare argument is `<main>-<arg>`, naming off the
+/// main package whatever the macro now holds; no argument is the
+/// main package itself. Only the `-n` form names a subpackage by
+/// flag: `-f <file>` names the file list, so its value is skipped,
+/// never read as a name (`%package -f foo.lang devel` is `devel`,
+/// not `foo.lang`). `None` when the line carries only flags and no
 /// name (a bare `%package` before `Name:` is known).
-fn subpackage_name(main: &str, args: &[&str]) -> Option<String> {
+fn subpackage_name(main: &str, args: &[&str], name_macro: &NameMacro) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
         if arg == "-n" {
-            return args.get(i + 1).map(|name| (*name).to_string());
+            return args.get(i + 1).map(|name| name_macro.expand(name));
         }
         if arg == "-f" {
             i += 2;
             continue;
         }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
+        // Any other argument is the suffix form, a joined
+        // flag spelling included: rpm reads
+        // `%package -nfoo` as the suffix `-nfoo`, building
+        // `<main>--nfoo`, never as the `-n` flag.
+
         if main.is_empty() {
             return None;
         }
-        return Some(format!("{main}-{arg}"));
+        return Some(format!("{main}-{}", name_macro.expand(arg)));
     }
     if main.is_empty() {
         None
@@ -5295,6 +5522,111 @@ mod tests {
         assert_eq!(info.subpackages, ["foo"]);
         let info = parse_spec("Name: foo\n%package -n foo-doc\nSummary: docs\n");
         assert_eq!(info.subpackages, ["foo-doc"]);
+    }
+
+    #[test]
+    fn parse_spec_expands_name_macro_at_package_declaration() {
+        // The `%name` macro is whatever stands when the
+        // `%package` line is read: a redefinition between the
+        // `Name:` tag and the declaration changes the built
+        // name, a later one does not reach back, and the
+        // suffix form still names off the main package.
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\n%package -n %{name}-doc\nSummary: doc\n%global name bar\n%package -n %{name}-devel\nSummary: devel\n%package tools\nSummary: tools\n%changelog\n",
+        );
+        assert_eq!(info.name.as_deref(), Some("foo"));
+        assert_eq!(info.subpackages, ["foo-doc", "bar-devel", "foo-tools"]);
+        // `%define` and the bare spelling resolve the same way.
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\n%define name bar\n%package -n %name-devel\nSummary: devel\n%changelog\n",
+        );
+        assert_eq!(info.subpackages, ["bar-devel"]);
+        // A definition before the tag is overwritten by it.
+        let info = parse_spec(
+            "%global name bar\nName: foo\nVersion: 1.0\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+        );
+        assert_eq!(info.subpackages, ["foo-devel"]);
+    }
+
+    #[test]
+    fn parse_spec_unjudged_name_macro_stays_macro_bearing() {
+        // A redefinition the literal model cannot judge — a
+        // conditional one, an `%undefine`, an included file
+        // that may define it — leaves the declaration
+        // macro-bearing, so a consumer reports it unjudged
+        // instead of substituting the original tag.
+        for spec in [
+            "Name: foo\nVersion: 1.0\n%if 0\n%global name bar\n%endif\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+            "Name: foo\nVersion: 1.0\n%undefine name\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+            "Name: foo\nVersion: 1.0\n%include macros.inc\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+            "Name: foo\nVersion: 1.0\n%global name %{nil}bar\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+        ] {
+            let info = parse_spec(spec);
+            assert_eq!(info.subpackages.len(), 1, "{spec}");
+            assert!(
+                info.subpackages[0].contains('%'),
+                "{spec}: {:?}",
+                info.subpackages
+            );
+        }
+    }
+
+    #[test]
+    fn parse_spec_expands_name_macro_in_requires_and_provides_at_read_position() {
+        // Dep values expand the macro as it stands where
+        // they are read, like `%package -n` names: a
+        // redefinition before them renames the dep, and an
+        // unjudged redefinition leaves it macro-bearing.
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\n%global name bar\nRequires: %{name}-devel\nProvides: %name-tools = 1.0\n%changelog\n",
+        );
+        assert_eq!(info.requires, ["bar-devel"]);
+        assert_eq!(info.provides, ["bar-tools = 1.0"]);
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\n%if 0\n%global name bar\n%endif\nRequires: %{name}-devel\n%changelog\n",
+        );
+        assert_eq!(info.requires, ["%{name}-devel"]);
+    }
+
+    #[test]
+    fn parse_spec_indirect_name_redefinition_stays_macro_bearing() {
+        // A definition whose body redefines `name` when
+        // invoked, and a brace/expand spelling defining it
+        // inline, leave later declarations unjudged instead
+        // of definite under the original tag.
+        for spec in [
+            "Name: foo\nVersion: 1.0\n%define rename %global name bar\n%rename\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+            "Name: foo\nVersion: 1.0\n%{expand:%global name bar}\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+            "Name: foo\nVersion: 1.0\n%{global:name bar}\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+            "Name: foo\nVersion: 1.0\n%{expand:%global  name bar}\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+            "Name: foo\nVersion: 1.0\n%{global: name bar}\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+        ] {
+            let info = parse_spec(spec);
+            assert_eq!(info.subpackages, ["%{name}-devel"], "{spec}");
+        }
+        // The joined flag spelling is a suffix argument to
+        // rpm, not the `-n` flag.
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\n%package -n%{name}-devel\nSummary: devel\n%changelog\n",
+        );
+        assert_eq!(info.subpackages, ["foo--nfoo-devel"]);
+        // A comment mentioning a redefinition still
+        // executes in rpm, so it leaves the declaration
+        // unjudged; an escaped percent names no macro.
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\n# %global name bar\nRequires: %%name-tools\n%package -n %{name}-devel\nSummary: devel\n%changelog\n",
+        );
+        assert_eq!(info.subpackages, ["%{name}-devel"]);
+        assert_eq!(info.requires, ["%%name-tools"]);
+    }
+
+    #[test]
+    fn parse_spec_marks_a_conditional_main_name() {
+        let info = parse_spec("%if 0%{?with_bar}\nName: bar\n%else\nName: foo\n%endif\n");
+        assert_eq!(info.name.as_deref(), Some("bar"));
+        assert!(info.name_conditional);
+        let info = parse_spec("Name: foo\n%if 0\nName: bar\n%endif\n");
+        assert!(!info.name_conditional);
     }
 
     #[test]
