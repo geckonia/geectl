@@ -7141,9 +7141,16 @@ impl<'a> SrFiling<'a> {
         } else {
             (None, None)
         };
+        let target_kind = target_kind_for(&payload.target_project);
         let ctx = ValidationCtx {
-            target_kind: Some(target_kind_for(&payload.target_project)),
-            target_package: Some(&payload.target_package),
+            target_kind: Some(target_kind),
+            // The filing package is the source identity, named
+            // only on a Factory filing: an intermediate hop may
+            // legitimately carry a renamed or several specs
+            // under another stem, so it names none and the
+            // name-target rule reports skipped.
+            target_package: (target_kind == TargetKind::Tumbleweed)
+                .then_some(payload.source_package.as_str()),
             downloader: downloader_vertical
                 .as_ref()
                 .map(|v| v.submission_downloader()),
@@ -7153,13 +7160,11 @@ impl<'a> SrFiling<'a> {
             // submission allowlist judges only a Factory
             // target; a devel filing may carry server-side
             // services.
-            service_policy: Some(
-                if target_kind_for(&payload.target_project) == TargetKind::Tumbleweed {
-                    ServicePolicy::submission(ServiceListingKind::Obs)
-                } else {
-                    ServicePolicy::listing_only(ServiceListingKind::Obs)
-                },
-            ),
+            service_policy: Some(if target_kind == TargetKind::Tumbleweed {
+                ServicePolicy::submission(ServiceListingKind::Obs)
+            } else {
+                ServicePolicy::listing_only(ServiceListingKind::Obs)
+            }),
             ..ValidationCtx::default()
         };
         let (mut errors, mut warnings) =
