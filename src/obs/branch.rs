@@ -9670,10 +9670,10 @@ mod tests {
                 )
                 .is_ok()
         );
-        // The two meta GETs plus the guard re-read of the
-        // target meta: no _link existence check for a
-        // shadowed package.
-        assert_eq!(http.get_calls().len(), 3);
+        // The maintained-product lookup, the two meta GETs,
+        // and the guard re-read of the target meta: no _link
+        // existence check for a shadowed package.
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(
             http.put_calls()[0].1,
             "<package name=\"test-pkgA\" project=\"test:target\"><title>Test</title><description>A test package</description></package>"
@@ -12342,6 +12342,7 @@ mod tests {
         let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
         let fresh = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Concurrent</title><description>A test package</description></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get_sequence(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 &[meta, fresh, fresh],
@@ -12384,6 +12385,7 @@ mod tests {
             "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title></package>";
         let fresh = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><devel project=\"other:devel\"/></package>";
         let http = FakeHttp::new()
+            .with_maintenance_search_empty("test:factory")
             .with_get_sequence(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 &[meta, fresh],
