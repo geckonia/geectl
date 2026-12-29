@@ -2573,7 +2573,8 @@ fn judged_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, GeectlError
 
 /// The RPMs under a directory, recursively: `*.rpm` except
 /// debuginfo, debugsource, and source RPMs, as the script filters
-/// them. Sorted, so the audit order is stable.
+/// them. The extension and the exclusions judge
+/// case-insensitively. Sorted, so the audit order is stable.
 ///
 /// The listing is complete or it is an error: a directory that
 /// cannot be listed, an entry that cannot be read, a symlinked
@@ -2603,7 +2604,7 @@ pub fn rpms_in_dir(dir: &Path) -> Result<Vec<PathBuf>, GeectlError> {
                 ))
             })?;
             let name = entry.file_name();
-            let name = name.to_string_lossy();
+            let name = name.to_string_lossy().to_ascii_lowercase();
             let is_rpm = name.ends_with(".rpm")
                 && !name.contains("debuginfo")
                 && !name.contains("debugsource")
@@ -2643,16 +2644,25 @@ pub fn rpms_in_dir(dir: &Path) -> Result<Vec<PathBuf>, GeectlError> {
 
 /// The directory holding a build root's built RPMs: the `.build.log`
 /// `BUILD_ROOT` when the log names one, the `.mount` tree for a
-/// kvm root, else the root's own `.build.packages/RPMS`. A log
-/// that exists but cannot be read whole is an error, never the
-/// fallback directory: the log may name a different
-/// `BUILD_ROOT`, and auditing the fallback would judge a partial
-/// set as the whole. A dangling `.build.log`, `img`, or `.mount`
-/// symlink is the same error, never an absent marker: each
-/// decides which tree holds the RPMs, so an unjudgeable marker
-/// leaves the choice unjudged. The log reads lossily, so a
-/// non-UTF-8 build log still yields its `BUILD_ROOT` line.
+/// kvm root, else the root's own `.build.packages/RPMS`. Only an
+/// anchored `Using BUILD_ROOT=` line declares the root; a mention
+/// inside another line does not. The declaration must be one
+/// non-empty path with no whitespace or control characters, and
+/// repeated declarations must agree: a malformed or ambiguous
+/// declaration is an error, never a verbatim path or a first-wins
+/// pick. The scan reads at most the first mebibyte of the log: a
+/// declaration inside that bound decides however long the log
+/// runs after it, and a log with no declaration inside the bound
+/// is an error rather than the fallback directory, because the
+/// declaration may sit past the bound. A log that exists but
+/// cannot be read is the same error. A dangling `.build.log`,
+/// `img`, or `.mount` symlink is an error, never an absent
+/// marker: each decides which tree holds the RPMs, so an
+/// unjudgeable marker leaves the choice unjudged. The log reads
+/// lossily, so a non-UTF-8 build log still yields its
+/// `BUILD_ROOT` line.
 pub fn rpmdir_of(root: &Path) -> Result<PathBuf, GeectlError> {
+    const BUILD_LOG_SCAN_BYTES: u64 = 1024 * 1024;
     let log_path = root.join(".build.log");
     if let Some(meta) = judged_metadata(&log_path)? {
         if !meta.is_file() {
@@ -2661,20 +2671,80 @@ pub fn rpmdir_of(root: &Path) -> Result<PathBuf, GeectlError> {
                 log_path.display()
             )));
         }
-        let bytes = std::fs::read(&log_path).map_err(|e| {
+        let mut file = File::open(&log_path).map_err(|e| {
             internal(format!(
                 "cannot read build log {}: {e}; the RPM listing is unjudged",
                 log_path.display()
             ))
         })?;
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(BUILD_LOG_SCAN_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                internal(format!(
+                    "cannot read build log {}: {e}; the RPM listing is unjudged",
+                    log_path.display()
+                ))
+            })?;
+        let truncated = bytes.len() as u64 > BUILD_LOG_SCAN_BYTES;
+        if truncated {
+            bytes.truncate(BUILD_LOG_SCAN_BYTES as usize);
+        }
         let log = String::from_utf8_lossy(&bytes);
-        for line in log.lines() {
-            if let Some(rest) = line.split_once("Using BUILD_ROOT=") {
-                let build_root = rest.1;
-                return Ok(PathBuf::from(build_root)
-                    .join(".build.packages")
-                    .join("RPMS"));
+        let mut lines: Vec<&str> = log.lines().collect();
+        if truncated && !log.ends_with('\n') {
+            // The last line is cut by the scan bound: an anchored
+            // declaration there is incomplete and unjudged, any
+            // other partial line carries no declaration.
+            if let Some(partial) = lines.pop()
+                && partial.starts_with("Using BUILD_ROOT=")
+            {
+                return Err(invalid(format!(
+                    "{}: BUILD_ROOT declaration runs past the {BUILD_LOG_SCAN_BYTES}-byte \
+                     build-log scan bound; the RPM listing is unjudged",
+                    log_path.display()
+                )));
             }
+        }
+        let mut build_root: Option<&str> = None;
+        for line in lines {
+            let Some(value) = line.strip_prefix("Using BUILD_ROOT=") else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty()
+                || value
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control())
+            {
+                return Err(invalid(format!(
+                    "{}: malformed BUILD_ROOT declaration; the RPM listing is unjudged",
+                    log_path.display()
+                )));
+            }
+            match build_root {
+                None => build_root = Some(value),
+                Some(existing) if existing != value => {
+                    return Err(invalid(format!(
+                        "{}: ambiguous BUILD_ROOT declarations; the RPM listing is unjudged",
+                        log_path.display()
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if let Some(build_root) = build_root {
+            return Ok(PathBuf::from(build_root)
+                .join(".build.packages")
+                .join("RPMS"));
+        }
+        if truncated {
+            return Err(invalid(format!(
+                "{}: build log runs past the {BUILD_LOG_SCAN_BYTES}-byte scan bound \
+                 with no BUILD_ROOT declaration inside it; the RPM listing is unjudged",
+                log_path.display()
+            )));
         }
     }
     let img = judged_metadata(&root.join("img"))?;
@@ -2699,24 +2769,55 @@ pub fn is_build_root(dir: &Path) -> Result<bool, GeectlError> {
     Ok(false)
 }
 
+/// True when the resolved RPMS directory sits inside the root
+/// tree the root scan covers, judging symlinks by their target:
+/// the nearest existing ancestor of the resolved path is
+/// canonicalised and the remaining components rejoined, so a
+/// resolved path that links out of the root is external even
+/// when its name sits inside, and the same root named through
+/// `..` components is still itself.
+fn resolved_inside_root(root: &Path, dir: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return dir.starts_with(root);
+    };
+    for ancestor in dir.ancestors() {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let Ok(remainder) = dir.strip_prefix(ancestor) else {
+                return false;
+            };
+            return canonical.join(remainder).starts_with(&root);
+        }
+    }
+    false
+}
+
 /// The directory to scan for a build root's RPMs: the resolved
 /// RPMS dir when it is a directory holding RPMs, else the root
-/// itself. An osc chroot root keeps its RPMs under
-/// `home/abuild/rpmbuild/RPMS`, which the resolved dir does not
-/// name, so scanning the root is what the replaced script's `find`
-/// did. An empty resolved dir falls back the same way: a root
-/// reused across build methods can hold its RPMs elsewhere while
-/// the resolved dir sits empty. Only a judged absent or not-a-directory resolved path falls
-/// back: a dangling symlink at the resolved path, a stat failure
-/// on it, and a listing that cannot be read whole are errors,
-/// never the fallback — falling back would audit a different,
-/// partial set as if it were whole, and an external `BUILD_ROOT`
-/// tree is not inside the root scan at all.
+/// itself when the resolved dir sits inside the root. An osc
+/// chroot root keeps its RPMs under `home/abuild/rpmbuild/RPMS`,
+/// which the resolved dir does not name, so scanning the root is
+/// what the replaced script's `find` did. An empty resolved dir
+/// inside the root falls back the same way: a root reused across
+/// build methods can hold its RPMs elsewhere while the resolved
+/// dir sits empty. An external resolved dir — an external
+/// `BUILD_ROOT` tree, or a resolved path linking out of the
+/// root — that is absent, not a directory, or empty is an
+/// error, never the fallback: the root scan cannot see the
+/// external tree, so falling back would audit a stale root
+/// subset as the whole. A dangling symlink at the resolved
+/// path, a stat failure on it, and a listing that cannot be
+/// read whole are errors the same way.
 pub fn rpmdir_of_or_root(root: &Path) -> Result<PathBuf, GeectlError> {
     let dir = rpmdir_of(root)?;
     match judged_metadata(&dir)? {
         Some(meta) if meta.is_dir() && !rpms_in_dir(&dir)?.is_empty() => Ok(dir),
-        _ => Ok(root.to_path_buf()),
+        _ if resolved_inside_root(root, &dir) => Ok(root.to_path_buf()),
+        _ => Err(invalid(format!(
+            "{}: resolved RPMS directory outside {} is absent, not a directory, \
+             or empty; the RPM listing is unjudged",
+            dir.display(),
+            root.display()
+        ))),
     }
 }
 
@@ -4796,12 +4897,23 @@ mod tests {
             "libfoo1-debugsource-1.0.x86_64.rpm",
             "libfoo1-1.0.src.rpm",
             "libfoo1-1.0.nosrc.rpm",
+            // The extension and the exclusions judge
+            // case-insensitively: an uppercase RPM is listed,
+            // uppercase debug/source RPMs stay excluded.
+            "libbar1-1.0.x86_64.RPM",
+            "libbar1-DEBUGINFO-1.0.x86_64.RPM",
+            "libbar1-DEBUGSOURCE-1.0.x86_64.RPM",
+            "libbar1-1.0.SRC.RPM",
+            "libbar1-1.0.NOSRC.RPM",
         ] {
             std::fs::write(rpms.join(name), b"x").unwrap();
         }
         assert_eq!(
             rpms_in_dir(&rpms).unwrap(),
-            vec![rpms.join("libfoo1-1.0.x86_64.rpm")]
+            vec![
+                rpms.join("libbar1-1.0.x86_64.RPM"),
+                rpms.join("libfoo1-1.0.x86_64.rpm"),
+            ]
         );
     }
 
@@ -5079,6 +5191,84 @@ mod tests {
     }
 
     #[test]
+    fn rpmdir_of_judges_only_anchored_build_root_lines() {
+        // A mention of the marker inside another line is not a
+        // declaration: the anchored line decides.
+        let dir = test_dir();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".build.log"),
+            "echo Using BUILD_ROOT=/wrong\nUsing BUILD_ROOT=/srv/roots/right\n",
+        )
+        .unwrap();
+        assert_eq!(
+            rpmdir_of(&root).unwrap(),
+            PathBuf::from("/srv/roots/right/.build.packages/RPMS")
+        );
+        // Malformed and ambiguous anchored declarations are
+        // unjudged, never a verbatim path or a first-wins pick.
+        for (name, log) in [
+            ("empty", "Using BUILD_ROOT=\n"),
+            ("junk", "Using BUILD_ROOT=/srv/root extra\n"),
+            ("control", "Using BUILD_ROOT=/srv/ro\tot\n"),
+            (
+                "ambiguous",
+                "Using BUILD_ROOT=/srv/a\nUsing BUILD_ROOT=/srv/b\n",
+            ),
+        ] {
+            let root = dir.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(".build.log"), log).unwrap();
+            let err = rpmdir_of(&root).unwrap_err();
+            assert!(err.to_string().contains("unjudged"), "{name}: {err}");
+        }
+        // The same declaration repeated is one declaration.
+        let root = dir.join("repeated");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".build.log"),
+            "Using BUILD_ROOT=/srv/root\nUsing BUILD_ROOT=/srv/root\n",
+        )
+        .unwrap();
+        assert_eq!(
+            rpmdir_of(&root).unwrap(),
+            PathBuf::from("/srv/root/.build.packages/RPMS")
+        );
+    }
+
+    #[test]
+    fn rpmdir_of_bounds_the_build_log_scan() {
+        // The log scan is bounded: a declaration inside the
+        // bound decides however long the log runs after it; a
+        // log with no declaration inside the bound is unjudged,
+        // never the fallback directory.
+        let filler = "x".repeat(1024 * 1024 + 1);
+        let dir = test_dir();
+        let root = dir.join("early");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".build.log"),
+            format!("Using BUILD_ROOT=/srv/root\n{filler}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            rpmdir_of(&root).unwrap(),
+            PathBuf::from("/srv/root/.build.packages/RPMS")
+        );
+        for (name, log) in [
+            ("late", format!("{filler}\nUsing BUILD_ROOT=/srv/root\n")),
+            ("none", format!("{filler}\n")),
+        ] {
+            let root = dir.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(".build.log"), log).unwrap();
+            let err = rpmdir_of(&root).unwrap_err();
+            assert!(err.to_string().contains("unjudged"), "{name}: {err}");
+        }
+    }
+
+    #[test]
     #[cfg(unix)]
     fn rpmdir_of_refuses_an_unreadable_build_log() {
         // A log that exists but cannot be read may name a
@@ -5169,6 +5359,73 @@ mod tests {
         } else {
             assert_eq!(resolved.unwrap(), rpms);
         }
+    }
+
+    #[test]
+    fn rpmdir_of_or_root_refuses_an_external_unusable_rpms_dir() {
+        // An external BUILD_ROOT whose RPMS dir is empty,
+        // absent, or not a directory is unjudged: the root scan
+        // cannot see the external tree, so falling back would
+        // audit the stale root subset as the whole.
+        for shape in ["empty", "absent", "file"] {
+            let dir = test_dir();
+            let root = dir.join("root");
+            let elsewhere = dir.join("elsewhere");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
+            match shape {
+                "empty" => {
+                    std::fs::create_dir_all(elsewhere.join(".build.packages").join("RPMS"))
+                        .unwrap();
+                }
+                "file" => {
+                    std::fs::create_dir_all(elsewhere.join(".build.packages")).unwrap();
+                    std::fs::write(elsewhere.join(".build.packages").join("RPMS"), b"not a dir")
+                        .unwrap();
+                }
+                _ => {}
+            }
+            std::fs::write(
+                root.join(".build.log"),
+                format!("Using BUILD_ROOT={}\n", elsewhere.display()),
+            )
+            .unwrap();
+            let err = rpmdir_of_or_root(&root).unwrap_err();
+            assert!(err.to_string().contains("unjudged"), "{shape}: {err}");
+            assert!(rpms_in_build_root(&root).is_err(), "{shape}");
+        }
+        // The same root named through a `..` component is still
+        // inside itself: its empty RPMS dir keeps the root
+        // fallback.
+        let dir = test_dir();
+        let root = dir.join("root");
+        let rpms = root.join(".build.packages").join("RPMS");
+        std::fs::create_dir_all(&rpms).unwrap();
+        std::fs::write(
+            root.join(".build.log"),
+            format!("Using BUILD_ROOT={}\n", root.display()),
+        )
+        .unwrap();
+        let root_arg = dir.join("root").join("..").join("root");
+        assert_eq!(rpmdir_of_or_root(&root_arg).unwrap(), root_arg);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rpmdir_of_or_root_refuses_an_rpms_symlink_out_of_the_root() {
+        // The resolved RPMS path sits inside the root by name
+        // but links to an empty external tree: the root scan
+        // cannot judge that tree, so the empty target is
+        // unjudged rather than a root fallback.
+        let dir = test_dir();
+        let root = dir.join("root");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(root.join(".build.packages")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(root.join("libfoo1-1.0.x86_64.rpm"), b"x").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(".build.packages").join("RPMS")).unwrap();
+        let err = rpmdir_of_or_root(&root).unwrap_err();
+        assert!(err.to_string().contains("unjudged"), "got: {err}");
     }
 
     #[test]
