@@ -5,9 +5,8 @@ Typed source-package validation for openSUSE packaging: the
 spec model in `opensuse-spec-model` (re-exported here)
 (copyright-holder, changelog, source-files, byte-content,
 baselibs, stale-changes, rust-service, patches-applied,
-spec-shape,
-forbidden-files-paths, version-downgrade, and the fetching
-source-url check behind injected traits).
+spec-shape, forbidden-files-paths, version-downgrade, and the
+fetching source-url check behind injected traits).
 
 Pure checks over typed inputs (`EffectivePackage` /
 `PackageSnapshot` in, `Finding`s out); network fetching stays in
