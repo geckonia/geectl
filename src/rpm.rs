@@ -2154,19 +2154,25 @@ pub struct InstallConflict {
     pub b: RpmFile,
 }
 
-/// The comparison key of one file entry, in installcheck's
-/// "filemode fileflags owner:group -> link target" form: the mode
-/// and flags in octal, the owner and group, and the link target for
-/// symlinks.
-fn mode_key(file: &RpmFile) -> String {
+/// The comparison key of one file entry: mode, flags, owner,
+/// group, and the link target for symlinks, compared as
+/// separate fields. A joined string would let a colon or
+/// separator inside one field alias a different split of the
+/// same text into an equal key.
+type ModeKey<'a> = (u16, u32, &'a str, &'a str, &'a str);
+
+fn mode_key(file: &RpmFile) -> ModeKey<'_> {
     let link = if is_symlink(file.mode) && !file.link_target.is_empty() {
-        format!(" -> {}", file.link_target)
+        file.link_target.as_str()
     } else {
-        String::new()
+        ""
     };
-    format!(
-        "{:o} {:o} {}:{}{}",
-        file.mode, file.flags, file.owner, file.group, link
+    (
+        file.mode,
+        file.flags,
+        file.owner.as_str(),
+        file.group.as_str(),
+        link,
     )
 }
 
@@ -2236,10 +2242,10 @@ pub fn render_conflict(conflict: &InstallConflict) -> String {
 pub fn find_install_conflicts(a: &[RpmFile], b: &[RpmFile]) -> Vec<InstallConflict> {
     // The comparison key is computed once per entry: the sorts and
     // the pair loop compare keys, never re-format them.
-    let mut a: Vec<(String, &RpmFile)> = a.iter().map(|file| (mode_key(file), file)).collect();
-    let mut b: Vec<(String, &RpmFile)> = b.iter().map(|file| (mode_key(file), file)).collect();
-    a.sort_by(|x, y| (x.1.path.as_str(), x.0.as_str()).cmp(&(y.1.path.as_str(), y.0.as_str())));
-    b.sort_by(|x, y| (x.1.path.as_str(), x.0.as_str()).cmp(&(y.1.path.as_str(), y.0.as_str())));
+    let mut a: Vec<(ModeKey<'_>, &RpmFile)> = a.iter().map(|file| (mode_key(file), file)).collect();
+    let mut b: Vec<(ModeKey<'_>, &RpmFile)> = b.iter().map(|file| (mode_key(file), file)).collect();
+    a.sort_by(|x, y| (x.1.path.as_str(), x.0).cmp(&(y.1.path.as_str(), y.0)));
+    b.sort_by(|x, y| (x.1.path.as_str(), x.0).cmp(&(y.1.path.as_str(), y.0)));
     let mut conflicts = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -2248,12 +2254,12 @@ pub fn find_install_conflicts(a: &[RpmFile], b: &[RpmFile]) -> Vec<InstallConfli
             std::cmp::Ordering::Greater => j += 1,
             std::cmp::Ordering::Equal => {
                 let path = a[i].1.path.clone();
-                let mut a_group: Vec<&(String, &RpmFile)> = Vec::new();
+                let mut a_group: Vec<&(ModeKey<'_>, &RpmFile)> = Vec::new();
                 while i < a.len() && a[i].1.path == path {
                     a_group.push(&a[i]);
                     i += 1;
                 }
-                let mut b_group: Vec<&(String, &RpmFile)> = Vec::new();
+                let mut b_group: Vec<&(ModeKey<'_>, &RpmFile)> = Vec::new();
                 while j < b.len() && b[j].1.path == path {
                     b_group.push(&b[j]);
                     j += 1;
@@ -2431,45 +2437,52 @@ fn audit_set(packages: &[RpmPackage]) -> (Vec<SonameFinding>, Vec<SonameAdvisory
 }
 
 /// The cross-set check: a path owned by packages in both sets, under
-/// different package names, is an install conflict. The same package
-/// name in both sets is an upgrade, not a conflict.
+/// different package names, is an install conflict when either side
+/// ships it as a non-directory — a file against a directory at the
+/// same path conflicts, directories co-own freely. The same package
+/// name in both sets is an upgrade, not a conflict. UEFI
+/// certificates are excluded, as in the install-conflict join.
 fn cross_conflicts(a: &[RpmPackage], b: &[RpmPackage]) -> Vec<SonameFinding> {
-    let mut owners_a: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for package in a {
-        for file in &package.files {
-            if file.is_dir {
-                continue;
+    // Per path, per package name: whether that package ships the
+    // path as a directory, and whether as a non-directory.
+    fn owners<'a>(
+        packages: &'a [RpmPackage],
+    ) -> BTreeMap<&'a str, BTreeMap<&'a str, (bool, bool)>> {
+        let mut owners: BTreeMap<&str, BTreeMap<&str, (bool, bool)>> = BTreeMap::new();
+        for package in packages {
+            for file in &package.files {
+                if is_uefi_cert(&file.path) {
+                    continue;
+                }
+                let entry = owners
+                    .entry(file.path.as_str())
+                    .or_default()
+                    .entry(package.name.as_str())
+                    .or_insert((false, false));
+                if file.is_dir {
+                    entry.0 = true;
+                } else {
+                    entry.1 = true;
+                }
             }
-            owners_a
-                .entry(file.path.as_str())
-                .or_default()
-                .insert(package.name.as_str());
         }
+        owners
     }
-    let mut owners_b: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for package in b {
-        for file in &package.files {
-            if file.is_dir {
-                continue;
-            }
-            owners_b
-                .entry(file.path.as_str())
-                .or_default()
-                .insert(package.name.as_str());
-        }
-    }
+    let owners_a = owners(a);
+    let owners_b = owners(b);
     let mut findings = Vec::new();
     for (path, names_a) in &owners_a {
         let Some(names_b) = owners_b.get(path) else {
             continue;
         };
-        if names_a
-            .iter()
-            .any(|name_a| names_b.iter().any(|name_b| name_a != name_b))
-        {
-            let mut owners: Vec<String> = names_a
+        if names_a.iter().any(|(name_a, (_, non_dir_a))| {
+            names_b
                 .iter()
-                .chain(names_b.iter())
+                .any(|(name_b, (_, non_dir_b))| name_a != name_b && (*non_dir_a || *non_dir_b))
+        }) {
+            let mut owners: Vec<String> = names_a
+                .keys()
+                .chain(names_b.keys())
                 .map(|name| (*name).to_string())
                 .collect();
             owners.sort();
@@ -4722,6 +4735,41 @@ mod tests {
     }
 
     #[test]
+    fn cross_conflicts_exclude_uefi_certs_and_judge_file_against_dir() {
+        // UEFI certificates are excluded from the cross-set
+        // join the same way the install-conflict join excludes
+        // them.
+        let a = round_trip("certs-a", &[], &[("/etc/uefi/certs/foo.crt", REGULAR, "")]);
+        let b = round_trip("certs-b", &[], &[("/etc/uefi/certs/foo.crt", REGULAR, "")]);
+        assert!(cross_conflicts(std::slice::from_ref(&a), std::slice::from_ref(&b)).is_empty());
+
+        // A file in one set against a directory at the same
+        // path in the other is a conflict under different
+        // package names, in either order.
+        let file = round_trip("foo-file", &[], &[("/usr/share/foo", REGULAR, "")]);
+        let dir = round_trip("foo-dir", &[], &[("/usr/share/foo", DIRECTORY, "")]);
+        for (a, b) in [(&file, &dir), (&dir, &file)] {
+            let conflicts = cross_conflicts(std::slice::from_ref(a), std::slice::from_ref(b));
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].kind(), SonameFindingKind::CrossConflict);
+            assert_eq!(
+                conflicts[0].line(),
+                "CONFLICT /usr/share/foo owned by foo-dir and foo-file"
+            );
+        }
+
+        // The same package name in both sets is an upgrade,
+        // even file against directory; directories under
+        // different names co-own freely.
+        let old = round_trip("foo", &[], &[("/usr/share/foo", REGULAR, "")]);
+        let new = round_trip("foo", &[], &[("/usr/share/foo", DIRECTORY, "")]);
+        assert!(cross_conflicts(std::slice::from_ref(&old), std::slice::from_ref(&new)).is_empty());
+        let a = round_trip("foo-a", &[], &[("/usr/share/foo", DIRECTORY, "")]);
+        let b = round_trip("foo-b", &[], &[("/usr/share/foo", DIRECTORY, "")]);
+        assert!(cross_conflicts(std::slice::from_ref(&a), std::slice::from_ref(&b)).is_empty());
+    }
+
+    #[test]
     fn rpmdir_of_reads_the_build_root_from_the_log() {
         let dir = test_dir();
         let root = dir.join("root-a");
@@ -5999,6 +6047,27 @@ mod tests {
         // Differing regular files and symlinks print bare.
         assert_eq!(render_conflict(&conflicts[0]), "  /usr/bin/rexx");
         assert_eq!(render_conflict(&conflicts[1]), "  /usr/bin/x");
+    }
+
+    #[test]
+    fn conflict_key_fields_cannot_alias_across_boundaries() {
+        // Owner and group compare as separate fields: a colon
+        // inside one must not alias a different owner/group
+        // split into the same key, or two differently owned
+        // directories read as the same co-owned directory.
+        let a = vec![entry_full("/usr/share/doc", 0o040755, 0, "a:b", "c", "")];
+        let b = vec![entry_full("/usr/share/doc", 0o040755, 0, "a", "b:c", "")];
+        let conflicts = find_install_conflicts(&a, &b);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            render_conflict(&conflicts[0]),
+            "  /usr/share/doc [mode mismatch: d755 a:b:c, d755 a:b:c]"
+        );
+        // The link target is its own field too: a group carrying
+        // the separator text must not alias a different target.
+        let a = vec![entry_full("/usr/bin/rexx", 0o120777, 0, "a", "b -> c", "d")];
+        let b = vec![entry_full("/usr/bin/rexx", 0o120777, 0, "a", "b", "c -> d")];
+        assert_eq!(find_install_conflicts(&a, &b).len(), 1);
     }
 
     #[test]
