@@ -28,8 +28,9 @@
 //! payload-file count — is the shared bounded-reading leaf
 //! (`validate_rpm_header_claims`), exported for consumers that
 //! hold RPM bytes in memory, with the payload claim scan
-//! (`validate_rpm_payload_claims`) bounding cpio entry claims
-//! before the crate's streaming reader allocates from them. The
+//! (`validate_rpm_payload_claims_by_format`) bounding cpio
+//! entry claims before the crate's streaming reader
+//! allocates from them. The
 //! bound numbers stay each consumer's policy; the validation
 //! runs once, here.
 //!
@@ -358,7 +359,8 @@ pub struct RpmClaimBounds {
     pub max_payload_files: u64,
 }
 
-/// Bounds for [`validate_rpm_payload_claims`]: the consumer's
+/// Bounds for [`validate_rpm_payload_claims`] and
+/// [`validate_rpm_payload_claims_by_format`]: the consumer's
 /// policy numbers for the payload claim scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RpmPayloadClaimBounds {
@@ -375,17 +377,41 @@ pub struct RpmPayloadClaimBounds {
 /// One header entry for [`validate_rpm_payload_claims`]: the
 /// header path (absolute for a binary package, flat for a
 /// source package) a legacy cpio entry binds to by normalised
-/// name, and its payload presence and content size in each
-/// payload format — `None` absent from the payload (ghosts),
-/// `Some(size)` present with that many content bytes. The
-/// formats differ for a symlink: a stripped entry carries no
-/// body, a legacy entry carries the link target at the header
-/// size. Directory, device, and fifo entries and hardlink
-/// non-content members are present at zero in both formats.
+/// name, and its payload presence and content size — `None`
+/// absent from the payload (ghosts), `Some(size)` present with
+/// that many content bytes, judged at the same size in both
+/// payload formats. Non-regular entries (a symlink included)
+/// and hardlink non-content members are present at zero.
 /// Build the list with [`rpm_payload_entries`], which judges
 /// presence, hardlink grouping, and the name form together.
+/// A legacy cpio symlink entry carries its link target as the
+/// body, so a payload holding one needs
+/// [`RpmPayloadEntryByFormat`] and
+/// [`validate_rpm_payload_claims_by_format`] instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpmPayloadEntry {
+    /// The header path of the entry.
+    pub name: String,
+    /// The payload content size, or `None` when absent.
+    pub size: Option<u64>,
+}
+
+/// One header entry for
+/// [`validate_rpm_payload_claims_by_format`]: the header path
+/// (absolute for a binary package, flat for a source package)
+/// a legacy cpio entry binds to by normalised name, and its
+/// payload presence and content size in each payload format —
+/// `None` absent from the payload in that format (ghosts are
+/// absent from both), `Some(size)` present with that many
+/// content bytes. The formats differ for a symlink: a
+/// stripped entry carries no body, a legacy entry carries the
+/// link target at the header size. Every other non-regular
+/// entry and hardlink non-content members are present at
+/// zero in both formats. Build the list with
+/// [`rpm_payload_entries_by_format`], which judges presence,
+/// hardlink grouping, and the name form together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmPayloadEntryByFormat {
     /// The header path of the entry.
     pub name: String,
     /// The stripped cpio content size, or `None` when absent.
@@ -469,7 +495,8 @@ pub enum RpmClaimError {
     PayloadEntrySizeMismatch {
         /// The content size the cpio entry claims.
         claimed: u64,
-        /// The header entry's legacy payload content size.
+        /// The header entry's payload content size for the
+        /// entry's format.
         expected: u64,
     },
     /// A cpio entry claims content past the payload end.
@@ -775,7 +802,8 @@ pub fn validate_rpm_header_claims(
     Ok(offset)
 }
 
-/// The header entries for [`validate_rpm_payload_claims`], in
+/// The header entries for
+/// [`validate_rpm_payload_claims_by_format`], in
 /// header order: each entry's header path beside its payload
 /// presence and per-format content sizes. `None` is absent
 /// from the payload in both formats (ghosts), `Some(size)` is
@@ -792,10 +820,10 @@ pub fn validate_rpm_header_claims(
 /// because payload order is not header order. The name joins
 /// dirname and basename with `/` directly, never through a
 /// host path type, so it keeps the RPM form on every host.
-pub fn rpm_payload_entries(
+pub fn rpm_payload_entries_by_format(
     metadata: &rpm::PackageMetadata,
     header_entries: &[rpm::FileEntry<'_>],
-) -> Vec<RpmPayloadEntry> {
+) -> Vec<RpmPayloadEntryByFormat> {
     let devices = metadata
         .header
         .get_entry_data_as_u32_array(IndexTag::RPMTAG_FILEDEVICES)
@@ -851,11 +879,33 @@ pub fn rpm_payload_entries(
             } else {
                 format!("{dirname}/{basename}")
             };
-            RpmPayloadEntry {
+            RpmPayloadEntryByFormat {
                 name,
                 stripped_size,
                 legacy_size,
             }
+        })
+        .collect()
+}
+
+/// The header entries for [`validate_rpm_payload_claims`], in
+/// header order, each at the single size judged in both
+/// payload formats: the stripped size
+/// [`rpm_payload_entries_by_format`] judges, so a symlink is
+/// present at zero and a legacy payload carrying its target
+/// body refuses. A consumer whose legacy payloads carry
+/// symlink target bodies uses
+/// [`rpm_payload_entries_by_format`] with
+/// [`validate_rpm_payload_claims_by_format`].
+pub fn rpm_payload_entries(
+    metadata: &rpm::PackageMetadata,
+    header_entries: &[rpm::FileEntry<'_>],
+) -> Vec<RpmPayloadEntry> {
+    rpm_payload_entries_by_format(metadata, header_entries)
+        .into_iter()
+        .map(|entry| RpmPayloadEntry {
+            name: entry.name,
+            size: entry.stripped_size,
         })
         .collect()
 }
@@ -890,7 +940,8 @@ fn normalise_payload_name(name: &[u8]) -> Option<Vec<u8>> {
 /// same bound. The payload is scanned entry by entry through
 /// the decompressor, name sizes and claimed content bytes
 /// bounded against `bounds` and the header entries
-/// (`header_entries`, from [`rpm_payload_entries`]). A stripped
+/// (`header_entries`, from
+/// [`rpm_payload_entries_by_format`]). A stripped
 /// entry binds by its header index, its body judged at the
 /// entry's stripped size. A legacy entry binds by
 /// normalised name (see `normalise_payload_name`) to the
@@ -907,11 +958,11 @@ fn normalise_payload_name(name: &[u8]) -> Option<Vec<u8>> {
 /// Returns the scanned decompressed bytes beside the verdict,
 /// on every exit, so a caller charging an extraction
 /// budget charges the scan's work even when it refuses.
-pub fn validate_rpm_payload_claims(
+pub fn validate_rpm_payload_claims_by_format(
     bytes: &[u8],
     payload_offset: usize,
     compressor: rpm::CompressionType,
-    header_entries: &[RpmPayloadEntry],
+    header_entries: &[RpmPayloadEntryByFormat],
     bounds: &RpmPayloadClaimBounds,
 ) -> (u64, Result<(), RpmClaimError>) {
     let payload = &bytes[payload_offset.min(bytes.len())..];
@@ -1151,6 +1202,32 @@ pub fn validate_rpm_payload_claims(
         }
     })();
     (scanned, result)
+}
+
+/// Validate cpio payload claims at one size per entry, judged
+/// in both payload formats: each [`RpmPayloadEntry`] size is
+/// the stripped and the legacy size alike, so a legacy
+/// symlink entry carrying its target body refuses against a
+/// zero size. [`validate_rpm_payload_claims_by_format`]
+/// judges the per-format sizes a legacy symlink needs.
+/// Returns the scanned decompressed bytes beside the verdict,
+/// on every exit, like the by-format scan.
+pub fn validate_rpm_payload_claims(
+    bytes: &[u8],
+    payload_offset: usize,
+    compressor: rpm::CompressionType,
+    header_entries: &[RpmPayloadEntry],
+    bounds: &RpmPayloadClaimBounds,
+) -> (u64, Result<(), RpmClaimError>) {
+    let by_format: Vec<RpmPayloadEntryByFormat> = header_entries
+        .iter()
+        .map(|entry| RpmPayloadEntryByFormat {
+            name: entry.name.clone(),
+            stripped_size: entry.size,
+            legacy_size: entry.size,
+        })
+        .collect();
+    validate_rpm_payload_claims_by_format(bytes, payload_offset, compressor, &by_format, bounds)
 }
 
 /// One claim refusal in the streaming pre-pass, in the wording
@@ -3677,8 +3754,7 @@ mod tests {
             .iter()
             .map(|(name, size)| RpmPayloadEntry {
                 name: (*name).to_string(),
-                stripped_size: *size,
-                legacy_size: *size,
+                size: *size,
             })
             .collect()
     }
@@ -4776,7 +4852,9 @@ mod tests {
     /// are basename, mode, size, flags, device, and inode. The
     /// header dirname is `/usr/`, so each entry name is
     /// `/usr/<basename>`.
-    fn payload_entries_for(entries: &[(&str, u16, i32, i32, i32, i32)]) -> Vec<RpmPayloadEntry> {
+    fn payload_entry_lists_for(
+        entries: &[(&str, u16, i32, i32, i32, i32)],
+    ) -> (Vec<RpmPayloadEntry>, Vec<RpmPayloadEntryByFormat>) {
         let mut store: Vec<u8> = Vec::new();
         let mut index: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut put_strings = |store: &mut Vec<u8>, tag: u32, values: &[&str]| {
@@ -4852,10 +4930,17 @@ mod tests {
         let metadata = rpm::PackageMetadata::parse(&mut cursor).unwrap();
         let header_entries = metadata.get_file_entries().unwrap();
         let payload_entries = rpm_payload_entries(&metadata, &header_entries);
-        for (entry, (basename, ..)) in payload_entries.iter().zip(entries) {
+        let by_format = rpm_payload_entries_by_format(&metadata, &header_entries);
+        for (entry, (basename, ..)) in by_format.iter().zip(entries) {
             assert_eq!(entry.name, format!("/usr/{basename}"));
         }
-        payload_entries
+        (payload_entries, by_format)
+    }
+
+    fn payload_entries_for(
+        entries: &[(&str, u16, i32, i32, i32, i32)],
+    ) -> Vec<RpmPayloadEntryByFormat> {
+        payload_entry_lists_for(entries).1
     }
 
     /// The per-format payload sizes, stripped beside legacy,
@@ -4951,8 +5036,13 @@ mod tests {
         legacy.extend(legacy_cpio_entry("./usr/null", &[]));
         legacy.extend(legacy_cpio_entry("./usr/file", b"hello"));
         legacy.extend(&trailer);
-        let (_, result) =
-            validate_rpm_payload_claims(&legacy, 0, rpm::CompressionType::None, &entries, &bounds);
+        let (_, result) = validate_rpm_payload_claims_by_format(
+            &legacy,
+            0,
+            rpm::CompressionType::None,
+            &entries,
+            &bounds,
+        );
         result.expect("legacy symlink target body scans clean");
         // A legacy symlink body at any other size refuses,
         // empty included: the claimed size is judged against
@@ -4963,7 +5053,7 @@ mod tests {
             legacy.extend(legacy_cpio_entry("./usr/null", &[]));
             legacy.extend(legacy_cpio_entry("./usr/file", b"hello"));
             legacy.extend(&trailer);
-            let (_, result) = validate_rpm_payload_claims(
+            let (_, result) = validate_rpm_payload_claims_by_format(
                 &legacy,
                 0,
                 rpm::CompressionType::None,
@@ -4993,7 +5083,7 @@ mod tests {
         }
         stripped.extend_from_slice(b"07070Xffffffff");
         stripped.extend_from_slice(&[0, 0]);
-        let (_, result) = validate_rpm_payload_claims(
+        let (_, result) = validate_rpm_payload_claims_by_format(
             &stripped,
             0,
             rpm::CompressionType::None,
@@ -5019,7 +5109,7 @@ mod tests {
         }
         stripped.extend_from_slice(b"07070Xffffffff");
         stripped.extend_from_slice(&[0, 0]);
-        let (_, result) = validate_rpm_payload_claims(
+        let (_, result) = validate_rpm_payload_claims_by_format(
             &stripped,
             0,
             rpm::CompressionType::None,
@@ -5034,8 +5124,13 @@ mod tests {
         legacy.extend(legacy_cpio_entry("./usr/null", b"x"));
         legacy.extend(legacy_cpio_entry("./usr/file", b"hello"));
         legacy.extend(&trailer);
-        let (_, result) =
-            validate_rpm_payload_claims(&legacy, 0, rpm::CompressionType::None, &entries, &bounds);
+        let (_, result) = validate_rpm_payload_claims_by_format(
+            &legacy,
+            0,
+            rpm::CompressionType::None,
+            &entries,
+            &bounds,
+        );
         assert_eq!(
             result.unwrap_err(),
             RpmClaimError::PayloadEntrySizeMismatch {
@@ -5066,8 +5161,13 @@ mod tests {
         legacy.extend(legacy_cpio_entry("./usr/link-a", &[]));
         legacy.extend(legacy_cpio_entry("./usr/link-b", b"hello"));
         legacy.extend(&trailer);
-        let (_, result) =
-            validate_rpm_payload_claims(&legacy, 0, rpm::CompressionType::None, &entries, &bounds);
+        let (_, result) = validate_rpm_payload_claims_by_format(
+            &legacy,
+            0,
+            rpm::CompressionType::None,
+            &entries,
+            &bounds,
+        );
         result.expect("legacy hardlink bodies around a ghost scan clean");
         // Content on a hardlink non-content member, and no
         // content on the carrying member, both refuse.
@@ -5079,7 +5179,7 @@ mod tests {
             legacy.extend(legacy_cpio_entry("./usr/link-b", second));
             legacy.extend(legacy_cpio_entry("./usr/file", b"bye"));
             legacy.extend(&trailer);
-            let (_, result) = validate_rpm_payload_claims(
+            let (_, result) = validate_rpm_payload_claims_by_format(
                 &legacy,
                 0,
                 rpm::CompressionType::None,
@@ -5094,8 +5194,13 @@ mod tests {
         // A legacy entry naming the ghost symlink refuses.
         let mut legacy = legacy_cpio_entry("./usr/ghost-link", b"target-target");
         legacy.extend(&trailer);
-        let (_, result) =
-            validate_rpm_payload_claims(&legacy, 0, rpm::CompressionType::None, &entries, &bounds);
+        let (_, result) = validate_rpm_payload_claims_by_format(
+            &legacy,
+            0,
+            rpm::CompressionType::None,
+            &entries,
+            &bounds,
+        );
         assert_eq!(result.unwrap_err(), RpmClaimError::PayloadEntryNotInHeader);
         // The stripped shape: the carrying hardlink member and
         // the ordinary file carry bytes, the non-content member
@@ -5111,7 +5216,7 @@ mod tests {
         }
         stripped.extend_from_slice(b"07070Xffffffff");
         stripped.extend_from_slice(&[0, 0]);
-        let (_, result) = validate_rpm_payload_claims(
+        let (_, result) = validate_rpm_payload_claims_by_format(
             &stripped,
             0,
             rpm::CompressionType::None,
@@ -5125,7 +5230,7 @@ mod tests {
         stripped.extend_from_slice(&[0, 0]);
         stripped.extend_from_slice(b"07070Xffffffff");
         stripped.extend_from_slice(&[0, 0]);
-        let (_, result) = validate_rpm_payload_claims(
+        let (_, result) = validate_rpm_payload_claims_by_format(
             &stripped,
             0,
             rpm::CompressionType::None,
@@ -5147,14 +5252,14 @@ mod tests {
             max_payload_bytes: 1024 * 1024,
             max_path_bytes: 4096,
         };
-        let legacy_only = [RpmPayloadEntry {
+        let legacy_only = [RpmPayloadEntryByFormat {
             name: "/usr/libz.so.1".to_string(),
             stripped_size: None,
             legacy_size: Some(13),
         }];
         let mut legacy = legacy_cpio_entry("./usr/libz.so.1", b"libz.so.1.3.1");
         legacy.extend(legacy_cpio_entry("TRAILER!!!", &[]));
-        let (_, result) = validate_rpm_payload_claims(
+        let (_, result) = validate_rpm_payload_claims_by_format(
             &legacy,
             0,
             rpm::CompressionType::None,
@@ -5162,7 +5267,7 @@ mod tests {
             &bounds,
         );
         result.expect("legacy-only entry scans clean in a legacy payload");
-        let stripped_only = [RpmPayloadEntry {
+        let stripped_only = [RpmPayloadEntryByFormat {
             name: "/usr/libz.so.1".to_string(),
             stripped_size: Some(0),
             legacy_size: None,
@@ -5172,7 +5277,7 @@ mod tests {
         stripped.extend_from_slice(&[0, 0]);
         stripped.extend_from_slice(b"07070Xffffffff");
         stripped.extend_from_slice(&[0, 0]);
-        let (_, result) = validate_rpm_payload_claims(
+        let (_, result) = validate_rpm_payload_claims_by_format(
             &stripped,
             0,
             rpm::CompressionType::None,
@@ -5180,7 +5285,7 @@ mod tests {
             &bounds,
         );
         result.expect("stripped-only entry scans clean in a stripped payload");
-        let (_, result) = validate_rpm_payload_claims(
+        let (_, result) = validate_rpm_payload_claims_by_format(
             &legacy,
             0,
             rpm::CompressionType::None,
@@ -5188,7 +5293,7 @@ mod tests {
             &bounds,
         );
         assert_eq!(result.unwrap_err(), RpmClaimError::PayloadEntryNotInHeader);
-        let (_, result) = validate_rpm_payload_claims(
+        let (_, result) = validate_rpm_payload_claims_by_format(
             &stripped,
             0,
             rpm::CompressionType::None,
@@ -7623,5 +7728,71 @@ mod tests {
             b: entry("/usr/bin/x", 0o100644, 0),
         };
         assert_eq!(render_conflict(&identical), "  /usr/bin/x");
+    }
+    #[test]
+    fn payload_entry_single_size_api_keeps_its_shape() {
+        // The single-size entry keeps its literal shape and
+        // size read, and the single-size builder judges a
+        // symlink at zero beside the regular file's bytes and
+        // the ghost's absence; the by-format builder beside it
+        // carries the legacy target size.
+        let literal = RpmPayloadEntry {
+            name: "/usr/libz.so.1".to_string(),
+            size: Some(0),
+        };
+        assert_eq!(literal.size, Some(0));
+        let (entries, by_format) = payload_entry_lists_for(&[
+            ("libz.so.1", SYMLINK, 13, 0, 1, 7),
+            ("file", 0o100644, 5, 0, 1, 8),
+            ("ghost", 0o100644, 5, FLAG_GHOST as i32, 1, 9),
+        ]);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.size))
+                .collect::<Vec<_>>(),
+            vec![
+                ("/usr/libz.so.1", Some(0)),
+                ("/usr/file", Some(5)),
+                ("/usr/ghost", None),
+            ]
+        );
+        assert_eq!(by_format[0].stripped_size, Some(0));
+        assert_eq!(by_format[0].legacy_size, Some(13));
+        // The single-size scan judges the same size in both
+        // formats: a legacy regular entry at its size scans
+        // clean, and a legacy symlink target body refuses
+        // against the zero size.
+        let bounds = RpmPayloadClaimBounds {
+            max_payload_bytes: 1024 * 1024,
+            max_path_bytes: 4096,
+        };
+        let trailer = legacy_cpio_entry("TRAILER!!!", &[]);
+        let mut legacy = legacy_cpio_entry("./usr/libz.so.1", &[]);
+        legacy.extend(legacy_cpio_entry("./usr/file", b"hello"));
+        legacy.extend(&trailer);
+        let (_, result) =
+            validate_rpm_payload_claims(&legacy, 0, rpm::CompressionType::None, &entries, &bounds);
+        result.expect("single-size legacy scan at zero symlink body scans clean");
+        let mut legacy = legacy_cpio_entry("./usr/libz.so.1", b"libz.so.1.3.1");
+        legacy.extend(legacy_cpio_entry("./usr/file", b"hello"));
+        legacy.extend(&trailer);
+        let (_, result) =
+            validate_rpm_payload_claims(&legacy, 0, rpm::CompressionType::None, &entries, &bounds);
+        assert_eq!(
+            result.unwrap_err(),
+            RpmClaimError::PayloadEntrySizeMismatch {
+                claimed: 13,
+                expected: 0,
+            }
+        );
+        let (_, result) = validate_rpm_payload_claims_by_format(
+            &legacy,
+            0,
+            rpm::CompressionType::None,
+            &by_format,
+            &bounds,
+        );
+        result.expect("by-format legacy scan judges the symlink target body");
     }
 }
