@@ -12964,11 +12964,13 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
 
     // --- Pull-request-level act tests ---
 
-    /// REQUEST_XML with the state element's name replaced: the
-    /// re-read after a level act answers the state the act moved
-    /// the request to.
+    /// REQUEST_XML with the state element's name and the id
+    /// replaced: the re-read after a level act answers the
+    /// state the act moved the request to, naming the handle.
     fn request_xml_with_state(state: &str) -> String {
-        REQUEST_XML.replace("name=\"review\"", &format!("name=\"{state}\""))
+        REQUEST_XML
+            .replace("name=\"review\"", &format!("name=\"{state}\""))
+            .replace("id=\"123\"", "id=\"1398977\"")
     }
 
     /// PR_JSON with the state and merged flag replaced: the
@@ -15874,6 +15876,12 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .replace("id=\"123\"", "id=\"1398977\"")
     }
 
+    /// REQUEST_XML naming the handle's id: a read of the
+    /// handle answers its own document.
+    fn request_xml_for_handle() -> String {
+        REQUEST_XML.replace("id=\"123\"", "id=\"1398977\"")
+    }
+
     /// A project meta with no branch marker: the cleanup skips the
     /// source, planning nothing.
     const PROJECT_META_XML: &str =
@@ -15899,7 +15907,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/request/1398977?withhistory=1",
-                REQUEST_XML,
+                &request_xml_for_handle(),
             )
             .with_get(
                 "https://api.opensuse.org/source/xyz/_meta",
@@ -15921,7 +15929,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         assert!(outcome.cleanup_plan.is_empty());
         match &outcome.cleanup {
             MergeCleanupOutcome::Obs(cleanup) => {
-                assert_eq!(cleanup.id, 123);
+                assert_eq!(cleanup.id, 1398977);
                 assert_eq!(cleanup.outcomes.len(), 1);
                 assert_eq!(cleanup.outcomes[0].source_project, "xyz");
                 assert_eq!(cleanup.outcomes[0].source_package, "abc");
@@ -15966,7 +15974,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/request/1398977?withhistory=1",
-                REQUEST_XML,
+                &request_xml_for_handle(),
             )
             .with_get(
                 "https://api.opensuse.org/source/xyz/_meta",

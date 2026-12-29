@@ -3860,7 +3860,13 @@ mod tests {
             &bounds,
         );
         let error = result.unwrap_err();
-        assert!(error.to_string().contains("scanned bytes"), "{error}");
+        assert_eq!(
+            error,
+            RpmClaimError::PayloadEntrySizeMismatch {
+                claimed: 0x4000_0000,
+                expected: 2,
+            }
+        );
         assert!(scanned > 0, "the refused scan still reports its work");
         // The exact trailer still ends the scan, and a regular
         // entry before it scans clean.
