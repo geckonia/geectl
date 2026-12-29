@@ -247,10 +247,10 @@ jobs:
           test-args: --workspace --locked
 
   # Minimum supported Rust version, read from Cargo.toml `rust-version`
-  # and enforced here. Skips draft pull requests under a
-  # draft-suffixed name, so a skipped draft run never satisfies
-  # the required check; ready_for_review re-triggers it under
-  # the plain name. Matches rpmcrab's rust-msrv job (minus its
+  # and enforced here. Draft pull requests skip it without
+  # reporting the required check name, and ready_for_review
+  # runs it again; the name override keeps the skipped job
+  # distinct. Matches rpmcrab's rust-msrv job (minus its
   # RPM toolchain install, which geectl does not need).
   rust-msrv:
     name: ${{ github.event.pull_request.draft && 'rust-msrv (draft)' || 'rust-msrv' }}
@@ -319,9 +319,10 @@ jobs:
 
   # The macOS verdict carries the required status check for the
   # macOS leg: a checks failure fails it, a runner cancellation
-  # warns and passes. On a draft pull request the leg skips and
-  # the verdict reports under a draft-suffixed name, so a draft
-  # run never passes the required check.
+  # warns and passes. On a draft pull request the leg skips
+  # without the required check name being reported, and
+  # ready_for_review runs both again; the name override keeps
+  # the draft verdict distinct.
   rust-macos-verdict:
     name: ${{ github.event.pull_request.draft && 'rust-macos-verdict (draft)' || 'rust-macos-verdict' }}
     needs: rust-macos
@@ -338,9 +339,9 @@ jobs:
   # Platform spread: the CLI must build and pass its tests on Windows too.
   # Lint runs here as well: clippy is not platform-independent for
   # cfg-gated code, so Linux clippy cannot see Windows-only dead code.
-  # Skips draft pull requests under a draft-suffixed name, so a
-  # skipped draft run never satisfies the required check;
-  # ready_for_review re-triggers it under the plain name.
+  # Draft pull requests skip it without reporting the
+  # required check name, and ready_for_review runs it again;
+  # the name override keeps the skipped job distinct.
   rust-windows:
     name: ${{ github.event.pull_request.draft && 'rust-windows (draft)' || 'rust-windows' }}
     if: ${{ !github.event.pull_request.draft }}
