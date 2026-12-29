@@ -4291,67 +4291,6 @@ struct RecordedDevelCheck<'a> {
     consult_git_index: bool,
 }
 
-/// Expand `%{name}` / `%name` in a name from the spec's `Name:`.
-/// The same rule serves dep names and `%package -n` subpackage
-/// names, so a subpackage the spec names one way is recognised
-/// when a `Requires:` names it the other way. A bare `%name`
-/// expands only when it stands alone — at the end of the string
-/// or followed by a character that cannot continue a macro name.
-/// A longer macro (`%namedir`, `%name2-doc`, `%name_suffix`) is
-/// a different macro, not this spec's name, and stays unexpanded
-/// so the dep is rejected as unresolvable rather than checked
-/// under a wrong name.
-fn expand_spec_name(name: &str, spec_name: Option<&str>) -> String {
-    let Some(spec_name) = spec_name.filter(|name| !name.is_empty()) else {
-        return name.to_string();
-    };
-    let mut expanded = String::with_capacity(name.len());
-    let mut rest = name;
-    while let Some(at) = rest.find('%') {
-        expanded.push_str(&rest[..at]);
-        rest = &rest[at..];
-        if let Some(after) = rest.strip_prefix("%{name}") {
-            expanded.push_str(spec_name);
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("%name") {
-            let boundary = after
-                .chars()
-                .next()
-                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
-            if boundary {
-                expanded.push_str(spec_name);
-            } else {
-                expanded.push_str("%name");
-            }
-            rest = after;
-        } else {
-            expanded.push('%');
-            rest = &rest[1..];
-        }
-    }
-    expanded.push_str(rest);
-    expanded
-}
-
-/// Pin a spec's own name-macros: expand `%{name}` / `%name`
-/// in its `Requires:`, `Provides:` and subpackage names with
-/// its own `Name:`, so the values stay correct when the spec
-/// is merged with specs carrying another name (see
-/// [`SpecInfo::merge`]).
-fn pin_own_name_macros(info: &mut SpecInfo) {
-    let name = info.name.clone();
-    let name = name.as_deref();
-    for value in &mut info.requires {
-        *value = expand_spec_name(value, name);
-    }
-    for value in &mut info.provides {
-        *value = expand_spec_name(value, name);
-    }
-    for sub in &mut info.subpackages {
-        *sub = expand_spec_name(sub, name);
-    }
-}
-
 /// A bare soname (`libfoo.so.1`, `libfoo.so`, `libfoo.so.1.2.3`):
 /// a capability, not a package — no Factory package carries that
 /// name, so it is exempt like any other capability.
@@ -4364,14 +4303,18 @@ fn is_soname(name: &str) -> bool {
 }
 
 /// The package one dep expression names, when it names one:
-/// the first token, with `%{name}` / `%name` expanded from the
-/// spec's `Name:`. `None` for an expression that names no package —
+/// the first token. `parse_spec` expands the `%name` macro in
+/// dep values as it stands where each is read, so a value
+/// still macro-bearing here is unjudged and names no package
+/// — never expanded with the original `Name:` tag, which a
+/// redefinition may have replaced. `None` for an expression
+/// that names no package —
 /// a boolean dep (`(foo or bar)`), a file dep (`/usr/bin/foo`),
 /// a capability (`pkgconfig(foo)`, `libfoo.so.1()(64bit)`, a bare
 /// soname `libfoo.so.1`), or a macro that does not resolve
 /// (`%{foo}-bar`). See [`dep_package_names`] for a whole
 /// `Requires:` value.
-fn dep_package_name(value: &str, spec_name: Option<&str>) -> Option<String> {
+fn dep_package_name(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() || value.starts_with('(') {
         return None;
@@ -4383,11 +4326,10 @@ fn dep_package_name(value: &str, spec_name: Option<&str>) -> Option<String> {
     // A version constraint glued to the name (`foo>=1.0`): the
     // name ends at the operator.
     let name = name.split(['=', '<', '>', '!']).next().unwrap_or(name);
-    let expanded = expand_spec_name(name, spec_name);
-    if expanded.is_empty() || expanded.contains('%') || is_soname(&expanded) {
+    if name.is_empty() || name.contains('%') || is_soname(name) {
         return None;
     }
-    Some(expanded)
+    Some(name.to_string())
 }
 
 /// Split one `Requires:` (or `Provides:`) value into its dep
@@ -4517,10 +4459,10 @@ fn expression_ends_with_operator(expression: &str) -> bool {
 
 /// The package names one `Requires:` (or `Provides:`) value names:
 /// each dep expression in the list, parsed to a package name.
-fn dep_package_names(value: &str, spec_name: Option<&str>) -> Vec<String> {
+fn dep_package_names(value: &str) -> Vec<String> {
     split_dep_expressions(value)
         .iter()
-        .filter_map(|expression| dep_package_name(expression, spec_name))
+        .filter_map(|expression| dep_package_name(expression))
         .collect()
 }
 
@@ -4555,19 +4497,19 @@ fn new_hard_dep_names(source: &SpecInfo, target: &SpecInfo) -> Vec<NewHardDep> {
     for name in &source.other_names {
         provided.insert(name.clone());
     }
-    // A `%package -n %{name}-lang` name is stored verbatim by the
-    // parser while `Requires:` expands it: expand with the same
-    // rule before inserting, or the own subpackage is refused.
+    // Subpackage names arrive with the `%name` macro already
+    // expanded at their declaration; one still macro-bearing
+    // is unjudged and provides no plain name here.
     for sub in &source.subpackages {
-        provided.insert(expand_spec_name(sub, source_name));
+        provided.insert(sub.clone());
     }
     for value in &source.provides {
-        provided.extend(dep_package_names(value, source_name));
+        provided.extend(dep_package_names(value));
     }
     let target_names: HashSet<String> = target
         .requires
         .iter()
-        .flat_map(|value| dep_package_names(value, target.name.as_deref()))
+        .flat_map(|value| dep_package_names(value))
         .collect();
     let mut new: Vec<NewHardDep> = Vec::new();
     for (index, value) in source.requires.iter().enumerate() {
@@ -4576,7 +4518,7 @@ fn new_hard_dep_names(source: &SpecInfo, target: &SpecInfo) -> Vec<NewHardDep> {
             .get(index)
             .copied()
             .unwrap_or(false);
-        for name in dep_package_names(value, source_name) {
+        for name in dep_package_names(value) {
             if target_names.contains(&name) || provided.contains(&name) {
                 continue;
             }
@@ -7457,7 +7399,6 @@ impl<'a> SrFiling<'a> {
         match self.spec_text(project, package, &spec) {
             Ok(text) => {
                 let mut info = parse_spec(&text);
-                pin_own_name_macros(&mut info);
                 // A linked package answers from its effective
                 // files only: the raw read may be modified or
                 // removed by expansion, so it must not seed a
@@ -7534,8 +7475,7 @@ impl<'a> SrFiling<'a> {
             };
             match read {
                 Ok(text) => {
-                    let mut info = parse_spec(&text);
-                    pin_own_name_macros(&mut info);
+                    let info = parse_spec(&text);
                     match merged.as_mut() {
                         Some(base) => base.merge(info),
                         None => merged = Some(info),
@@ -7609,8 +7549,7 @@ impl<'a> SrFiling<'a> {
         for spec in specs {
             match self.spec_text(project, package, spec) {
                 Ok(text) => {
-                    let mut other = parse_spec(&text);
-                    pin_own_name_macros(&mut other);
+                    let other = parse_spec(&text);
                     info.merge(other);
                 }
                 Err(err) if err.status() == Some(404) => {
@@ -18585,11 +18524,12 @@ mod tests {
     }
 
     #[test]
-    fn spec_requires_pins_the_second_specs_own_name_macros_in_the_union() {
+    fn spec_requires_expands_the_second_specs_own_name_macros_in_the_union() {
         // The second spec has a differing Name: and its own
-        // `%{name}` / `%name` deps: each spec's macros pin to
-        // its own name first, so the union carries bar-extra
-        // and bar-tools — not foo-extra and foo-tools.
+        // `%{name}` / `%name` deps: each spec's macros expand
+        // with its own name at read time, so the union
+        // carries bar-extra and bar-tools — not foo-extra
+        // and foo-tools.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
@@ -19929,56 +19869,32 @@ mod tests {
 
     #[test]
     fn dep_package_name_parses_plain_and_versioned() {
-        assert_eq!(dep_package_name("bar", None).as_deref(), Some("bar"));
-        assert_eq!(dep_package_name("bar >= 1.0", None).as_deref(), Some("bar"));
-        assert_eq!(dep_package_name("bar = 1.0", None).as_deref(), Some("bar"));
-        assert_eq!(dep_package_name("bar>=1.0", None).as_deref(), Some("bar"));
+        assert_eq!(dep_package_name("bar").as_deref(), Some("bar"));
+        assert_eq!(dep_package_name("bar >= 1.0").as_deref(), Some("bar"));
+        assert_eq!(dep_package_name("bar = 1.0").as_deref(), Some("bar"));
+        assert_eq!(dep_package_name("bar>=1.0").as_deref(), Some("bar"));
     }
 
     #[test]
     fn dep_package_name_skips_non_package_deps() {
-        assert_eq!(dep_package_name("(foo or bar)", None), None);
-        assert_eq!(dep_package_name("/usr/bin/foo", None), None);
-        assert_eq!(dep_package_name("pkgconfig(foo)", None), None);
-        assert_eq!(dep_package_name("libfoo.so.1()(64bit)", None), None);
-        assert_eq!(dep_package_name("perl(Foo::Bar)", None), None);
-        assert_eq!(dep_package_name("%{foo}-bar", Some("foo")), None);
-        assert_eq!(dep_package_name("", None), None);
+        assert_eq!(dep_package_name("(foo or bar)"), None);
+        assert_eq!(dep_package_name("/usr/bin/foo"), None);
+        assert_eq!(dep_package_name("pkgconfig(foo)"), None);
+        assert_eq!(dep_package_name("libfoo.so.1()(64bit)"), None);
+        assert_eq!(dep_package_name("perl(Foo::Bar)"), None);
+        assert_eq!(dep_package_name("%{foo}-bar"), None);
+        assert_eq!(dep_package_name(""), None);
     }
 
     #[test]
-    fn dep_package_name_expands_name_macro() {
-        assert_eq!(
-            dep_package_name("%{name}-lang", Some("foo")).as_deref(),
-            Some("foo-lang")
-        );
-        assert_eq!(
-            dep_package_name("%name-doc", Some("foo")).as_deref(),
-            Some("foo-doc")
-        );
-        // No spec name: the macro does not resolve.
-        assert_eq!(dep_package_name("%{name}-lang", None), None);
-    }
-
-    #[test]
-    fn dep_package_name_expands_only_standalone_name_macro() {
-        // A bare `%name` at the end or before a separator expands.
-        assert_eq!(
-            dep_package_name("%name", Some("foo")).as_deref(),
-            Some("foo")
-        );
-        assert_eq!(
-            dep_package_name("%name-doc", Some("foo")).as_deref(),
-            Some("foo-doc")
-        );
-        // A longer macro is a different macro, not this spec's name:
-        // it stays unexpanded, so the dep names no package.
-        assert_eq!(dep_package_name("%namedir", Some("foo")), None);
-        assert_eq!(dep_package_name("%name2-doc", Some("foo")), None);
-        assert_eq!(dep_package_name("%name_suffix", Some("foo")), None);
-        // `%%name` is unchanged: the escaped percent survives and the
-        // name still carries a `%`, so it names no package.
-        assert_eq!(dep_package_name("%%name", Some("foo")), None);
+    fn dep_package_name_macro_bearing_names_no_package() {
+        // `parse_spec` expands `%name` at the read position;
+        // a dep still macro-bearing here is unjudged, never
+        // expanded with the original tag.
+        assert_eq!(dep_package_name("%{name}-lang"), None);
+        assert_eq!(dep_package_name("%name-doc"), None);
+        assert_eq!(dep_package_name("%namedir"), None);
+        assert_eq!(dep_package_name("%%name"), None);
     }
 
     #[test]
@@ -20000,11 +19916,30 @@ mod tests {
 
     #[test]
     fn new_hard_dep_names_expands_name_macro_in_subpackage_names() {
-        // `%package -n %{name}-lang` is stored verbatim by the
-        // parser while `Requires:` expands it: the own subpackage
-        // is recognised either way.
+        // `%package -n %{name}-lang` expands at its declaration
+        // and `Requires:` expands the same way: the own
+        // subpackage is recognised either way.
         let source = parse_spec(
             "Name: foo\nVersion: 2.0\nRequires: %{name}-lang\nRequires: baz\n%package -n %{name}-lang\nSummary: lang\n",
+        );
+        let target = parse_spec("Name: foo\nVersion: 1.0\n");
+        assert_eq!(
+            new_hard_dep_names(&source, &target),
+            vec![NewHardDep {
+                name: "baz".to_string(),
+                guarded: false
+            }]
+        );
+    }
+
+    #[test]
+    fn new_hard_dep_names_judges_the_redefined_name_macro() {
+        // `%global name bar` after `Name: foo` renames both
+        // the subpackage and the dep naming it: bar-devel is
+        // provided by this submission, never a new hard dep
+        // under the original tag's spelling.
+        let source = parse_spec(
+            "Name: foo\nVersion: 2.0\n%global name bar\nRequires: %{name}-devel\nRequires: baz\n%package -n %{name}-devel\nSummary: devel\n",
         );
         let target = parse_spec("Name: foo\nVersion: 1.0\n");
         assert_eq!(
@@ -20035,47 +19970,35 @@ mod tests {
         // space-separated, with version operators: every dep on the
         // line is named, never just the first.
         assert_eq!(
-            dep_package_names("bar, baz", None),
+            dep_package_names("bar, baz"),
             vec!["bar".to_string(), "baz".to_string()]
         );
         assert_eq!(
-            dep_package_names("bar baz", None),
+            dep_package_names("bar baz"),
             vec!["bar".to_string(), "baz".to_string()]
         );
         assert_eq!(
-            dep_package_names("bar >= 2.7, baz = 2.1", None),
+            dep_package_names("bar >= 2.7, baz = 2.1"),
             vec!["bar".to_string(), "baz".to_string()]
         );
         // Mixed spacing around the operator keeps the version with
         // its dep: `bar>= 2.0` names `bar`, never the version.
+        assert_eq!(dep_package_names("bar>= 2.0"), vec!["bar".to_string()]);
+        assert_eq!(dep_package_names("bar >=2.0"), vec!["bar".to_string()]);
+        assert_eq!(dep_package_names("bar>=2.0"), vec!["bar".to_string()]);
         assert_eq!(
-            dep_package_names("bar>= 2.0", None),
+            dep_package_names("bar, (foo or baz)"),
             vec!["bar".to_string()]
         );
         assert_eq!(
-            dep_package_names("bar >=2.0", None),
-            vec!["bar".to_string()]
-        );
-        assert_eq!(dep_package_names("bar>=2.0", None), vec!["bar".to_string()]);
-        assert_eq!(
-            dep_package_names("bar, (foo or baz)", None),
-            vec!["bar".to_string()]
-        );
-        assert_eq!(
-            dep_package_names("libfoo.so.1()(64bit), bar", None),
+            dep_package_names("libfoo.so.1()(64bit), bar"),
             vec!["bar".to_string()]
         );
         // A comma or space inside a macro body never splits: the
         // whole macro is one expression, and it names no package
         // when it does not resolve.
-        assert_eq!(
-            dep_package_names("%{?foo:bar, baz}", None),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            dep_package_names("%{?foo:bar baz}", None),
-            Vec::<String>::new()
-        );
+        assert_eq!(dep_package_names("%{?foo:bar, baz}"), Vec::<String>::new());
+        assert_eq!(dep_package_names("%{?foo:bar baz}"), Vec::<String>::new());
     }
 
     #[test]
@@ -20085,19 +20008,19 @@ mod tests {
         // the macro is the version, never a dep of its own — in
         // any spacing, and mixed with other deps.
         assert_eq!(
-            dep_package_names("bar >= %{version}", None),
+            dep_package_names("bar >= %{version}"),
             vec!["bar".to_string()]
         );
         assert_eq!(
-            dep_package_names("bar>=%{version}", None),
+            dep_package_names("bar>=%{version}"),
             vec!["bar".to_string()]
         );
         assert_eq!(
-            dep_package_names("bar >=%{version}", None),
+            dep_package_names("bar >=%{version}"),
             vec!["bar".to_string()]
         );
         assert_eq!(
-            dep_package_names("bar >= %{version}, baz", None),
+            dep_package_names("bar >= %{version}, baz"),
             vec!["bar".to_string(), "baz".to_string()]
         );
     }
@@ -20107,13 +20030,10 @@ mod tests {
         // A bare soname with no `()(64bit)` qualifier is a
         // capability, not a package: it names no package, like the
         // qualified form — while a plain `libfoo1` still parses.
-        assert_eq!(dep_package_name("libfoo.so.1", None), None);
-        assert_eq!(dep_package_name("libfoo.so", None), None);
-        assert_eq!(dep_package_name("libfoo.so.1.2.3", None), None);
-        assert_eq!(
-            dep_package_name("libfoo1", None).as_deref(),
-            Some("libfoo1")
-        );
+        assert_eq!(dep_package_name("libfoo.so.1"), None);
+        assert_eq!(dep_package_name("libfoo.so"), None);
+        assert_eq!(dep_package_name("libfoo.so.1.2.3"), None);
+        assert_eq!(dep_package_name("libfoo1").as_deref(), Some("libfoo1"));
     }
 
     #[test]

@@ -1155,6 +1155,12 @@ pub fn validate_prepared(
     // The package names: spec `Name:` tags plus subpackages.
     let mut package_names: BTreeSet<String> = BTreeSet::new();
     for spec in parsed.specs.values() {
+        if spec.name_conditional {
+            // The spec builds whichever branch holds: the
+            // built set is unjudged, so no `.changes` stem
+            // is refused against one branch's names.
+            package_names.insert("*".to_string());
+        }
         if let Some(name) = &spec.name {
             package_names.insert(name.clone());
         }

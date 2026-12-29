@@ -14,6 +14,8 @@
 //! patch, encrypted zip, signature verification over the bytes
 //! the view carries), the baselibs check (a `baselibs.conf`
 //! package reference the spec does not build refuses), the
+//! stale-changes check (a `.changes` file naming no built
+//! (sub)package refuses), the
 //! rust-service check (a rust build requirement without
 //! `cargo_audit` in `_service` refuses; no `_service`, and
 //! `cargo_vendor` without `update=true`, warn), the
@@ -93,7 +95,7 @@ use crate::spec::{
     colon_value, extract_spec_version, is_conditional_directive, is_parser_directive,
     is_separator_whitespace, macro_definition_argument_may_set_name, macro_definition_may_set_name,
     numbered_tag_definition, parse_macro_definition, parse_macro_definition_argument,
-    parse_macro_undefinition,
+    parse_macro_undefinition, source_value_matches,
 };
 use crate::support::{MAX_MD5_FILE_BYTES, md5_of_file_capped};
 use crate::text::has_suffix_ci;
@@ -401,6 +403,7 @@ impl ValidatorRegistry {
                 &SourceFilesValidator,
                 &ByteContentValidator,
                 &BaselibsValidator,
+                &StaleChangesValidator,
                 &RustServiceValidator,
                 &PatchesAppliedValidator,
                 &SpecShapeValidator,
@@ -776,9 +779,15 @@ impl SourceValidator for CopyrightHolderValidator {
 /// findings here: the source-files validator owns the
 /// file-reference check, so a stray file is reported once, not
 /// twice — [`ChangelogValidator::report`] carries it for a caller
-/// that runs no source-files validator. Every finding is an
-/// error: a changelog finding refuses the gate and the filing
-/// alike.
+/// that runs no source-files validator.
+/// `changes-file-belongs-to-package` is excluded the same way:
+/// the stale-changes validator owns the stray-`.changes`
+/// judgement in the registry, with the upstream
+/// `product_converter` skip and matching-changes prerequisite
+/// the changelog rule does not carry, so a stray file is
+/// judged once, by that owner, and never refused here where
+/// the owner skips it. Every finding is an error: a changelog
+/// finding refuses the gate and the filing alike.
 pub struct ChangelogValidator;
 
 impl SourceValidator for ChangelogValidator {
@@ -795,7 +804,10 @@ impl SourceValidator for ChangelogValidator {
         Self::run_changelog(new_files, base_files, ctx)
             .findings
             .into_iter()
-            .filter(|finding| finding.rule != Rule::FilesReferencedInSpec)
+            .filter(|finding| {
+                finding.rule != Rule::FilesReferencedInSpec
+                    && finding.rule != Rule::ChangesFileBelongsToPackage
+            })
             .map(|finding| {
                 Finding::error(
                     finding.rule.id(),
@@ -828,9 +840,11 @@ impl ChangelogValidator {
     /// here, so the findings and the skipped rules are the whole
     /// verdict and no caller merges a second run into it. Unlike
     /// the registry findings, the report keeps
-    /// `files-referenced-in-spec`: a caller running this validator
-    /// alone (no source-files validator beside it) still gets the
-    /// file-reference verdict. One caveat to the completeness:
+    /// `files-referenced-in-spec` and
+    /// `changes-file-belongs-to-package`: a caller running this
+    /// validator alone (no source-files or stale-changes
+    /// validator beside it) still gets the file-reference and
+    /// stray-`.changes` verdicts. One caveat to the completeness:
     /// with a base to compare against, the downgrade verdict
     /// defers to the version validator (see [`ChangelogInputs`]),
     /// so a caller running this report alone reads the downgrade
@@ -3182,28 +3196,46 @@ impl SourceValidator for ByteContentValidator {
 /// The packages the view's specs build: every spec `Name:` and
 /// subpackage, across every `.spec` file. `unjudgeable` names
 /// why the set cannot be trusted complete — no spec, a
-/// macro-built name, an inexact spec context, a `_multibuild`
-/// flavor suffix the plain names do not carry — so a reference
+/// macro-built name, an inexact spec context, duplicate
+/// spec copies under one plain name with differing bytes
+/// (which copy is effective is ambiguous, so no copy's
+/// names are claimed) — so a reference
 /// outside the set is then reported skipped, never refused on
 /// a set that may be missing the package it names.
+/// `multibuild` is candidate-level, not set-level: a name the
+/// spec text literally builds judges normally, and only a
+/// name outside the set is unjudged, since a `_multibuild`
+/// flavour may build it under a suffix the plain names do
+/// not carry.
 struct BuiltPackages {
     names: HashSet<String>,
     unjudgeable: Option<String>,
+    multibuild: bool,
 }
 
 fn built_packages(view: &EffectivePackage) -> BuiltPackages {
     let mut names = HashSet::new();
     let mut unjudgeable = None;
-    if view.names().contains(&"_multibuild") {
-        unjudgeable =
-            Some("the package is multibuild, so built names carry flavor suffixes".to_string());
-    }
+    let multibuild = view.names().contains(&"_multibuild");
     let mut saw_spec = false;
+    let mut spec_copies: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for (file, content) in view.files() {
         if !has_suffix_ci(file, ".spec") {
             continue;
         }
         saw_spec = true;
+        match spec_copies.get(file.as_str()) {
+            Some(first) if *first != content.as_str() && unjudgeable.is_none() => {
+                unjudgeable = Some(format!(
+                    "duplicate entries carry the plain name {} with differing bytes, so which copy builds is unjudged",
+                    echo_spec_token(file)
+                ));
+            }
+            Some(_) => {}
+            None => {
+                spec_copies.insert(file.as_str(), content.as_str());
+            }
+        }
         let parsed = parse_spec(content);
         if parsed.context_inexact && unjudgeable.is_none() {
             unjudgeable = Some(format!(
@@ -3212,6 +3244,11 @@ fn built_packages(view: &EffectivePackage) -> BuiltPackages {
         }
         if parsed.name.as_deref().is_none_or(str::is_empty) && unjudgeable.is_none() {
             unjudgeable = Some(format!("{file} carries no Name: tag"));
+        }
+        if parsed.name_conditional && unjudgeable.is_none() {
+            unjudgeable = Some(format!(
+                "{file} carries a conditional Name: tag, so which packages it builds is unjudged"
+            ));
         }
         let mut record = |name: &str, names: &mut HashSet<String>| {
             if name.contains('%') || name.contains('<') {
@@ -3229,13 +3266,23 @@ fn built_packages(view: &EffectivePackage) -> BuiltPackages {
             record(name, &mut names);
         }
         for sub in &parsed.subpackages {
+            // `parse_spec` expands the `%name` macro as it
+            // stands at each `%package` declaration, so a
+            // redefinition after the `Name:` tag names the
+            // built package it actually builds; a name still
+            // macro-bearing here is unjudged, never
+            // substituted with the original tag.
             record(sub, &mut names);
         }
     }
     if !saw_spec && unjudgeable.is_none() {
         unjudgeable = Some("the view carries no .spec file".to_string());
     }
-    BuiltPackages { names, unjudgeable }
+    BuiltPackages {
+        names,
+        unjudgeable,
+        multibuild,
+    }
 }
 
 /// The `baselibs.conf` check: the upstream `70-baselibs` rule.
@@ -3329,6 +3376,13 @@ fn baselibs_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
         if built.names.contains(name.as_str()) || !seen.insert(name.as_str()) {
             continue;
         }
+        if built.multibuild {
+            skipped.push(format!(
+                "skipped: baselibs: baselibs.conf:{line}: {} names no package the spec text builds, and _multibuild flavour names are unjudged, so it was not judged",
+                echo_spec_token(name)
+            ));
+            continue;
+        }
         findings.push(Finding::error(
             "baselibs-stale-package",
             format!(
@@ -3361,6 +3415,186 @@ impl SourceValidator for BaselibsValidator {
         _ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
         baselibs_outcome(new_files).1
+    }
+}
+
+/// The stale `.changes` check: the upstream
+/// `45-stale-changes` rule. A `.changes` file naming no
+/// built (sub)package and mentioned by no `Source:` entry
+/// refuses — the server declines the submission over it,
+/// so the gate refuses it first, one error per stale file.
+/// The `+`/`_` spelling equivalence applies to built names
+/// and stems alike: a spec building `libfoo++` builds
+/// `libfoo__.changes` in the git spelling. A
+/// `product_converter` service skips the rule upstream, so
+/// the defined services are read from the `_service` bytes
+/// the view carries: a proven `product_converter` skips
+/// outright, and an unread or unparsable `_service` beside
+/// a stale candidate reports skipped, since it could
+/// define one. A built-package set that cannot be trusted
+/// complete (unread or macro-bearing spec, inexact spec
+/// context) likewise reports skipped, as does a stale
+/// candidate a `_multibuild` flavour could build. A view
+/// carrying no `.spec` file is not judged: the rule names
+/// built packages, and a spec-less package builds none
+/// here. Unknowns report through `skipped`, never as a
+/// pass and never as a refusal on a name nobody judged.
+/// The upstream prerequisite stands before the stale loop:
+/// with no `.changes` file naming a built (sub)package at
+/// all, the rule warns (`stale-changes-no-matching-changes`)
+/// and refuses nothing, so the only changelog is never
+/// refused as stale; a stray beside a matching file
+/// refuses as above.
+pub struct StaleChangesValidator;
+
+/// The git-pool spelling equivalence: `+` and `_` name the
+/// same package across the OBS and git spellings.
+fn git_normalize(name: &str) -> String {
+    name.replace('+', "_")
+}
+
+/// One stale-changes outcome: the findings, and the reasons
+/// candidates could not be judged. The shared walk behind
+/// `validate` and `skipped`, so a candidate cannot be both
+/// refused and reported unjudged.
+fn stale_changes_outcome(view: &EffectivePackage) -> (Vec<Finding>, Vec<String>) {
+    let mut changes: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for name in view.names() {
+        if has_suffix_ci(name, ".changes") && seen.insert(name) {
+            changes.push(name);
+        }
+    }
+    if changes.is_empty() || !view.has_spec() {
+        return (Vec::new(), Vec::new());
+    }
+    // The defined services, or why they are unknown. A
+    // proven `product_converter` skips the rule before any
+    // built-name judgement, as upstream.
+    let mut services_unknown: Option<String> = None;
+    if view.has_service_file() {
+        match view.file_bytes("_service") {
+            None => {
+                services_unknown = Some("the view carries no bytes for _service".to_string());
+            }
+            Some(bytes) => match parse_service_entries(bytes) {
+                Ok(services) => {
+                    if services
+                        .iter()
+                        .any(|service| service.name == "product_converter")
+                    {
+                        return (Vec::new(), Vec::new());
+                    }
+                }
+                Err(reason) => {
+                    services_unknown = Some(format!("_service: {reason}"));
+                }
+            },
+        }
+    }
+    let built = built_packages(view);
+    if let Some(reason) = &built.unjudgeable {
+        return (
+            Vec::new(),
+            vec![format!(
+                "skipped: stale-changes: {reason}, so stale .changes files were not judged"
+            )],
+        );
+    }
+    let sources: Vec<String> = view
+        .files()
+        .iter()
+        .filter(|(name, _content)| has_suffix_ci(name, ".spec"))
+        .flat_map(|(_name, content)| parse_spec(content).sources)
+        .collect();
+    let built_normalized: HashSet<String> =
+        built.names.iter().map(|name| git_normalize(name)).collect();
+    // The upstream `DO_PASS` prerequisite: the stale loop
+    // runs only once some `.changes` file names a built
+    // (sub)package. Without one the rule warns and exits
+    // successfully — a Source:-mentioned stray does not set
+    // the prerequisite. Where a `_multibuild` flavour or an
+    // unknown service set could still supply the matching
+    // file or the skip, the prerequisite is unjudged and
+    // the candidate loop below reports each candidate
+    // skipped instead of warning on a guess.
+    let matching = changes.iter().any(|name| {
+        let stem = &name[..name.len() - ".changes".len()];
+        built_normalized.contains(&git_normalize(stem))
+    });
+    if !matching && services_unknown.is_none() && !built.multibuild {
+        return (
+            vec![Finding::warning(
+                "stale-changes-no-matching-changes",
+                "no .changes file names a built (sub)package, so stale .changes files were not judged"
+                    .to_string(),
+            )],
+            Vec::new(),
+        );
+    }
+    let mut findings = Vec::new();
+    let mut skipped = Vec::new();
+    for name in changes {
+        let stem = &name[..name.len() - ".changes".len()];
+        if built_normalized.contains(&git_normalize(stem)) {
+            continue;
+        }
+        // A `Source:` entry naming the file exempts it
+        // through the shared glob matcher — a macro or URL
+        // source exempts its `.changes` file, in the full
+        // name and the stem spelling alike.
+        if sources
+            .iter()
+            .any(|source| source_value_matches(source, name) || source_value_matches(source, stem))
+        {
+            continue;
+        }
+        if let Some(reason) = &services_unknown {
+            skipped.push(format!(
+                "skipped: stale-changes: {} names no built (sub)package in the spec text, and the defined services are unknown ({reason}), so a product_converter skip is unjudged and the rule was not judged for it",
+                echo_spec_token(name)
+            ));
+            continue;
+        }
+        if built.multibuild {
+            skipped.push(format!(
+                "skipped: stale-changes: {} names no built (sub)package in the spec text, and _multibuild flavour names are unjudged, so the rule was not judged for it",
+                echo_spec_token(name)
+            ));
+            continue;
+        }
+        findings.push(Finding::error(
+            "stale-changes-file",
+            format!(
+                "{} is not a subpackage changes file, please remove",
+                echo_spec_token(name)
+            ),
+        ));
+    }
+    (findings, skipped)
+}
+
+impl SourceValidator for StaleChangesValidator {
+    fn name(&self) -> &'static str {
+        "stale-changes"
+    }
+
+    fn validate(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<Finding> {
+        stale_changes_outcome(new_files).0
+    }
+
+    fn skipped(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<String> {
+        stale_changes_outcome(new_files).1
     }
 }
 
@@ -20846,6 +21080,381 @@ mod baselibs_rust_tests {
         assert!(findings.is_empty(), "{findings:?}");
         assert_eq!(skipped.len(), 1, "{skipped:?}");
         assert!(skipped[0].contains("not UTF-8"), "{skipped:?}");
+    }
+
+    fn stale(files: &[(&str, &str)], bytes: &[(&str, &[u8])]) -> (Vec<Finding>, Vec<String>) {
+        let view = view(files, bytes);
+        (
+            StaleChangesValidator.validate(&view, None, ValidationCtx::default()),
+            StaleChangesValidator.skipped(&view, None, ValidationCtx::default()),
+        )
+    }
+
+    #[test]
+    fn stale_changes_refuses_but_built_and_source_mentioned_pass() {
+        // A `.changes` naming no built (sub)package and no
+        // Source: entry refuses; the main package, a
+        // subpackage, and a source-mentioned file pass.
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", SPEC),
+                ("foo.changes", ""),
+                ("foo-devel.changes", ""),
+                ("gone.changes", ""),
+            ],
+            &[],
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "stale-changes-file");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(findings[0].message.contains("gone.changes"), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let spec =
+            "Name: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\nSource1: gone.changes\n%changelog\n";
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", spec),
+                ("foo.changes", ""),
+                ("gone.changes", ""),
+            ],
+            &[],
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        // No spec: the rule is inapplicable, never a refusal
+        // and never a skipped line.
+        let (findings, skipped) = stale(&[("gone.changes", "")], &[]);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn stale_changes_expands_name_macro_and_git_spelling() {
+        // `%package -n %{name}-devel` builds foo-devel, bare
+        // `%name-devel` expands at the macro boundary, and
+        // libfoo++ builds libfoo__.changes in the git
+        // spelling.
+        for (spec, changes) in [
+            (
+                "Name: foo\nVersion: 1.0\n%package -n %{name}-devel\nSummary: d\n%changelog\n",
+                "foo-devel.changes",
+            ),
+            (
+                "Name: foo\nVersion: 1.0\n%package -n %name-devel\nSummary: d\n%changelog\n",
+                "foo-devel.changes",
+            ),
+            (
+                "Name: libfoo++\nVersion: 1.0\n%changelog\n",
+                "libfoo__.changes",
+            ),
+        ] {
+            let (findings, skipped) = stale(&[("foo.spec", spec), (changes, "")], &[]);
+            assert!(findings.is_empty(), "{changes}: {findings:?}");
+            assert!(skipped.is_empty(), "{changes}: {skipped:?}");
+        }
+        // `%namefoo` is another macro, not the name macro:
+        // the built set is unjudged, so the candidate is
+        // skipped, never claimed built and never refused.
+        let spec = "Name: foo\nVersion: 1.0\n%package -n %namefoo\nSummary: d\n%changelog\n";
+        let (findings, skipped) = stale(&[("foo.spec", spec), ("foofoo.changes", "")], &[]);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].starts_with("skipped: stale-changes:"),
+            "{skipped:?}"
+        );
+    }
+
+    #[test]
+    fn stale_changes_unjudged_inputs_skip_never_pass_or_refuse() {
+        // An unread spec (empty content) and a macro-bearing
+        // Name leave the built set unjudged.
+        for spec in ["", "Name: %{pkgname}\nVersion: 1.0\n%changelog\n"] {
+            let (findings, skipped) = stale(&[("foo.spec", spec), ("gone.changes", "")], &[]);
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
+            assert!(
+                skipped[0].starts_with("skipped: stale-changes:"),
+                "{skipped:?}"
+            );
+        }
+        // A multibuild flavour could build the candidate:
+        // skipped beside the built name judging normally.
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", SPEC),
+                ("foo.changes", ""),
+                ("foo-flavour.changes", ""),
+                ("_multibuild", ""),
+            ],
+            &[],
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("_multibuild"), "{skipped:?}");
+        assert!(skipped[0].contains("foo-flavour.changes"), "{skipped:?}");
+    }
+
+    #[test]
+    fn stale_changes_product_converter_skips_and_unknown_services_skip() {
+        let files = [
+            ("foo.spec", SPEC),
+            ("foo.changes", ""),
+            ("gone.changes", ""),
+            ("_service", ""),
+        ];
+        // A proven product_converter skips the rule outright.
+        let service: &[u8] =
+            b"<services><service name=\"product_converter\" mode=\"manual\"/></services>";
+        let (findings, skipped) = stale(&files, &[("_service", service)]);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        // The skip needs no built judgement: an unread spec
+        // beside a proven converter is still silent.
+        let (findings, skipped) = stale(
+            &[("foo.spec", ""), ("gone.changes", ""), ("_service", "")],
+            &[("_service", service)],
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        // No bytes, and malformed bytes, leave the defined
+        // set unknown: the candidate is skipped, never
+        // refused beside the unknown.
+        for bytes in [
+            Vec::new(),
+            vec![("_service", b"<services><service".as_slice())],
+            vec![(
+                "_service",
+                b"<services><service name=\"product_converter\" mode=\"manual\"/><bogus/></services>"
+                    .as_slice(),
+            )],
+        ] {
+            let (findings, skipped) = stale(&files, &bytes);
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
+            assert!(skipped[0].contains("product_converter"), "{skipped:?}");
+            assert!(skipped[0].contains("gone.changes"), "{skipped:?}");
+        }
+        // A defined non-converter service judges normally.
+        let service: &[u8] = b"<services><service name=\"tar_scm\" mode=\"manual\"/></services>";
+        let (findings, skipped) = stale(&files, &[("_service", service)]);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "stale-changes-file");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn stale_changes_duplicate_differing_specs_skip() {
+        // Duplicate spec copies under one plain name with
+        // differing bytes: which copy builds is ambiguous,
+        // so a `.changes` one copy builds is skipped, never
+        // passed on that copy and never refused on the
+        // other. Identical copies judge as one.
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", "Name: foo\nVersion: 1.0\n%changelog\n"),
+                ("foo.spec", "Name: bar\nVersion: 1.0\n%changelog\n"),
+                ("bar.changes", ""),
+            ],
+            &[],
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("duplicate"), "{skipped:?}");
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", "Name: foo\nVersion: 1.0\n%changelog\n"),
+                ("foo.spec", "Name: foo\nVersion: 1.0\n%changelog\n"),
+                ("foo.changes", ""),
+            ],
+            &[],
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn stale_changes_and_baselibs_judge_the_redefined_name_macro() {
+        // `%global name bar` after `Name: foo` makes
+        // `%package -n %{name}-devel` build bar-devel: the
+        // valid file passes and the name the original tag
+        // would spell refuses, in both consumers of the
+        // shared built-package set.
+        let spec = "Name: foo\nVersion: 1.0\n%global name bar\n%package -n %{name}-devel\nSummary: devel\n%changelog\n";
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", spec),
+                ("foo.changes", ""),
+                ("bar-devel.changes", ""),
+            ],
+            &[],
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", spec),
+                ("foo.changes", ""),
+                ("foo-devel.changes", ""),
+            ],
+            &[],
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "stale-changes-file");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (findings, skipped) = baselibs(spec, Some(b"bar-devel\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (findings, skipped) = baselibs(spec, Some(b"foo-devel\n"));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "baselibs-stale-package");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn stale_changes_without_a_matching_changes_file_only_warns() {
+        // Upstream `45-stale-changes` checks `DO_PASS` before
+        // the stale loop: with no `.changes` naming a built
+        // package it warns and exits successfully, so the
+        // only changelog is never refused as stale — a
+        // Source:-mentioned stray does not set the
+        // prerequisite either. A stray beside a matching
+        // file still refuses (covered above), and a matching
+        // subpackage file sets the prerequisite on its own.
+        let spec = "Name: foo\nVersion: 1.0\n%changelog\n";
+        let (findings, skipped) = stale(&[("foo.spec", spec), ("gone.changes", "")], &[]);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert!(findings[0].message.contains("no .changes"), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let spec = "Name: foo\nVersion: 1.0\nSource1: gone.changes\n%changelog\n";
+        let (findings, skipped) = stale(&[("foo.spec", spec), ("gone.changes", "")], &[]);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", SPEC),
+                ("foo-devel.changes", ""),
+                ("gone.changes", ""),
+            ],
+            &[],
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "stale-changes-file");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn registry_judges_a_stray_changes_file_once() {
+        // One registry owner for the stray-`.changes`
+        // judgement: the full registry reports gone.changes
+        // once as stale, never also as
+        // changes-file-belongs-to-package, and a proven
+        // product_converter skip is not refused by the other
+        // rule either.
+        let view = view(
+            &[
+                ("foo.spec", SPEC),
+                ("foo.changes", ""),
+                ("gone.changes", ""),
+            ],
+            &[],
+        );
+        let findings = ValidatorRegistry::new().run(&view, None, ValidationCtx::default());
+        let stray: Vec<&Finding> = findings
+            .iter()
+            .filter(|finding| {
+                finding.rule == "stale-changes-file"
+                    || finding.rule == "changes-file-belongs-to-package"
+            })
+            .collect();
+        assert_eq!(stray.len(), 1, "{findings:?}");
+        assert_eq!(stray[0].rule, "stale-changes-file");
+        let service: &[u8] =
+            b"<services><service name=\"product_converter\" mode=\"manual\"/></services>";
+        let view = self::view(
+            &[
+                ("foo.spec", SPEC),
+                ("foo.changes", ""),
+                ("gone.changes", ""),
+                ("_service", ""),
+            ],
+            &[("_service", service)],
+        );
+        let findings = ValidatorRegistry::new().run(&view, None, ValidationCtx::default());
+        assert!(
+            findings.iter().all(|finding| {
+                finding.rule != "stale-changes-file"
+                    && finding.rule != "changes-file-belongs-to-package"
+            }),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn stale_changes_conditional_name_skips_never_refuses() {
+        // A conditional main `Name:` builds whichever branch
+        // holds: the built set is unjudged, so neither
+        // branch's `.changes` is refused as stale.
+        let spec =
+            "%if 0%{?with_bar}\nName: bar\n%else\nName: foo\n%endif\nVersion: 1.0\n%changelog\n";
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", spec),
+                ("bar.changes", ""),
+                ("foo.changes", ""),
+                ("gone.changes", ""),
+            ],
+            &[],
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("conditional"), "{skipped:?}");
+        let (findings, skipped) = baselibs(spec, Some(b"foo\n"));
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+    }
+
+    #[test]
+    fn stale_changes_macro_source_exempts_its_changes_file() {
+        // A macro `Source:` naming a `.changes` file exempts
+        // it through the shared glob matcher, as the
+        // changelog rule exempted it before the ownership
+        // transfer.
+        let spec = "Name: foo\nVersion: 1.0\nSource1: %{name}-extra.changes\n%changelog\n";
+        let (findings, skipped) = stale(
+            &[
+                ("foo.spec", spec),
+                ("foo.changes", ""),
+                ("foo-extra.changes", ""),
+            ],
+            &[],
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn baselibs_multibuild_flavour_names_skip_candidate_level() {
+        // A reference the spec text builds passes under
+        // _multibuild; one it does not name is skipped, since
+        // a flavour could build it.
+        let files = [
+            ("foo.spec", SPEC),
+            ("baselibs.conf", ""),
+            ("_multibuild", ""),
+        ];
+        let view = view(
+            &files,
+            &[("baselibs.conf", b"foo\nlibfoo-flavour1\n".as_slice())],
+        );
+        let findings = BaselibsValidator.validate(&view, None, ValidationCtx::default());
+        let skipped = BaselibsValidator.skipped(&view, None, ValidationCtx::default());
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("_multibuild"), "{skipped:?}");
     }
 
     #[test]
