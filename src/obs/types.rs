@@ -1514,6 +1514,25 @@ pub struct CreatePackageOptions {
     pub force: bool,
 }
 
+/// Options for [`ObsClient::create_group`]. All fields are
+/// optional: no email writes no `<email>` element, an empty
+/// maintainer list writes no maintainer elements, and an empty
+/// member list writes the empty `<person>` envelope the group
+/// document shape carries. The group document is written as given, so an
+/// update that omits a field does not carry the stored value
+/// over.
+#[derive(Debug, Clone, Default)]
+pub struct GroupCreateOptions {
+    /// The group email address. The server's `<email>`.
+    pub email: Option<String>,
+    /// The member logins, in the order given. The server's
+    /// `<person>` envelope.
+    pub members: Vec<String>,
+    /// The maintainer logins, in the order given. The server's
+    /// `<maintainer>` elements.
+    pub maintainers: Vec<String>,
+}
+
 /// Whether a write may bypass the opt-in devel-project write guard
 /// (`GEECTL_GUARD_DEVEL_WRITES=1`): a named value instead of a bare
 /// `force: bool`, so a call site cannot mistake the guard bypass for

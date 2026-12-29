@@ -5,9 +5,9 @@
 //! per-product versions, and diffs — plus the group's mutations, which edit a project's repository
 //! list in its meta (`repo-add`, `repo-remove`), create, upload
 //! to, delete, restore, aggregate, release, lock, unlock, and
-//! add channels and containers to projects and packages, or
-//! create an operation-scoped trigger token
-//! (`create-token`). Each command is a thin wrapper over one `ObsClient`
+//! add channels and containers to projects and packages, create
+//! a group (`group-create`), or create an operation-scoped
+//! trigger token (`create-token`). Each command is a thin wrapper over one `ObsClient`
 //! operation: the flags mirror the library parameters, the JSON
 //! payload carries the typed values, and the text renderer prints
 //! the same values in a human-readable form. No XML reaches the user
@@ -54,7 +54,8 @@
 //! URL prefix (`url-prefix:`). `create-token` echoes the operation
 //! (`operation:`), plus the project and package when the token is
 //! scoped (`project:` + `package:`). `versions` echoes the package
-//! (`package:`); `published-version` echoes the project, the
+//! (`package:`); `group-members` and `group-create` echo the
+//! group (`group:`); `published-version` echoes the project, the
 //! repository and the package (`project:` + `repository:` +
 //! `package:`).
 //!
@@ -112,8 +113,8 @@ use crate::obs::{
     AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag,
     CreatePackageOptions, CreateTokenOptions, CreatedToken, DeletePackageOptions,
     DeleteProjectOptions, DevelGuardBypass, DevelRecord, DirectoryListing, DownloadMaster, DryRun,
-    ExpandedLink, FACTORY_PROJECT, FilePatch, FilePatchStatus, HistoryEntry, NamedRole,
-    Notification, NotificationQuery, ObsClient, Owner, PackageDiff, PackageDiffStatus,
+    ExpandedLink, FACTORY_PROJECT, FilePatch, FilePatchStatus, GroupCreateOptions, HistoryEntry,
+    NamedRole, Notification, NotificationQuery, ObsClient, Owner, PackageDiff, PackageDiffStatus,
     PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch, ProjectMeta, PublishedVersion,
     ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, RevisionPatch, RevisionRange,
     RevisionSpec, RoleGrant, ScmsyncProjectList, SleMembership, SleMembershipKind, SourceFile,
@@ -126,6 +127,7 @@ use crate::obs_name::{RoleKind, valid_obs_login, valid_obs_name, valid_role_name
 use crate::output::CommandOutput;
 use crate::plan::{
     dry_run_skip_result_line, dry_run_would_change, mutation_result, plan_bypass_suffix,
+    truncate_plan_text,
 };
 use crate::table::{render_table, with_header};
 use crate::url::normalize_authority;
@@ -796,6 +798,25 @@ pub enum RemoteCommand {
     GroupMembers {
         /// The group to list the members of.
         group: String,
+    },
+    /// Create a group, or update the group of that title to
+    /// exactly the document given: the email, members, and
+    /// maintainers named, with an omitted field written as
+    /// absent rather than carried over. A mutation: dry-run is
+    /// the default (only the plan is printed); `--live` performs
+    /// the write.
+    GroupCreate {
+        /// The group title: the name the group is addressed by.
+        title: String,
+        /// The group email address.
+        #[arg(long)]
+        email: Option<String>,
+        /// A member login (repeatable).
+        #[arg(long = "member")]
+        members: Vec<String>,
+        /// A maintainer login (repeatable).
+        #[arg(long = "maintainer")]
+        maintainers: Vec<String>,
     },
     /// List the authenticated user's OBS notifications, newest
     /// first: the queue behind the web UI's notification count.
@@ -2150,6 +2171,43 @@ pub fn run_remote(
         RemoteCommand::GroupMembers { group } => {
             let members = client.group_members(&group)?;
             Ok(group_members_result(&group, &members))
+        }
+        RemoteCommand::GroupCreate {
+            title,
+            email,
+            members,
+            maintainers,
+        } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            let options = GroupCreateOptions {
+                email: email.clone(),
+                members: members.clone(),
+                maintainers: maintainers.clone(),
+            };
+            // The create plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad title, email, or login as InvalidInput.
+            ObsClient::create_group_plan(&title, &options, &dry_run)?;
+            if !live {
+                return Ok(group_create_result(
+                    &title,
+                    &options,
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
+            client.create_group(&title, &options, &dry_run)?;
+            let plan = if dry_run.enabled() {
+                Some(dry_run.plan())
+            } else {
+                None
+            };
+            Ok(group_create_result(
+                &title,
+                &options,
+                dry_run.enabled(),
+                plan,
+            ))
         }
         RemoteCommand::Notifications {
             kind,
@@ -6742,6 +6800,56 @@ fn group_members_result(group: &str, members: &[String]) -> CommandOutput {
     CommandOutput::new(payload, text)
 }
 
+/// The `group-create` result: the payload carries the title, the
+/// email, and the member and maintainer logins as given; the text
+/// carries the same in the result line. Title, email, and logins
+/// are validated before planning, so none carries a line break or
+/// a terminal control into the text.
+fn group_create_result(
+    title: &str,
+    options: &GroupCreateOptions,
+    dry_run: bool,
+    plan: Option<Vec<String>>,
+) -> CommandOutput {
+    let payload = json!({
+        "group": title,
+        "email": options.email,
+        "members": options.members,
+        "maintainers": options.maintainers,
+    });
+    // The definition is bounded like the dry-run plan: the
+    // payload carries the complete lists, the text line does not
+    // grow with them.
+    let mut definition = String::new();
+    if let Some(email) = &options.email {
+        definition.push_str(&format!(" (email: {})", truncate_plan_text(email)));
+    }
+    if !options.members.is_empty() {
+        definition.push_str(&format!(
+            " (members: {})",
+            truncate_plan_text(&options.members.join(", "))
+        ));
+    }
+    if !options.maintainers.is_empty() {
+        definition.push_str(&format!(
+            " (maintainers: {})",
+            truncate_plan_text(&options.maintainers.join(", "))
+        ));
+    }
+    let result_line = if dry_run {
+        format!("dry-run: would create group {title}{definition}")
+    } else {
+        format!("created group {title}{definition}")
+    };
+    mutation_result(
+        payload,
+        format!("group: {title}"),
+        result_line,
+        dry_run,
+        plan,
+    )
+}
+
 /// The `notifications` result: the filters echoed, the count,
 /// and one line per notification (id, event type, request when
 /// named, title). Titles are server free text: flattened to one
@@ -9727,6 +9835,47 @@ mod tests {
         match parse(&[
             "geectl",
             "remote",
+            "group-create",
+            "factory-maintainers",
+            "--email",
+            "factory@example.com",
+            "--member",
+            "alice",
+            "--member",
+            "bob",
+            "--maintainer",
+            "alice",
+        ]) {
+            RemoteCommand::GroupCreate {
+                title,
+                email,
+                members,
+                maintainers,
+            } => {
+                assert_eq!(title, "factory-maintainers");
+                assert_eq!(email.as_deref(), Some("factory@example.com"));
+                assert_eq!(members, vec!["alice".to_string(), "bob".to_string()]);
+                assert_eq!(maintainers, vec!["alice".to_string()]);
+            }
+            _ => panic!("wrong variant"),
+        }
+        match parse(&["geectl", "remote", "group-create", "reviewers"]) {
+            RemoteCommand::GroupCreate {
+                title,
+                email,
+                members,
+                maintainers,
+            } => {
+                assert_eq!(title, "reviewers");
+                assert_eq!(email, None);
+                assert!(members.is_empty());
+                assert!(maintainers.is_empty());
+            }
+            _ => panic!("wrong variant"),
+        }
+        match parse(&[
+            "geectl",
+            "remote",
             "notifications",
             "--kind",
             "comments",
@@ -9862,6 +10011,58 @@ mod tests {
         let CommandOutput { payload, text, .. } = group_members_result("reviewers", &[]);
         assert_eq!(payload["members"], json!([]));
         assert_eq!(text, "group: reviewers\nno members");
+    }
+
+    #[test]
+    fn group_create_result_carries_fields_in_both_formats() {
+        let options = GroupCreateOptions {
+            email: Some("factory@example.com".to_string()),
+            members: vec!["alice".to_string(), "bob".to_string()],
+            maintainers: vec!["alice".to_string()],
+        };
+        let CommandOutput { payload, text, .. } =
+            group_create_result("factory-maintainers", &options, false, None);
+        assert_eq!(payload["group"], "factory-maintainers");
+        assert_eq!(payload["email"], "factory@example.com");
+        assert_eq!(payload["members"], json!(["alice", "bob"]));
+        assert_eq!(payload["maintainers"], json!(["alice"]));
+        assert_eq!(payload["dry_run"], false);
+        assert_eq!(
+            text,
+            "group: factory-maintainers\ndry_run: false\ncreated group factory-maintainers (email: factory@example.com) (members: alice, bob) (maintainers: alice)"
+        );
+        let CommandOutput { payload, text, .. } = group_create_result(
+            "factory-maintainers",
+            &options,
+            true,
+            Some(vec![
+                "[dry-run] would: create group factory-maintainers".to_string(),
+            ]),
+        );
+        assert_eq!(payload["dry_run"], true);
+        assert_eq!(
+            text,
+            "group: factory-maintainers\ndry_run: true\ndry-run: would create group factory-maintainers (email: factory@example.com) (members: alice, bob) (maintainers: alice)\n[dry-run] would: create group factory-maintainers"
+        );
+        let CommandOutput { payload, text, .. } =
+            group_create_result("reviewers", &GroupCreateOptions::default(), false, None);
+        assert_eq!(payload["email"], json!(null));
+        assert_eq!(payload["members"], json!([]));
+        assert_eq!(
+            text,
+            "group: reviewers\ndry_run: false\ncreated group reviewers"
+        );
+        // The text line is bounded like the plan; the payload
+        // carries the complete list.
+        let many = GroupCreateOptions {
+            members: (0..30).map(|n| format!("member{n:02}")).collect(),
+            ..GroupCreateOptions::default()
+        };
+        let CommandOutput { payload, text, .. } =
+            group_create_result("reviewers", &many, false, None);
+        assert_eq!(payload["members"].as_array().unwrap().len(), 30);
+        assert!(text.contains("…)"), "result must truncate: {text}");
+        assert!(!text.contains("member29"), "result: {text}");
     }
 
     #[test]

@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-group-create 1  "geectl-remote-group-create 0.5.9" 
+.SH NAME
+geectl\-remote\-group\-create \- Create a group, or update the group of that title to exactly the document given: the email, members, and maintainers named, with an omitted field written as absent rather than carried over. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the write
+.SH SYNOPSIS
+\fBgeectl remote group\-create\fR [\fB\-\-email\fR] [\fB\-\-member\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fITITLE\fR> 
+.SH DESCRIPTION
+Create a group, or update the group of that title to exactly the document given: the email, members, and maintainers named, with an omitted field written as absent rather than carried over. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the write
+.SH OPTIONS
+.TP
+\fB\-\-email\fR \fI<EMAIL>\fR
+The group email address
+.TP
+\fB\-\-member\fR \fI<MEMBERS>\fR
+A member login (repeatable)
+.TP
+\fB\-\-maintainer\fR \fI<MAINTAINERS>\fR
+A maintainer login (repeatable)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fITITLE\fR>
+The group title: the name the group is addressed by
+.SH VERSION
+v0.5.9

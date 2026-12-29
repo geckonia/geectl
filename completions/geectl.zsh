@@ -658,6 +658,21 @@ _arguments "${_arguments_options[@]}" : \
 ':group -- The group to list the members of:_default' \
 && ret=0
 ;;
+(group-create)
+_arguments "${_arguments_options[@]}" : \
+'--email=[The group email address]:EMAIL:_default' \
+'*--member=[A member login (repeatable)]:MEMBERS:_default' \
+'*--maintainer=[A maintainer login (repeatable)]:MAINTAINERS:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':title -- The group title\: the name the group is addressed by:_default' \
+&& ret=0
+;;
 (notifications)
 _arguments "${_arguments_options[@]}" : \
 '--kind=[Only this kind\: all, comments, requests, incoming_requests, outgoing_requests, relationships_created, relationships_deleted, build_failures, reports, reviews, workflow_runs, appealed_decisions, decisions, member_on_groups]:KIND:_default' \
@@ -1277,6 +1292,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (group-members)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(group-create)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5415,6 +5434,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(group-create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (notifications)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -8398,6 +8421,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'set-bugowner:Set the bugowner of a project, or of a package when one is named, replacing every bugowner entry with the one person or group named. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the write. Replacing bugowners other than the one named also needs \`--force\`; setting the bugowner already held, or one where none is held, needs no force' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
+'group-create:Create a group, or update the group of that title to exactly the document given\: the email, members, and maintainers named, with an omitted field written as absent rather than carried over. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write' \
 'notifications:List the authenticated user'\''s OBS notifications, newest first\: the queue behind the web UI'\''s notification count. Unread by default; read-only, nothing is marked read' \
 'link-target:Show the link target of a package, when it is a link' \
 'expand-link:Expand a link three ways against its baserev\: the merged file listing OBS holds for the package. A branch link (a \`<branch/>\` patch and a baserev) merges as OBS does\: a file the branch changed, added or removed against the target at baserev is the branch'\''s; any other is the target'\''s as it is now, or at the link'\''s rev. A plain link overlays the package'\''s own files on the target'\''s. A package that is not a link lists its own files' \
@@ -8527,6 +8551,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__download_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__expand-link_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote expand-link commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__group-create_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__group-create_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote group-create commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__group-members_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__group-members_commands() {
@@ -9766,6 +9795,7 @@ _geectl__subcmd__remote_commands() {
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'whoami:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
+'group-create:Create a group, or update the group of that title to exactly the document given\: the email, members, and maintainers named, with an omitted field written as absent rather than carried over. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write' \
 'notifications:List the authenticated user'\''s OBS notifications, newest first\: the queue behind the web UI'\''s notification count. Unread by default; read-only, nothing is marked read' \
 'link-target:Show the link target of a package, when it is a link' \
 'expand-link:Expand a link three ways against its baserev\: the merged file listing OBS holds for the package. A branch link (a \`<branch/>\` patch and a baserev) merges as OBS does\: a file the branch changed, added or removed against the target at baserev is the branch'\''s; any other is the target'\''s as it is now, or at the link'\''s rev. A plain link overlays the package'\''s own files on the target'\''s. A package that is not a link lists its own files' \
@@ -9897,6 +9927,11 @@ _geectl__subcmd__remote__subcmd__expand-link_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote expand-link commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__group-create_commands] )) ||
+_geectl__subcmd__remote__subcmd__group-create_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote group-create commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__group-members_commands] )) ||
 _geectl__subcmd__remote__subcmd__group-members_commands() {
     local commands; commands=()
@@ -9939,6 +9974,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'set-bugowner:Set the bugowner of a project, or of a package when one is named, replacing every bugowner entry with the one person or group named. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the write. Replacing bugowners other than the one named also needs \`--force\`; setting the bugowner already held, or one where none is held, needs no force' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
+'group-create:Create a group, or update the group of that title to exactly the document given\: the email, members, and maintainers named, with an omitted field written as absent rather than carried over. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write' \
 'notifications:List the authenticated user'\''s OBS notifications, newest first\: the queue behind the web UI'\''s notification count. Unread by default; read-only, nothing is marked read' \
 'link-target:Show the link target of a package, when it is a link' \
 'expand-link:Expand a link three ways against its baserev\: the merged file listing OBS holds for the package. A branch link (a \`<branch/>\` patch and a baserev) merges as OBS does\: a file the branch changed, added or removed against the target at baserev is the branch'\''s; any other is the target'\''s as it is now, or at the link'\''s rev. A plain link overlays the package'\''s own files on the target'\''s. A package that is not a link lists its own files' \
@@ -10069,6 +10105,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__download_commands() {
 _geectl__subcmd__remote__subcmd__help__subcmd__expand-link_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help expand-link commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__group-create_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__group-create_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help group-create commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__group-members_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__group-members_commands() {
