@@ -125,8 +125,9 @@ OBS_REPO="https://github.com/openSUSE/open-build-service.git"
 # without the apk backend (no Build/Apk.pm), so bs_dodup rejects
 # apk repositories; the dated release tarball carries it. The pin
 # is a release, not a git clone, and it does not rot silently:
-# the generic pin-bump workflow (.github/workflows/pin-bump.yml,
-# shared pin-bump action) checks weekly for a newer dated tag and
+# the maintenance workflow's pin-bump job (the obs-build entry
+# in .github/workflows/maintenance.yml, shared pin-bump action)
+# checks weekly for a newer dated tag and
 # opens a bump PR rewriting the version + sha256 below as a pair.
 # The URL and sha256 are overridable as a pair for offline
 # mirrors and for the fixture tests; a mismatched pair fails the

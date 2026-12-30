@@ -8,7 +8,7 @@
 # When a shape regresses, it blocks the merge until fixed. It runs
 # on every non-draft pull request, on pushes to main, weekly
 # (Mondays 06:00 UTC,
-# the same slot as the freshness workflow and the live job), and on demand.
+# the same slot as the live job), and on demand.
 #
 # Both container shapes (rootless, the default, and privileged, the
 # `--privileged` opt-in) run in one job on Ubuntu against one

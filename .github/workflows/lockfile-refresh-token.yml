@@ -1,6 +1,7 @@
 # Merge gate for the workflows that open PRs with
-# secrets.LOCKFILE_REFRESH_PAT (the weekly lockfile refresh, the
-# generic pin bump, and release.yml's post-release-bump): the
+# secrets.LOCKFILE_REFRESH_PAT (the weekly maintenance
+# lockfile-refresh and pin-bump jobs, and release.yml's
+# post-release-bump): the
 # secret must exist before a workflow that relies on it lands.
 # This check fails while
 # the secret is missing and passes once it exists. It never runs the
@@ -21,9 +22,8 @@ name: Check automation token configured
 on:
   pull_request_target:
     paths:
-      - .github/workflows/lockfile-refresh.yml
+      - .github/workflows/maintenance.yml
       - .github/workflows/lockfile-refresh-token.yml
-      - .github/workflows/pin-bump.yml
       - .github/workflows/release.yml
 
 permissions:

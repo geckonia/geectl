@@ -49,8 +49,8 @@ blocks merges until fixed — that is the point, not an accident. The
 one pinned piece is obs-build: even master pins its
 `src/backend/build` submodule to a commit without the apk backend,
 so `provision.sh` installs the pinned obs-build release tarball
-there instead (version + sha256, bumped by the generic pin-bump
-workflow when a newer dated release appears).
+there instead (version + sha256, bumped by the maintenance
+workflow's pin-bump job when a newer dated release appears).
 
 In CI the frontend build reuses a BuildKit GitHub Actions cache
 (`docker-compose.cache.yml`, loaded only when `LIVE_CACHE=1`), so

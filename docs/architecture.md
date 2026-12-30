@@ -664,7 +664,7 @@ the frontend is built from the OBS source (`src/api`); the published
 images cover the rest. `provision.sh` clones the
 OBS source (depth 1, plus the pinned obs-build release tarball
 installed into `src/backend/build` because the OBS submodule pin
-predates the apk backend; the generic pin-bump workflow opens a
+predates the apk backend; the maintenance workflow's pin-bump job opens a
 bump PR when a newer dated obs-build release appears). Master, not
 a release, on purpose: production api.opensuse.org deploys master
 (`/about` reports `2.11~alpha.<date>.<master commit>`), and the
