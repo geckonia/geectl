@@ -15,9 +15,11 @@
 //! stop flagging non-canonical files, and narrowing a converter
 //! to the canonical form would reject stock-accepted entries.
 //!
-//! Rendering, entry-order and empty-body policy, and the Debian
-//! conversion stay with the consumer; this module models only
-//! the heading and separator literals and the instant they name.
+//! Entry-order and empty-body policy, the render-zone choice,
+//! and the Debian conversion stay with the consumer; this
+//! module models the heading and separator literals, the
+//! instant they name, and the stock date rendering of an
+//! instant in a chosen zone.
 
 use std::fmt;
 
@@ -200,7 +202,7 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
     let mut zone_offset: Option<i64> = None;
     let mut render_offset: Option<i64> = None;
     if next.contains(':') {
-        let Some(seconds) = parse_time(next) else {
+        let Some(seconds) = parse_stock_time(next) else {
             return Some(Err(StockHeadingError::BadTime(next.to_owned())));
         };
         time_of_day = Some(seconds);
@@ -279,7 +281,7 @@ where
 /// `HH:MM:SS` as seconds of day; a leap second folds to the
 /// minute's end, as stock's date parser reads it. Each field is
 /// exactly two digits.
-fn parse_time(token: &str) -> Option<i64> {
+pub fn parse_stock_time(token: &str) -> Option<i64> {
     let mut parts = token.split(':');
     let (Some(hour), Some(minute), Some(second), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -294,6 +296,121 @@ fn parse_time(token: &str) -> Option<i64> {
             .map(i64::from)
     };
     Some(field(hour, 23)? * 3600 + field(minute, 59)? * 60 + field(second, 60)?.min(59))
+}
+
+/// Whether `name` is a stock weekday name (`Sun`..`Sat`),
+/// case-insensitive as stock reads headings.
+pub fn is_stock_weekday(name: &str) -> bool {
+    WEEKDAYS.iter().any(|day| day.eq_ignore_ascii_case(name))
+}
+
+/// Month number 1-12 for a stock month name (`Jan`..`Dec`),
+/// case-insensitive as stock reads headings; `None` for any
+/// other token.
+pub fn stock_month_number(name: &str) -> Option<u8> {
+    MONTHS
+        .iter()
+        .position(|month| month.eq_ignore_ascii_case(name))
+        .map(|index| u8::try_from(index + 1).expect("month index fits"))
+}
+
+/// Epoch seconds for a civil date at `time_of_day_seconds`
+/// past midnight in a zone `zone_offset_seconds` east of UTC.
+/// `None` when the date does not exist (a month outside 1-12,
+/// or a day the month does not have, leap years included), so
+/// a converter refuses instead of stamping a neighbouring
+/// date. The year bound is the caller's: stock headings bound
+/// it to 1900-9999, and the arithmetic itself is exact well
+/// beyond that.
+pub fn stock_date_epoch(
+    year: i32,
+    month: u8,
+    day: u8,
+    time_of_day_seconds: i64,
+    zone_offset_seconds: i64,
+) -> Option<i64> {
+    // Existence is judged by the month-length rule for every
+    // year, so a render offset crossing into year 10000 keeps
+    // the exact civil arithmetic below as the authority.
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > days_in_month {
+        return None;
+    }
+    days_from_civil(year, month, day)
+        .checked_mul(86_400)?
+        .checked_add(time_of_day_seconds)?
+        .checked_sub(zone_offset_seconds)
+}
+
+/// `Www Mmm D YYYY` for an epoch instant rendered in a zone
+/// `render_offset_seconds` east of UTC, weekday recomputed
+/// and day space-padded to width two, as rpm changelog
+/// headings are written. Dates before 1997-01-02 fold to
+/// Thu Jan  2 1997: rpm cannot represent earlier changelog
+/// dates, and the stock converter folds the same way. Which
+/// zone to render in is the consumer's choice; applying it
+/// is the literal rendering here.
+pub fn render_stock_date(epoch: i64, render_offset_seconds: i64) -> String {
+    // Clamp to the civil range the conversion is exact over
+    // (years 1900-10000, the render-offset crossing included);
+    // heading epochs are bounded well inside it.
+    let days = epoch
+        .saturating_add(render_offset_seconds)
+        .div_euclid(86_400)
+        .clamp(days_from_civil(1900, 1, 1), days_from_civil(10000, 12, 31));
+    let (year, month, day) = civil_from_days(days);
+    if (year, month, day) <= (1997, 1, 1) {
+        return "Thu Jan  2 1997".to_owned();
+    }
+    // 1970-01-01 was a Thursday.
+    let weekday = WEEKDAYS[usize::try_from((days + 4).rem_euclid(7)).expect("weekday in range")];
+    format!(
+        "{weekday} {} {day:2} {year}",
+        MONTHS[usize::from(month - 1)]
+    )
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's
+/// algorithm), exact over the accepted year range.
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let year = i64::from(year) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month = i64::from(month);
+    let day_of_year =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Civil date for days since 1970-01-01, the inverse of
+/// [`days_from_civil`].
+fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    (
+        i32::try_from(year + i64::from(month <= 2)).expect("year in accepted range"),
+        u8::try_from(month).expect("month in range"),
+        u8::try_from(day).expect("day in range"),
+    )
 }
 
 /// Epoch and render offsets in seconds for a heading zone,
@@ -624,14 +741,173 @@ mod tests {
     }
 
     #[test]
-    fn parse_time_is_seconds_of_day() {
-        assert_eq!(parse_time("00:00:00"), Some(0));
-        assert_eq!(parse_time("01:02:03"), Some(3600 + 2 * 60 + 3));
-        assert_eq!(parse_time("23:59:59"), Some(23 * 3600 + 59 * 60 + 59));
-        assert_eq!(parse_time("23:59:60"), Some(23 * 3600 + 59 * 60 + 59));
-        assert_eq!(parse_time("24:00:00"), None);
-        assert_eq!(parse_time("12:60:00"), None);
-        assert_eq!(parse_time("12:00:61"), None);
-        assert_eq!(parse_time("1:02:03"), None);
+    fn parse_stock_time_is_seconds_of_day() {
+        assert_eq!(parse_stock_time("00:00:00"), Some(0));
+        assert_eq!(parse_stock_time("01:02:03"), Some(3600 + 2 * 60 + 3));
+        assert_eq!(parse_stock_time("23:59:59"), Some(23 * 3600 + 59 * 60 + 59));
+        assert_eq!(parse_stock_time("23:59:60"), Some(23 * 3600 + 59 * 60 + 59));
+        assert_eq!(parse_stock_time("24:00:00"), None);
+        assert_eq!(parse_stock_time("12:60:00"), None);
+        assert_eq!(parse_stock_time("12:00:61"), None);
+        assert_eq!(parse_stock_time("1:02:03"), None);
+    }
+
+    #[test]
+    fn weekday_and_month_names_are_stock_literals() {
+        for (name, number) in [
+            ("Jan", 1),
+            ("Feb", 2),
+            ("Mar", 3),
+            ("Apr", 4),
+            ("May", 5),
+            ("Jun", 6),
+            ("Jul", 7),
+            ("Aug", 8),
+            ("Sep", 9),
+            ("Oct", 10),
+            ("Nov", 11),
+            ("Dec", 12),
+        ] {
+            assert_eq!(stock_month_number(name), Some(number), "{name}");
+            assert_eq!(
+                stock_month_number(&name.to_ascii_lowercase()),
+                Some(number),
+                "{name}"
+            );
+        }
+        assert_eq!(stock_month_number("Foo"), None);
+        assert_eq!(stock_month_number(""), None);
+        for name in ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "mOn"] {
+            assert!(is_stock_weekday(name), "{name}");
+        }
+        assert!(!is_stock_weekday("Bogus"));
+        assert!(!is_stock_weekday(""));
+    }
+
+    #[test]
+    fn stock_date_epoch_is_exact_and_refuses_nonexistent_dates() {
+        // 2025-12-01 10:00:00 UTC, and the same wall time in
+        // CET is an hour earlier as an instant.
+        assert_eq!(
+            stock_date_epoch(2025, 12, 1, 10 * 3600, 0),
+            Some(1_764_583_200)
+        );
+        assert_eq!(
+            stock_date_epoch(2025, 12, 1, 10 * 3600, 3600),
+            Some(1_764_583_200 - 3600)
+        );
+        assert_eq!(stock_date_epoch(1970, 1, 1, 0, 0), Some(0));
+        assert_eq!(
+            stock_date_epoch(1900, 1, 1, 12 * 3600, 0),
+            Some(-2_208_945_600)
+        );
+        // Nonexistent dates refuse, leap rule included.
+        assert_eq!(stock_date_epoch(2025, 2, 29, 0, 0), None);
+        assert!(stock_date_epoch(2024, 2, 29, 0, 0).is_some());
+        assert_eq!(stock_date_epoch(1900, 2, 29, 0, 0), None);
+        assert!(stock_date_epoch(2000, 2, 29, 0, 0).is_some());
+        assert_eq!(stock_date_epoch(2025, 4, 31, 0, 0), None);
+        assert_eq!(stock_date_epoch(2025, 13, 1, 0, 0), None);
+        assert_eq!(stock_date_epoch(2025, 0, 1, 0, 0), None);
+        assert_eq!(stock_date_epoch(2025, 1, 0, 0, 0), None);
+        // Absurd time/offset inputs refuse instead of wrapping.
+        assert_eq!(stock_date_epoch(2025, 1, 1, i64::MAX, 0), None);
+        assert_eq!(stock_date_epoch(2025, 1, 1, 0, i64::MIN), None);
+        // The heading epoch and the date epoch agree: a
+        // heading instant is its civil date at its time in
+        // its zone.
+        let parsed = heading("Mon Dec  1 12:00:00 CET 2025 - a@example.com");
+        assert_eq!(
+            stock_date_epoch(parsed.year, parsed.month, parsed.day, 12 * 3600, 3600),
+            Some(parsed.epoch)
+        );
+    }
+
+    #[test]
+    fn render_stock_date_recomputes_weekday_and_folds_pre_1997() {
+        // 2025-12-01 10:00:00 UTC is a Monday; the day pads
+        // to width two.
+        assert_eq!(render_stock_date(1_764_583_200, 0), "Mon Dec  1 2025");
+        // Instants outside the civil range clamp to its ends
+        // instead of panicking: the low end folds, the high
+        // end renders the last representable date.
+        assert_eq!(render_stock_date(i64::MIN, 0), "Thu Jan  2 1997");
+        assert_eq!(render_stock_date(i64::MAX, 0), "Sun Dec 31 10000");
+        // The render offset shifts the rendered date across
+        // midnight both ways.
+        let just_after_midnight = stock_date_epoch(2025, 12, 1, 1800, 0).unwrap();
+        assert_eq!(render_stock_date(just_after_midnight, 0), "Mon Dec  1 2025");
+        assert_eq!(
+            render_stock_date(just_after_midnight, -3600),
+            "Sun Nov 30 2025"
+        );
+        assert_eq!(
+            render_stock_date(just_after_midnight, 14 * 3600),
+            "Mon Dec  1 2025"
+        );
+        // Pre-1997 folds to Thu Jan  2 1997, boundary exact.
+        for (year, month, day, rendered) in [
+            (1996, 12, 31, "Thu Jan  2 1997"),
+            (1997, 1, 1, "Thu Jan  2 1997"),
+            (1997, 1, 2, "Thu Jan  2 1997"),
+            (1997, 1, 3, "Fri Jan  3 1997"),
+            (1900, 1, 1, "Thu Jan  2 1997"),
+        ] {
+            let epoch = stock_date_epoch(year, month, day, 12 * 3600, 0).unwrap();
+            assert_eq!(
+                render_stock_date(epoch, 0),
+                rendered,
+                "{year}-{month}-{day}"
+            );
+        }
+        // January and February render in their own year.
+        for (year, month, day, rendered) in [
+            (2025, 1, 15, "Wed Jan 15 2025"),
+            (2025, 2, 15, "Sat Feb 15 2025"),
+        ] {
+            let epoch = stock_date_epoch(year, month, day, 12 * 3600, 0).unwrap();
+            assert_eq!(render_stock_date(epoch, 0), rendered);
+        }
+    }
+
+    #[test]
+    fn civil_date_conversion_is_exact() {
+        for ((year, month, day), days) in [
+            ((1900, 1, 1), -25_567),
+            ((1900, 3, 1), -25_508),
+            ((1970, 1, 1), 0),
+            ((1997, 1, 2), 9_863),
+            ((2000, 1, 1), 10_957),
+            ((2000, 2, 29), 11_016),
+            ((2025, 1, 15), 20_103),
+            ((2100, 3, 1), 47_541),
+            ((2400, 2, 29), 157_113),
+        ] {
+            assert_eq!(
+                days_from_civil(year, month, day),
+                days,
+                "{year}-{month}-{day}"
+            );
+            assert_eq!(civil_from_days(days), (year, month, day), "{days}");
+        }
+        for year in 1900..=2500 {
+            for month in 1..=12_u8 {
+                for day in [1_u8, 15, 28] {
+                    assert_eq!(
+                        civil_from_days(days_from_civil(year, month, day)),
+                        (year, month, day),
+                        "{year}-{month}-{day}"
+                    );
+                }
+            }
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            if leap {
+                assert_eq!(
+                    civil_from_days(days_from_civil(year, 2, 29)),
+                    (year, 2, 29),
+                    "{year}-2-29"
+                );
+            }
+        }
     }
 }
