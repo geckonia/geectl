@@ -204,9 +204,9 @@ pub fn create(
         // base before the manifest and _link reads turn it into
         // an I/O error.
         if checkout.base.is_obs_empty() {
-            return Err(invalid(
-                "PTF target has no revision yet: commit it before creating a PTF",
-            ));
+            return Err(invalid(&format!(
+                "PTF target {project}/{package} lost its revision after link preparation; check the target"
+            )));
         }
         let target_files = working_copy::obs_base_manifest(&checkout)?;
         let checkout_link = checkout.root.join("_link");
@@ -1081,9 +1081,20 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            err.context.contains("PTF target has no revision yet"),
+            err.context
+                .contains("lost its revision after link preparation"),
             "{}",
             err.context
+        );
+        assert!(
+            !err.context.contains("commit it"),
+            "the empty scratch checkout has nothing to commit: {}",
+            err.context
+        );
+        assert!(
+            err.remediation().contains("retry with the same source pin"),
+            "{}",
+            err.remediation()
         );
         assert!(http.mutation_calls().is_empty());
     }

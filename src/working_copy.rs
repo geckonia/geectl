@@ -3444,6 +3444,12 @@ pub(crate) fn obs_base_manifest(
             "base-build detection requires an OBS checkout",
         ));
     }
+    if wc.base.is_obs_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "base-build detection needs a checkout with a revision: this checkout has no revision yet",
+        ));
+    }
     let base = wc.base_commit()?;
     let mut blobs = BlobBatch::new(&wc.root)?;
     ls_tree_entries(&wc.root, &base)?
@@ -17781,7 +17787,8 @@ mod tests {
             serde_json::json!({"kind": "obs", "rev": null, "srcmd5": null})
         );
         assert!(status(&wc).unwrap().is_empty());
-        assert!(obs_base_manifest(&wc).unwrap().is_empty());
+        let err = obs_base_manifest(&wc).unwrap_err();
+        assert!(err.context.contains("no revision yet"), "{}", err.context);
         let root = root_commit(&wc.root).unwrap();
         assert_eq!(
             root_message(&wc.root, &root).unwrap().trim(),
