@@ -117,6 +117,12 @@ jobs:
         run: |
           bash tests/local_build_e2e/test_provision_fixture.sh
           bash tests/gitea/test_provision_guards.sh
+      # The shared-ci pin-bump commands are Python embedded in
+      # pin-bump.yml, not Rust: their fixture tests run here too
+      # so a stale-checkout or unrewritten-pin regression fails
+      # fast instead of on the weekly bump run.
+      - name: Run the shared-ci pin-bump tests
+        run: python3 scripts/pin-bump-shared-ci-test.py
       # Plain cache (no OS-release scoping): geectl is pure Rust
       # with no bindgen or system libraries, so the cache is not
       # tied to a distro release the way rpmcrab's is.
