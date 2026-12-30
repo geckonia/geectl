@@ -198,6 +198,16 @@ pub fn create(
             working_copy::checkout(client, &project, package, None, scratch.path(), None, mode)
                 .map_err(|err| at_step(err, "check out the PTF package"))?
                 .ok_or_else(|| invalid("PTF checkout produced no working copy"))?;
+        // The target can lose its revision between ensure_link
+        // and checkout: the fresh scratch tree is then an empty
+        // checkout with no _link to read. Refuse on the empty
+        // base before the manifest and _link reads turn it into
+        // an I/O error.
+        if checkout.base.is_obs_empty() {
+            return Err(invalid(
+                "PTF target has no revision yet: commit it before creating a PTF",
+            ));
+        }
         let target_files = working_copy::obs_base_manifest(&checkout)?;
         let checkout_link = checkout.root.join("_link");
         let link = std::fs::read_to_string(&checkout_link)
@@ -296,6 +306,8 @@ pub fn create(
                 false,
             )
             .map_err(|err| at_step(err, "judge the uploaded PTF build"))?;
+        // Read after the upload: the committed base, never the
+        // empty base refused above.
         let (_, expected) = checkout
             .base
             .as_obs()
@@ -991,6 +1003,88 @@ mod tests {
         let mode = crate::plan::dry_run_for(false, &Debug::disabled());
         let err = ensure_link(&client, "PTF:100", &source, pin, &mode).unwrap_err();
         assert_eq!(err.status(), Some(410));
+        assert!(http.mutation_calls().is_empty());
+    }
+
+    #[test]
+    fn empty_ptf_target_refuses_before_reading_checkout_files() {
+        // The target loses its revision between ensure_link and
+        // checkout: the fresh scratch tree is an empty checkout
+        // with no _link file. The diagnostic must name the empty
+        // target, not surface as an I/O error reading _link.
+        let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let md5 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let base = "https://api.opensuse.org/source/Updates/example";
+        let listing = format!(
+            "<directory srcmd5=\"{pin}\"><entry name=\"example.spec\" md5=\"{md5}\"/><entry name=\"example.changes\" md5=\"{md5}\"/></directory>"
+        );
+        let http = FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/Updates/_meta", "<project name=\"Updates\"><repository name=\"product\"><arch>x86_64</arch></repository></project>")
+            .with_get(&format!("{base}?rev={pin}"), &listing)
+            .with_get(&format!("{base}?expand=1&rev={pin}"), &listing)
+            .with_get_bytes(
+                &format!("{base}/example.spec?expand=1&rev={pin}"),
+                SPEC.as_bytes(),
+            )
+            .with_get_bytes(&format!("{base}/example.changes?expand=1&rev={pin}"), b"")
+            .with_get(
+                "https://api.opensuse.org/source/PTF:100/_meta",
+                "<project name=\"PTF:100\"><repository name=\"standard\"><path project=\"Updates\" repository=\"product\"/><arch>x86_64</arch></repository></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/PTF:100/example/_link",
+                &format!(
+                    "<link project=\"Updates\" package=\"example\" rev=\"{pin}\" cicount=\"copy\"/>"
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/PTF:100/example/_meta",
+                "<package name=\"example\" project=\"PTF:100\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/PTF:100/example/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/PTF:100/example",
+                "<directory name=\"example\" count=\"0\"></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let patch = dir.path().join("fix.patch");
+        std::fs::write(&patch, b"--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n").unwrap();
+        let debug = Debug::disabled();
+        let mode = crate::plan::dry_run_for(true, &debug);
+        let err = match create(
+            &client,
+            &CreatePtf {
+                source: ReleasedBuild {
+                    project: "Updates",
+                    package: "example",
+                    repository: "product",
+                    arch: "x86_64",
+                },
+                revision: &RevisionSpec::parse(pin).unwrap(),
+                bug: "100",
+                base_build: Some("4"),
+                seq: 0,
+                patch: &patch,
+                message: "Fix the problem (bsc#100)",
+                author: "Example Author <author@example.com>",
+                wait_secs: 0,
+            },
+            &Config::default(),
+            &debug,
+            &mode,
+        ) {
+            Ok(_) => panic!("an empty PTF target must refuse"),
+            Err(err) => err,
+        };
+        assert!(
+            err.context.contains("PTF target has no revision yet"),
+            "{}",
+            err.context
+        );
         assert!(http.mutation_calls().is_empty());
     }
 

@@ -77,21 +77,47 @@ pub struct FileMtime {
 /// The base a checkout stands on: an OBS revision with its source
 /// md5, or a git head SHA. One value, one meaning, on both
 /// backends — no field whose meaning depends on a sibling.
+///
+/// An OBS package with no revision yet (newly created, checked
+/// out empty so its first files commit as revision 1) is the
+/// `Obs` variant with both fields empty: the same empty pair the
+/// checkout record stores. The variant set is the 0.5 public
+/// shape, so a downstream exhaustive match keeps compiling
+/// across the 0.5 line; `is_obs_empty` and `as_obs` judge the
+/// empty pair, never a bare field read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Base {
-    /// An OBS revision: the revision number and its source md5.
+    /// An OBS revision: the revision number and its source md5,
+    /// both empty when the package has no revision yet.
     Obs { rev: String, srcmd5: String },
     /// A git head SHA.
     Git { head: String },
 }
 
 impl Base {
-    /// The OBS revision and source md5, when this is an OBS base.
+    /// The OBS revision and source md5, when this base carries
+    /// one: `None` for a git base and for an OBS package with no
+    /// revision yet.
     pub fn as_obs(&self) -> Option<(&str, &str)> {
         match self {
-            Base::Obs { rev, srcmd5 } => Some((rev, srcmd5)),
-            Base::Git { .. } => None,
+            Base::Obs { rev, srcmd5 } if !(rev.is_empty() && srcmd5.is_empty()) => {
+                Some((rev, srcmd5))
+            }
+            Base::Obs { .. } | Base::Git { .. } => None,
         }
+    }
+
+    /// The base of an OBS package with no revision yet.
+    pub fn obs_empty() -> Self {
+        Base::Obs {
+            rev: String::new(),
+            srcmd5: String::new(),
+        }
+    }
+
+    /// Whether this is an OBS package with no revision yet.
+    pub fn is_obs_empty(&self) -> bool {
+        matches!(self, Base::Obs { rev, srcmd5 } if rev.is_empty() && srcmd5.is_empty())
     }
 
     /// The git head SHA, when this is a git base.
@@ -114,9 +140,15 @@ impl Base {
     }
 
     /// The base as one JSON object: `{"kind": "obs", "rev", "srcmd5"}`
-    /// or `{"kind": "git", "head"}`.
+    /// (both null when the package has no revision yet) or
+    /// `{"kind": "git", "head"}`.
     pub fn to_json(&self) -> serde_json::Value {
         match self {
+            Base::Obs { .. } if self.is_obs_empty() => serde_json::json!({
+                "kind": "obs",
+                "rev": null,
+                "srcmd5": null,
+            }),
             Base::Obs { rev, srcmd5 } => serde_json::json!({
                 "kind": "obs",
                 "rev": rev,
@@ -130,11 +162,25 @@ impl Base {
     }
 
     /// The base as one short string for human-facing text: the
-    /// revision number for an OBS base, the head SHA for a git one.
+    /// revision number for an OBS base (`none` when the package
+    /// has no revision yet), the head SHA for a git one.
     pub fn display(&self) -> &str {
         match self {
+            Base::Obs { .. } if self.is_obs_empty() => "none",
             Base::Obs { rev, .. } => rev,
             Base::Git { head } => head,
+        }
+    }
+
+    /// The root-commit message an OBS base synthesizes
+    /// (`geectl base <rev> <srcmd5>`, or `geectl base none` when
+    /// the package has no revision yet). `None` for a git base,
+    /// whose root is a real commit, never synthesized.
+    pub(crate) fn root_message(&self) -> Option<String> {
+        match self {
+            Base::Obs { .. } if self.is_obs_empty() => Some("geectl base none".to_string()),
+            Base::Obs { rev, srcmd5 } => Some(format!("geectl base {rev} {srcmd5}")),
+            Base::Git { .. } => None,
         }
     }
 }
@@ -348,7 +394,10 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
     }
     // The record keeps the base as two keys (`base-rev` /
     // `base-srcmd5`); the struct reads them as one base: an OBS
-    // revision with its md5, or a git head SHA.
+    // revision with its md5, an OBS package with no revision yet
+    // (both keys empty), or a git head SHA. A record with only
+    // one of the pair empty reads as the pair it carries; the
+    // root-commit check below heals it to the root's base.
     let base = match backend {
         Backend::Obs => Base::Obs {
             rev: base_rev,
@@ -373,18 +422,22 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
     if backend == Backend::Obs {
         let root = root_commit(dir)?;
         let message = root_message(dir, &root)?;
-        let (rev, srcmd5) = parse_base_message(&message).ok_or_else(|| {
+        let root_base = parse_base_message(&message).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::WorkingCopyInconsistent,
                 "the working copy root commit is not a geectl base commit",
             )
         })?;
-        if working_copy.base.as_obs() != Some((rev.as_str(), srcmd5.as_str())) {
+        if working_copy.base != root_base {
             if heal {
-                git_config_set(dir, "base-rev", &rev)?;
-                git_config_set(dir, "base-srcmd5", &srcmd5)?;
+                let (rev, srcmd5) = match &root_base {
+                    Base::Obs { rev, srcmd5 } => (rev.as_str(), srcmd5.as_str()),
+                    Base::Git { .. } => ("", ""),
+                };
+                git_config_set(dir, "base-rev", rev)?;
+                git_config_set(dir, "base-srcmd5", srcmd5)?;
             }
-            working_copy.base = Base::Obs { rev, srcmd5 };
+            working_copy.base = root_base;
         }
     }
     Ok(working_copy)
@@ -428,18 +481,21 @@ pub(crate) fn root_commit(dir: &Path) -> Result<String, GeectlError> {
     }
 }
 
-/// The base coordinates from a root commit message
-/// (`geectl base <rev> <srcmd5>`). `None` when the message is not a
-/// base message.
-pub(crate) fn parse_base_message(message: &str) -> Option<(String, String)> {
+/// The base from a root commit message (`geectl base <rev>
+/// <srcmd5>`, or `geectl base none` for a package with no
+/// revision yet). `None` when the message is not a base message.
+pub(crate) fn parse_base_message(message: &str) -> Option<Base> {
     let rest = message.trim().strip_prefix("geectl base ")?;
     let mut parts = rest.split_whitespace();
-    let rev = parts.next()?.to_string();
-    let srcmd5 = parts.next()?.to_string();
-    if parts.next().is_some() {
-        return None;
+    let rev = parts.next()?;
+    match parts.next() {
+        None if rev == "none" => Some(Base::obs_empty()),
+        Some(srcmd5) if rev != "none" && parts.next().is_none() => Some(Base::Obs {
+            rev: rev.to_string(),
+            srcmd5: srcmd5.to_string(),
+        }),
+        _ => None,
     }
-    Some((rev, srcmd5))
 }
 
 /// The root commit message for the repository in `dir`.
@@ -698,6 +754,55 @@ mod tests {
         assert!(decode_mtimes("bogus").is_err());
         assert!(decode_mtimes("a=1").is_err());
         assert!(decode_mtimes("a=1.x").is_err());
+    }
+
+    #[test]
+    fn base_public_shape_stays_the_two_05_variants() {
+        // The 0.5 public shape: a downstream exhaustive match
+        // over Obs/Git compiles unchanged, and the empty package
+        // reads through the judging accessors, not a new variant.
+        fn kind(base: &Base) -> &'static str {
+            match base {
+                Base::Obs { .. } => "obs",
+                Base::Git { .. } => "git",
+            }
+        }
+        let empty = Base::obs_empty();
+        assert_eq!(kind(&empty), "obs");
+        assert!(empty.is_obs_empty());
+        assert_eq!(empty.as_obs(), None);
+        assert_eq!(empty.display(), "none");
+        assert_eq!(
+            empty.to_json(),
+            serde_json::json!({"kind": "obs", "rev": null, "srcmd5": null})
+        );
+        let landed = Base::Obs {
+            rev: "1".to_string(),
+            srcmd5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        };
+        assert!(!landed.is_obs_empty());
+        assert_eq!(
+            landed.as_obs(),
+            Some(("1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        );
+    }
+
+    #[test]
+    fn parse_base_message_reads_the_empty_base() {
+        assert_eq!(
+            parse_base_message("geectl base none\n"),
+            Some(Base::obs_empty())
+        );
+        assert_eq!(
+            parse_base_message("geectl base 1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
+            Some(Base::Obs {
+                rev: "1".to_string(),
+                srcmd5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            })
+        );
+        assert_eq!(parse_base_message("geectl base none aaaa\n"), None);
+        assert_eq!(parse_base_message("geectl base 1\n"), None);
+        assert_eq!(parse_base_message("a user commit\n"), None);
     }
 
     #[test]
