@@ -162,20 +162,13 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
         Some(&rest[..end])
     }
     let weekday = next_token(line, &mut pos)?;
-    if !WEEKDAYS
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(weekday))
-    {
+    if !is_stock_weekday(weekday) {
         return None;
     }
     let month_name = next_token(line, &mut pos)?;
-    let Some(month_index) = MONTHS
-        .iter()
-        .position(|name| name.eq_ignore_ascii_case(month_name))
-    else {
+    let Some(month) = stock_month_number(month_name) else {
         return Some(Err(StockHeadingError::BadMonth(month_name.to_owned())));
     };
-    let month = u8::try_from(month_index + 1).expect("month index fits");
 
     // Weekday + month is the heading shape: running out of
     // fields after it is an incomplete heading, not body text.
@@ -249,12 +242,15 @@ pub fn parse_stock_heading(line: &str) -> Option<Result<StockHeading, StockHeadi
         return Some(Err(StockHeadingError::AuthorWithoutMail(author)));
     }
     // The date must exist; the written weekday is not trusted.
-    let month_enum = time::Month::try_from(month).expect("month in range");
-    let Ok(date) = time::Date::from_calendar_date(year, month_enum, day) else {
+    let Some(epoch) = stock_date_epoch(
+        year,
+        month,
+        day,
+        time_of_day.unwrap_or(12 * 3600),
+        zone_offset.unwrap_or(0),
+    ) else {
         return Some(Err(StockHeadingError::NonexistentDate { year, month, day }));
     };
-    let epoch = date.midnight().assume_utc().unix_timestamp() + time_of_day.unwrap_or(12 * 3600)
-        - zone_offset.unwrap_or(0);
     Some(Ok(StockHeading {
         year,
         month,
@@ -319,9 +315,10 @@ pub fn stock_month_number(name: &str) -> Option<u8> {
 /// `None` when the date does not exist (a month outside 1-12,
 /// or a day the month does not have, leap years included), so
 /// a converter refuses instead of stamping a neighbouring
-/// date. The year bound is the caller's: stock headings bound
-/// it to 1900-9999, and the arithmetic itself is exact well
-/// beyond that.
+/// date, and `None` when the time/offset arithmetic
+/// overflows. The year bound is the caller's: stock headings
+/// bound it to 1900-9999, and the arithmetic itself is exact
+/// well beyond that.
 pub fn stock_date_epoch(
     year: i32,
     month: u8,
@@ -355,7 +352,9 @@ pub fn stock_date_epoch(
 /// Thu Jan  2 1997: rpm cannot represent earlier changelog
 /// dates, and the stock converter folds the same way. Which
 /// zone to render in is the consumer's choice; applying it
-/// is the literal rendering here.
+/// is the literal rendering here. Instants outside years
+/// 1900-10000 clamp to that range before rendering (the low
+/// end then folds); heading epochs sit well inside it.
 pub fn render_stock_date(epoch: i64, render_offset_seconds: i64) -> String {
     // Clamp to the civil range the conversion is exact over
     // (years 1900-10000, the render-offset crossing included);
