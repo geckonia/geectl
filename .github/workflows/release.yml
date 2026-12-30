@@ -294,6 +294,11 @@ jobs:
     needs: [check-version, release]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      # Trusted Publishing exchanges this OIDC token for a short-lived
+      # crates.io token, so no registry credential is stored in the repo.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -306,10 +311,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      # The shared crates-publish action requires the token, skips a
-      # version already on the registry (registry versions are
-      # immutable, so a re-run is safe), and fails loudly on an
-      # unknown registry state instead of publishing over it.
+      - name: Authenticate to crates.io
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      # The shared crates-publish action takes the short-lived token
+      # minted above, skips a version already on the registry (registry
+      # versions are immutable, so a re-run is safe), and fails loudly
+      # on an unknown registry state instead of publishing over it.
       - uses: geckonia/shared-ci-actions/crates-publish@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         with:
           crates: |
@@ -317,7 +325,7 @@ jobs:
             opensuse-source-validator
             geectl
           version: ${{ needs.check-version.outputs.version }}
-          token: ${{ secrets.CRATES_IO_TOKEN }}
+          token: ${{ steps.auth.outputs.token }}
 
   # Opens the post-release development bump (X.Y.Z -> X.Y.(Z+1)) as a PR
   # with auto-merge on, so main stops carrying the shipped version as
