@@ -128,6 +128,86 @@ fn ptf_set_release_validates_bug_before_detecting_base_build() {
 }
 
 #[test]
+fn ptf_set_release_refuses_revisionless_checkout_without_binary_lookup() {
+    // A newly created package checks out empty, on the empty
+    // base. Base-build detection has no pinned sources to
+    // compare against a released build, so set-release refuses
+    // before any binary lookup and points at --base-build.
+    let (addr, rx) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/source/home:alice/foo/_meta",
+                &[(
+                    200,
+                    "<package name=\"foo\" project=\"home:alice\"></package>",
+                )],
+            ),
+            (
+                "GET",
+                "/source/home:alice/foo/_scmsync.obsinfo",
+                &[(404, "")],
+            ),
+            (
+                "GET",
+                "/source/home:alice/foo",
+                &[(200, "<directory name=\"foo\" count=\"0\"></directory>")],
+            ),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], cwd: &std::path::Path| {
+        geectl_isolated(dir.path())
+            .current_dir(cwd)
+            .env("GEECTL_OBS_URL", format!("http://{addr}"))
+            .env("GEECTL_OBS_USERNAME", "test")
+            .env("GEECTL_OBS_PASSWORD", "test")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["checkout", "--live", "home:alice", "foo"], dir.path());
+    assert!(
+        out.status.success(),
+        "checkout: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let checkout = dir.path().join("home%3Aalice").join("foo");
+    std::fs::write(checkout.join("foo.spec"), "Release: 1\n").unwrap();
+    let out = run(
+        &[
+            "ptf",
+            "set-release",
+            "--bug",
+            "42",
+            "--repository",
+            "standard",
+            "--arch",
+            "x86_64",
+        ],
+        &checkout,
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no revision yet"),
+        "missing-revision error: {stderr}"
+    );
+    assert!(
+        stderr.contains("--base-build"),
+        "--base-build hint: {stderr}"
+    );
+    let requests: Vec<(String, String, String)> = rx.try_iter().collect();
+    assert!(
+        requests
+            .iter()
+            .all(|(_, target, _)| !target.starts_with("/build/")),
+        "no binary lookup: {requests:?}"
+    );
+}
+
+#[test]
 fn ptf_create_wait_secs_is_bounded_after_auth() {
     // --wait-secs is a local wait like every --deadline-secs leaf:
     // past the 7-day bound it is refused as InvalidInput, but only
