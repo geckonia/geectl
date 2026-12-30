@@ -12515,9 +12515,12 @@ impl<'a> LocalBuild<'a> {
             } else {
                 ServicePolicy::listing_only(ServiceListingKind::Obs)
             }),
-            purpose,
             ..ValidationCtx::default()
         };
+        // The purpose is registry configuration, not a context
+        // field: the caller's registry keeps its own purpose,
+        // this run clones it with the gate's.
+        let registry = registry.clone().with_purpose(purpose);
         let (errors, warnings) =
             partition_findings(registry.run(&new_view, base_view.as_ref(), ctx));
         if !errors.is_empty() {

@@ -2,8 +2,9 @@
 //! against a base file set, one finding per problem, each with a
 //! severity. The precommit gate and the SR filing check both run
 //! the registry, so a check written once is enforced at
-//! submission time. A run names its [`ValidationPurpose`]: a
-//! local build judges the tree as it stands and skips the
+//! submission time. A registry run names its
+//! [`ValidationPurpose`] ([`ValidatorRegistry::with_purpose`]):
+//! a local build judges the tree as it stands and skips the
 //! submission-delta rules, a submission runs every rule.
 //!
 //! A new validator is one implementation of [`SourceValidator`]
@@ -310,7 +311,12 @@ impl fmt::Debug for ChangelogInputs<'_> {
 
 /// What a validator run judges the file sets for: a submission
 /// filing to a target, or a local build of the tree as it stands.
-/// The default is [`ValidationPurpose::Submission`], so a call
+/// The purpose is registry configuration
+/// ([`ValidatorRegistry::with_purpose`]), never a
+/// [`ValidationCtx`] field: the context literal a consumer
+/// constructs names every field, so a new field would break
+/// complete literals. The default is
+/// [`ValidationPurpose::Submission`], so a call
 /// site that names no purpose keeps every rule enforced. A local
 /// build submits nothing, so the submission-delta rules — the
 /// ones that judge what the delta over the base carries, never
@@ -381,11 +387,6 @@ pub struct ValidationCtx<'a> {
     /// carrying `_service` or generated `_service:*` entries,
     /// never a silent pass.
     pub service_policy: Option<ServicePolicy<'a>>,
-    /// What the run judges the file sets for: a submission
-    /// (the default, every rule enforced) or a local build
-    /// (the submission-delta rules report skipped). See
-    /// [`ValidationPurpose`].
-    pub purpose: ValidationPurpose,
 }
 
 impl fmt::Debug for ValidationCtx<'_> {
@@ -398,7 +399,6 @@ impl fmt::Debug for ValidationCtx<'_> {
             .field("changelog", &self.changelog)
             .field("changelog_entries", &self.changelog_entries)
             .field("service_policy", &self.service_policy)
-            .field("purpose", &self.purpose)
             .finish()
     }
 }
@@ -443,6 +443,41 @@ pub trait SourceValidator: Send + Sync {
     ) -> Vec<String> {
         Vec::new()
     }
+
+    /// Validate under a named run purpose: the entry point the
+    /// registry calls, carrying its configured
+    /// [`ValidationPurpose`] beside the context. The default
+    /// judges exactly as [`Self::validate`] does — a validator
+    /// whose rules do not depend on the purpose, including one
+    /// implemented outside this crate, needs no override and
+    /// keeps compiling unchanged. A validator carrying
+    /// submission-delta rules overrides this to report them
+    /// skipped under [`ValidationPurpose::LocalBuild`]; a direct
+    /// [`Self::validate`] call judges a submission.
+    fn validate_with_purpose(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        _purpose: ValidationPurpose,
+    ) -> Vec<Finding> {
+        self.validate(new_files, base_files, ctx)
+    }
+
+    /// The skipped rules under a named run purpose: the
+    /// counterpart of [`Self::validate_with_purpose`] for
+    /// [`Self::skipped`], with the same default — a validator
+    /// whose skips do not depend on the purpose needs no
+    /// override.
+    fn skipped_with_purpose(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        _purpose: ValidationPurpose,
+    ) -> Vec<String> {
+        self.skipped(new_files, base_files, ctx)
+    }
 }
 
 /// The validators the precommit gate and the SR filing check run:
@@ -454,6 +489,7 @@ pub struct ValidatorRegistry {
     validators: Vec<&'static dyn SourceValidator>,
     force: bool,
     entries: Option<usize>,
+    purpose: ValidationPurpose,
 }
 
 impl ValidatorRegistry {
@@ -462,6 +498,7 @@ impl ValidatorRegistry {
         ValidatorRegistry {
             force: false,
             entries: None,
+            purpose: ValidationPurpose::Submission,
             validators: vec![
                 &CopyrightHolderValidator,
                 &ChangelogValidator,
@@ -505,6 +542,22 @@ impl ValidatorRegistry {
         self.entries
     }
 
+    /// Name what the run judges the file sets for: a submission
+    /// (the default, every rule enforced) or a local build (the
+    /// submission-delta rules report skipped). The purpose is
+    /// registry configuration beside `force` and `entries`, not
+    /// a [`ValidationCtx`] field, so the context literal a
+    /// consumer constructs keeps its shape.
+    pub fn with_purpose(mut self, purpose: ValidationPurpose) -> Self {
+        self.purpose = purpose;
+        self
+    }
+
+    /// The configured run purpose.
+    pub fn purpose(&self) -> ValidationPurpose {
+        self.purpose
+    }
+
     /// Register one more validator, run after the built-ins.
     pub fn register(&mut self, validator: &'static dyn SourceValidator) {
         self.validators.push(validator);
@@ -524,7 +577,9 @@ impl ValidatorRegistry {
         }
         self.validators
             .iter()
-            .flat_map(|validator| validator.validate(new_files, base_files, ctx))
+            .flat_map(|validator| {
+                validator.validate_with_purpose(new_files, base_files, ctx, self.purpose)
+            })
             .map(|mut finding| {
                 if self.force {
                     finding.severity = Severity::Warning;
@@ -550,7 +605,9 @@ impl ValidatorRegistry {
         }
         self.validators
             .iter()
-            .flat_map(|validator| validator.skipped(new_files, base_files, ctx))
+            .flat_map(|validator| {
+                validator.skipped_with_purpose(new_files, base_files, ctx, self.purpose)
+            })
             .collect()
     }
 }
@@ -886,7 +943,17 @@ impl SourceValidator for ChangelogValidator {
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
-        Self::run_changelog(new_files, base_files, ctx)
+        self.validate_with_purpose(new_files, base_files, ctx, ValidationPurpose::Submission)
+    }
+
+    fn validate_with_purpose(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+    ) -> Vec<Finding> {
+        Self::run_changelog(new_files, base_files, ctx, purpose)
             .findings
             .into_iter()
             .filter(|finding| {
@@ -908,7 +975,17 @@ impl SourceValidator for ChangelogValidator {
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
-        Self::run_changelog(new_files, base_files, ctx)
+        self.skipped_with_purpose(new_files, base_files, ctx, ValidationPurpose::Submission)
+    }
+
+    fn skipped_with_purpose(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+    ) -> Vec<String> {
+        Self::run_changelog(new_files, base_files, ctx, purpose)
             .skipped
             .into_iter()
             .map(|skipped| format!("skipped: {}: {}", skipped.rule.id(), skipped.reason))
@@ -945,7 +1022,23 @@ impl ChangelogValidator {
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
     ) -> ValidationReport {
-        Self::run_changelog(new_files, base_files, ctx)
+        self.report_with_purpose(new_files, base_files, ctx, ValidationPurpose::Submission)
+    }
+
+    /// The complete scoped changelog report under a named run
+    /// purpose: [`Self::report`] judging a submission, this
+    /// judging what the purpose names — under
+    /// [`ValidationPurpose::LocalBuild`] the submission-delta
+    /// rules report skipped and a downgrade is allowed, exactly
+    /// as in a registry run configured with that purpose.
+    pub fn report_with_purpose(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+    ) -> ValidationReport {
+        Self::run_changelog(new_files, base_files, ctx, purpose)
     }
 
     /// The scoped changelog report for the file sets: the whole
@@ -969,6 +1062,7 @@ impl ChangelogValidator {
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
     ) -> ValidationReport {
         let local = PackageSnapshot::from_pairs(new_files.files());
         let target = base_files.map(|base| PackageSnapshot::from_pairs(base.files()));
@@ -986,7 +1080,7 @@ impl ChangelogValidator {
         // to a refusal nothing makes. The allowance is checked
         // before the deferral, so it decides the reason.
         let downgrade_deferred = base_files.is_some();
-        let downgrade_allowed = ctx.purpose == ValidationPurpose::LocalBuild;
+        let downgrade_allowed = purpose == ValidationPurpose::LocalBuild;
         let default_expected = ExpectedRefs::default();
         let (options, expected) = match ctx.changelog {
             Some(inputs) => {
@@ -1026,7 +1120,7 @@ impl ChangelogValidator {
             expected,
             true,
         );
-        if ctx.purpose == ValidationPurpose::LocalBuild && base_files.is_some() {
+        if purpose == ValidationPurpose::LocalBuild && base_files.is_some() {
             // A local build submits nothing, so the rules that
             // judge what the submission delta carries do not
             // run: an unchanged checkout needs no new entry,
@@ -9020,6 +9114,16 @@ impl SourceValidator for SpecShapeValidator {
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
+        self.validate_with_purpose(new_files, base_files, ctx, ValidationPurpose::Submission)
+    }
+
+    fn validate_with_purpose(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+    ) -> Vec<Finding> {
         let mut findings = Vec::new();
         let (base_specs, base_ambiguity) = base_files.map(specs_and_ambiguity).unwrap_or_default();
         // The specs the downgrade guard judges, resolved the
@@ -9034,7 +9138,7 @@ impl SourceValidator for SpecShapeValidator {
         // local build skips the guard, so nothing is judged
         // there and every shape finding stands on its own.
         let judged: Vec<&SpecIdentity> =
-            if base_files.is_some() && ctx.purpose == ValidationPurpose::Submission {
+            if base_files.is_some() && purpose == ValidationPurpose::Submission {
                 new_specs
                     .iter()
                     .enumerate()
@@ -11740,7 +11844,17 @@ impl SourceValidator for VersionDowngradeValidator {
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
-        if ctx.purpose == ValidationPurpose::LocalBuild {
+        self.validate_with_purpose(new_files, base_files, ctx, ValidationPurpose::Submission)
+    }
+
+    fn validate_with_purpose(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+    ) -> Vec<Finding> {
+        if purpose == ValidationPurpose::LocalBuild {
             return Vec::new();
         }
         let judgement = judge_evr_downgrade(new_files, base_files);
@@ -11774,7 +11888,17 @@ impl SourceValidator for VersionDowngradeValidator {
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
-        if ctx.purpose == ValidationPurpose::LocalBuild {
+        self.skipped_with_purpose(new_files, base_files, ctx, ValidationPurpose::Submission)
+    }
+
+    fn skipped_with_purpose(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+    ) -> Vec<String> {
+        if purpose == ValidationPurpose::LocalBuild {
             return vec![
                 "skipped: version-downgrade: a local build is not a submission — no EVR is filed against the target"
                     .to_string(),
@@ -13492,12 +13616,21 @@ mod tests {
                 options: &options,
                 expected: &expected,
             }),
-            purpose: ValidationPurpose::LocalBuild,
             ..ValidationCtx::default()
         };
-        let findings = ChangelogValidator.validate(&base, Some(&base), ctx);
+        let findings = ChangelogValidator.validate_with_purpose(
+            &base,
+            Some(&base),
+            ctx,
+            ValidationPurpose::LocalBuild,
+        );
         assert!(findings.is_empty(), "findings: {findings:?}");
-        let skipped = ChangelogValidator.skipped(&base, Some(&base), ctx);
+        let skipped = ChangelogValidator.skipped_with_purpose(
+            &base,
+            Some(&base),
+            ctx,
+            ValidationPurpose::LocalBuild,
+        );
         for rule in ["submission-carries-entry", "patches-mentioned-in-changelog"] {
             assert!(
                 skipped
@@ -13526,7 +13659,12 @@ mod tests {
                 "submission refuses on {rule}: {submission:?}"
             );
         }
-        let findings = ChangelogValidator.validate(&patched, Some(&base), ctx);
+        let findings = ChangelogValidator.validate_with_purpose(
+            &patched,
+            Some(&base),
+            ctx,
+            ValidationPurpose::LocalBuild,
+        );
         assert!(findings.is_empty(), "findings: {findings:?}");
     }
 
@@ -13556,12 +13694,21 @@ mod tests {
                 options: &options,
                 expected: &expected,
             }),
-            purpose: ValidationPurpose::LocalBuild,
             ..ValidationCtx::default()
         };
-        let findings = ChangelogValidator.validate(&older, Some(&base), ctx);
+        let findings = ChangelogValidator.validate_with_purpose(
+            &older,
+            Some(&base),
+            ctx,
+            ValidationPurpose::LocalBuild,
+        );
         assert!(findings.is_empty(), "findings: {findings:?}");
-        let skipped = ChangelogValidator.skipped(&older, Some(&base), ctx);
+        let skipped = ChangelogValidator.skipped_with_purpose(
+            &older,
+            Some(&base),
+            ctx,
+            ValidationPurpose::LocalBuild,
+        );
         assert!(
             skipped.iter().any(|line| {
                 line.starts_with("skipped: upstream-releases: ")
@@ -14984,18 +15131,20 @@ mod tests {
         // refusing. An unjudgeable comparison — a macro
         // `Version:` identical on both sides — passes the same
         // way, where a submission refuses it.
-        let ctx = ValidationCtx {
-            purpose: ValidationPurpose::LocalBuild,
-            ..release_ctx()
-        };
+        let ctx = release_ctx();
         let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
         let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
         assert!(
             VersionDowngradeValidator
-                .validate(&new, Some(&base), ctx)
+                .validate_with_purpose(&new, Some(&base), ctx, ValidationPurpose::LocalBuild)
                 .is_empty()
         );
-        let skipped = VersionDowngradeValidator.skipped(&new, Some(&base), ctx);
+        let skipped = VersionDowngradeValidator.skipped_with_purpose(
+            &new,
+            Some(&base),
+            ctx,
+            ValidationPurpose::LocalBuild,
+        );
         assert_eq!(skipped.len(), 1, "skipped: {skipped:?}");
         assert!(
             skipped[0].starts_with("skipped: version-downgrade: a local build"),
@@ -15004,7 +15153,12 @@ mod tests {
         let macro_version = EffectivePackage::new(vec![versioned_spec("foo.spec", "%{version}")]);
         assert!(
             VersionDowngradeValidator
-                .validate(&macro_version, Some(&macro_version), ctx)
+                .validate_with_purpose(
+                    &macro_version,
+                    Some(&macro_version),
+                    ctx,
+                    ValidationPurpose::LocalBuild,
+                )
                 .is_empty()
         );
         assert_eq!(
@@ -20570,12 +20724,12 @@ mod tests {
         )]);
         let ctx = ValidationCtx {
             target_kind: Some(TargetKind::Release),
-            purpose: ValidationPurpose::LocalBuild,
             ..ValidationCtx::default()
         };
+        let registry = ValidatorRegistry::new().with_purpose(ValidationPurpose::LocalBuild);
         let missing =
             EffectivePackage::new(vec![("foo.spec".to_string(), "Name: foo\n".to_string())]);
-        let findings = ValidatorRegistry::new().run(&missing, Some(&base), ctx);
+        let findings = registry.run(&missing, Some(&base), ctx);
         assert!(
             findings.iter().any(|f| f.rule == "spec-version-missing"),
             "missing version voices: {findings:?}"
@@ -20588,7 +20742,7 @@ mod tests {
             "foo.spec".to_string(),
             "Name: foo\nVersion: %{version}\n".to_string(),
         )]);
-        let findings = ValidatorRegistry::new().run(&macro_version, Some(&macro_version), ctx);
+        let findings = registry.run(&macro_version, Some(&macro_version), ctx);
         assert!(
             findings
                 .iter()
