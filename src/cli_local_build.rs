@@ -170,7 +170,10 @@ pub enum LocalBuildCommand {
     /// runs manual or disabled services - the server build runs
     /// neither, so a local build must not either. Use the
     /// standalone `precommit` leaf to prepare a tree that needs
-    /// them.
+    /// them. The gate's validators judge the tree being built,
+    /// not a submission: a checkout identical to the server
+    /// builds, and no `.changes` entry is required before
+    /// building.
     Build {
         /// The source directory (spec + sources).
         directory: PathBuf,

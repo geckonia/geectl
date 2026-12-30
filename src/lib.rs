@@ -286,7 +286,7 @@ pub mod validators {
         SUBMISSION_SERVICE_MODES, ServiceJudgement, ServiceListingKind, ServiceModeValidator,
         ServicePolicy, ServiceUrlOutcome, Severity, SourceFilesValidator, SourceUrlValidator,
         SourceValidator, SpecIdentity, SpecShapeValidator, StaleChangesValidator, TargetKind,
-        UrlDownloader, ValidationCtx, ValidatorRegistry, ValidatorReport,
+        UrlDownloader, ValidationCtx, ValidationPurpose, ValidatorRegistry, ValidatorReport,
         VersionDowngradeValidator, generated_service_entry, has_pending_url_downloads,
         is_byte_judged_file, judge_evr_downgrade, judge_service_listing, partition_findings,
         signed_file_name, target_kind_for,

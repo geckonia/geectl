@@ -5516,7 +5516,7 @@ fn check_release_range(
             report.skipped.push(Skipped {
                 rule: Rule::UpstreamReleases,
                 reason: format!(
-                    "{new} here is older than {old} in the target, but a downgrade is allowed on this target"
+                    "{new} here is older than {old} in the target, but a downgrade is allowed for this run"
                 ),
             });
             return;
