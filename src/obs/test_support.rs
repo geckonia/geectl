@@ -225,6 +225,12 @@ pub(crate) struct FakeHttp {
     patch_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     deletes: Mutex<HashMap<String, String>>,
     delete_errors: Mutex<HashMap<String, ErrorKind>>,
+    delete_error_sequences: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
+    delete_error_statuses: Mutex<HashMap<String, VecDeque<(ErrorKind, u16)>>>,
+    delete_error_may_have_applied: Mutex<HashSet<String>>,
+    delete_error_retry_afters: Mutex<HashMap<String, (ErrorKind, RetryAfterSignal)>>,
+    delete_error_retry_after_sequences:
+        Mutex<HashMap<String, VecDeque<(ErrorKind, RetryAfterSignal)>>>,
     puts: Mutex<HashMap<String, String>>,
     put_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     put_error_retry_afters: Mutex<HashMap<String, (ErrorKind, RetryAfterSignal)>>,
@@ -307,6 +313,11 @@ impl FakeHttp {
             patch_errors: Mutex::new(HashMap::new()),
             deletes: Mutex::new(HashMap::new()),
             delete_errors: Mutex::new(HashMap::new()),
+            delete_error_sequences: Mutex::new(HashMap::new()),
+            delete_error_statuses: Mutex::new(HashMap::new()),
+            delete_error_may_have_applied: Mutex::new(HashSet::new()),
+            delete_error_retry_afters: Mutex::new(HashMap::new()),
+            delete_error_retry_after_sequences: Mutex::new(HashMap::new()),
             puts: Mutex::new(HashMap::new()),
             put_errors: Mutex::new(HashMap::new()),
             put_error_retry_afters: Mutex::new(HashMap::new()),
@@ -956,6 +967,107 @@ impl FakeHttp {
             .lock()
             .unwrap()
             .insert(url.to_string(), kind);
+        self
+    }
+
+    /// Answer the next DELETE requests to `url` with these errors, in
+    /// order; once the queue is empty the canned `deletes` body
+    /// answers. The DELETE twin of `with_post_error_sequence`:
+    /// lets a test model a backend move that answers a
+    /// transient 500 and then catches up.
+    pub(crate) fn with_delete_error_sequence(self, url: &str, kinds: &[ErrorKind]) -> Self {
+        self.delete_error_sequences
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), kinds.iter().copied().collect());
+        self
+    }
+
+    /// Answer DELETE requests of `url` with this error carrying this
+    /// HTTP status: the DELETE twin of
+    /// `with_post_error_status` — lets a test model a 410 and a
+    /// 404 separately, both `NotFound` by kind.
+    pub(crate) fn with_delete_error_status(self, url: &str, kind: ErrorKind, status: u16) -> Self {
+        self.delete_error_statuses
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), VecDeque::from([(kind, status)]));
+        self
+    }
+
+    /// Answer DELETE requests of `url` with this status error carrying
+    /// the may-have-applied signal: the DELETE twin of
+    /// `with_post_error_status_may_have_applied`.
+    pub(crate) fn with_delete_error_status_may_have_applied(
+        self,
+        url: &str,
+        kind: ErrorKind,
+        status: u16,
+    ) -> Self {
+        self.delete_error_may_have_applied
+            .lock()
+            .unwrap()
+            .insert(url.to_string());
+        self.with_delete_error_status(url, kind, status)
+    }
+
+    /// Answer the next DELETE requests to `url` with these status
+    /// errors, in order; once the queue is empty the canned
+    /// `deletes` body answers. The DELETE twin of
+    /// `with_post_error_status_sequence`.
+    pub(crate) fn with_delete_error_status_sequence(
+        self,
+        url: &str,
+        errors: &[(ErrorKind, u16)],
+    ) -> Self {
+        self.delete_error_statuses
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), errors.iter().copied().collect());
+        self
+    }
+
+    /// Answer DELETE requests of `url` with this error carrying a named
+    /// `Retry-After` wait: the DELETE twin of
+    /// `with_post_error_retry_after`.
+    pub(crate) fn with_delete_error_retry_after(
+        self,
+        url: &str,
+        kind: ErrorKind,
+        wait: std::time::Duration,
+    ) -> Self {
+        self.with_delete_error_retry_after_signal(url, kind, RetryAfterSignal::Wait(wait))
+    }
+
+    /// Answer DELETE requests of `url` with this error carrying this
+    /// `Retry-After` signal: the DELETE twin of
+    /// `with_post_error_retry_after_signal`.
+    pub(crate) fn with_delete_error_retry_after_signal(
+        self,
+        url: &str,
+        kind: ErrorKind,
+        signal: RetryAfterSignal,
+    ) -> Self {
+        self.delete_error_retry_afters
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (kind, signal));
+        self
+    }
+
+    /// Answer the next DELETE requests of `url` with these
+    /// signal-carrying errors, in order; once the queue is
+    /// empty the canned `deletes` body answers. The DELETE
+    /// twin of `with_post_error_retry_after_sequence`.
+    pub(crate) fn with_delete_error_retry_after_sequence(
+        self,
+        url: &str,
+        errors: &[(ErrorKind, RetryAfterSignal)],
+    ) -> Self {
+        self.delete_error_retry_after_sequences
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), errors.iter().copied().collect());
         self
     }
 
@@ -2035,6 +2147,57 @@ impl HttpClient for FakeHttp {
             .lock()
             .unwrap()
             .push(("DELETE".to_string(), url.to_string()));
+        // Status and Retry-After combine, as on the POST side.
+        let delete_signal = self
+            .delete_error_retry_after_sequences
+            .lock()
+            .unwrap()
+            .get_mut(url)
+            .and_then(|queue| queue.pop_front())
+            .or_else(|| {
+                self.delete_error_retry_afters
+                    .lock()
+                    .unwrap()
+                    .get(url)
+                    .copied()
+            });
+        let delete_status = self
+            .delete_error_statuses
+            .lock()
+            .unwrap()
+            .get_mut(url)
+            .and_then(|queue| queue.pop_front());
+        if delete_status.is_some() || delete_signal.is_some() {
+            let kind = delete_signal
+                .map(|(kind, _)| kind)
+                .or(delete_status.map(|(kind, _)| kind))
+                .unwrap();
+            let mut err = canned_error(kind, format!("canned DELETE error for {url}"));
+            if let Some((_, status)) = delete_status {
+                err = err.with_status(status);
+            }
+            if let Some((_, signal)) = delete_signal {
+                err = err.with_retry_after_signal(signal);
+            }
+            if self
+                .delete_error_may_have_applied
+                .lock()
+                .unwrap()
+                .contains(url)
+            {
+                err = err.with_may_have_applied();
+            }
+            return Err(err);
+        }
+        if let Some(kind) = self
+            .delete_error_sequences
+            .lock()
+            .unwrap()
+            .get_mut(url)
+            .and_then(|queue| queue.pop_front())
+        {
+            return Err(canned_error(kind, format!("canned DELETE error for {url}")));
+        }
         if let Some(kind) = self.delete_errors.lock().unwrap().get(url).cloned() {
             return Err(canned_error(kind, format!("canned DELETE error for {url}")));
         }
