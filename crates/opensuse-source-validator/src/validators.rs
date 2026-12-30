@@ -2,7 +2,9 @@
 //! against a base file set, one finding per problem, each with a
 //! severity. The precommit gate and the SR filing check both run
 //! the registry, so a check written once is enforced at
-//! submission time.
+//! submission time. A run names its [`ValidationPurpose`]: a
+//! local build judges the tree as it stands and skips the
+//! submission-delta rules, a submission runs every rule.
 //!
 //! A new validator is one implementation of [`SourceValidator`]
 //! plus one registration line in [`ValidatorRegistry::new`]: no
@@ -92,8 +94,8 @@ use crate::changelog::spec::{
     obscpio_probe_matcher, parse_spec, source_value_matcher,
 };
 use crate::changelog::validate::{
-    ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, ValidateOptions, ValidationReport,
-    system_now, validate_prepared,
+    ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, Skipped, ValidateOptions,
+    ValidationReport, system_now, validate_prepared,
 };
 use crate::document::{LineKind, parse_document};
 use crate::error::{Error, ErrorKind};
@@ -269,13 +271,16 @@ pub trait CommittedFiles {
 /// returns complete findings; a caller that does not (the
 /// precommit gate, the SR filing check) passes none and the
 /// lookup rules report themselves skipped, never passed silently.
-/// The downgrade handling composes with the base's presence:
-/// with a base to compare against, the upstream-releases OLDER
-/// finding always defers to the version validator, which judges
-/// the full EVR on every target kind — an epoch bump covering a
-/// version drop passes there, and a downgrade refuses once, not
-/// twice. A caller-allowed downgrade (a recorded intentional
-/// downgrade) skips the OLDER finding the same way. Shared
+/// The downgrade handling composes with the base's presence
+/// and the run purpose: with a base to compare against, a
+/// submission's upstream-releases OLDER finding defers to the
+/// version validator, which judges the full EVR on every
+/// target kind — an epoch bump covering a version drop passes
+/// there, and a downgrade refuses once, not twice. A
+/// caller-allowed downgrade (a recorded intentional
+/// downgrade) skips the OLDER finding the same way, and a
+/// local build allows the downgrade outright: it files
+/// nothing, so no validator refuses it there. Shared
 /// references only,
 /// like the rest of the context; `Debug` reports presence and
 /// counts, never the identity itself.
@@ -301,6 +306,30 @@ impl fmt::Debug for ChangelogInputs<'_> {
             .field("expected_bugs", &self.expected.bugs.map(|set| set.len()))
             .finish()
     }
+}
+
+/// What a validator run judges the file sets for: a submission
+/// filing to a target, or a local build of the tree as it stands.
+/// The default is [`ValidationPurpose::Submission`], so a call
+/// site that names no purpose keeps every rule enforced. A local
+/// build submits nothing, so the submission-delta rules — the
+/// ones that judge what the delta over the base carries, never
+/// the tree itself (`submission-carries-entry`,
+/// `patches-mentioned-in-changelog`, `version-downgrade`) — do
+/// not run for it and report skipped instead: building a
+/// checkout identical to the server, or a changed tree before
+/// its `.changes` entry is written, is not a submission. The
+/// tree-intrinsic rules and the rules judging an entry the tree
+/// already carries run under both purposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ValidationPurpose {
+    /// The file sets are a submission against the base: every
+    /// rule runs.
+    #[default]
+    Submission,
+    /// The file sets are a tree being built locally: the
+    /// submission-delta rules report skipped, the rest run.
+    LocalBuild,
 }
 
 /// What a validator run knows about the submission beyond the file
@@ -352,6 +381,11 @@ pub struct ValidationCtx<'a> {
     /// carrying `_service` or generated `_service:*` entries,
     /// never a silent pass.
     pub service_policy: Option<ServicePolicy<'a>>,
+    /// What the run judges the file sets for: a submission
+    /// (the default, every rule enforced) or a local build
+    /// (the submission-delta rules report skipped). See
+    /// [`ValidationPurpose`].
+    pub purpose: ValidationPurpose,
 }
 
 impl fmt::Debug for ValidationCtx<'_> {
@@ -364,6 +398,7 @@ impl fmt::Debug for ValidationCtx<'_> {
             .field("changelog", &self.changelog)
             .field("changelog_entries", &self.changelog_entries)
             .field("service_policy", &self.service_policy)
+            .field("purpose", &self.purpose)
             .finish()
     }
 }
@@ -832,7 +867,12 @@ impl SourceValidator for CopyrightHolderValidator {
 /// the changelog rule does not carry, so a stray file is
 /// judged once, by that owner, and never refused here where
 /// the owner skips it. Every finding is an error: a changelog
-/// finding refuses the gate and the filing alike.
+/// finding refuses the gate and the filing alike. Under a
+/// local-build purpose the two submission-delta rules
+/// (`submission-carries-entry`,
+/// `patches-mentioned-in-changelog`) do not run and report
+/// skipped: a build carries no entry and mentions no patch,
+/// because it submits nothing.
 pub struct ChangelogValidator;
 
 impl SourceValidator for ChangelogValidator {
@@ -890,10 +930,12 @@ impl ChangelogValidator {
     /// validator alone (no source-files or stale-changes
     /// validator beside it) still gets the file-reference and
     /// stray-`.changes` verdicts. One caveat to the completeness:
-    /// with a base to compare against, the downgrade verdict
-    /// defers to the version validator (see [`ChangelogInputs`]),
-    /// so a caller running this report alone reads the downgrade
-    /// as a recorded skip, not a finding — the skipped rules are
+    /// with a base to compare against, a submission's downgrade
+    /// verdict defers to the version validator (see
+    /// [`ChangelogInputs`]), so a caller running this report
+    /// alone reads the downgrade as a recorded skip, not a
+    /// finding; a local build allows the downgrade, recorded
+    /// the same way — the skipped rules are
     /// part of the verdict, and a caller that reads only
     /// `findings` must judge the downgrade through
     /// [`judge_evr_downgrade`] or the registry beside it.
@@ -908,15 +950,18 @@ impl ChangelogValidator {
 
     /// The scoped changelog report for the file sets: the whole
     /// changelog validation, scoped to the submission. With a
-    /// base to compare against, the upstream-releases OLDER
-    /// finding defers to the version validator on every target
-    /// kind — the one place a downgrade refuses, judging the
-    /// full EVR, so an epoch bump covering a version drop is
-    /// not refused here either. A call site's own downgrade
+    /// base to compare against, a submission's upstream-releases
+    /// OLDER finding defers to the version validator on every
+    /// target kind — the one place a downgrade refuses, judging
+    /// the full EVR, so an epoch bump covering a version drop
+    /// is not refused here either. A call site's own downgrade
     /// handling in its changelog inputs stands beside that: a
     /// caller-allowed downgrade skips the OLDER finding, so a
     /// caller that already judged the downgrade is never
-    /// refused it a second time here. `validate` reads its
+    /// refused it a second time here. A local build allows the
+    /// downgrade instead of deferring it: the version validator
+    /// does not run there, so deferring would record a refusal
+    /// nothing makes. `validate` reads its
     /// findings and `skipped` its skipped rules, so the validation
     /// runs once per call — pure in-memory work over the
     /// snapshots, no server reads.
@@ -927,15 +972,21 @@ impl ChangelogValidator {
     ) -> ValidationReport {
         let local = PackageSnapshot::from_pairs(new_files.files());
         let target = base_files.map(|base| PackageSnapshot::from_pairs(base.files()));
-        // With a base, the OLDER finding defers to the version
-        // validator on every target kind: it is the one place a
-        // downgrade refuses, judging the full EVR, so the
-        // changelog records a skip with a reason instead of a
-        // second, version-only refusal of the same downgrade —
-        // and an epoch bump covering a version drop, newer by
-        // EVR, is not refused here. Only a caller's own recorded
-        // allowance allows a downgrade past the changelog.
+        // With a base, a submission's OLDER finding defers to
+        // the version validator on every target kind: it is the
+        // one place a downgrade refuses, judging the full EVR,
+        // so the changelog records a skip with a reason instead
+        // of a second, version-only refusal of the same
+        // downgrade — and an epoch bump covering a version
+        // drop, newer by EVR, is not refused here. A caller's
+        // own recorded allowance allows a downgrade past the
+        // changelog, and so does a local-build purpose: the
+        // version validator reports skipped there, so the
+        // OLDER skip records the allowance, never a deferral
+        // to a refusal nothing makes. The allowance is checked
+        // before the deferral, so it decides the reason.
         let downgrade_deferred = base_files.is_some();
+        let downgrade_allowed = ctx.purpose == ValidationPurpose::LocalBuild;
         let default_expected = ExpectedRefs::default();
         let (options, expected) = match ctx.changelog {
             Some(inputs) => {
@@ -951,7 +1002,7 @@ impl ChangelogValidator {
                     // future-date rule never skips in the gate or
                     // at filing.
                     now: inputs.options.now.or_else(|| Some(system_now())),
-                    downgrade_allowed: inputs.options.downgrade_allowed,
+                    downgrade_allowed: inputs.options.downgrade_allowed || downgrade_allowed,
                     downgrade_deferred: inputs.options.downgrade_deferred || downgrade_deferred,
                     tarball_present: inputs.options.tarball_present,
                     news_lookup_failed: inputs.options.news_lookup_failed,
@@ -962,19 +1013,43 @@ impl ChangelogValidator {
                 ValidateOptions {
                     entries: ctx.changelog_entries.unwrap_or(1),
                     now: Some(system_now()),
-                    downgrade_allowed: false,
+                    downgrade_allowed,
                     downgrade_deferred,
                     ..ValidateOptions::default()
                 },
                 &default_expected,
             ),
         };
-        validate_prepared(
+        let mut report = validate_prepared(
             PreparedValidation::new(&local, target.as_ref()),
             &options,
             expected,
             true,
-        )
+        );
+        if ctx.purpose == ValidationPurpose::LocalBuild && base_files.is_some() {
+            // A local build submits nothing, so the rules that
+            // judge what the submission delta carries do not
+            // run: an unchanged checkout needs no new entry,
+            // and a patch change needs no changelog mention
+            // before it can be built. The rules report skipped,
+            // never passed silently. With no base they already
+            // report skipped for want of a comparison.
+            report.findings.retain(|finding| {
+                finding.rule != Rule::SubmissionCarriesEntry
+                    && finding.rule != Rule::PatchesMentionedInChangelog
+            });
+            for rule in [
+                Rule::SubmissionCarriesEntry,
+                Rule::PatchesMentionedInChangelog,
+            ] {
+                report.skipped.push(Skipped {
+                    rule,
+                    reason: "a local build is not a submission — the rule judges the delta a submission carries"
+                        .to_string(),
+                });
+            }
+        }
+        report
     }
 }
 
@@ -8929,7 +9004,9 @@ fn build_requires_token_names(token: &str, name: &str) -> bool {
 /// requirement. Where the version-downgrade guard already errors
 /// on a missing or macro version (a uniquely matched base, on
 /// every target kind), this check stays quiet on that spec: one
-/// refusal, one voice.
+/// refusal, one voice. Under a local-build purpose the guard
+/// does not run, so no suppression applies and this check is
+/// the sole voice for the spec's own shape.
 pub struct SpecShapeValidator;
 
 impl SourceValidator for SpecShapeValidator {
@@ -8941,7 +9018,7 @@ impl SourceValidator for SpecShapeValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        _ctx: ValidationCtx<'_>,
+        ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
         let mut findings = Vec::new();
         let (base_specs, base_ambiguity) = base_files.map(specs_and_ambiguity).unwrap_or_default();
@@ -8953,19 +9030,23 @@ impl SourceValidator for SpecShapeValidator {
         let (new_specs, new_ambiguity) = specs_and_ambiguity(new_files);
         let counterparts = counterparts_for(&new_specs, &base_specs);
         let claims = base_claim_counts(&counterparts, base_specs.len());
-        let judged: Vec<&SpecIdentity> = if base_files.is_some() {
-            new_specs
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| match &counterparts[*index] {
-                    Counterpart::One(base_index) => claims[*base_index] == 1,
-                    Counterpart::None | Counterpart::Ambiguous(..) => false,
-                })
-                .map(|(_, spec)| spec)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Suppression exists only beside a running guard: a
+        // local build skips the guard, so nothing is judged
+        // there and every shape finding stands on its own.
+        let judged: Vec<&SpecIdentity> =
+            if base_files.is_some() && ctx.purpose == ValidationPurpose::Submission {
+                new_specs
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| match &counterparts[*index] {
+                        Counterpart::One(base_index) => claims[*base_index] == 1,
+                        Counterpart::None | Counterpart::Ambiguous(..) => false,
+                    })
+                    .map(|(_, spec)| spec)
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let downgrade_judges = |identity: &SpecIdentity| judged.contains(&identity);
         // The downgrade guard errors on a filed EVR older than
         // the matched base (and on an unreadable version, epoch,
@@ -11642,7 +11723,10 @@ pub fn judge_evr_downgrade(
 /// downgrade has no silent path here: it refuses, and a
 /// consumer with a recorded decision applies that policy over
 /// the judgement's exact EVR pairs (or the registry's force
-/// bypass), never by the guard looking away.
+/// bypass), never by the guard looking away. Under a
+/// local-build purpose the guard does not run and reports
+/// skipped: building an older EVR locally files nothing, so
+/// no downgrade is being submitted.
 pub struct VersionDowngradeValidator;
 
 impl SourceValidator for VersionDowngradeValidator {
@@ -11654,8 +11738,11 @@ impl SourceValidator for VersionDowngradeValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        _ctx: ValidationCtx<'_>,
+        ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
+        if ctx.purpose == ValidationPurpose::LocalBuild {
+            return Vec::new();
+        }
         let judgement = judge_evr_downgrade(new_files, base_files);
         let mut findings: Vec<Finding> = judgement
             .downgrades
@@ -11685,8 +11772,14 @@ impl SourceValidator for VersionDowngradeValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        _ctx: ValidationCtx<'_>,
+        ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
+        if ctx.purpose == ValidationPurpose::LocalBuild {
+            return vec![
+                "skipped: version-downgrade: a local build is not a submission — no EVR is filed against the target"
+                    .to_string(),
+            ];
+        }
         judge_evr_downgrade(new_files, base_files)
             .skipped
             .into_iter()
@@ -13383,6 +13476,108 @@ mod tests {
     }
 
     #[test]
+    fn changelog_validator_local_build_skips_the_submission_delta_rules() {
+        // A local build submits nothing: an identical tree
+        // needs no new entry, and a patch added without a
+        // changelog mention builds before the entry is written.
+        // Both rules report skipped, never passed silently.
+        let (_, base) = changelog_pair();
+        let options = ValidateOptions {
+            now: Some(FIXTURE_NOW),
+            ..ValidateOptions::default()
+        };
+        let expected = ExpectedRefs::default();
+        let ctx = ValidationCtx {
+            changelog: Some(ChangelogInputs {
+                options: &options,
+                expected: &expected,
+            }),
+            purpose: ValidationPurpose::LocalBuild,
+            ..ValidationCtx::default()
+        };
+        let findings = ChangelogValidator.validate(&base, Some(&base), ctx);
+        assert!(findings.is_empty(), "findings: {findings:?}");
+        let skipped = ChangelogValidator.skipped(&base, Some(&base), ctx);
+        for rule in ["submission-carries-entry", "patches-mentioned-in-changelog"] {
+            assert!(
+                skipped
+                    .iter()
+                    .any(|line| line.starts_with(&format!("skipped: {rule}: a local build"))),
+                "skipped names {rule}: {skipped:?}"
+            );
+        }
+        // The same tree with a patch added and no entry: a
+        // submission refuses on both rules, a local build on
+        // neither.
+        let patched = EffectivePackage::new(vec![
+            (
+                "foo.spec".to_string(),
+                format!("{CHANGELOG_SPEC}Patch0: fix.patch\n"),
+            ),
+            ("foo.changes".to_string(), CHANGES_BASE.to_string()),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+            ("fix.patch".to_string(), "diff".to_string()),
+        ]);
+        let submission =
+            ChangelogValidator.validate(&patched, Some(&base), changelog_ctx(&options, &expected));
+        for rule in ["submission-carries-entry", "patches-mentioned-in-changelog"] {
+            assert!(
+                submission.iter().any(|finding| finding.rule == rule),
+                "submission refuses on {rule}: {submission:?}"
+            );
+        }
+        let findings = ChangelogValidator.validate(&patched, Some(&base), ctx);
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn changelog_validator_local_build_older_version_records_the_allowance() {
+        // Building an older version than the target's: the
+        // upstream-releases OLDER skip records that a downgrade
+        // is allowed for this run, never a deferral to the
+        // version validator — that validator reports skipped
+        // for a local build, so nothing refuses the downgrade.
+        let (_, base) = changelog_pair();
+        let older = EffectivePackage::new(vec![
+            (
+                "foo.spec".to_string(),
+                CHANGELOG_SPEC.replace("Version: 1.0", "Version: 0.9"),
+            ),
+            ("foo.changes".to_string(), CHANGES_BASE.to_string()),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let options = ValidateOptions {
+            now: Some(FIXTURE_NOW),
+            ..ValidateOptions::default()
+        };
+        let expected = ExpectedRefs::default();
+        let ctx = ValidationCtx {
+            changelog: Some(ChangelogInputs {
+                options: &options,
+                expected: &expected,
+            }),
+            purpose: ValidationPurpose::LocalBuild,
+            ..ValidationCtx::default()
+        };
+        let findings = ChangelogValidator.validate(&older, Some(&base), ctx);
+        assert!(findings.is_empty(), "findings: {findings:?}");
+        let skipped = ChangelogValidator.skipped(&older, Some(&base), ctx);
+        assert!(
+            skipped.iter().any(|line| {
+                line.starts_with("skipped: upstream-releases: ")
+                    && line.contains("a downgrade is allowed for this run")
+            }),
+            "skipped records the allowance: {skipped:?}"
+        );
+        assert!(
+            skipped
+                .iter()
+                .all(|line| !line.contains("version validator refuses")),
+            "no skip claims a refusal nothing makes: {skipped:?}"
+        );
+    }
+
+    #[test]
     fn changelog_validator_is_quiet_without_a_base() {
         // A first submission has no target: the target-relative
         // rules skip, and the clean local file passes.
@@ -14779,6 +14974,44 @@ mod tests {
                 .contains("filed EVR 1.0-1 is older than 2.0-1 in the target"),
             "finding names both versions: {}",
             findings[0].message
+        );
+    }
+
+    #[test]
+    fn version_downgrade_local_build_reports_skipped() {
+        // Building an older EVR locally files nothing against
+        // the target, so the guard reports skipped instead of
+        // refusing. An unjudgeable comparison — a macro
+        // `Version:` identical on both sides — passes the same
+        // way, where a submission refuses it.
+        let ctx = ValidationCtx {
+            purpose: ValidationPurpose::LocalBuild,
+            ..release_ctx()
+        };
+        let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
+        assert!(
+            VersionDowngradeValidator
+                .validate(&new, Some(&base), ctx)
+                .is_empty()
+        );
+        let skipped = VersionDowngradeValidator.skipped(&new, Some(&base), ctx);
+        assert_eq!(skipped.len(), 1, "skipped: {skipped:?}");
+        assert!(
+            skipped[0].starts_with("skipped: version-downgrade: a local build"),
+            "skipped: {skipped:?}"
+        );
+        let macro_version = EffectivePackage::new(vec![versioned_spec("foo.spec", "%{version}")]);
+        assert!(
+            VersionDowngradeValidator
+                .validate(&macro_version, Some(&macro_version), ctx)
+                .is_empty()
+        );
+        assert_eq!(
+            VersionDowngradeValidator
+                .validate(&macro_version, Some(&macro_version), release_ctx())
+                .len(),
+            1
         );
     }
 
@@ -20323,6 +20556,49 @@ mod tests {
                 "dash voice for {new_release:?} vs {base_release:?}: {findings:?}"
             );
         }
+    }
+
+    #[test]
+    fn spec_shape_voices_stand_alone_under_a_local_build() {
+        // The downgrade guard does not run for a local build,
+        // so its suppression of the shape voices does not
+        // apply either: a missing `Version:` refuses as the
+        // spec's own defect, and a macro `Version:` warns.
+        let base = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 1.0\n".to_string(),
+        )]);
+        let ctx = ValidationCtx {
+            target_kind: Some(TargetKind::Release),
+            purpose: ValidationPurpose::LocalBuild,
+            ..ValidationCtx::default()
+        };
+        let missing =
+            EffectivePackage::new(vec![("foo.spec".to_string(), "Name: foo\n".to_string())]);
+        let findings = ValidatorRegistry::new().run(&missing, Some(&base), ctx);
+        assert!(
+            findings.iter().any(|f| f.rule == "spec-version-missing"),
+            "missing version voices: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.rule == "version-downgrade"),
+            "no downgrade voice in a local build: {findings:?}"
+        );
+        let macro_version = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: %{version}\n".to_string(),
+        )]);
+        let findings = ValidatorRegistry::new().run(&macro_version, Some(&macro_version), ctx);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "spec-version-macro" && f.severity == Severity::Warning),
+            "macro version warns: {findings:?}"
+        );
+        assert!(
+            findings.iter().all(|f| f.severity == Severity::Warning),
+            "identical macro-version tree carries no error: {findings:?}"
+        );
     }
 
     #[test]

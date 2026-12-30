@@ -108,8 +108,8 @@ use crate::text::has_suffix_ci;
 use crate::url::encode_path_segment;
 use crate::validators::{
     DirCommitted, EffectivePackage, ServiceListingKind, ServicePolicy, TargetKind, ValidationCtx,
-    ValidatorRegistry, ValidatorReport, has_pending_url_downloads, partition_findings,
-    target_kind_for,
+    ValidationPurpose, ValidatorRegistry, ValidatorReport, has_pending_url_downloads,
+    partition_findings, target_kind_for,
 };
 use crate::working_copy::md5_of_file_capped;
 
@@ -12285,8 +12285,16 @@ impl<'a> LocalBuild<'a> {
     /// `trylocal`, `localonly`, `disabled`, and `manual` - before
     /// the script, while the build flow's gate (`run` is `Some`)
     /// is script-only and never runs a `manual` or `disabled`
-    /// service. The build reproduces the server build, and the
-    /// server never runs either mode, so auto-running them in the
+    /// service. The validator purpose follows the same split:
+    /// the leaf judges a submission, the build gate judges a
+    /// tree being built, so the submission-delta rules
+    /// (`submission-carries-entry`,
+    /// `patches-mentioned-in-changelog`, `version-downgrade`)
+    /// report skipped in the build gate instead of refusing a
+    /// checkout identical to the server or a changed tree whose
+    /// `.changes` entry is not written yet. The build
+    /// reproduces the server build, and the server never runs
+    /// either mode, so auto-running them in the
     /// build flow would make local builds diverge from server
     /// builds; the script in the build flow therefore sees only
     /// the run-mode outputs. A script that needs a `manual` or
@@ -12362,8 +12370,19 @@ impl<'a> LocalBuild<'a> {
         };
         let source_dir = require_source_dir(source_dir)?;
         refuse_obscpio_and_tarball(&source_dir)?;
+        // The standalone leaf judges a tree about to be
+        // committed or submitted; the build flow's gate judges
+        // a tree about to be built, which submits nothing, so
+        // the submission-delta rules do not run there.
+        let purpose = if run.is_some() {
+            ValidationPurpose::LocalBuild
+        } else {
+            ValidationPurpose::Submission
+        };
         let (warnings, skipped) = match self.validators {
-            Some(registry) => self.run_source_validators(&source_dir, project, registry)?,
+            Some(registry) => {
+                self.run_source_validators(&source_dir, project, registry, purpose)?
+            }
             None => {
                 self.debug.emit(
                     "decision: no source-vs-base validator registry wired; skipping the check",
@@ -12396,12 +12415,15 @@ impl<'a> LocalBuild<'a> {
     /// error finding refuses the gate; a warning finding is
     /// returned for the record. A base read that fails for any
     /// reason other than a missing package propagates: a failed
-    /// read must not silently skip the check.
+    /// read must not silently skip the check. `purpose` is the
+    /// caller's judgement context: a submission from the
+    /// standalone leaf, a local build from the build flow.
     fn run_source_validators(
         &self,
         source_dir: &Path,
         project: Option<&str>,
         registry: &ValidatorRegistry,
+        purpose: ValidationPurpose,
     ) -> Result<(Vec<String>, Vec<String>), GeectlError> {
         // The base decision is the shared one (`precommit_base`):
         // the gate reads the base only for a recognized checkout
@@ -12493,6 +12515,7 @@ impl<'a> LocalBuild<'a> {
             } else {
                 ServicePolicy::listing_only(ServiceListingKind::Obs)
             }),
+            purpose,
             ..ValidationCtx::default()
         };
         let (errors, warnings) =
@@ -32763,6 +32786,61 @@ exit 0
         }
 
         #[test]
+        fn build_gate_passes_a_checkout_identical_to_the_server() {
+            // A clean checkout identical to the server is the
+            // representative local-build proof: the build gate
+            // must not refuse it for carrying no new `.changes`
+            // entry. That rule judges a submission, and a build
+            // submits nothing. The standalone precommit leaf
+            // still refuses the same tree.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            let spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n";
+            fs::write(src.join("foo.spec"), spec).unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_BASE).unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"5\" vrev=\"5\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"0\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get("https://api.opensuse.org/source/home:alice/foo/foo.spec", spec)
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
+            let err = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("submission-carries-entry"),
+                "standalone precommit refuses the unchanged tree: {err}"
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+            let service_req = service_req(src.clone(), ServiceRunMode::Run);
+            let run = vertical
+                .service_run_with_deadline(&service_req, deadline)
+                .unwrap();
+            let record = vertical
+                .precommit_with_deadline(&src, None, 3600, deadline, false, Some(&run))
+                .unwrap();
+            assert!(
+                record
+                    .skipped
+                    .iter()
+                    .any(|line| line.contains("submission-carries-entry")),
+                "build gate names the skipped submission rule: {:?}",
+                record.skipped
+            );
+        }
+
+        #[test]
         fn precommit_skips_the_copyright_check_without_a_checkout() {
             // No checkout names a base to compare against, so the
             // check never reads: the fake serves nothing, and a
@@ -32877,7 +32955,12 @@ exit 0
             let registry = ValidatorRegistry::new();
             let vertical = vertical(&client, dir.path(), podman);
             let (_warnings, skipped) = vertical
-                .run_source_validators(&src, Some("home:alice"), &registry)
+                .run_source_validators(
+                    &src,
+                    Some("home:alice"),
+                    &registry,
+                    ValidationPurpose::Submission,
+                )
                 .unwrap();
             assert!(
                 skipped
@@ -32907,7 +32990,12 @@ exit 0
             let registry = ValidatorRegistry::new();
             let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
             let err = vertical
-                .run_source_validators(&src, Some("home:alice"), &registry)
+                .run_source_validators(
+                    &src,
+                    Some("home:alice"),
+                    &registry,
+                    ValidationPurpose::Submission,
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
@@ -33065,7 +33153,12 @@ exit 0
                 .with_podman(PathBuf::from("/nonexistent/podman"))
                 .with_validators(Some(&registry));
             let err = vertical
-                .run_source_validators(&src, Some("home:alice"), &registry)
+                .run_source_validators(
+                    &src,
+                    Some("home:alice"),
+                    &registry,
+                    ValidationPurpose::Submission,
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
@@ -33177,7 +33270,12 @@ exit 0
             let registry = ValidatorRegistry::new();
             let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
             vertical
-                .run_source_validators(&src, Some("home:alice"), &registry)
+                .run_source_validators(
+                    &src,
+                    Some("home:alice"),
+                    &registry,
+                    ValidationPurpose::Submission,
+                )
                 .unwrap();
             assert!(
                 server
@@ -33237,7 +33335,12 @@ exit 0
             registry.register(&ERROR_VALIDATOR);
             let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
             let err = vertical
-                .run_source_validators(&src, Some("home:alice"), &registry)
+                .run_source_validators(
+                    &src,
+                    Some("home:alice"),
+                    &registry,
+                    ValidationPurpose::Submission,
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
@@ -33282,7 +33385,12 @@ exit 0
             let registry = ValidatorRegistry::new();
             let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
             let (warnings, _skipped) = vertical
-                .run_source_validators(&src, Some("home:alice"), &registry)
+                .run_source_validators(
+                    &src,
+                    Some("home:alice"),
+                    &registry,
+                    ValidationPurpose::Submission,
+                )
                 .unwrap();
             assert!(warnings.is_empty());
         }
@@ -33333,7 +33441,12 @@ exit 0
             let mut registry = ValidatorRegistry::new();
             registry.register(&ERROR_VALIDATOR);
             let err = vertical
-                .run_source_validators(&src, Some("home:alice"), &registry)
+                .run_source_validators(
+                    &src,
+                    Some("home:alice"),
+                    &registry,
+                    ValidationPurpose::Submission,
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
@@ -33388,7 +33501,12 @@ exit 0
             let mut registry = ValidatorRegistry::new();
             registry.register(&HOSTILE_VALIDATOR);
             let err = vertical
-                .run_source_validators(&src, Some("home:alice"), &registry)
+                .run_source_validators(
+                    &src,
+                    Some("home:alice"),
+                    &registry,
+                    ValidationPurpose::Submission,
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
@@ -33474,7 +33592,12 @@ exit 0
             let mut registry = ValidatorRegistry::new();
             registry.register(&HOSTILE_VALIDATOR);
             let (warnings, skipped) = vertical
-                .run_source_validators(&src, Some("home:alice"), &registry)
+                .run_source_validators(
+                    &src,
+                    Some("home:alice"),
+                    &registry,
+                    ValidationPurpose::Submission,
+                )
                 .unwrap();
             assert!(
                 warnings
@@ -33568,7 +33691,12 @@ exit 0
             registry.register(&RECORDER);
             let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
             vertical
-                .run_source_validators(&src, Some("home:alice"), &registry)
+                .run_source_validators(
+                    &src,
+                    Some("home:alice"),
+                    &registry,
+                    ValidationPurpose::Submission,
+                )
                 .unwrap();
             let seen = SEEN.lock().unwrap();
             for (side, name, content) in [
