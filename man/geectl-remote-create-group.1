@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-remote-create-group 1  "geectl-remote-create-group 0.5.9" 
+.TH geectl-remote-create-group 1  "geectl-remote-create-group 0.5.10" 
 .SH NAME
 geectl\-remote\-create\-group \- Create or update a group. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the write. The write carries the whole group definition: the email, the members and the maintainers replace the server\*(Aqs wholesale, so an omitted email is cleared and an omitted list is emptied, never preserved
 .SH SYNOPSIS
@@ -24,4 +24,4 @@ Print help
 <\fITITLE\fR>
 The group title: the group\*(Aqs name
 .SH VERSION
-v0.5.9
+v0.5.10
