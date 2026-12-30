@@ -41,6 +41,15 @@
 //! without one reads the target through
 //! [`ObsClient::target_repo_snapshot`] or
 //! [`ObsClient::merged_repo_cells`].
+//!
+//! The same-name reads judge every succeeded cell against
+//! the target repository of the same name. The mapped reads
+//! ([`ObsClient::candidate_repo_cells_mapped`] and
+//! [`ObsClient::merged_repo_cells_mapped`]) judge only the
+//! succeeded cells a [`RepoCellMapping`] names, each
+//! against the mapping's target project and repository, so
+//! a branch repository that the target project does not
+//! define maps onto the repository it would merge into.
 
 use super::ObsClient;
 use super::ProjectMeta;
@@ -258,9 +267,28 @@ pub struct RepoSnapshot {
     pub binaries: Vec<RepoBinary>,
 }
 
+/// One explicit mapping from a candidate build-results cell
+/// to the target repository it would merge into: the
+/// candidate repository and architecture select the cell,
+/// the target project and repository name the published
+/// repository judged beside it. The mapped reads judge a
+/// succeeded cell only when a mapping names it, and a
+/// mapping whose cell did not succeed selects nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RepoCellMapping {
+    /// The candidate repository name.
+    pub candidate_repository: String,
+    /// The candidate cell architecture.
+    pub arch: String,
+    /// The target project the target repository belongs to.
+    pub target_project: String,
+    /// The target repository name.
+    pub target_repository: String,
+}
+
 /// One judged merged-repo cell: the candidate binaries built for
 /// one repository/architecture cell beside the whole published
-/// target repository of the same name in the target project:
+/// target repository (`target_repository` in `target_project`):
 /// every installable architecture row the published repodata
 /// carries (source `src`/`nosrc` rows excluded), multilib and
 /// duplicate name-and-architecture versions included.
@@ -271,8 +299,11 @@ pub struct MergedRepoCell {
     pub candidate_project: String,
     /// The target project the target repository belongs to.
     pub target_project: String,
-    /// The repository name, the same on both sides.
+    /// The candidate repository name.
     pub repository: String,
+    /// The target repository name: the mapping's target, or
+    /// the candidate repository name on the same-name read.
+    pub target_repository: String,
     /// The cell architecture.
     pub arch: String,
     /// Both sides were fully read, and the target side is the
@@ -311,9 +342,9 @@ pub struct MergedRepoCell {
 
 /// One judged candidate-only cell: the candidate binaries
 /// built for one repository/architecture cell beside the
-/// identity of the whole published target repository of the
-/// same name in the target project, with no target binaries
-/// read. The candidate side is fully read exactly as in
+/// identity of the whole published target repository
+/// (`target_repository` in `target_project`), with no target
+/// binaries read. The candidate side is fully read exactly as in
 /// [`MergedRepoCell`]; the target side is the repomd-only
 /// identity probe, so a consumer holding a cached index of
 /// that identity can judge without a target repodata
@@ -328,8 +359,11 @@ pub struct CandidateRepoCell {
     pub candidate_project: String,
     /// The target project the target repository belongs to.
     pub target_project: String,
-    /// The repository name, the same on both sides.
+    /// The candidate repository name.
     pub repository: String,
+    /// The target repository name: the mapping's target, or
+    /// the candidate repository name on the same-name read.
+    pub target_repository: String,
     /// The cell architecture.
     pub arch: String,
     /// The cell is in the judged scope: the package succeeded
@@ -2048,6 +2082,58 @@ fn snapshot_checksum(
     })
 }
 
+/// The mappings keyed by candidate repository and
+/// architecture, names validated: an invalid name or two
+/// mappings for one cell is `InvalidInput`, never a
+/// first-mapping guess at which target the cell merges into.
+fn validate_repo_cell_mappings(
+    mappings: &[RepoCellMapping],
+) -> Result<BTreeMap<(&str, &str), &RepoCellMapping>, GeectlError> {
+    let mut keyed = BTreeMap::new();
+    for mapping in mappings {
+        validate_obs_names(&[
+            ("candidate repository", &mapping.candidate_repository),
+            ("arch", &mapping.arch),
+            ("target project", &mapping.target_project),
+            ("target repository", &mapping.target_repository),
+        ])?;
+        if keyed
+            .insert(
+                (mapping.candidate_repository.as_str(), mapping.arch.as_str()),
+                mapping,
+            )
+            .is_some()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "duplicate repo cell mapping for candidate repository {:?} arch {:?}",
+                    mapping.candidate_repository, mapping.arch
+                ),
+            ));
+        }
+    }
+    Ok(keyed)
+}
+
+/// The same-name mappings for the succeeded cells: each cell
+/// judged against the repository of the same name in
+/// `target_project`, the shape the unmapped reads keep.
+fn same_name_repo_cell_mappings(
+    cells: &BTreeMap<(String, String), BTreeSet<String>>,
+    target_project: &str,
+) -> Vec<RepoCellMapping> {
+    cells
+        .keys()
+        .map(|(repository, arch)| RepoCellMapping {
+            candidate_repository: repository.clone(),
+            arch: arch.clone(),
+            target_project: target_project.to_string(),
+            target_repository: repository.clone(),
+        })
+        .collect()
+}
+
 impl<'a> ObsClient<'a> {
     /// The merged-repo cells for `package`: one cell per
     /// candidate build-results cell (repository/architecture)
@@ -2125,22 +2211,87 @@ impl<'a> ObsClient<'a> {
             ("target project", target_project),
         ])?;
         let cells = self.succeeded_cells(candidate_project, package)?;
+        let mappings = same_name_repo_cell_mappings(&cells, target_project);
+        let mappings = validate_repo_cell_mappings(&mappings)?;
+        self.merged_repo_cells_for_mappings(candidate_project, cells, &mappings)
+    }
+
+    /// The merged-repo cells for `package` under explicit
+    /// cell mappings: one cell per candidate build-results
+    /// cell (repository/architecture) where the package, or
+    /// one of its multibuild flavours, succeeded in
+    /// `candidate_project` and a mapping names the cell,
+    /// carrying the candidate binaries beside the whole
+    /// published target repository the mapping names. The
+    /// candidate and target sides are read exactly as
+    /// [`ObsClient::merged_repo_cells`] reads them; only the
+    /// target selection differs, and the returned cell's
+    /// `repository` stays the candidate repository while
+    /// `target_project` and `target_repository` carry the
+    /// mapping's target.
+    ///
+    /// A succeeded cell no mapping names is not judged: its
+    /// candidate binaries are not read and no target is
+    /// probed for it. A mapping whose cell did not succeed
+    /// selects nothing, and no mappings is an empty list
+    /// with no request. An invalid mapping name or two
+    /// mappings for one candidate repository and architecture
+    /// is `InvalidInput`, refused before any request.
+    /// Requires credentials; the repodata downloads
+    /// themselves send none, like every mirror download.
+    pub fn merged_repo_cells_mapped(
+        &self,
+        candidate_project: &str,
+        package: &str,
+        mappings: &[RepoCellMapping],
+    ) -> Result<Vec<MergedRepoCell>, GeectlError> {
+        validate_obs_names(&[
+            ("candidate project", candidate_project),
+            ("package", package),
+        ])?;
+        let mappings = validate_repo_cell_mappings(mappings)?;
+        if mappings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cells = self.succeeded_cells(candidate_project, package)?;
+        self.merged_repo_cells_for_mappings(candidate_project, cells, &mappings)
+    }
+
+    /// The merged cells for the succeeded cells a mapping
+    /// names, sharing one target cache across the call. The
+    /// caller validated the names and the mappings.
+    fn merged_repo_cells_for_mappings(
+        &self,
+        candidate_project: &str,
+        cells: BTreeMap<(String, String), BTreeSet<String>>,
+        mappings: &BTreeMap<(&str, &str), &RepoCellMapping>,
+    ) -> Result<Vec<MergedRepoCell>, GeectlError> {
         let mut cache = TargetCache::default();
         let mut merged = Vec::new();
         for ((repository, arch), packages) in cells {
+            let Some(mapping) = mappings.get(&(repository.as_str(), arch.as_str())) else {
+                continue;
+            };
+            let target_project = mapping.target_project.clone();
+            let target_repository = mapping.target_repository.clone();
             let candidate = self.candidate_binaries(
                 candidate_project,
                 &packages.into_iter().collect::<Vec<_>>(),
                 &repository,
                 &arch,
             )?;
-            let (mut snapshot, coowners) =
-                self.target_snapshot_cached(&mut cache, target_project, &repository, &arch)?;
+            let (mut snapshot, coowners) = self.target_snapshot_cached(
+                &mut cache,
+                &target_project,
+                &target_repository,
+                &arch,
+            )?;
             self.fill_coowner_identity(&candidate, &mut snapshot.binaries, &coowners)?;
             merged.push(MergedRepoCell {
                 candidate_project: candidate_project.to_string(),
-                target_project: target_project.to_string(),
+                target_project,
                 repository,
+                target_repository,
                 arch,
                 complete: true,
                 judged: true,
@@ -2203,21 +2354,87 @@ impl<'a> ObsClient<'a> {
             ("target project", target_project),
         ])?;
         let cells = self.succeeded_cells(candidate_project, package)?;
+        let mappings = same_name_repo_cell_mappings(&cells, target_project);
+        let mappings = validate_repo_cell_mappings(&mappings)?;
+        self.candidate_repo_cells_for_mappings(candidate_project, cells, &mappings)
+    }
+
+    /// The candidate-only cells for `package` under explicit
+    /// cell mappings: one cell per candidate build-results
+    /// cell (repository/architecture) where the package, or
+    /// one of its multibuild flavours, succeeded in
+    /// `candidate_project` and a mapping names the cell,
+    /// carrying the candidate binaries beside the identity of
+    /// the whole published target repository the mapping
+    /// names, without reading target repodata. The candidate
+    /// side and the repomd-only target identity probe are
+    /// read exactly as [`ObsClient::candidate_repo_cells`]
+    /// reads them; only the target selection differs, and
+    /// the returned cell's `repository` stays the candidate
+    /// repository while `target_project` and
+    /// `target_repository` carry the mapping's target.
+    ///
+    /// A succeeded cell no mapping names is not judged: its
+    /// candidate binaries are not read and no target is
+    /// probed for it. A mapping whose cell did not succeed
+    /// selects nothing, and no mappings is an empty list
+    /// with no request. An invalid mapping name or two
+    /// mappings for one candidate repository and architecture
+    /// is `InvalidInput`, refused before any request.
+    /// Requires credentials; the repomd downloads themselves
+    /// send none, like every mirror download.
+    pub fn candidate_repo_cells_mapped(
+        &self,
+        candidate_project: &str,
+        package: &str,
+        mappings: &[RepoCellMapping],
+    ) -> Result<Vec<CandidateRepoCell>, GeectlError> {
+        validate_obs_names(&[
+            ("candidate project", candidate_project),
+            ("package", package),
+        ])?;
+        let mappings = validate_repo_cell_mappings(mappings)?;
+        if mappings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cells = self.succeeded_cells(candidate_project, package)?;
+        self.candidate_repo_cells_for_mappings(candidate_project, cells, &mappings)
+    }
+
+    /// The candidate-only cells for the succeeded cells a
+    /// mapping names, sharing one target cache across the
+    /// call. The caller validated the names and the mappings.
+    fn candidate_repo_cells_for_mappings(
+        &self,
+        candidate_project: &str,
+        cells: BTreeMap<(String, String), BTreeSet<String>>,
+        mappings: &BTreeMap<(&str, &str), &RepoCellMapping>,
+    ) -> Result<Vec<CandidateRepoCell>, GeectlError> {
         let mut cache = TargetCache::default();
         let mut candidate_cells = Vec::new();
         for ((repository, arch), packages) in cells {
+            let Some(mapping) = mappings.get(&(repository.as_str(), arch.as_str())) else {
+                continue;
+            };
+            let target_project = mapping.target_project.clone();
+            let target_repository = mapping.target_repository.clone();
             let candidate = self.candidate_binaries(
                 candidate_project,
                 &packages.into_iter().collect::<Vec<_>>(),
                 &repository,
                 &arch,
             )?;
-            let target_identity =
-                self.repo_snapshot_identity_cached(&mut cache, target_project, &repository, &arch)?;
+            let target_identity = self.repo_snapshot_identity_cached(
+                &mut cache,
+                &target_project,
+                &target_repository,
+                &arch,
+            )?;
             candidate_cells.push(CandidateRepoCell {
                 candidate_project: candidate_project.to_string(),
-                target_project: target_project.to_string(),
+                target_project,
                 repository,
+                target_repository,
                 arch,
                 judged: true,
                 target_identity,
@@ -4213,6 +4430,7 @@ mod tests {
         assert_eq!(cell.candidate_project, "home:alice");
         assert_eq!(cell.target_project, "openSUSE:Tumbleweed");
         assert_eq!(cell.repository, "standard");
+        assert_eq!(cell.target_repository, "standard");
         assert_eq!(cell.arch, "x86_64");
         assert!(cell.complete);
         assert!(cell.judged);
@@ -4533,6 +4751,7 @@ mod tests {
         assert_eq!(cell.candidate_project, "home:alice");
         assert_eq!(cell.target_project, "openSUSE:Tumbleweed");
         assert_eq!(cell.repository, "standard");
+        assert_eq!(cell.target_repository, "standard");
         assert_eq!(cell.arch, "x86_64");
         assert!(cell.judged);
         assert_eq!(cell.candidate.len(), 1);
@@ -4684,6 +4903,188 @@ mod tests {
                 "https://download.example.com/tumbleweed/repo/oss/repodata/repomd.xml".to_string(),
                 false
             )]
+        );
+    }
+
+    /// The branch-shape fake: `home:alice` succeeded for
+    /// `openSUSE_Tumbleweed`/x86_64 and `16.0`/x86_64, but
+    /// only the Tumbleweed cell's candidate binaries and the
+    /// `openSUSE:Factory`/`standard` target are registered.
+    /// Reading the unmapped `16.0` cell, or probing a
+    /// same-name `16.0` target repository in Factory, errors.
+    fn branch_http() -> FakeHttp {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"openSUSE_Tumbleweed\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result><result project=\"home:alice\" repository=\"16.0\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/openSUSE_Tumbleweed/x86_64/bash",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/openSUSE_Tumbleweed/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                CANDIDATE_FILEINFO,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/home:alice/openSUSE_Tumbleweed/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm",
+                &candidate_rpm(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><repository name=\"standard\"><download arch=\"x86_64\" url=\"https://download.example.com/factory/repo/oss\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
+            );
+        with_source(
+            http,
+            "https://download.example.com/factory/repo/oss",
+            &merged_primary(),
+            &merged_filelists(),
+        )
+        .with_mirror_file(
+            "https://download.example.com/factory/repo/oss/x86_64/bash-5.3.20-11.1.x86_64.rpm",
+            &target_bash_rpm("x86_64"),
+        )
+        .with_mirror_file(
+            "https://download.example.com/factory/repo/oss/i586/bash-5.3.20-11.1.i586.rpm",
+            &target_bash_rpm("i586"),
+        )
+    }
+
+    fn tumbleweed_mapping() -> RepoCellMapping {
+        RepoCellMapping {
+            candidate_repository: "openSUSE_Tumbleweed".to_string(),
+            arch: "x86_64".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            target_repository: "standard".to_string(),
+        }
+    }
+
+    #[test]
+    fn candidate_repo_cells_mapped_judges_only_mapped_branch_cells() {
+        let http = branch_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .candidate_repo_cells_mapped("home:alice", "bash", &[tumbleweed_mapping()])
+            .unwrap();
+        assert_eq!(cells.len(), 1, "{cells:?}");
+        let cell = &cells[0];
+        assert_eq!(cell.candidate_project, "home:alice");
+        assert_eq!(cell.repository, "openSUSE_Tumbleweed");
+        assert_eq!(cell.arch, "x86_64");
+        assert_eq!(cell.target_project, "openSUSE:Factory");
+        assert_eq!(cell.target_repository, "standard");
+        assert!(cell.judged);
+        assert_eq!(cell.candidate.len(), 1);
+        assert_eq!(cell.target_identity.project, "openSUSE:Factory");
+        assert_eq!(cell.target_identity.repository, "standard");
+        assert_eq!(cell.target_identity.arch, "x86_64");
+        // The unmapped succeeded 16.0 cell is never read or
+        // probed: no candidate or target request names it.
+        assert!(
+            http.get_calls()
+                .iter()
+                .all(|(url, _)| !url.contains("/16.0/")),
+            "{:?}",
+            http.get_calls()
+        );
+        assert_eq!(
+            http.mirror_calls(),
+            vec![(
+                "https://download.example.com/factory/repo/oss/repodata/repomd.xml".to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn candidate_repo_cells_mapped_absent_when_not_succeeded() {
+        // No target meta is registered: probing the mapped
+        // target for a cell that did not succeed would error.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+            "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"openSUSE_Tumbleweed\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"failed\"/></result></resultlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .candidate_repo_cells_mapped("home:alice", "bash", &[tumbleweed_mapping()])
+            .unwrap();
+        assert!(cells.is_empty());
+        assert!(http.mirror_calls().is_empty());
+    }
+
+    #[test]
+    fn mapped_repo_cells_reject_duplicate_and_invalid_mappings() {
+        // No routes are registered: mapping validation happens
+        // before any request.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let duplicate = RepoCellMapping {
+            target_repository: "other".to_string(),
+            ..tumbleweed_mapping()
+        };
+        let err = client
+            .candidate_repo_cells_mapped("home:alice", "bash", &[tumbleweed_mapping(), duplicate])
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("duplicate"), "{}", err.context);
+        let invalid = RepoCellMapping {
+            target_repository: "bad/name".to_string(),
+            ..tumbleweed_mapping()
+        };
+        let err = client
+            .merged_repo_cells_mapped("home:alice", "bash", &[invalid])
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty(), "{:?}", http.get_calls());
+        assert!(http.mirror_calls().is_empty());
+    }
+
+    #[test]
+    fn mapped_repo_cells_no_mappings_is_empty_without_requests() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .candidate_repo_cells_mapped("home:alice", "bash", &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            client
+                .merged_repo_cells_mapped("home:alice", "bash", &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(http.get_calls().is_empty(), "{:?}", http.get_calls());
+        assert!(http.mirror_calls().is_empty());
+    }
+
+    #[test]
+    fn merged_repo_cells_mapped_binds_target_repository() {
+        let http = branch_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells_mapped("home:alice", "bash", &[tumbleweed_mapping()])
+            .unwrap();
+        assert_eq!(cells.len(), 1, "{cells:?}");
+        let cell = &cells[0];
+        assert_eq!(cell.candidate_project, "home:alice");
+        assert_eq!(cell.repository, "openSUSE_Tumbleweed");
+        assert_eq!(cell.arch, "x86_64");
+        assert_eq!(cell.target_project, "openSUSE:Factory");
+        assert_eq!(cell.target_repository, "standard");
+        assert!(cell.complete);
+        assert!(cell.judged);
+        assert_eq!(cell.candidate.len(), 1);
+        assert_eq!(cell.target.len(), 3);
+        assert_eq!(cell.target_identity.project, "openSUSE:Factory");
+        assert_eq!(cell.target_identity.repository, "standard");
+        assert!(
+            http.get_calls()
+                .iter()
+                .all(|(url, _)| !url.contains("/16.0/")),
+            "{:?}",
+            http.get_calls()
         );
     }
 
