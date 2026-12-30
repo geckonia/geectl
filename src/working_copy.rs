@@ -3438,7 +3438,7 @@ fn ls_tree_entries(
 pub(crate) fn obs_base_manifest(
     wc: &WorkingCopy,
 ) -> Result<std::collections::BTreeMap<String, String>, GeectlError> {
-    if wc.base.as_obs().is_none() {
+    if wc.backend != Backend::Obs {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "base-build detection requires an OBS checkout",
@@ -4329,7 +4329,12 @@ pub fn checkout(
                 dry_run.note(&line);
             }
             None => {
-                let (_, _, files) = checkout_file_plan(client, project, package, rev)?;
+                let (base, files) = checkout_file_plan(client, project, package, rev)?;
+                if base.is_obs_empty() {
+                    dry_run.note(&format!(
+                        "{project}/{package} has no revision yet: would create an empty working copy"
+                    ));
+                }
                 for file in &files {
                     dry_run.note(&format!(
                         "would download {} into {}",
@@ -4592,15 +4597,42 @@ fn resolve_echoed_rev(
     }
 }
 
+/// One level of a checkout plan: the project and package, their
+/// listing, the pin its downloads verify against (`None` only
+/// for a link target with no revision yet, which carries no
+/// files), and the names the level's branch removed.
+type CheckoutLevel = (
+    String,
+    String,
+    DirectoryListing,
+    Option<RevisionSpec>,
+    Vec<String>,
+);
+
+/// Whether a listing is a package with no revision yet: no
+/// revision, no files, and no link. A srcmd5 may still ride the
+/// listing; it names no files, so the package is empty either
+/// way. A listing with files or a link but no revision is a
+/// server error, never an empty package.
+fn listing_is_empty_package(listing: &DirectoryListing, rev_text: &Option<String>) -> bool {
+    rev_text.is_none() && listing.entries.is_empty() && !listing.link_present
+}
+
 /// The base stays the link package's own revision and srcmd5: the expanded
-/// srcmd5 would make every later commit refuse as outdated.
+/// srcmd5 would make every later commit refuse as outdated. An
+/// unpinned checkout of a package with no revision yet plans an
+/// empty working copy at no revision; a pinned checkout names a
+/// revision, so a listing without one refuses.
 fn checkout_file_plan(
     client: &ObsClient,
     project: &str,
     package: &str,
     rev: Option<&RevisionSpec>,
-) -> Result<(String, String, Vec<CheckoutFile>), GeectlError> {
+) -> Result<(Base, Vec<CheckoutFile>), GeectlError> {
     let (listing, (rev_text, _, srcmd5)) = client.directory_listing_rev(project, package, rev)?;
+    if rev.is_none() && listing_is_empty_package(&listing, &rev_text) {
+        return Ok((Base::obs_empty(), Vec::new()));
+    }
     let rev_text = rev_text.ok_or_else(|| {
         GeectlError::new(
             ErrorKind::ServerError,
@@ -4619,11 +4651,11 @@ fn checkout_file_plan(
     // the level's branch removed: the base at baserev holds them
     // and the level's own listing lacks them. Empty until the
     // level's link is resolved below.
-    let mut levels: Vec<(String, String, DirectoryListing, RevisionSpec, Vec<String>)> = vec![(
+    let mut levels: Vec<CheckoutLevel> = vec![(
         project.to_string(),
         package.to_string(),
         listing,
-        own_pin,
+        Some(own_pin),
         Vec::new(),
     )];
     let mut depth = 0;
@@ -4665,6 +4697,12 @@ fn checkout_file_plan(
         }
         depth += 1;
         // A disagreement in either cross-check means the server moved under the read.
+        let Some(cur_pin) = cur_pin else {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("the server did not return a revision for {cur_project}/{cur_package}"),
+            ));
+        };
         let Some(link) = client.resolve_link_target(&cur_project, &cur_package, Some(&cur_pin))?
         else {
             return Err(GeectlError::new(
@@ -4717,24 +4755,30 @@ fn checkout_file_plan(
             (Some(pin), _) => {
                 let (listing, _) =
                     client.directory_listing_rev(&link.project, &link.package, Some(pin))?;
-                (listing, pin.clone())
+                (listing, Some(pin.clone()))
             }
             (None, _) => {
                 // A link with no pin tracks the target's latest:
                 // the listing just read pins the downloads that
-                // follow, so no second read is needed.
-                let (listing, (_, _, target_srcmd5)) =
+                // follow, so no second read is needed. A target
+                // with no revision yet carries no files, so the
+                // level needs no pin.
+                let (listing, (target_rev, _, target_srcmd5)) =
                     client.directory_listing_rev(&link.project, &link.package, None)?;
-                let target_srcmd5 = target_srcmd5.ok_or_else(|| {
-                    GeectlError::new(
-                        ErrorKind::ServerError,
-                        format!(
-                            "the server did not return a source md5 for {}/{}",
-                            link.project, link.package
-                        ),
-                    )
-                })?;
-                (listing, RevisionSpec::parse(&target_srcmd5)?)
+                if listing_is_empty_package(&listing, &target_rev) {
+                    (listing, None)
+                } else {
+                    let target_srcmd5 = target_srcmd5.ok_or_else(|| {
+                        GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "the server did not return a source md5 for {}/{}",
+                                link.project, link.package
+                            ),
+                        )
+                    })?;
+                    (listing, Some(RevisionSpec::parse(&target_srcmd5)?))
+                }
             }
         };
         levels.push((link.project, link.package, target_listing, pin, Vec::new()));
@@ -4768,13 +4812,21 @@ fn checkout_file_plan(
             if entry.name == "_link" && !is_outermost {
                 continue;
             }
+            let Some(pin) = level_pin.clone() else {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the server did not return a revision for {level_project}/{level_package}"
+                    ),
+                ));
+            };
             let file = CheckoutFile {
                 project: level_project.clone(),
                 package: level_package.clone(),
                 name: entry.name.clone(),
                 md5: entry.md5.clone(),
                 size: entry.size,
-                pin: level_pin.clone(),
+                pin,
             };
             match positions.get(&entry.name) {
                 Some(&at) => files[at] = file,
@@ -4791,11 +4843,19 @@ fn checkout_file_plan(
     // live checkout refuses, before anything is written.
     let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
     check_file_names(&names)?;
-    Ok((rev_number, srcmd5, files))
+    Ok((
+        Base::Obs {
+            rev: rev_number,
+            srcmd5,
+        },
+        files,
+    ))
 }
 
 /// The OBS-native checkout: download every file at the base
-/// revision, then commit the tree as the root commit.
+/// revision, then commit the tree as the root commit. A package
+/// with no revision yet downloads nothing: the root commit is
+/// over the empty tree, at no revision.
 fn checkout_obs(
     client: &ObsClient,
     project: &str,
@@ -4806,7 +4866,7 @@ fn checkout_obs(
     let target = checkout_target(dir, project, package)?;
     // The plan validates the file names, so an invalid or
     // case-colliding listing refuses before the target exists.
-    let (rev_number, srcmd5, files) = checkout_file_plan(client, project, package, rev)?;
+    let (base, files) = checkout_file_plan(client, project, package, rev)?;
     std::fs::create_dir_all(&target).map_err(|e| {
         GeectlError::new(
             ErrorKind::InternalError,
@@ -4830,18 +4890,7 @@ fn checkout_obs(
         )?;
     }
     git(&target, "init", &["--quiet"], &[])?;
-    let mtimes = write_record(
-        &target,
-        &client.base,
-        project,
-        package,
-        &Base::Obs {
-            rev: rev_number.clone(),
-            srcmd5: srcmd5.clone(),
-        },
-        None,
-        None,
-    )?;
+    let mtimes = write_record(&target, &client.base, project, package, &base, None, None)?;
     // Forced: `git add -A` honours the user's global excludes, so
     // a `*.patch` in `core.excludesFile` would leave server files
     // out of the base and the next commit would delete them on the
@@ -4857,7 +4906,7 @@ fn checkout_obs(
             "--no-verify",
             "--allow-empty",
             "-m",
-            &format!("geectl base {rev_number} {srcmd5}"),
+            &base.root_message().expect("an OBS base"),
         ],
         &[],
     )?;
@@ -4867,10 +4916,7 @@ fn checkout_obs(
         package: package.to_string(),
         apiurl: client.base.clone(),
         backend: Backend::Obs,
-        base: Base::Obs {
-            rev: rev_number,
-            srcmd5,
-        },
+        base,
         mtimes,
         scmsync_url: None,
         scmsync_branch: None,
@@ -5599,8 +5645,7 @@ struct OscStore {
     project: String,
     package: String,
     apiurl: String,
-    rev: String,
-    srcmd5: String,
+    base: Base,
     files: Vec<OscFile>,
     to_be_added: Vec<String>,
     to_be_deleted: Vec<String>,
@@ -5835,25 +5880,34 @@ fn read_osc_store(dir: &Path) -> Result<OscStore, GeectlError> {
         )
     };
     let (rev, _vrev, srcmd5) = parse_directory_rev(&files_text).map_err(|_| malformed_files())?;
-    let rev = rev.filter(|rev| !rev.is_empty()).ok_or_else(|| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "{}: unknown .osc/ format: .osc/_files carries no revision",
-                dir.display()
-            ),
-        )
-    })?;
-    let srcmd5 = srcmd5.filter(|srcmd5| !srcmd5.is_empty()).ok_or_else(|| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "{}: unknown .osc/ format: .osc/_files carries no srcmd5",
-                dir.display()
-            ),
-        )
-    })?;
     let listing = parse_directory(&files_text).map_err(|_| malformed_files())?;
+    // A checkout of a package with no revision yet records no
+    // revision and no files: that is the empty base, not an
+    // unknown format. Files or a link without a revision stay a
+    // refusal.
+    let base = if listing_is_empty_package(&listing, &rev) {
+        Base::obs_empty()
+    } else {
+        let rev = rev.filter(|rev| !rev.is_empty()).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: unknown .osc/ format: .osc/_files carries no revision",
+                    dir.display()
+                ),
+            )
+        })?;
+        let srcmd5 = srcmd5.filter(|srcmd5| !srcmd5.is_empty()).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: unknown .osc/ format: .osc/_files carries no srcmd5",
+                    dir.display()
+                ),
+            )
+        })?;
+        Base::Obs { rev, srcmd5 }
+    };
     let mut files = Vec::new();
     for entry in listing.entries {
         let Some(md5) = entry.md5 else {
@@ -5930,8 +5984,7 @@ fn read_osc_store(dir: &Path) -> Result<OscStore, GeectlError> {
         project,
         package,
         apiurl,
-        rev,
-        srcmd5,
+        base,
         files,
         to_be_added,
         to_be_deleted,
@@ -6321,7 +6374,7 @@ pub fn adopt(
                 dir.display(),
                 store.project,
                 store.package,
-                store.rev
+                store.base.display()
             )),
         }
         if !store.to_be_added.is_empty() {
@@ -6405,10 +6458,7 @@ fn adopt_obs_inner(
         &store.apiurl,
         &store.project,
         &store.package,
-        &Base::Obs {
-            rev: store.rev.clone(),
-            srcmd5: store.srcmd5.clone(),
-        },
+        &store.base,
         None,
         None,
     )?;
@@ -6419,7 +6469,7 @@ fn adopt_obs_inner(
         &[
             &tree,
             "-m",
-            &format!("geectl base {} {}", store.rev, store.srcmd5),
+            &store.base.root_message().expect("an OBS base"),
         ],
         &[],
     )?;
@@ -7756,22 +7806,28 @@ fn link_diff_section(
     };
     let (link_project, link_package, target_pin) = link_target_coords(wc)?;
     // A failure here is the target's, not the checkout's, so it degrades to a note at the call site.
+    // The pin is `None` only for a target with no revision yet,
+    // which contributes an empty tree.
     let (mut listing, pin) = match target_pin {
         Some(pin) => match client.directory_listing_rev(&link_project, &link_package, Some(&pin)) {
-            Ok((listing, _)) => (listing, pin),
+            Ok((listing, _)) => (listing, Some(pin)),
             Err(err) => return Ok(LinkSection::TargetUnreadable(err)),
         },
         None => match client.directory_listing_rev(&link_project, &link_package, None) {
-            Ok((listing, (_, _, srcmd5))) => {
-                let Some(srcmd5) = srcmd5 else {
-                    return Ok(LinkSection::TargetUnreadable(GeectlError::new(
-                        ErrorKind::ServerError,
-                        format!(
-                            "the server did not return a source md5 for {link_project}/{link_package}"
-                        ),
-                    )));
-                };
-                (listing, RevisionSpec::parse(&srcmd5)?)
+            Ok((listing, (rev_text, _, srcmd5))) => {
+                if listing_is_empty_package(&listing, &rev_text) {
+                    (listing, None)
+                } else {
+                    let Some(srcmd5) = srcmd5 else {
+                        return Ok(LinkSection::TargetUnreadable(GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "the server did not return a source md5 for {link_project}/{link_package}"
+                            ),
+                        )));
+                    };
+                    (listing, Some(RevisionSpec::parse(&srcmd5)?))
+                }
             }
             Err(err) => return Ok(LinkSection::TargetUnreadable(err)),
         },
@@ -7790,7 +7846,7 @@ fn link_diff_section(
         &listing,
         &link_project,
         &link_package,
-        Some(&pin),
+        pin.as_ref(),
         None,
         None,
         false,
@@ -7814,6 +7870,10 @@ fn link_diff_section(
     if diff.trim().is_empty() {
         return Ok(LinkSection::Absent);
     }
+    let pin = pin
+        .as_ref()
+        .map(|pin| pin.to_string())
+        .unwrap_or_else(|| "none".to_string());
     Ok(LinkSection::Present(format!(
         "\nLink diff ({link_project}/{link_package} at {pin}):\n{diff}"
     )))
@@ -12275,6 +12335,45 @@ fn note_listing_changes(
     Ok(())
 }
 
+/// The base an OBS update moves to, from the server listing at
+/// the requested or latest revision, with the pin its downloads
+/// verify against. An unpinned update to a package with no
+/// revision yet targets the empty base; a pinned update names a
+/// revision, so a listing without one refuses.
+fn update_target_base(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    spec: Option<&RevisionSpec>,
+    listing: &DirectoryListing,
+    rev_text: Option<String>,
+    srcmd5: Option<String>,
+) -> Result<(Base, Option<RevisionSpec>), GeectlError> {
+    if spec.is_none() && listing_is_empty_package(listing, &rev_text) {
+        return Ok((Base::obs_empty(), None));
+    }
+    let rev_text = rev_text.ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!("the server did not return a revision for {project}/{package}"),
+        )
+    })?;
+    let srcmd5 = srcmd5.ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!("the server did not return a source md5 for {project}/{package}"),
+        )
+    })?;
+    let (pinned, rev_number) = resolve_echoed_rev(client, project, package, rev_text, &srcmd5)?;
+    Ok((
+        Base::Obs {
+            rev: rev_number,
+            srcmd5,
+        },
+        Some(pinned),
+    ))
+}
+
 /// The dry-run plan for an update: the new base revision, and the
 /// files it would add, delete, or change, from the server listing's
 /// md5s against the base content. A git-backed update lists the
@@ -12302,31 +12401,26 @@ fn record_update_plan(
             let client = require_matched_obs_client(client, instance_base)?;
             let (listing, (rev_text, _, srcmd5)) =
                 client.directory_listing_rev(&wc.project, &wc.package, spec.as_ref())?;
-            let rev_text = rev_text.ok_or_else(|| {
-                GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "the server did not return a revision for {}/{}",
-                        wc.project, wc.package
-                    ),
-                )
-            })?;
-            let srcmd5 = srcmd5.ok_or_else(|| {
-                GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "the server did not return a source md5 for {}/{}",
-                        wc.project, wc.package
-                    ),
-                )
-            })?;
-            let (_, rev_number) =
-                resolve_echoed_rev(client, &wc.project, &wc.package, rev_text, &srcmd5)?;
-            dry_run.note(&format!(
-                "would update {}/{} to revision {} ({})",
-                wc.project, wc.package, rev_number, srcmd5
-            ));
-            if wc.base.as_obs() == Some((rev_number.as_str(), srcmd5.as_str())) {
+            let (target, _) = update_target_base(
+                client,
+                &wc.project,
+                &wc.package,
+                spec.as_ref(),
+                &listing,
+                rev_text,
+                srcmd5,
+            )?;
+            match target.as_obs() {
+                Some((rev, srcmd5)) => dry_run.note(&format!(
+                    "would update {}/{} to revision {} ({})",
+                    wc.project, wc.package, rev, srcmd5
+                )),
+                None => dry_run.note(&format!(
+                    "would update {}/{} to no revision (empty package)",
+                    wc.project, wc.package
+                )),
+            }
+            if wc.base == target {
                 dry_run.note("already at the latest base: nothing to update");
                 return Ok(());
             }
@@ -12764,46 +12858,71 @@ fn refuse_on_conflicts(wc: &WorkingCopy) -> Result<(), GeectlError> {
 
 /// The outdated check for an OBS-native checkout: the checkout's
 /// base must equal the server's latest revision, else a commit
-/// would land on top of a revision the checkout never saw.
+/// would land on top of a revision the checkout never saw. A
+/// checkout at no revision is current only while the server
+/// still has no revision; the first revision landing elsewhere
+/// makes it outdated like any other base.
 fn refuse_when_outdated_obs(wc: &WorkingCopy, client: &ObsClient) -> Result<(), GeectlError> {
-    let (rev, _, srcmd5) = client.directory_rev(&wc.project, &wc.package)?;
-    let rev = rev.ok_or_else(|| {
-        GeectlError::new(
+    let (listing, (rev, _, srcmd5)) =
+        client.directory_listing_rev(&wc.project, &wc.package, None)?;
+    // A listing without a revision counts as the empty package
+    // only in the empty shape; files or a link without a revision
+    // is a server error, as at checkout.
+    if rev.is_none() && !listing_is_empty_package(&listing, &rev) {
+        return Err(GeectlError::new(
             ErrorKind::ServerError,
             format!(
                 "the server did not return a revision for {}/{}",
                 wc.project, wc.package
             ),
-        )
-    })?;
-    let server_srcmd5 = srcmd5.ok_or_else(|| {
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "the server did not return a source md5 for {}/{}",
-                wc.project, wc.package
-            ),
-        )
-    })?;
-    let Base::Obs {
-        rev: base_rev,
-        srcmd5: base_srcmd5,
-    } = &wc.base
-    else {
-        return Err(GeectlError::new(
-            ErrorKind::WorkingCopyInconsistent,
-            "the working copy base is not an OBS base: refusing an outdated check against a git base",
-        ));
-    };
-    if rev != *base_rev || server_srcmd5 != *base_srcmd5 {
-        return Err(GeectlError::new(
-            ErrorKind::WorkingCopyOutdated,
-            format!(
-                "the checkout's base revision {base_rev}/{base_srcmd5} is behind the server's {rev}/{server_srcmd5}; run update first",
-            ),
         ));
     }
-    Ok(())
+    match &wc.base {
+        Base::Obs { .. } if wc.base.is_obs_empty() => match rev {
+            None => Ok(()),
+            Some(rev) => Err(GeectlError::new(
+                ErrorKind::WorkingCopyOutdated,
+                format!(
+                    "the checkout has no base revision, but the server is at revision {rev}; run update first"
+                ),
+            )),
+        },
+        Base::Obs {
+            rev: base_rev,
+            srcmd5: base_srcmd5,
+        } => {
+            let Some(rev) = rev else {
+                return Err(GeectlError::new(
+                    ErrorKind::WorkingCopyOutdated,
+                    format!(
+                        "the checkout's base revision {base_rev}/{base_srcmd5} is not on the server, which has no revision; run update first"
+                    ),
+                ));
+            };
+            let server_srcmd5 = srcmd5.ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the server did not return a source md5 for {}/{}",
+                        wc.project, wc.package
+                    ),
+                )
+            })?;
+            if rev != *base_rev || server_srcmd5 != *base_srcmd5 {
+                return Err(GeectlError::new(
+                    ErrorKind::WorkingCopyOutdated,
+                    format!(
+                        "the checkout's base revision {base_rev}/{base_srcmd5} is behind the server's {rev}/{server_srcmd5}; run update first",
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Base::Git { .. } => Err(GeectlError::new(
+            ErrorKind::WorkingCopyInconsistent,
+            "the working copy base is not an OBS base: refusing an outdated check against a git base",
+        )),
+    }
 }
 
 /// Refuse when the remote has commits the checkout does not have,
@@ -13027,34 +13146,20 @@ fn update_obs(
     };
     let (listing, (rev_text, _, srcmd5)) =
         client.directory_listing_rev(&wc.project, &wc.package, spec.as_ref())?;
-    let rev_text = rev_text.ok_or_else(|| {
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "the server did not return a revision for {}/{}",
-                wc.project, wc.package
-            ),
-        )
-    })?;
-    let srcmd5 = srcmd5.ok_or_else(|| {
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "the server did not return a source md5 for {}/{}",
-                wc.project, wc.package
-            ),
-        )
-    })?;
-    let (pinned, rev_number) =
-        resolve_echoed_rev(client, &wc.project, &wc.package, rev_text, &srcmd5)?;
-    if wc.base.as_obs() == Some((rev_number.as_str(), srcmd5.as_str())) {
+    let (target, pinned) = update_target_base(
+        client,
+        &wc.project,
+        &wc.package,
+        spec.as_ref(),
+        &listing,
+        rev_text,
+        srcmd5,
+    )?;
+    if wc.base == target {
         return Ok(UpdateReport {
             updated: false,
             old_base: wc.base.clone(),
-            new_base: Base::Obs {
-                rev: rev_number,
-                srcmd5,
-            },
+            new_base: target,
             conflicts: Vec::new(),
             resolved: Vec::new(),
             stash_remaining: false,
@@ -13070,7 +13175,7 @@ fn update_obs(
         &listing,
         &wc.project,
         &wc.package,
-        Some(&pinned),
+        pinned.as_ref(),
         None,
         None,
         false,
@@ -13078,7 +13183,7 @@ fn update_obs(
     let new_root = git_synth(
         &wc.root,
         "commit-tree",
-        &[&tree, "-m", &format!("geectl base {rev_number} {srcmd5}")],
+        &[&tree, "-m", &target.root_message().expect("an OBS base")],
         &[],
     )?
     .trim()
@@ -13087,13 +13192,7 @@ fn update_obs(
     match outcome.conflicts {
         None => {
             let old_base = wc.base.clone();
-            record_base(
-                wc,
-                &Base::Obs {
-                    rev: rev_number.clone(),
-                    srcmd5: srcmd5.clone(),
-                },
-            )?;
+            record_base(wc, &target)?;
             refresh_mtimes(wc)?;
             let report = UpdateReport {
                 updated: true,
@@ -13108,10 +13207,7 @@ fn update_obs(
         Some(conflicts) => Ok(UpdateReport {
             updated: false,
             old_base: wc.base.clone(),
-            new_base: Base::Obs {
-                rev: rev_number,
-                srcmd5,
-            },
+            new_base: target,
             conflicts,
             resolved: Vec::new(),
             stash_remaining: outcome.stash_remaining,
@@ -13731,6 +13827,14 @@ pub fn pull(
     let (link_project, link_package, old_baserev) = read_link(wc)?;
     refuse_on_rebase(wc)?;
     refuse_uncommitted_including_ignored(wc)?;
+    // A checkout with no base revision has no own revision to
+    // pull onto: the link lands as revision 1 first.
+    if wc.base.is_obs_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "pull needs a committed base revision: this checkout has no revision yet; commit the link first, then pull",
+        ));
+    }
     if !dry_run.allow(&format!("pull working copy {}/{}", wc.project, wc.package)) {
         record_pull_plan(wc, client, dry_run)?;
         return Ok(None);
@@ -14362,13 +14466,13 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
             Backend::Obs => {
                 let root = root_commit(&wc.root)?;
                 let message = root_message(&wc.root, &root)?;
-                let (rev, srcmd5) = parse_base_message(&message).ok_or_else(|| {
+                let base = parse_base_message(&message).ok_or_else(|| {
                     GeectlError::new(
                         ErrorKind::WorkingCopyInconsistent,
                         "the working copy root commit is not a geectl base commit",
                     )
                 })?;
-                record_base(wc, &Base::Obs { rev, srcmd5 })?;
+                record_base(wc, &base)?;
             }
             Backend::Git => {
                 record_base(
@@ -17628,6 +17732,629 @@ mod tests {
         );
     }
 
+    /// A newly created package: the listing carries no rev, no
+    /// srcmd5, and no entries.
+    fn empty_package_http() -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"foo\" count=\"0\"></directory>",
+            )
+    }
+
+    fn do_checkout_empty(http: &FakeHttp) -> (TempDirGuard, WorkingCopy) {
+        let dir = TempDirGuard::new("checkout-empty");
+        let client = ObsClient::with_credentials(http, basic_credentials()).unwrap();
+        let wc = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        set_local_identity(&wc.root, "geectl", "geectl@localhost");
+        (dir, wc)
+    }
+
+    #[test]
+    fn checkout_empty_package_records_no_revision() {
+        let http = empty_package_http();
+        let (dir, wc) = do_checkout_empty(&http);
+        assert_eq!(wc.backend, Backend::Obs);
+        assert_eq!(wc.base, Base::obs_empty());
+        assert_eq!(wc.base.as_obs(), None);
+        assert_eq!(wc.base.display(), "none");
+        assert_eq!(
+            wc.base.to_json(),
+            serde_json::json!({"kind": "obs", "rev": null, "srcmd5": null})
+        );
+        assert!(status(&wc).unwrap().is_empty());
+        assert!(obs_base_manifest(&wc).unwrap().is_empty());
+        let root = root_commit(&wc.root).unwrap();
+        assert_eq!(
+            root_message(&wc.root, &root).unwrap().trim(),
+            "geectl base none"
+        );
+        // The checkout opens again: the record round-trips.
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, wc);
+        let _ = dir;
+    }
+
+    #[test]
+    fn checkout_empty_package_dry_run_plans_an_empty_working_copy() {
+        let http = empty_package_http();
+        let dir = TempDirGuard::new("checkout-empty-dry");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let wc = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &dry_run,
+        )
+        .unwrap();
+        assert!(wc.is_none());
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("has no revision yet")),
+            "{:?}",
+            dry_run.plan()
+        );
+        assert!(!dir.path.join("home%3Aalice").exists());
+        let _ = dir;
+    }
+
+    #[test]
+    fn checkout_pinned_revision_of_an_empty_package_refuses() {
+        // A pin names a revision: a listing without one is not
+        // the empty package the caller asked to pin.
+        let http = empty_package_http().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?rev=1",
+            "<directory name=\"foo\" count=\"0\"></directory>",
+        );
+        let dir = TempDirGuard::new("checkout-empty-pinned");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            Some(&RevisionSpec::Rev(1)),
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("did not return a revision"),
+            "{err}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn checkout_listing_with_files_but_no_revision_refuses() {
+        // Files without a revision are a broken listing, never an
+        // empty package.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"foo\"><entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" /></directory>",
+            );
+        let dir = TempDirGuard::new("checkout-no-rev-files");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("did not return a revision"),
+            "{err}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_empty_checkout_lands_as_revision_1() {
+        // The mkpac flow: files added to the empty checkout commit
+        // as one first revision, not one upload per file.
+        let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
+        let final_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&noservice=1";
+        let http = empty_package_http()
+            .with_post(
+                validate_url,
+                "<directory error=\"missing\" name=\"foo\"><entry md5=\"18519bfbd592b4e6cb238c5ccdbc209f\" name=\"bar.txt\" /><entry md5=\"9444ad22a238286bca9bf649b2aef01d\" name=\"foo.spec\" /></directory>",
+            )
+            .with_post(
+                final_url,
+                &format!("<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\" />"),
+            )
+            .with_put_bytes(
+                BAR_TXT_PUT_URL,
+                "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
+            )
+            .with_put_bytes(
+                FOO_SPEC_PUT_URL,
+                "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout_empty(&http);
+        write_file(&wc.root, "foo.spec", "Name: foo\n");
+        write_file(&wc.root, "bar.txt", "new file\n");
+        add(
+            &wc,
+            &["foo.spec".to_string(), "bar.txt".to_string()],
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        let report = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            false,
+            false,
+            None,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            report.landed,
+            Base::Obs {
+                rev: "1".to_string(),
+                srcmd5: SRCMD5_1.to_string()
+            }
+        );
+        assert_eq!(
+            report.files,
+            vec!["bar.txt".to_string(), "foo.spec".to_string()]
+        );
+        let posts = http.post_calls();
+        assert_eq!(
+            posts
+                .iter()
+                .map(|(url, _, _)| url.as_str())
+                .collect::<Vec<_>>(),
+            vec![validate_url, final_url]
+        );
+        assert_eq!(http.put_bytes_calls().len(), 2);
+        assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("1"));
+        assert_eq!(
+            open(&wc.root).unwrap().base.as_obs().map(|(rev, _)| rev),
+            Some("1")
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_empty_checkout_refuses_when_a_revision_landed_elsewhere() {
+        let http = empty_package_http();
+        let (dir, mut wc) = do_checkout_empty(&http);
+        write_file(&wc.root, "foo.spec", "Name: foo\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        // The server gained revision 1 after the checkout.
+        let moved = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo",
+            &listing_rev1(),
+        );
+        let client = ObsClient::with_credentials(&moved, basic_credentials()).unwrap();
+        let err = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            false,
+            false,
+            None,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
+        assert!(err.to_string().contains("no base revision"), "{err}");
+        assert!(err.to_string().contains("revision 1"), "{err}");
+        let _ = dir;
+    }
+
+    #[test]
+    fn update_empty_checkout_no_ops_then_moves_to_the_first_revision() {
+        let http = empty_package_http();
+        let (dir, mut wc) = do_checkout_empty(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!report.updated);
+        assert_eq!(report.old_base, Base::obs_empty());
+        assert_eq!(report.new_base, Base::obs_empty());
+        // Revision 1 lands elsewhere: the update moves onto it.
+        let moved = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &listing_rev1(),
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
+                b"Name: foo\n",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
+                b"",
+            );
+        let client = ObsClient::with_credentials(&moved, basic_credentials()).unwrap();
+        let report = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.old_base, Base::obs_empty());
+        assert_eq!(report.new_base.as_obs().map(|(rev, _)| rev), Some("1"));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: foo\n");
+        assert_eq!(
+            open(&wc.root).unwrap().base.as_obs().map(|(rev, _)| rev),
+            Some("1")
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn update_to_an_empty_package_moves_the_base_to_no_revision() {
+        let http = checkout_http();
+        let (dir, mut wc) = do_checkout(&http);
+        let emptied = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo",
+            "<directory name=\"foo\" count=\"0\"></directory>",
+        );
+        let client = ObsClient::with_credentials(&emptied, basic_credentials()).unwrap();
+        let report = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base, Base::obs_empty());
+        assert!(!wc.root.join("foo.spec").exists());
+        assert_eq!(open(&wc.root).unwrap().base, Base::obs_empty());
+        let _ = dir;
+    }
+
+    #[test]
+    fn checkout_project_with_an_empty_package_checks_it_out_empty() {
+        let http = empty_package_http().with_get(
+            "https://api.opensuse.org/source/home:alice",
+            "<directory><entry name=\"foo\"/></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dir = TempDirGuard::new("project-empty-dry");
+        let dry_run = DryRun::new(true);
+        let report = checkout_project(&client, "home:alice", &dir.path, None, &dry_run).unwrap();
+        assert_eq!(report.packages.len(), 1);
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("has no revision yet")),
+            "plan: {:?}",
+            dry_run.plan()
+        );
+        assert!(!dir.path.join("home%3Aalice").exists());
+        let dir = TempDirGuard::new("project-empty");
+        let report =
+            checkout_project(&client, "home:alice", &dir.path, None, &DryRun::new(false)).unwrap();
+        assert_eq!(report.packages.len(), 1);
+        let record = report.packages[0].record.as_ref().unwrap();
+        assert_eq!(record.base, Base::obs_empty());
+        assert_eq!(open(&record.root).unwrap().base, Base::obs_empty());
+        let _ = dir;
+    }
+
+    #[test]
+    fn update_dry_run_plans_the_empty_base_both_ways() {
+        let http = empty_package_http();
+        let (dir, mut wc) = do_checkout_empty(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let report = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &dry_run,
+            &no_pr_target,
+            None,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line
+                    .contains("would update home:alice/foo to no revision (empty package)")),
+            "plan: {:?}",
+            dry_run.plan()
+        );
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("already at the latest base")),
+            "plan: {:?}",
+            dry_run.plan()
+        );
+        // A revision landed elsewhere: the plan names it.
+        let moved = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo",
+            &listing_rev1(),
+        );
+        let client = ObsClient::with_credentials(&moved, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &dry_run,
+            &no_pr_target,
+            None,
+        )
+        .unwrap();
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("would update home:alice/foo to revision 1")),
+            "plan: {:?}",
+            dry_run.plan()
+        );
+        // The reverse: a rev'd checkout whose package emptied.
+        let http = checkout_http();
+        let (dir2, mut wc) = do_checkout(&http);
+        let emptied = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo",
+            "<directory name=\"foo\" count=\"0\"></directory>",
+        );
+        let client = ObsClient::with_credentials(&emptied, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &dry_run,
+            &no_pr_target,
+            None,
+        )
+        .unwrap();
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line
+                    .contains("would update home:alice/foo to no revision (empty package)")),
+            "plan: {:?}",
+            dry_run.plan()
+        );
+        assert!(
+            !dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("already at the latest base")),
+            "plan: {:?}",
+            dry_run.plan()
+        );
+        let _ = dir;
+        let _ = dir2;
+    }
+
+    #[test]
+    fn commit_refuses_when_the_server_package_emptied() {
+        // The package was recreated empty after the checkout: the
+        // base revision is gone, so the commit refuses as
+        // outdated and update is the remedy.
+        let http = checkout_http();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: foo\nVersion: 2\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let emptied = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo",
+            "<directory name=\"foo\" count=\"0\"></directory>",
+        );
+        let client = ObsClient::with_credentials(&emptied, basic_credentials()).unwrap();
+        let err = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            false,
+            false,
+            None,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
+        assert!(err.to_string().contains("has no revision"), "{err}");
+        let _ = dir;
+    }
+
+    #[test]
+    fn pull_on_an_empty_checkout_refuses_before_waiting() {
+        // The link is committed locally but never landed: there is
+        // no own revision to pull onto, so pull refuses at once
+        // instead of waiting for a revision that cannot appear.
+        let http = empty_package_http();
+        let (dir, mut wc) = do_checkout_empty(&http);
+        write_file(
+            &wc.root,
+            "_link",
+            "<link project=\"home:alice\" package=\"bar\" baserev=\"dddddddddddddddddddddddddddddddd\"/>",
+        );
+        add(&wc, &["_link".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git(
+            &wc.root,
+            "commit",
+            &["--quiet", "--no-verify", "-m", "link bar"],
+            &[],
+        )
+        .unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        for dry_run in [DryRun::new(false), DryRun::new(true)] {
+            let err = pull(&mut wc, &client, &dry_run).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("no revision yet"), "{err}");
+        }
+        let _ = dir;
+    }
+
+    #[test]
+    fn checkout_link_to_an_empty_target_keeps_the_local_files() {
+        // The link target has no revision yet: it contributes no
+        // files, and the link package's own files check out.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo-link/_meta",
+                "<package name=\"foo-link\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo-link",
+                &format!(
+                    "<directory name=\"foo-link\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
+                    <linkinfo project=\"home:alice\" package=\"foo\" />\
+                    <entry md5=\"b1de528edc8454e7bc9ad7aa18bace32\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
+                    <entry md5=\"8151f31f450ddc9a0288454a4732e2a3\" mtime=\"1282047302\" name=\"local.patch\" size=\"11\" />\
+                    </directory>"
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo-link?rev=1",
+                &format!(
+                    "<directory name=\"foo-link\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
+                    <linkinfo project=\"home:alice\" package=\"foo\" />\
+                    <entry md5=\"b1de528edc8454e7bc9ad7aa18bace32\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
+                    <entry md5=\"8151f31f450ddc9a0288454a4732e2a3\" mtime=\"1282047302\" name=\"local.patch\" size=\"11\" />\
+                    </directory>"
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
+                "<link project=\"home:alice\" package=\"foo\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"foo\" count=\"0\"></directory>",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
+                b"<link project=\"home:alice\" package=\"foo\"/>",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/source/home:alice/foo-link/local.patch?rev=1",
+                b"--- patch\n",
+            );
+        let dir = TempDirGuard::new("checkout-link-empty-target");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let wc = checkout(
+            &client,
+            "home:alice",
+            "foo-link",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(read_file(&wc.root, "local.patch"), "--- patch\n");
+        assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("1"));
+        // The link diff reads the empty target as an empty tree,
+        // not as a skipped section.
+        let (out, note) = diff(&wc, Some(&client)).unwrap();
+        assert_eq!(note, None);
+        assert!(out.contains("Link diff (home:alice/foo at none)"), "{out}");
+        assert!(out.contains("local.patch"), "{out}");
+        let _ = dir;
+    }
+
     #[test]
     fn checkout_obs_downloads_files_and_records_the_base() {
         let http = checkout_http();
@@ -17894,8 +18621,10 @@ mod tests {
             project: "home:alice".to_string(),
             package: "foo".to_string(),
             apiurl: "https://user:S3CRET-TOKEN@api.example.com".to_string(),
-            rev: "1".to_string(),
-            srcmd5: "abc".to_string(),
+            base: Base::Obs {
+                rev: "1".to_string(),
+                srcmd5: "abc".to_string(),
+            },
             files: Vec::new(),
             to_be_added: Vec::new(),
             to_be_deleted: Vec::new(),
@@ -45078,6 +45807,39 @@ esac
         );
         assert!(wc.mtimes.iter().any(|mtime| mtime.name == "foo.spec"));
         // The checkout opens again: the record round-trips.
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, *wc);
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_obs_empty_checkout_adopts_at_no_revision() {
+        // An osc checkout of a package with no revision yet: the
+        // store records no revision and no files, and the file
+        // marked for addition stages against the empty base.
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-empty");
+        osc_checkout(&dir.path, &[]);
+        std::fs::write(
+            dir.path.join(".osc").join("_files"),
+            "<directory name=\"foo\" count=\"0\"></directory>",
+        )
+        .unwrap();
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        std::fs::write(dir.path.join(".osc").join("_to_be_added"), "foo.spec\n").unwrap();
+        let report = do_adopt(&dir.path, &http);
+        let wc = &report.working_copy;
+        assert_eq!(wc.backend, Backend::Obs);
+        assert_eq!(wc.base, Base::obs_empty());
+        assert_eq!(report.added, vec!["foo.spec".to_string()]);
+        assert_eq!(
+            report.status,
+            vec![StatusEntry {
+                path: "foo.spec".to_string(),
+                code: StatusCode::Added,
+            }]
+        );
+        assert!(!wc.root.join(".osc").exists());
         let reopened = open(&wc.root).unwrap();
         assert_eq!(reopened, *wc);
         let _ = dir;

@@ -1295,6 +1295,17 @@ fn update_continue(debug: &Debug, live: bool) -> Result<CommandOutput, GeectlErr
     ))
 }
 
+/// The `base_rev` payload value: the base revision (or git
+/// head), null when the package has no revision yet — the same
+/// shape `Base::to_json` renders, never the display string.
+fn base_rev_json(base: &Base) -> serde_json::Value {
+    if base.is_obs_empty() {
+        serde_json::Value::Null
+    } else {
+        json!(base.display())
+    }
+}
+
 /// Abandon a stopped rebase: drop the rebase state and restore
 /// the pre-rebase tree.
 fn update_abort(debug: &Debug, live: bool) -> Result<CommandOutput, GeectlError> {
@@ -1309,7 +1320,7 @@ fn update_abort(debug: &Debug, live: bool) -> Result<CommandOutput, GeectlError>
                 "project": wc.project,
                 "package": wc.package,
                 "aborted": true,
-                "base_rev": wc.base.display(),
+                "base_rev": base_rev_json(&wc.base),
             });
             let result_line = format!(
                 "aborted the rebase in {}/{}; base unchanged at {}",
@@ -2152,8 +2163,11 @@ fn commit_result(
                 "worktree_state_error": report.worktree_state_error,
             });
             let mut result_line = match &report.landed {
-                Base::Obs { rev, .. } => {
+                Base::Obs { rev, .. } if !report.landed.is_obs_empty() => {
                     format!("committed {}/{} (revision {rev})", wc.project, wc.package)
+                }
+                Base::Obs { .. } => {
+                    format!("committed {}/{} (no revision)", wc.project, wc.package)
                 }
                 Base::Git { head } => format!(
                     "committed {}/{} (pushed head {head})",
@@ -2333,7 +2347,7 @@ fn resolve_result(
                 "package": wc.package,
                 "resolved": resolved,
                 "adopted": adopted,
-                "base_rev": wc.base.display(),
+                "base_rev": base_rev_json(&wc.base),
             });
             let result_line = if resolved.is_empty() {
                 if adopted {
@@ -3746,6 +3760,24 @@ mod tests {
             repo: "foo".to_string(),
             number: 7,
         }
+    }
+
+    #[test]
+    fn resolve_result_empty_base_carries_a_null_base_rev() {
+        // The payload names no revision for an empty base, never
+        // the display string.
+        let mut wc = wc_pr();
+        wc.backend = Backend::Obs;
+        wc.base = Base::obs_empty();
+        let CommandOutput { payload, .. } = resolve_result(&wc, Some(&[]), true, false, None);
+        assert_eq!(payload["base_rev"], serde_json::Value::Null);
+        assert_eq!(
+            base_rev_json(&Base::Obs {
+                rev: "1".to_string(),
+                srcmd5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            }),
+            json!("1")
+        );
     }
 
     #[test]

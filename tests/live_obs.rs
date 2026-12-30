@@ -9699,6 +9699,95 @@ fn live_working_copy_checkout_edit_commit_update() {
     );
 }
 
+/// The empty-package shape against the live instance: a newly
+/// created package has no revision yet, so checkout succeeds as an
+/// empty working copy on the empty OBS base (both fields empty,
+/// `as_obs` judging it no revision), and the first files commit
+/// together as revision 1. The assertions use only the 0.5 public
+/// shape, so this test compiles against the 0.5.10 tree too --
+/// where the checkout itself fails, which is the regression.
+#[test]
+fn live_working_copy_empty_package_checkout_commit_lands_revision_1() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let package = live_package();
+    // Creates the project and the package, uploads nothing: the
+    // package has no revision yet.
+    let source_project = create_source_branch(&client, &package);
+    let dir = TempDir::new();
+    let mut wc = working_copy::checkout(
+        &client,
+        &source_project,
+        &package,
+        None,
+        dir.path(),
+        None,
+        &DryRun::new(false),
+    )
+    .expect("checkout the empty package")
+    .expect("checkout is live, not a dry run");
+    assert_eq!(wc.backend, working_copy::Backend::Obs);
+    assert!(
+        matches!(&wc.base, working_copy::Base::Obs { rev, srcmd5 } if rev.is_empty() && srcmd5.is_empty()),
+        "the empty package stands on the empty OBS base: {:?}",
+        wc.base
+    );
+    assert_eq!(wc.base.as_obs(), None, "the empty base carries no revision");
+    assert!(
+        working_copy::status(&wc)
+            .expect("status the empty checkout")
+            .is_empty(),
+        "the empty checkout is clean"
+    );
+    let spec = format!("{package}.spec");
+    let spec_v1 = "Name: geectl-live-pkg\nVersion: 1.0\n";
+    let notes = "notes.txt";
+    let notes_v1 = "geectl live notes\n";
+    std::fs::write(wc.root.join(&spec), spec_v1).expect("write the first spec");
+    std::fs::write(wc.root.join(notes), notes_v1).expect("write the first notes");
+    working_copy::add(&wc, &[spec.clone(), notes.to_string()], &DryRun::new(false))
+        .expect("stage the first files");
+    let report = working_copy::commit(
+        &mut wc,
+        Some(&client),
+        &base,
+        &Config::default(),
+        "Initial commit",
+        ServiceSkips::none(),
+        true,
+        false,
+        None,
+        &DryRun::new(false),
+        DevelGuardBypass::Enforce,
+    )
+    .expect("commit the first files")
+    .expect("commit is live, not a dry run");
+    assert!(
+        matches!(&report.landed, working_copy::Base::Obs { rev, .. } if rev == "1"),
+        "the first commit lands as revision 1: {:?}",
+        report.landed
+    );
+    assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("1"));
+    assert_eq!(
+        file_content(&base, &source_project, &package, &spec),
+        spec_v1,
+        "the server must hold the committed spec"
+    );
+    assert_eq!(
+        file_content(&base, &source_project, &package, notes),
+        notes_v1,
+        "both first files land in the one revision"
+    );
+    assert!(
+        working_copy::status(&wc)
+            .expect("status after the first commit")
+            .is_empty(),
+        "the working copy is clean after the first commit"
+    );
+}
+
 /// Checkout by source md5 records the numeric revision: the live
 /// directory listing echoes the md5 as `rev`, and the authenticated
 /// `_history` read resolves it — the checkout is clean afterwards.
