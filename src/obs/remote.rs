@@ -290,6 +290,28 @@ fn validate_delete_message(message: &str) -> Result<(), GeectlError> {
     Ok(())
 }
 
+/// Flag a single-attempt delete error that may have landed:
+/// a server error, a timeout, or a network error can answer
+/// after the delete applied, so the error carries the
+/// may-have-applied signal for the caller to reconcile. A
+/// deterministic refusal the server answered proves nothing
+/// applied and carries no signal of its own; a signal the
+/// transport already attached is preserved either way. The
+/// package and project deletes do not use this: their
+/// deleted-area move retries probe-confirmed in
+/// `ObsClient::delete_with_retry`, which flags the same
+/// ambiguity itself.
+fn flag_ambiguous_delete_error(err: GeectlError) -> GeectlError {
+    if matches!(
+        err.kind(),
+        ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
+    ) {
+        err.with_may_have_applied()
+    } else {
+        err
+    }
+}
+
 /// The option suffix for a package-delete plan line: the set
 /// options, so a dry-run plan reads what the delete would have
 /// done. The message is truncated to its first 80 characters: the
@@ -4719,9 +4741,15 @@ impl<'a> ObsClient<'a> {
     /// characters is refused.
     ///
     /// Success is the `<status code="ok"/>` body: any other body is
-    /// a server error, never success. A delete that times out leaves
-    /// the state unknown (the package may or may not be gone) — the
-    /// caller checks the server state instead of assuming.
+    /// a server error, never success. The DELETE retries a server
+    /// error, a timeout, or a network error for a bounded 60 s,
+    /// probe-confirming against the package meta: the server moves
+    /// a deleted package to the deleted area after replying, so a
+    /// forced delete can answer a transient 500 after it landed,
+    /// and a package present before the first DELETE whose meta
+    /// then answers 404 is gone, not a failure to re-issue into.
+    /// A plain 404, a 410, bad credentials, and a rate limit fail
+    /// fast; see [`ObsClient::delete_with_retry`].
     pub fn delete_package(
         &self,
         project: &str,
@@ -4782,15 +4810,14 @@ impl<'a> ObsClient<'a> {
             query.push(("comment", message));
         }
         let url = build_url(&self.base, &["source", project, package], &query);
-        let body = self.http.delete(&url, &self.credentials)?;
-        if parse_status_ok(&body) {
-            Ok(())
-        } else {
-            Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!("unexpected OBS delete response for package {project}/{package}"),
-            ))
-        }
+        let present_before = Self::delete_present_before(self.package_meta(project, package))?;
+        self.delete_with_retry(
+            &url,
+            &format!("package {project}/{package}"),
+            present_before,
+            |client| Self::meta_present_probe(client.package_meta(project, package)),
+            std::time::Duration::from_secs(60),
+        )
     }
 
     /// Validate a project-create request and note its dry-run plan:
@@ -9063,7 +9090,11 @@ impl<'a> ObsClient<'a> {
     /// drops the `_link` — not a public operation, so the caller owns
     /// the dry-run guard. Success is the `<status code="ok"/>` body:
     /// the API discards the backend's revision and reports only
-    /// that the delete landed, so no revision is returned.
+    /// that the delete landed, so no revision is returned. A file
+    /// delete is a synchronous source revision, not a deleted-area
+    /// move, so it is not retried or probe-confirmed like the
+    /// package and project deletes; an ambiguous failure carries
+    /// may-have-applied for the caller to reconcile.
     pub(crate) fn delete_file_unchecked(
         &self,
         project: &str,
@@ -9075,7 +9106,10 @@ impl<'a> ObsClient<'a> {
             &["source", project, package, filename],
             &[("comment", format!("removed {filename}").as_str())],
         );
-        let body = self.http.delete(&url, &self.credentials)?;
+        let body = self
+            .http
+            .delete(&url, &self.credentials)
+            .map_err(flag_ambiguous_delete_error)?;
         if parse_status_ok(&body) {
             Ok(())
         } else {
@@ -9239,7 +9273,16 @@ impl<'a> ObsClient<'a> {
     /// Success is the `<status code="ok"/>` body; any other body is a
     /// server error, never success. Deleting a project that does not
     /// exist reads as `NotFound` from the package-list read (or from
-    /// the delete itself, when recursive).
+    /// the delete itself, when recursive). The DELETE retries a
+    /// server error, a timeout, or a network error for a bounded
+    /// 60 s, probe-confirming against the project meta: the server
+    /// removes the packages after replying, so a recursive forced
+    /// delete can answer a transient 500 after it landed, and a
+    /// project present before the first DELETE whose meta then
+    /// answers 404 is gone, not a failure to re-issue into. A
+    /// plain 404, a 410, bad credentials,
+    /// and a rate limit fail fast; see
+    /// [`ObsClient::delete_with_retry`].
     pub fn delete_project(
         &self,
         project: &str,
@@ -9266,6 +9309,12 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // Presence before the first DELETE gates the probe
+        // success in `delete_with_retry`, proven by the same
+        // meta read the probe repeats: a listing success alone
+        // would not prove the meta readable, so a hidden-meta
+        // 404 probe could manufacture success.
+        let present_before = Self::delete_present_before(self.project_meta(project))?;
         let mut query: Vec<(&str, &str)> = Vec::new();
         if options.force {
             query.push(("force", "1"));
@@ -9274,15 +9323,13 @@ impl<'a> ObsClient<'a> {
             query.push(("comment", comment));
         }
         let url = build_url(&self.base, &["source", project], &query);
-        let body = self.http.delete(&url, &self.credentials)?;
-        if parse_status_ok(&body) {
-            Ok(())
-        } else {
-            Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!("unexpected OBS delete response for project {project}"),
-            ))
-        }
+        self.delete_with_retry(
+            &url,
+            &format!("project {project}"),
+            present_before,
+            |client| Self::meta_present_probe(client.project_meta(project)),
+            std::time::Duration::from_secs(60),
+        )
     }
 
     /// Restore a deleted package on OBS (`POST
@@ -9345,7 +9392,7 @@ impl<'a> ObsClient<'a> {
             &url,
             &format!("package {project}/{package}"),
             absent_before,
-            |client| Self::undelete_probe(client.package_meta(project, package)),
+            |client| Self::meta_present_probe(client.package_meta(project, package)),
             std::time::Duration::from_secs(60),
         )
     }
@@ -9398,7 +9445,7 @@ impl<'a> ObsClient<'a> {
             &url,
             &format!("project {project}"),
             absent_before,
-            |client| Self::undelete_probe(client.project_meta(project)),
+            |client| Self::meta_present_probe(client.project_meta(project)),
             std::time::Duration::from_secs(60),
         )
     }
@@ -9434,27 +9481,34 @@ impl<'a> ObsClient<'a> {
         match meta {
             Ok(_) => Ok((false, None)),
             Err(err) if err.status() == Some(404) => carry(true, err),
-            Err(err) if err.status() == Some(410) => Err(err),
-            Err(err)
-                if err.kind() == ErrorKind::RateLimited
-                    || (err.kind() == ErrorKind::AuthFailed
-                        && matches!(err.status(), None | Some(401 | 407))) =>
-            {
-                Err(err)
-            }
+            Err(err) if Self::probe_stop_error(&err) => Err(err),
             Err(err) => carry(false, err),
         }
     }
 
-    /// Whether an undelete target reads back after an ambiguous
-    /// POST, from its meta read: a read-back meta is present, and
-    /// any error is returned for the retry loop to judge — a 404
-    /// is still absent but carries its `Retry-After` signal with
-    /// it, an auth or rate-limit probe failure must stop the loop
-    /// rather than be swallowed into a re-POST, and a named wait
-    /// on the probe leg floors the re-post like the POST leg's
-    /// does.
-    fn undelete_probe<T>(meta: Result<T, GeectlError>) -> Result<bool, GeectlError> {
+    /// Whether a meta probe error stops a delete or undelete
+    /// retry loop instead of being swallowed into a re-issue: a
+    /// 410 is gone for good, a rate limit must not be hammered,
+    /// and a credential failure (an auth failure with no status,
+    /// or a 401/407) must not spend a second attempt against
+    /// the identity provider. A 403 is an authorization
+    /// refusal, not a credential failure, and does not stop
+    /// the loop.
+    fn probe_stop_error(err: &GeectlError) -> bool {
+        err.status() == Some(410)
+            || err.kind() == ErrorKind::RateLimited
+            || (err.kind() == ErrorKind::AuthFailed
+                && matches!(err.status(), None | Some(401 | 407)))
+    }
+
+    /// Whether a delete or undelete target reads back from its
+    /// meta read: a read-back meta is present, and any error is
+    /// returned for the retry loop to judge — a 404 carries its
+    /// `Retry-After` signal with it, an auth or rate-limit
+    /// probe failure must stop the loop rather than be
+    /// swallowed into a re-issue, and a named wait on the probe
+    /// leg floors the re-issue like the mutation leg's does.
+    fn meta_present_probe<T>(meta: Result<T, GeectlError>) -> Result<bool, GeectlError> {
         meta.map(|_| true)
     }
 
@@ -9622,11 +9676,7 @@ impl<'a> ObsClient<'a> {
                                 // error carries the longer of the
                                 // two legs' named waits and the
                                 // ambiguous POST's uncertainty.
-                                if read_err.status() == Some(410)
-                                    || read_err.kind() == ErrorKind::RateLimited
-                                    || (read_err.kind() == ErrorKind::AuthFailed
-                                        && matches!(read_err.status(), None | Some(401 | 407)))
-                                {
+                                if Self::probe_stop_error(&read_err) {
                                     self.debug.emit(&format!(
                                         "decision: undelete {label} probe stopped the retry, not re-issuing"
                                     ));
@@ -9701,6 +9751,348 @@ impl<'a> ObsClient<'a> {
                     ));
                 }
                 Err(err) => return Err(flag_uncertain(err, ambiguous_post)),
+            }
+        }
+    }
+
+    /// Whether a delete target is present before the first
+    /// DELETE, from its meta read: only then can a later meta
+    /// read prove the delete landed (a target already absent
+    /// must keep the server's own refusal, never a probe-read
+    /// success). Only a read-back meta proves presence. A 410
+    /// is gone for good and returns before any DELETE, as does
+    /// a credential failure (an auth failure with no status, or
+    /// a 401/407) or a rate limit: deleting anyway would spend
+    /// a second attempt against the identity provider or the
+    /// throttle. A 404 proves absence, a 403 is an
+    /// authorization refusal, and any other probe error proves
+    /// nothing either way: all count as unconfirmed presence,
+    /// so the first DELETE still runs with the server as the
+    /// authority, but an ambiguous failure then stops the
+    /// retry instead of re-issuing by name (see
+    /// [`ObsClient::delete_with_retry`]). A meta error carrying
+    /// a `Retry-After` signal rides along with the guard, so
+    /// the first DELETE honours the named wait (or refuses an
+    /// unusable or past-cap one) instead of deleting sooner
+    /// than asked. No DELETE has run yet, so an error
+    /// returned here never carries may-have-applied. The
+    /// inverted twin of [`ObsClient::undelete_absent_before`].
+    fn delete_present_before<T>(
+        meta: Result<T, GeectlError>,
+    ) -> Result<(bool, Option<GeectlError>), GeectlError> {
+        let carry = |err: GeectlError| {
+            let wait = match err.retry_after_signal() {
+                crate::error::RetryAfterSignal::Absent => None,
+                _ => Some(err),
+            };
+            Ok((false, wait))
+        };
+        match meta {
+            Ok(_) => Ok((true, None)),
+            Err(err) if Self::probe_stop_error(&err) => Err(err),
+            Err(err) => carry(err),
+        }
+    }
+
+    /// DELETE `url`, retrying while `budget` lasts: the server
+    /// moves a deleted package or project tree to the deleted
+    /// area after replying, so a forced delete can answer a
+    /// server error, a timeout, or a network error after the
+    /// delete landed — or before it did. Only those ambiguous
+    /// failures retry; a deterministic refusal (a plain 404, a
+    /// 410 gone for good, bad credentials, a rate limit, any
+    /// other refusal the server answered) fails fast instead
+    /// of burning the budget. The retry sleeps 2 s between
+    /// attempts (floored by any named `Retry-After` wait on
+    /// either leg; an unusable or past-cap header on either
+    /// leg refuses the retry), admitted by the shared
+    /// [`crate::obs::client::admit_retry_delay`] decision on
+    /// the client's retry clock, so no DELETE starts past the
+    /// deadline.
+    ///
+    /// Before any re-issue after an ambiguous DELETE the
+    /// target is probed — but only when it was present before
+    /// the first DELETE (`present_before`): then a probe
+    /// answering 404 returns success without deleting again,
+    /// and a probe still reading it back re-issues. When the
+    /// target was absent or unproven before the first DELETE
+    /// its presence was never established, so an ambiguous
+    /// failure stops the loop instead of re-issuing by name:
+    /// a target created under that name during the wait is
+    /// not the caller's target, and a forced re-DELETE would
+    /// destroy it. The returned error carries the
+    /// may-have-applied signal and any named retry wait, so a
+    /// caller-level retry re-reads presence first.
+    /// Confirmation is end-state-based, not
+    /// attribution-based: a probe success proves the target is
+    /// gone, not that this call's DELETE removed it — another
+    /// actor deleting it inside the window reads the same.
+    /// There is a narrow window between the probe and the
+    /// re-DELETE: if the async move finishes in between, the
+    /// re-DELETE answers 404, so that one shape probes once
+    /// more and succeeds only on a 404 probe; a first-attempt
+    /// 404 never probes and fails fast.
+    ///
+    /// A probe error is judged like the undelete read-back: a
+    /// rate limit or a credential failure (no status, or a
+    /// 401/407) stops the loop and returns that error, so the
+    /// re-DELETE never hammers the throttle or the identity
+    /// provider; a 410 probe is gone for good and stops
+    /// likewise, never as a probe success. When the DELETE and
+    /// the probe both fail with a network error the server
+    /// reads as unreachable for this attempt and the DELETE
+    /// error returns at once instead of burning the budget.
+    /// Any other probe error is "state unknown" and the retry
+    /// keeps going, floored by the combined `Retry-After`
+    /// signal of both legs. Every error leaving the loop after
+    /// an ambiguous DELETE carries the may-have-applied
+    /// signal: that DELETE's response may have been lost after
+    /// the delete landed, and a signal the transport already
+    /// attached is preserved. A 200 with a non-ok body keeps
+    /// the fail-fast: the retry covers transport-level
+    /// transient failures, and a non-ok body is the server
+    /// refusing the delete. Callers pass the budget; both
+    /// delete operations pass 60 s. The inverted twin of
+    /// [`ObsClient::post_undelete_with_retry`].
+    fn delete_with_retry(
+        &self,
+        url: &str,
+        label: &str,
+        present_before: (bool, Option<GeectlError>),
+        probe: impl Fn(&Self) -> Result<bool, GeectlError>,
+        budget: std::time::Duration,
+    ) -> Result<(), GeectlError> {
+        let deadline = self.retry_clock.now() + budget;
+        let (present_before, initial_wait) = present_before;
+        // A named wait on the present-before read floors the
+        // first DELETE: honour it inside the budget, or return
+        // that read's error (carrying the signal, with nothing
+        // deleted yet) instead of deleting sooner than asked.
+        if let Some(wait_err) = initial_wait {
+            let admitted = crate::http::cadence_retry_delay(
+                wait_err.retry_after_signal(),
+                wait_err.kind(),
+                std::time::Duration::ZERO,
+            )
+            .is_some_and(|delay| {
+                delay.is_zero()
+                    || crate::obs::client::admit_retry_delay(
+                        self.retry_clock.as_ref(),
+                        deadline,
+                        delay,
+                    )
+            });
+            if !admitted {
+                return Err(wait_err);
+            }
+        }
+        let mut attempts = 0;
+        // Whether any DELETE in this loop failed ambiguously
+        // (its response may have been lost after applying).
+        // Every later error return preserves that uncertainty,
+        // and only an ambiguous DELETE earns a probe before
+        // re-issuing.
+        let mut ambiguous_delete = false;
+        let flag_uncertain = |err: GeectlError, ambiguous: bool| {
+            if ambiguous {
+                err.with_may_have_applied()
+            } else {
+                err
+            }
+        };
+        loop {
+            match self.http.delete(url, &self.credentials) {
+                Ok(body) => {
+                    if parse_status_ok(&body) {
+                        return Ok(());
+                    }
+                    return Err(flag_uncertain(
+                        GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!("unexpected OBS delete response for {label}"),
+                        ),
+                        ambiguous_delete,
+                    ));
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::ServerError | ErrorKind::Timeout | ErrorKind::NetworkError
+                    ) =>
+                {
+                    ambiguous_delete = true;
+                    // Presence was never established before the
+                    // first DELETE, so nothing ties this name to
+                    // the target the caller meant: stop after
+                    // the ambiguous failure instead of sleeping
+                    // and re-issuing by name, which would delete
+                    // a target created under that name during
+                    // the wait. The error keeps its
+                    // may-have-applied flag and its retry signal
+                    // for a caller-level retry, which re-reads
+                    // presence first.
+                    if !present_before {
+                        self.debug.emit(&format!(
+                            "decision: delete {label} presence unconfirmed before the first DELETE, not re-issuing after an ambiguous failure"
+                        ));
+                        return Err(flag_uncertain(err, ambiguous_delete));
+                    }
+                    // The error can come after the delete landed,
+                    // so check before re-issuing — but only a
+                    // target present before the first DELETE can
+                    // be proven gone by the probe.
+                    let mut read_back_signal = crate::error::RetryAfterSignal::Absent;
+                    if present_before {
+                        match probe(self) {
+                            Ok(false) => {
+                                self.debug.emit(&format!(
+                                    "decision: delete {label} already gone, not re-issuing"
+                                ));
+                                return Ok(());
+                            }
+                            Ok(true) => {}
+                            Err(read_err) if read_err.status() == Some(404) => {
+                                self.debug.emit(&format!(
+                                    "decision: delete {label} already gone, not re-issuing"
+                                ));
+                                return Ok(());
+                            }
+                            Err(read_err) => {
+                                // A throttled or credential-failing
+                                // probe is the current state:
+                                // re-issuing the DELETE hammers
+                                // the throttle or the identity
+                                // provider, so that error returns
+                                // instead. A 410 probe is gone for
+                                // good and stops likewise, never as
+                                // a success. The returned error
+                                // carries the longer of the two
+                                // legs' named waits and the
+                                // ambiguous DELETE's uncertainty.
+                                if Self::probe_stop_error(&read_err) {
+                                    self.debug.emit(&format!(
+                                        "decision: delete {label} probe stopped the retry, not re-issuing"
+                                    ));
+                                    let signal = err
+                                        .retry_after_signal()
+                                        .combine(read_err.retry_after_signal());
+                                    return Err(flag_uncertain(
+                                        read_err.with_retry_after_signal(signal),
+                                        ambiguous_delete,
+                                    ));
+                                }
+                                // Both legs failed with a network
+                                // error, so treat the server as
+                                // unreachable for this attempt:
+                                // return the DELETE error at once
+                                // instead of burning the budget
+                                // re-issuing into the void.
+                                if err.kind() == ErrorKind::NetworkError
+                                    && read_err.kind() == ErrorKind::NetworkError
+                                {
+                                    self.debug.emit(&format!(
+                                        "decision: delete {label} state unknown, treating server as unreachable for this attempt, not re-issuing"
+                                    ));
+                                    let signal = err
+                                        .retry_after_signal()
+                                        .combine(read_err.retry_after_signal());
+                                    return Err(flag_uncertain(
+                                        err.with_retry_after_signal(signal),
+                                        ambiguous_delete,
+                                    ));
+                                }
+                                read_back_signal = read_err.retry_after_signal();
+                            }
+                        }
+                    }
+                    // The shared cadence admission on the combined
+                    // signal: an unusable `Retry-After` or a
+                    // past-cap wait on either leg returns the
+                    // DELETE error (carrying the combined signal)
+                    // instead of re-issuing sooner than asked,
+                    // and a named wait on either leg floors the
+                    // cadence.
+                    let signal = err.retry_after_signal().combine(read_back_signal);
+                    let Some(delay) = crate::http::cadence_retry_delay(
+                        signal,
+                        err.kind(),
+                        std::time::Duration::from_secs(2),
+                    ) else {
+                        return Err(flag_uncertain(
+                            err.with_retry_after_signal(signal),
+                            ambiguous_delete,
+                        ));
+                    };
+                    if !crate::obs::client::admit_retry_delay(
+                        self.retry_clock.as_ref(),
+                        deadline,
+                        delay,
+                    ) {
+                        // The budget cannot fit the delay: the
+                        // returned error still carries the combined
+                        // signal, so the caller schedules around
+                        // the longer leg.
+                        return Err(flag_uncertain(
+                            err.with_retry_after_signal(signal),
+                            ambiguous_delete,
+                        ));
+                    }
+                    attempts += 1;
+                    self.debug.emit(&format!(
+                        "retry: delete {label} probe {attempts}/{}: still {}",
+                        Self::format_budget(budget),
+                        err.kind().code()
+                    ));
+                }
+                Err(err) if err.status() == Some(404) && ambiguous_delete && present_before => {
+                    // The probe still read the target present and
+                    // the delete re-issued, but the async move
+                    // finished in between: probe once more, and
+                    // succeed only when the target now reads
+                    // gone. A still-present probe keeps the
+                    // server's refusal, flagged with the earlier
+                    // ambiguity; a stop probe returns its own
+                    // error the same way.
+                    match probe(self) {
+                        Ok(false) => {
+                            self.debug.emit(&format!(
+                                "decision: delete {label} already gone, not re-issuing"
+                            ));
+                            return Ok(());
+                        }
+                        Err(read_err) if read_err.status() == Some(404) => {
+                            self.debug.emit(&format!(
+                                "decision: delete {label} already gone, not re-issuing"
+                            ));
+                            return Ok(());
+                        }
+                        Err(read_err) if Self::probe_stop_error(&read_err) => {
+                            self.debug.emit(&format!(
+                                "decision: delete {label} probe stopped the retry, not re-issuing"
+                            ));
+                            let signal = err
+                                .retry_after_signal()
+                                .combine(read_err.retry_after_signal());
+                            return Err(flag_uncertain(
+                                read_err.with_retry_after_signal(signal),
+                                ambiguous_delete,
+                            ));
+                        }
+                        Ok(true) => {
+                            return Err(flag_uncertain(err, ambiguous_delete));
+                        }
+                        Err(read_err) => {
+                            let signal = err
+                                .retry_after_signal()
+                                .combine(read_err.retry_after_signal());
+                            return Err(flag_uncertain(
+                                err.with_retry_after_signal(signal),
+                                ambiguous_delete,
+                            ));
+                        }
+                    }
+                }
+                Err(err) => return Err(flag_uncertain(err, ambiguous_delete)),
             }
         }
     }
@@ -10429,7 +10821,12 @@ impl<'a> ObsClient<'a> {
     /// credential (Basic or Signature): an API token carries no
     /// username, and the token belongs to a login, so a Bearer
     /// <redacted> fails closed before any request. In dry-run the
-    /// deletion is recorded in the plan and nothing is deleted.
+    /// deletion is recorded in the plan and nothing is deleted. A
+    /// token delete removes a database row, not a tree the backend
+    /// moves after replying, so it is not retried or
+    /// probe-confirmed like the package and project deletes; an
+    /// ambiguous failure carries may-have-applied for the caller
+    /// to reconcile.
     pub fn delete_token(&self, id: u64, dry_run: &DryRun) -> Result<(), GeectlError> {
         if !Self::delete_token_plan(id, dry_run)? {
             return Ok(());
@@ -10447,7 +10844,10 @@ impl<'a> ObsClient<'a> {
             &["person", login, "token", &id.to_string()],
             &[],
         );
-        let body = self.http.delete(&url, &self.credentials)?;
+        let body = self
+            .http
+            .delete(&url, &self.credentials)
+            .map_err(flag_ambiguous_delete_error)?;
         if parse_status_ok(&body) {
             Ok(())
         } else {
@@ -12545,6 +12945,10 @@ mod tests {
                 "https://api.opensuse.org/source/test:factory",
                 "<directory name=\"test:factory\"/>",
             )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                "<project name=\"test:factory\"><title>T</title><description>D</description></project>",
+            )
             .with_delete(
                 "https://api.opensuse.org/source/test:factory",
                 "<status code=\"ok\"/>",
@@ -12559,7 +12963,8 @@ mod tests {
                 )
                 .is_ok()
         );
-        assert_eq!(http.get_calls().len(), 1);
+        // The package listing, then the present-before meta.
+        assert_eq!(http.get_calls().len(), 2);
         let deletes = http.delete_calls();
         assert_eq!(deletes.len(), 1);
         assert_eq!(deletes[0].0, "https://api.opensuse.org/source/test:factory");
@@ -12587,10 +12992,15 @@ mod tests {
 
     #[test]
     fn delete_project_recursive_deletes_without_the_package_check() {
-        let http = FakeHttp::new().with_delete(
-            "https://api.opensuse.org/source/test:factory?force=1&comment=cleanup",
-            "<status code=\"ok\"/>",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                "<project name=\"test:factory\"><title>T</title><description>D</description></project>",
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1&comment=cleanup",
+                "<status code=\"ok\"/>",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let options = DeleteProjectOptions {
             recursive: true,
@@ -12602,8 +13012,15 @@ mod tests {
                 .delete_project("test:factory", &options, &DryRun::new(false))
                 .is_ok()
         );
-        // Recursive skips the package list entirely: no GET.
-        assert!(http.get_calls().is_empty());
+        // Recursive skips the package list entirely: the only
+        // GET is the present-before meta read.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/test:factory/_meta".to_string(),
+                true
+            )]
+        );
         assert_eq!(http.delete_calls().len(), 1);
     }
 
@@ -14212,6 +14629,1426 @@ mod tests {
         );
         assert!(!err.may_have_applied());
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn delete_project_probe_confirms_a_delete_that_landed_behind_a_500() {
+        // The 500 answers after the delete landed: the project
+        // was present before the first DELETE and the meta probe
+        // now answers 404, so the retry returns success without
+        // deleting into the gone project again.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Err(ErrorKind::NotFound),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn delete_package_probe_confirms_a_delete_that_landed_behind_a_500() {
+        // The package twin of the project delete race: a forced
+        // package delete answering a transient 500 after landing
+        // is confirmed by the meta probe, not re-issued.
+        let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &[
+                    Ok("<package name=\"foo\" project=\"home:scarabeus_iv\"><title>T</title><description>D</description></package>"),
+                    Err(ErrorKind::NotFound),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .delete_package(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &DeletePackageOptions {
+                        force: true,
+                        ..Default::default()
+                    },
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_project_retries_while_still_present_then_succeeds() {
+        // The 500 landed nothing and the probe still reads the
+        // project back: the delete is re-issued on the cadence
+        // and the second attempt's ok body is the success.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn delete_project_non_recursive_probe_confirms_a_delete_that_landed() {
+        // Without recursive the package listing guards first,
+        // then the present-before meta read proves presence for
+        // the probe: the probe after an ambiguous DELETE
+        // confirms the delete that landed behind the 500.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory",
+                "<directory name=\"test:factory\"/>",
+            )
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Err(ErrorKind::NotFound),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .delete_project(
+                    "test:factory",
+                    &DeleteProjectOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 1);
+        // The listing, the present-before meta, then the probe.
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn delete_project_absent_before_stops_after_ambiguous_delete() {
+        // A project absent before the first DELETE was never
+        // established as the target: after an ambiguous DELETE
+        // failure the loop stops instead of sleeping and
+        // re-issuing by name, which would delete a project
+        // created under that name during the wait. The next
+        // DELETE response would succeed; it must not be sent.
+        // The ambiguous error keeps its may-have-applied flag
+        // and its named retry wait for the caller.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_delete_error_retry_after_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[(
+                    ErrorKind::ServerError,
+                    crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(30)),
+                )],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.may_have_applied());
+        assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(30)));
+        assert_eq!(http.delete_calls().len(), 1);
+        // Only the present-before read ran; no probe, no sleep.
+        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn delete_package_absent_before_stops_after_ambiguous_delete() {
+        // The package twin: presence unconfirmed before the
+        // first DELETE, so an ambiguous failure stops the loop
+        // instead of re-issuing by name into a package created
+        // during the wait. The next DELETE would succeed.
+        let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                &[ErrorKind::Timeout],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .delete_package(
+                "home:scarabeus_iv",
+                "foo",
+                &DeletePackageOptions {
+                    force: true,
+                    ..Default::default()
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn delete_package_unconfirmed_presence_stops_after_ambiguous_delete() {
+        // A 403 package-meta read proves nothing about
+        // presence: the first DELETE still runs, but an
+        // ambiguous failure stops instead of re-issuing by
+        // name. The next DELETE response would succeed.
+        let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_get_error_status(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                ErrorKind::AuthFailed,
+                403,
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .delete_package(
+                "home:scarabeus_iv",
+                "foo",
+                &DeletePackageOptions {
+                    force: true,
+                    ..Default::default()
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn delete_package_absent_before_404_is_not_found_not_success() {
+        // Deleting a package that is already gone is the
+        // server's not-found, never a probe success.
+        let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                &[ErrorKind::NotFound],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .delete_package(
+                "home:scarabeus_iv",
+                "foo",
+                &DeletePackageOptions {
+                    force: true,
+                    ..Default::default()
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(!err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_project_first_404_fails_fast_even_when_present_before() {
+        // A plain 404 DELETE is a deterministic refusal, not an
+        // ambiguous attempt: no probe runs and nothing retries,
+        // even though the project read back moments before.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                "<project name=\"test:factory\"><title>T</title><description>D</description></project>",
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::NotFound],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(!err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn delete_project_reissue_404_after_ambiguous_probe_confirms_gone() {
+        // The probe still read the project present, so the
+        // delete re-issued; the async move finished in between
+        // and the re-issue answers 404. Present-before plus a
+        // probe now answering 404 proves the end state, so the
+        // call succeeds instead of failing on the race.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Err(ErrorKind::NotFound),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::ServerError, ErrorKind::NotFound],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn delete_project_auth_present_before_failure_never_deletes() {
+        // The present-before meta read failing auth returns at
+        // once: deleting anyway would spend a second attempt
+        // against the identity provider.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::AuthFailed,
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(!err.may_have_applied());
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn delete_project_present_before_410_never_deletes() {
+        // A 410 meta is gone for good: it returns before any
+        // DELETE, with no may-have-applied.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(410));
+        assert!(!err.may_have_applied());
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn delete_project_rate_limited_present_before_never_deletes() {
+        // A throttled present-before read returns with its named
+        // wait; deleting anyway would hammer the throttle.
+        let http = FakeHttp::new()
+            .with_get_error_retry_after_signal(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::RateLimited,
+                crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(30)),
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(30)));
+        assert!(!err.may_have_applied());
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn delete_project_unconfirmed_presence_stops_after_ambiguous_delete() {
+        // A 403 meta read proves nothing about presence: the
+        // first DELETE still runs, but an ambiguous failure
+        // stops the loop instead of re-issuing by name. The
+        // next DELETE response would succeed; it must not be
+        // sent.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::AuthFailed,
+                403,
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::NetworkError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn delete_project_present_before_403_deletes_anyway() {
+        // A 403 meta read is an authorization refusal, not a
+        // credential failure: it proves nothing about presence,
+        // and the server stays the authority on the DELETE.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::AuthFailed,
+                403,
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_project_present_before_server_error_deletes_anyway() {
+        // Any other present-before error proves nothing either
+        // way: presence reads unproven for the probe decision
+        // and the DELETE itself still runs.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::ServerError,
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_project_unusable_retry_after_returns_without_reissue() {
+        // A transient error whose Retry-After is present but
+        // unusable: the delete must not re-issue on the cadence
+        // sooner than the server asked.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                ],
+            )
+            .with_delete_error_retry_after_signal(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                ErrorKind::ServerError,
+                crate::error::RetryAfterSignal::Unusable,
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(
+            err.retry_after_signal(),
+            crate::error::RetryAfterSignal::Unusable
+        );
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_project_retry_after_floors_the_reissue() {
+        // A named wait on the DELETE leg floors the re-issue by
+        // it, not by the plain 2 s cadence.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                ],
+            )
+            .with_delete_error_retry_after_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[(
+                    ErrorKind::ServerError,
+                    crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(5)),
+                )],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn delete_package_probe_auth_failure_stops_without_redelete() {
+        // The probe after an ambiguous DELETE failing auth stops
+        // the loop: re-deleting would spend a second attempt
+        // against the identity provider. The returned error
+        // keeps the ambiguous DELETE's may-have-applied signal.
+        let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &[
+                    Ok("<package name=\"foo\" project=\"home:scarabeus_iv\"><title>T</title><description>D</description></package>"),
+                    Err(ErrorKind::AuthFailed),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .delete_package(
+                "home:scarabeus_iv",
+                "foo",
+                &DeletePackageOptions {
+                    force: true,
+                    ..Default::default()
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn delete_project_probe_rate_limit_stops_and_combines_retry_after() {
+        // A throttled probe stops the loop instead of
+        // re-deleting into the throttle, and the returned error
+        // carries the longer of the two legs' named waits.
+        let http = FakeHttp::new()
+            .with_get_signal_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Err((
+                        ErrorKind::RateLimited,
+                        crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(5)),
+                    )),
+                ],
+            )
+            .with_delete_error_retry_after_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[(
+                    ErrorKind::ServerError,
+                    crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(120)),
+                )],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(120)));
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn delete_project_probe_retry_after_floors_the_reissue() {
+        // A probe error that does not stop the loop still names
+        // a wait: the re-issue is floored by it, not sent on the
+        // plain 2 s cadence.
+        let http = FakeHttp::new()
+            .with_get_signal_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Err((
+                        ErrorKind::ServerError,
+                        crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(5)),
+                    )),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn delete_project_probe_unusable_retry_after_returns_without_redelete() {
+        // An unusable Retry-After on the probe leg refuses the
+        // re-issue: its unread wait could exceed the cadence.
+        // The DELETE error returns, carrying the combined
+        // signal.
+        let http = FakeHttp::new()
+            .with_get_signal_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Err((
+                        ErrorKind::ServerError,
+                        crate::error::RetryAfterSignal::Unusable,
+                    )),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(
+            err.retry_after_signal(),
+            crate::error::RetryAfterSignal::Unusable
+        );
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_project_timeout_probe_confirms_a_delete_that_landed() {
+        // A timeout can answer after the delete landed, like a
+        // 500: the probe reconciles it instead of failing fast
+        // or re-deleting into the gone project.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Err(ErrorKind::NotFound),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::Timeout],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_project_network_error_retries_after_a_present_probe() {
+        // A network error whose probe still reads the project
+        // present is retried on the cadence.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::NetworkError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn delete_project_both_legs_network_error_fails_fast() {
+        // DELETE and probe both failing with a network error
+        // reads as unreachable for this attempt: return at once
+        // instead of burning the budget, keeping the ambiguous
+        // signal.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Err(ErrorKind::NetworkError),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::NetworkError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn delete_project_delete_410_never_retries() {
+        // A 410 DELETE is gone for good and fails fast instead
+        // of burning the budget, with no probe success.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                "<project name=\"test:factory\"><title>T</title><description>D</description></project>",
+            )
+            .with_delete_error_status_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[(ErrorKind::NotFound, 410)],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(410));
+        assert!(!err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn delete_project_deterministic_refusals_fail_fast() {
+        // A deterministic refusal — invalid input, an
+        // authorization denial, a rate limit naming its wait —
+        // never retries and carries no may-have-applied on the
+        // first attempt.
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                "<project name=\"test:factory\"><title>T</title><description>D</description></project>",
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::InvalidInput],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                "<project name=\"test:factory\"><title>T</title><description>D</description></project>",
+            )
+            .with_delete_error_retry_after(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                ErrorKind::RateLimited,
+                std::time::Duration::from_secs(30),
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(30)));
+        assert!(!err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_project_ambiguous_flag_on_deterministic_refusal_is_preserved() {
+        // A refusal already carrying may-have-applied — the
+        // unsigned-signature shape — keeps the signal through
+        // the fail-fast return.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                "<project name=\"test:factory\"><title>T</title><description>D</description></project>",
+            )
+            .with_delete_error_status_may_have_applied(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                ErrorKind::AuthFailed,
+                401,
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_project_non_ok_body_after_ambiguous_delete_carries_may_have_applied() {
+        // A non-ok body still fails fast, but after an ambiguous
+        // DELETE its error keeps the may-have-applied signal:
+        // the earlier delete may have landed behind the 500.
+        let http = FakeHttp::new()
+            .with_get_result_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                    Ok("<project name=\"test:factory\"><title>T</title><description>D</description></project>"),
+                ],
+            )
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn delete_project_present_before_retry_after_floors_the_first_delete() {
+        // A named wait on the present-before read floors the
+        // first DELETE instead of deleting sooner than asked.
+        let http = FakeHttp::new()
+            .with_get_error_retry_after_signal(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::ServerError,
+                crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(5)),
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn delete_project_present_before_unusable_retry_after_never_deletes() {
+        // An unusable Retry-After on the present-before read
+        // refuses the first DELETE: its unread wait could exceed
+        // any cadence, and nothing has deleted yet.
+        let http = FakeHttp::new()
+            .with_get_error_retry_after_signal(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::ServerError,
+                crate::error::RetryAfterSignal::Unusable,
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = DeleteProjectOptions {
+            recursive: true,
+            force: true,
+            comment: None,
+        };
+        let err = client
+            .delete_project("test:factory", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(
+            err.retry_after_signal(),
+            crate::error::RetryAfterSignal::Unusable
+        );
+        assert!(!err.may_have_applied());
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn delete_file_ambiguous_error_is_flagged_not_retried() {
+        // A file delete is a synchronous source revision, not a
+        // deleted-area move: a 500 is not retried or
+        // probe-confirmed, but it carries may-have-applied so
+        // the caller reconciles instead of assuming the file
+        // survived.
+        let http = FakeHttp::new()
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory/pkg/foo.spec?comment=removed%20foo.spec",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory/pkg/foo.spec?comment=removed%20foo.spec",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .delete_file(
+                "test:factory",
+                "pkg",
+                "foo.spec",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_token_ambiguous_error_is_flagged_not_retried() {
+        // A token delete removes a database row, not a tree the
+        // backend moves after replying: like the file delete it
+        // is flagged, not retried.
+        let http = FakeHttp::new()
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/person/scarabeus_iv/token/12795",
+                &[ErrorKind::Timeout],
+            )
+            .with_delete(
+                "https://api.opensuse.org/person/scarabeus_iv/token/12795",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.delete_token(12795, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_present_before_branches() {
+        // Every present-before branch: proven present, proven
+        // absent (404) and other errors prove no presence, gone
+        // (410), credential/throttle stop, authorization proves
+        // nothing. A named wait on the meta error rides along
+        // for the first DELETE to honour; an absent signal
+        // carries nothing.
+        let present = |meta: Result<(), GeectlError>| ObsClient::delete_present_before(meta);
+        let (guard, wait) = present(Ok(())).unwrap();
+        assert!(guard);
+        assert!(wait.is_none());
+        let (guard, wait) = present(Err(
+            GeectlError::new(ErrorKind::NotFound, "gone").with_status(404)
+        ))
+        .unwrap();
+        assert!(!guard);
+        assert!(wait.is_none());
+        let (guard, wait) = present(Err(GeectlError::new(ErrorKind::NotFound, "gone")
+            .with_status(404)
+            .with_retry_after_signal(crate::error::RetryAfterSignal::Wait(
+                std::time::Duration::from_secs(5),
+            ))))
+        .unwrap();
+        assert!(!guard);
+        assert_eq!(
+            wait.expect("named wait rides along").retry_after(),
+            Some(std::time::Duration::from_secs(5))
+        );
+        let err = present(Err(
+            GeectlError::new(ErrorKind::NotFound, "gone").with_status(410)
+        ))
+        .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(!err.may_have_applied());
+        for status in [None, Some(401), Some(407)] {
+            let mut meta_err = GeectlError::new(ErrorKind::AuthFailed, "bad credentials");
+            if let Some(status) = status {
+                meta_err = meta_err.with_status(status);
+            }
+            let err = present(Err(meta_err)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AuthFailed);
+            assert!(!err.may_have_applied());
+        }
+        let (guard, wait) = present(Err(
+            GeectlError::new(ErrorKind::AuthFailed, "forbidden").with_status(403)
+        ))
+        .unwrap();
+        assert!(!guard);
+        assert!(wait.is_none());
+        let err = present(Err(GeectlError::new(ErrorKind::RateLimited, "throttled"))).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert!(!err.may_have_applied());
+        let (guard, wait) = present(Err(GeectlError::new(ErrorKind::ServerError, "boom"))).unwrap();
+        assert!(!guard);
+        assert!(wait.is_none());
+    }
+
+    #[test]
+    fn delete_project_persistent_transient_error_surfaces_after_the_budget() {
+        // A target that never deletes still fails loudly instead
+        // of hanging: with a 3 s budget one 2 s cadence delay
+        // fits, the second does not, so exactly two DELETE requests run
+        // and the original kind surfaces, flagged
+        // may-have-applied. The production budget is 60 s,
+        // passed by the delete operations; the helper takes the
+        // budget so this test does not have to wait it out.
+        let http = FakeHttp::new().with_delete_error_sequence(
+            "https://api.opensuse.org/source/test:factory?force=1",
+            &[
+                ErrorKind::ServerError,
+                ErrorKind::ServerError,
+                ErrorKind::ServerError,
+            ],
+        );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .delete_with_retry(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "project test:factory",
+                (true, None),
+                |_| Ok(true),
+                std::time::Duration::from_secs(3),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn delete_probe_410_stops_without_redelete() {
+        // A 410 probe after an ambiguous DELETE is gone for
+        // good, not a probe success: the loop stops instead of
+        // re-deleting for the budget, keeping the
+        // may-have-applied signal.
+        let http = FakeHttp::new()
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .delete_with_retry(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "project test:factory",
+                (true, None),
+                |_| Err(GeectlError::new(ErrorKind::NotFound, "gone").with_status(410)),
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(410));
+        assert!(err.may_have_applied());
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn delete_probe_403_keeps_retrying() {
+        // A 403 probe is an authorization refusal, not a
+        // credential failure: the state is unknown and the
+        // retry keeps going.
+        let http = FakeHttp::new()
+            .with_delete_error_sequence(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                &[ErrorKind::ServerError],
+            )
+            .with_delete(
+                "https://api.opensuse.org/source/test:factory?force=1",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        assert!(
+            client
+                .delete_with_retry(
+                    "https://api.opensuse.org/source/test:factory?force=1",
+                    "project test:factory",
+                    (true, None),
+                    |_| {
+                        Err(GeectlError::new(ErrorKind::AuthFailed, "forbidden").with_status(403))
+                    },
+                    std::time::Duration::from_secs(60),
+                )
+                .is_ok()
+        );
+        assert_eq!(http.delete_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
     }
 
     #[test]
@@ -18911,6 +20748,10 @@ mod tests {
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<package name=\"foo\" project=\"home:scarabeus_iv\"><title>T</title><description>D</description></package>",
+            )
             .with_delete(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo",
                 "<status code=\"ok\" />",
@@ -18927,8 +20768,9 @@ mod tests {
             .is_ok()
         );
         // The pre-check search ran first, then the devel search
-        // and the index file it unions in, then the DELETE.
-        assert_eq!(http.get_calls().len(), 3);
+        // and the index file it unions in, then the
+        // present-before meta read, then the DELETE.
+        assert_eq!(http.get_calls().len(), 4);
         let deleted = http.delete_calls();
         assert_eq!(deleted.len(), 1);
         assert_eq!(
@@ -19214,6 +21056,10 @@ mod tests {
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(dependents_url, "<collection matches=\"0\"></collection>")
+            .with_get(
+                "https://api.opensuse.org/source/devel:tools/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"devel:tools\"><title>T</title><description>D</description></package>",
+            )
             .with_delete(
                 "https://api.opensuse.org/source/devel:tools/test-pkgA",
                 "<status code=\"ok\" />",
@@ -19229,10 +21075,11 @@ mod tests {
             )
             .is_ok()
         );
-        // The open-requests search and the dependents search are
-        // the only reads besides the index file the dependents
-        // search unions in: the bypassed guard never looks the
-        // target up, and the DELETE carries no `force=1`.
+        // The open-requests search and the dependents search,
+        // the index file the dependents search unions in, and
+        // the present-before meta read are the only reads: the
+        // bypassed guard never reads the Factory meta, and the
+        // DELETE carries no `force=1`.
         assert_eq!(
             http.get_calls(),
             vec![
@@ -19240,6 +21087,10 @@ mod tests {
                 (dependents_url.to_string(), true),
                 (
                     crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:tools/test-pkgA/_meta".to_string(),
                     true
                 ),
             ]
@@ -19279,6 +21130,10 @@ mod tests {
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(dependents_url, "<collection matches=\"0\"></collection>")
+            .with_get(
+                "https://api.opensuse.org/source/devel:tools/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"devel:tools\"><title>T</title><description>D</description></package>",
+            )
             .with_delete(
                 "https://api.opensuse.org/source/devel:tools/test-pkgA",
                 "<status code=\"ok\" />",
@@ -19294,10 +21149,11 @@ mod tests {
             )
             .is_ok()
         );
-        // The open-requests search and the dependents search are
-        // the only reads besides the index file the dependents
-        // search unions in: the bypassed guard never looks the
-        // target up, and the DELETE carries no `force=1`.
+        // The open-requests search and the dependents search,
+        // the index file the dependents search unions in, and
+        // the present-before meta read are the only reads: the
+        // bypassed guard never reads the Factory meta, and the
+        // DELETE carries no `force=1`.
         assert_eq!(
             http.get_calls(),
             vec![
@@ -19305,6 +21161,10 @@ mod tests {
                 (dependents_url.to_string(), true),
                 (
                     crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:tools/test-pkgA/_meta".to_string(),
                     true
                 ),
             ]
@@ -19431,6 +21291,10 @@ mod tests {
                 "zzz-unrelated devel:zzz-unrelated\n",
             )
             .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<package name=\"foo\" project=\"home:scarabeus_iv\"><title>T</title><description>D</description></package>",
+            )
             .with_delete(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
                 "<status code=\"ok\" />",
@@ -19449,14 +21313,18 @@ mod tests {
             )
             .is_ok()
         );
-        // The GETs are the devel search and the index file it
-        // unions in.
+        // The GETs are the devel search, the index file it
+        // unions in, and the present-before meta read.
         assert_eq!(
             http.get_calls(),
             vec![
                 (DEVEL_SEARCH_URL.to_string(), true),
                 (
                     crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta".to_string(),
                     true
                 ),
             ]
