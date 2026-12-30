@@ -4052,7 +4052,13 @@ fn validate_login(login: &str) -> Result<(), GeectlError> {
 /// every member and maintainer as a login, with no login named
 /// twice in one list — the server rewrites both lists from the
 /// document, so a duplicate is a caller error, never a second
-/// entry to guess at.
+/// entry to guess at. A login padded with a leading or trailing
+/// space is refused, never normalized: the login rule permits
+/// spaces, but the server looks the written userid up raw while
+/// a group read trims it, so a padded spelling names nobody it
+/// holds. One spelling throughout — validation, deduplication,
+/// the plan, the result and the XML all carry the login as
+/// given, internal spaces included.
 fn validate_group_definition(group: &GroupDefinition) -> Result<(), GeectlError> {
     let title = &group.title;
     let title_len = title.chars().count();
@@ -4082,9 +4088,13 @@ fn validate_group_definition(group: &GroupDefinition) -> Result<(), GeectlError>
         let mut seen = std::collections::BTreeSet::new();
         for login in logins {
             validate_login(login)?;
-            // Trimmed: `alice` and `alice ` name one intended
-            // login, never two entries.
-            if !seen.insert(login.trim()) {
+            if login.trim() != login.as_str() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS login name: {login:?}"),
+                ));
+            }
+            if !seen.insert(login.as_str()) {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
                     format!("duplicate OBS group {kind}: {login:?}"),
@@ -17263,12 +17273,59 @@ mod tests {
                 members: vec!["alice".to_string(), "alice ".to_string()],
                 ..GroupDefinition::default()
             },
+            // A lone padded login: the login rule permits spaces,
+            // but a leading or trailing one names nobody the
+            // server holds — the write would send the padded
+            // spelling raw while reads trim it, so it is refused
+            // rather than normalized.
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                members: vec![" alice".to_string()],
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                maintainers: vec!["alice ".to_string()],
+                ..GroupDefinition::default()
+            },
         ];
         for group in &invalid {
             let err = client.create_group(group, &DryRun::new(false)).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "{group:?}");
         }
         assert!(http.put_calls().is_empty());
+        // The refusal lands before the dry-run plan too: a padded
+        // login never reaches a plan line, let alone the write.
+        let dry = DryRun::default();
+        let padded = GroupDefinition {
+            title: "reviewers".to_string(),
+            members: vec![" alice".to_string()],
+            ..GroupDefinition::default()
+        };
+        assert!(client.create_group(&padded, &dry).is_err());
+        assert!(dry.plan().is_empty());
+    }
+
+    #[test]
+    fn create_group_preserves_internal_space_in_logins() {
+        // An internal space is part of a server-valid login and
+        // rides the write verbatim; only padding is refused.
+        let http = FakeHttp::new().with_put(
+            "https://api.opensuse.org/group/reviewers",
+            "<status code=\"ok\" />",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let group = GroupDefinition {
+            title: "reviewers".to_string(),
+            members: vec!["a b".to_string()],
+            maintainers: vec!["c d".to_string()],
+            ..GroupDefinition::default()
+        };
+        assert!(client.create_group(&group, &DryRun::new(false)).is_ok());
+        assert_eq!(
+            http.put_calls()[0].1,
+            "<group><title>reviewers</title><maintainer userid=\"c d\"/><person><person userid=\"a b\"/></person></group>"
+        );
     }
 
     #[test]
