@@ -9460,12 +9460,15 @@ impl<'a> ObsClient<'a> {
     /// posting anyway would spend a second attempt against the
     /// identity provider or the throttle. A 403 is an authorization
     /// refusal, not a credential failure, and any other probe
-    /// error proves nothing either way: both read as present for
-    /// the probe-success decision, and the POST itself still runs
-    /// with the server as the authority. A meta error carrying a
-    /// `Retry-After` signal rides along with the guard, so the
-    /// first POST honours the named wait (or refuses an unusable
-    /// or past-cap one) instead of posting sooner than asked. No
+    /// error proves nothing either way: both read as unconfirmed
+    /// absence, so the first POST still runs with the server as
+    /// the authority, but an ambiguous failure then stops the
+    /// retry instead of re-issuing by name (see
+    /// [`ObsClient::post_undelete_with_retry`]). A meta error
+    /// carrying a `Retry-After` signal rides along with the
+    /// guard, so the first POST honours the named wait (or
+    /// refuses an unusable or past-cap one) instead of posting
+    /// sooner than asked. No
     /// POST has run yet, so an error returned here never carries
     /// may-have-applied.
     fn undelete_absent_before<T>(
@@ -9536,10 +9539,15 @@ impl<'a> ObsClient<'a> {
     /// such an ambiguous POST the target is probed — but only
     /// when it was absent before the first POST
     /// (`absent_before`): then a probe that now reads it back
-    /// returns success without posting again. When the target
-    /// already existed before the first POST the probe never
-    /// manufactures success — the server's refusal of a restore
-    /// over an existing target stands — and after a plain 404,
+    /// returns success without posting again. When absence was
+    /// never established before the first POST — the target
+    /// already existed, or the meta read proved nothing — an
+    /// ambiguous failure stops the loop instead of re-issuing
+    /// by name: a target another actor deletes during the wait
+    /// would be restored by the re-POST. The returned error
+    /// carries the may-have-applied signal and any named retry
+    /// wait, so a caller-level retry re-reads absence first.
+    /// After a plain 404,
     /// which definitively restored nothing, a target that reads
     /// back was restored or recreated by another actor, so no
     /// probe runs and the re-issued POST meets the server's own
@@ -9643,6 +9651,24 @@ impl<'a> ObsClient<'a> {
                 {
                     if err.kind() != ErrorKind::NotFound || err.may_have_applied() {
                         ambiguous_post = true;
+                        // Absence was never established before
+                        // the first POST, so no probe can prove
+                        // a restore landed: stop after the
+                        // ambiguous failure instead of sleeping
+                        // and re-issuing by name, which would
+                        // restore the target if another actor
+                        // deleted it during the wait. The error
+                        // keeps its may-have-applied flag and
+                        // its retry signal for a caller-level
+                        // retry, which re-reads absence first. A
+                        // plain 404 restored nothing and keeps
+                        // the move-race retry below.
+                        if !absent_before {
+                            self.debug.emit(&format!(
+                                "decision: undelete {label} absence unconfirmed before the first POST, not re-issuing after an ambiguous failure"
+                            ));
+                            return Err(flag_uncertain(err, ambiguous_post));
+                        }
                     }
                     // The error can come after the restore landed,
                     // so check before re-issuing — but only an
@@ -13848,22 +13874,27 @@ mod tests {
     }
 
     #[test]
-    fn undelete_project_existing_target_never_probe_succeeds() {
+    fn undelete_project_existing_target_stops_after_ambiguous_post() {
         // A project that already existed before the first POST
-        // keeps the server's own refusal: the probe must not
-        // manufacture success from its mere existence. The first
-        // POST answers a retryable server error, so the loop
-        // reaches the probe decision; the absent-before guard is
-        // what stops it succeeding there, and the re-issued POST
-        // meets the server's deterministic refusal instead.
+        // was never established as absent, so no probe can prove
+        // a restore landed: after an ambiguous POST failure the
+        // loop stops instead of sleeping and re-issuing by name,
+        // which would restore the project if another actor
+        // deleted it during the wait. The next POST response
+        // would succeed; it must not be sent. The ambiguous
+        // error keeps its may-have-applied flag and its named
+        // retry wait for the caller.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/test:factory/_meta",
                 "<project name=\"test:factory\"><title>T</title><description>D</description></project>",
             )
-            .with_post_error_sequence(
+            .with_post_error_retry_after_sequence(
                 "https://api.opensuse.org/source/test:factory?cmd=undelete",
-                &[ErrorKind::ServerError, ErrorKind::InvalidInput],
+                &[(
+                    ErrorKind::ServerError,
+                    crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(30)),
+                )],
             )
             .with_post(
                 "https://api.opensuse.org/source/test:factory?cmd=undelete",
@@ -13876,7 +13907,78 @@ mod tests {
         let err = client
             .undelete_project("test:factory", &DryRun::new(false))
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.may_have_applied());
+        assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(30)));
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn undelete_package_existing_target_stops_after_ambiguous_post() {
+        // The package twin of the project restore stop: the
+        // package already existed before the first POST, so an
+        // ambiguous failure stops instead of re-issuing by
+        // name. The next POST response would succeed.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>T</title><description>D</description></package>",
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=undelete",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .undelete_package(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn undelete_project_404_then_ambiguous_stops_when_absence_unconfirmed() {
+        // A plain 404 restored nothing, so the move-race retry
+        // still runs when absence is unconfirmed; the ambiguous
+        // failure after it stops the loop instead of re-issuing
+        // by name a third time. The next POST would succeed.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::AuthFailed,
+                403,
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::NotFound, ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.may_have_applied());
         assert_eq!(http.post_calls().len(), 2);
         assert_eq!(clock.slept(), std::time::Duration::from_secs(2));
@@ -14425,10 +14527,43 @@ mod tests {
     }
 
     #[test]
+    fn undelete_project_unconfirmed_absence_stops_after_ambiguous_post() {
+        // A 403 meta read proves nothing about absence: the
+        // first POST still runs, but an ambiguous failure stops
+        // the loop instead of re-issuing by name. The next POST
+        // response would succeed; it must not be sent.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                ErrorKind::AuthFailed,
+                403,
+            )
+            .with_post_error_sequence(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                &[ErrorKind::Timeout],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/test:factory?cmd=undelete",
+                "<status code=\"ok\"/>",
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client
+            .undelete_project("test:factory", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::ZERO);
+    }
+
+    #[test]
     fn undelete_project_absent_before_server_error_posts_anyway() {
         // Any other absent-before error proves nothing either
-        // way: it reads as present for the probe decision and
-        // the POST itself still runs.
+        // way: absence reads unconfirmed and the POST itself
+        // still runs.
         let http = FakeHttp::new()
             .with_get_error(
                 "https://api.opensuse.org/source/test:factory/_meta",
