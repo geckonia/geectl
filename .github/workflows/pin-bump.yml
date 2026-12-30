@@ -14,8 +14,9 @@
 # matrix entry; there is no per-pin workflow or script.
 #
 # The branch push and PR use secrets.LOCKFILE_REFRESH_PAT, the
-# repo automation PAT (contents:write and pull-requests:write on
-# geckonia/geectl, same as lockfile-refresh.yml): a PR opened with
+# repo automation PAT (contents:write, pull-requests:write and
+# workflows:write on geckonia/geectl; workflows:write is needed
+# because bump PRs touch workflow files): a PR opened with
 # GITHUB_TOKEN starts no workflows, so CI would never run on it.
 # Bump PRs are not auto-merged; they go through the same CI +
 # review gate as a Dependabot PR. A re-run reuses the branch and
