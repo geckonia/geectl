@@ -135,6 +135,26 @@ pub fn valid_obs_login(name: &str) -> bool {
                 )
         })
 }
+/// True when `title` is a valid OBS group title, against the
+/// server's format: 2-100 characters from `[A-Za-z0-9_.-]`. A
+/// group title is not a package or project name (no `+` or `:`,
+/// a length bound) and not a login: the group route validates
+/// against this rule, so a title the server refuses fails up
+/// front instead of reaching a write. Role names in meta keep
+/// the wider OBS name shape: a meta document is read back as
+/// the server holds it.
+pub fn valid_obs_group_title(title: &str) -> bool {
+    let len = title.chars().count();
+    // A dot-segment title would rewrite the group route itself
+    // when a front end normalizes the route, so it refuses
+    // even though the server format admits it.
+    title != ".."
+        && (2..=100).contains(&len)
+        && title
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
 /// Whether a role name belongs to a person or a group: a person
 /// is an OBS login, against the server's format; a group keeps
 /// the OBS name shape.
@@ -248,6 +268,25 @@ mod tests {
         assert!(!valid_obs_login("a?b"));
         assert!(!valid_obs_login("a:b"));
         assert!(!valid_obs_login(&"a".repeat(101)));
+    }
+
+    #[test]
+    fn valid_obs_group_title_follows_the_server_rule() {
+        assert!(valid_obs_group_title("factory-maintainers"));
+        assert!(valid_obs_group_title("ab"));
+        assert!(valid_obs_group_title("a_b.c-d"));
+        assert!(valid_obs_group_title(&"a".repeat(100)));
+        // Too short, too long, or carrying a character the server
+        // title format refuses (a package name may carry both).
+        assert!(!valid_obs_group_title("a"));
+        assert!(!valid_obs_group_title(""));
+        assert!(!valid_obs_group_title(&"a".repeat(101)));
+        assert!(!valid_obs_group_title("a+b"));
+        assert!(!valid_obs_group_title("foo:bar"));
+        assert!(!valid_obs_group_title("a/b"));
+        assert!(!valid_obs_group_title("a b"));
+        assert!(!valid_obs_group_title(".."));
+        assert!(valid_obs_group_title("..."));
     }
 
     #[test]

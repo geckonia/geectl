@@ -85,7 +85,9 @@ use crate::auth::{Credentials, OBS_BEARER_USERNAME_GUIDANCE};
 use crate::debug::{flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::{is_plausible_devel_target, valid_obs_login, valid_obs_name};
+use crate::obs_name::{
+    is_plausible_devel_target, valid_obs_group_title, valid_obs_login, valid_obs_name,
+};
 use crate::plan::{plan_bypass_suffix, truncate_plan_text};
 use crate::spec::extract_spec_version;
 use crate::text::has_suffix_ci;
@@ -4045,11 +4047,24 @@ fn validate_login(login: &str) -> Result<(), GeectlError> {
     }
 }
 
+/// Validate a group title against the server rule
+/// ([`valid_obs_group_title`]): the one guard for the group
+/// route, read and write alike, so a title the server cannot
+/// hold fails as `InvalidInput` before any request.
+fn validate_group_title(title: &str) -> Result<(), GeectlError> {
+    if valid_obs_group_title(title) {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS group title: {title:?}"),
+        ))
+    }
+}
+
 /// Validate a group definition before any request: the title
-/// against the server's format (2-100 characters from
-/// `[A-Za-z0-9_.-]`, never a dot segment the route would
-/// normalize away), the email as one plausible address, and
-/// every member and maintainer as a login, with no login named
+/// against the server's format, the email against the
+/// server's format, and every member and maintainer as a login, with no login named
 /// twice in one list — the server rewrites both lists from the
 /// document, so a duplicate is a caller error, never a second
 /// entry to guess at. A login padded with a leading or trailing
@@ -4060,19 +4075,7 @@ fn validate_login(login: &str) -> Result<(), GeectlError> {
 /// the plan, the result and the XML all carry the login as
 /// given, internal spaces included.
 fn validate_group_definition(group: &GroupDefinition) -> Result<(), GeectlError> {
-    let title = &group.title;
-    let title_len = title.chars().count();
-    if !(2..=100).contains(&title_len)
-        || title == ".."
-        || !title
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-    {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("invalid OBS group title: {title:?}"),
-        ));
-    }
+    validate_group_title(&group.title)?;
     if let Some(email) = &group.email
         && !valid_group_email(email)
     {
@@ -4105,59 +4108,72 @@ fn validate_group_definition(group: &GroupDefinition) -> Result<(), GeectlError>
     Ok(())
 }
 
-/// True when `email` is one plausible address: a single `@`
-/// with a non-empty side each, no whitespace, control or
-/// markup character, and at most 255 characters. The server
-/// accepts a wider exotic set; a group email outside the
-/// plausible shape fails closed here instead of reaching a
-/// write the server would refuse or store verbatim.
+/// True when `email` matches the server's format: a local part
+/// from `[A-Za-z0-9_\-.#$%&!?*'+=(){}|~]`, one `@`, and a domain
+/// from the same set without `_` and `+`, at most 255 characters
+/// (the stored column). An empty address is refused: omitting
+/// the email is how a write clears it. The server stays the
+/// authority on deliverability; mirroring its format keeps a
+/// typo from reaching the wire as a write the server then
+/// refuses, and keeps an address the server accepts (an
+/// apostrophe local part, a dotless domain) writable.
 fn valid_group_email(email: &str) -> bool {
-    if email.chars().count() > 255
-        || email
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\\'))
-    {
-        return false;
+    fn local_char(c: char) -> bool {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '_' | '-'
+                    | '.'
+                    | '#'
+                    | '$'
+                    | '%'
+                    | '&'
+                    | '!'
+                    | '?'
+                    | '*'
+                    | '\''
+                    | '+'
+                    | '='
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '|'
+                    | '~'
+            )
     }
-    let mut parts = email.split('@');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(local), Some(domain), None) => {
-            !local.is_empty()
-                && !local.starts_with('.')
-                && !local.ends_with('.')
-                && !local.contains("..")
-                && local.chars().all(|c| {
-                    c.is_ascii_alphanumeric()
-                        || matches!(
-                            c,
-                            '-' | '.'
-                                | '_'
-                                | '#'
-                                | '$'
-                                | '%'
-                                | '&'
-                                | '!'
-                                | '?'
-                                | '*'
-                                | '\''
-                                | '+'
-                                | '='
-                                | '{'
-                                | '}'
-                                | '|'
-                                | '~'
-                        )
-                })
-                && !domain.is_empty()
-                && domain
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
-                && domain.split('.').all(|label| {
-                    !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
-                })
+    fn domain_char(c: char) -> bool {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '-' | '.'
+                    | '#'
+                    | '$'
+                    | '%'
+                    | '&'
+                    | '!'
+                    | '?'
+                    | '*'
+                    | '\''
+                    | '='
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '|'
+                    | '~'
+            )
+    }
+    email.chars().count() <= 255
+        && match email.split_once('@') {
+            Some((local, domain)) => {
+                !local.is_empty()
+                    && !domain.is_empty()
+                    && local.chars().all(local_char)
+                    && domain.chars().all(domain_char)
+            }
+            None => false,
         }
-        _ => false,
-    }
 }
 
 /// Refuse a revision no `?rev=` read can carry: a git SHA is not
@@ -8355,7 +8371,7 @@ impl<'a> ObsClient<'a> {
     /// client construction). An unknown group is an error, never an
     /// empty list.
     pub fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
-        validate_obs_names(&[("group", group)])?;
+        validate_group_title(group)?;
         let url = build_url(&self.base, &["group", group], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         parse_group_members(&body).ok_or_else(|| {
@@ -17235,7 +17251,7 @@ mod tests {
                 title: "a".to_string(),
                 ..GroupDefinition::default()
             },
-            // An email that is not one address.
+            // An email outside the server format.
             GroupDefinition {
                 title: "reviewers".to_string(),
                 email: Some("not an address".to_string()),
@@ -17253,7 +17269,27 @@ mod tests {
             },
             GroupDefinition {
                 title: "reviewers".to_string(),
-                email: Some(".alice@example.com".to_string()),
+                email: Some("".to_string()),
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                email: Some("a@ex_ample.com".to_string()),
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                email: Some("a,b@example.com".to_string()),
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                email: Some("\u{fc}@example.com".to_string()),
+                ..GroupDefinition::default()
+            },
+            GroupDefinition {
+                title: "reviewers".to_string(),
+                email: Some(format!("{}@example.com", "a".repeat(244))),
                 ..GroupDefinition::default()
             },
             // A member that is not a login, and a duplicated
@@ -17292,6 +17328,18 @@ mod tests {
         for group in &invalid {
             let err = client.create_group(group, &DryRun::new(false)).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "{group:?}");
+        }
+        assert!(http.put_calls().is_empty());
+        // Addresses the server format accepts stay writable: an
+        // apostrophe or plus local part, a dotless domain.
+        for email in ["o'brien@example.com", "a+b@example.com", "a@b"] {
+            let group = GroupDefinition {
+                title: "reviewers".to_string(),
+                email: Some(email.to_string()),
+                ..GroupDefinition::default()
+            };
+            let dry = DryRun::default();
+            assert!(client.create_group(&group, &dry).is_ok(), "{email}");
         }
         assert!(http.put_calls().is_empty());
         // The refusal lands before the dry-run plan too: a padded
@@ -27914,6 +27962,10 @@ mod tests {
         assert!(client.whois("a/b").is_err());
         assert!(client.group_members("a/b").is_err());
         assert!(client.group_members("").is_err());
+        // The group route validates the server title rule, read
+        // and write alike: a package-name shape is no title.
+        assert!(client.group_members("a+b").is_err());
+        assert!(client.group_members("a").is_err());
         assert!(http.get_calls().is_empty());
     }
 

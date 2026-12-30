@@ -4727,6 +4727,48 @@ fn remote_create_project_dry_run_fails_closed_without_credentials() {
     assert_eq!(value["dry_run"], true);
 }
 #[test]
+fn remote_create_group_dry_run_fails_closed_without_credentials() {
+    // Auth precedes planning, like create-project: with no
+    // credentials the dry run fails closed (51); with valid
+    // credentials it plans and writes nothing.
+    let dir = TempDir::new();
+    let args = [
+        "remote",
+        "create-group",
+        "factory-maintainers",
+        "--email",
+        "factory@example.com",
+        "--member",
+        "alice",
+        "--maintainer",
+        "alice",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "missing_credentials");
+    let out = geectl_isolated(&dir)
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "secret")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse stdout payload");
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["title"], "factory-maintainers");
+    assert_eq!(value["email"], "factory@example.com");
+    assert_eq!(value["members"], serde_json::json!(["alice"]));
+    assert_eq!(value["maintainers"], serde_json::json!(["alice"]));
+}
+
+#[test]
 fn remote_create_project_live_with_half_set_credentials_fails_with_config_error() {
     // A live mutation does need credentials, so it fails fast.
     let dir = TempDir::new();

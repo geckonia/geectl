@@ -479,6 +479,10 @@ route).
 project-only `project_owners` read the owner search, `maintainers`
 and `project_maintainers` filter it to role `maintainer`, `whois`
 reads a person, and `group_members` reads a group's members.
+`create_group` writes a group document (title, email, members,
+maintainers) over the group route, creating the group or updating
+the group of that title to exactly the document given, so a local
+instance seeds its groups through the library.
 The credentialed reads require credentials, and an
 unexpected response is an error. A 400 or 404 on the package-only
 search returns no owners: no owner root project holds the package.

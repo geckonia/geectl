@@ -126,6 +126,7 @@ use crate::obs_name::{RoleKind, valid_obs_login, valid_obs_name, valid_role_name
 use crate::output::CommandOutput;
 use crate::plan::{
     dry_run_skip_result_line, dry_run_would_change, mutation_result, plan_bypass_suffix,
+    truncate_plan_text,
 };
 use crate::table::{render_table, with_header};
 use crate::url::normalize_authority;
@@ -3586,7 +3587,10 @@ fn effective_scm_token(
 /// definition the write carried; the text carries the email and
 /// the member and maintainer lists in the result line, naming
 /// an unset email and an empty list as such — the write clears
-/// them, and the result must not read as preserving them.
+/// them, and the result must not read as preserving them. The
+/// text line is bounded like the dry-run plan: the payload
+/// carries the complete lists, the line does not grow with
+/// them.
 fn create_group_result(
     group: &GroupDefinition,
     dry_run: bool,
@@ -3599,14 +3603,14 @@ fn create_group_result(
         "maintainers": group.maintainers,
     });
     let email = match &group.email {
-        Some(email) => format!("email: {email}"),
+        Some(email) => format!("email: {}", truncate_plan_text(email)),
         None => "email: none".to_string(),
     };
     let list = |logins: &[String]| {
         if logins.is_empty() {
             "none".to_string()
         } else {
-            logins.join(", ")
+            truncate_plan_text(&logins.join(", "))
         }
     };
     let definition = format!(
@@ -10380,6 +10384,17 @@ mod tests {
             text,
             "group: reviewers\ndry_run: true\ndry-run: would create or update group reviewers (email: none; members: none; maintainers: none)\n[dry-run] would: create or update group reviewers"
         );
+        // The text line is bounded like the plan; the payload
+        // carries the complete list.
+        let many = GroupDefinition {
+            title: "reviewers".to_string(),
+            members: (0..30).map(|n| format!("member{n:02}")).collect(),
+            ..GroupDefinition::default()
+        };
+        let CommandOutput { payload, text, .. } = create_group_result(&many, false, None);
+        assert_eq!(payload["members"].as_array().unwrap().len(), 30);
+        assert!(text.contains("…"), "result must truncate: {text}");
+        assert!(!text.contains("member29"), "result: {text}");
     }
 
     #[test]
