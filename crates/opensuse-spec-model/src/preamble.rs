@@ -3441,6 +3441,53 @@ mod tests {
     }
 
     #[test]
+    fn negated_conditional_spelling_reads_the_same_in_declarations() {
+        // A declaration value carrying the negated
+        // conditional freezes identically in either marker
+        // order: the value stands when the name is
+        // undefined and vanishes when it is defined, bare
+        // form included.
+        for marker in ["!?", "?!"] {
+            let spec = format!(
+                "Name: demo\nVersion: 1\nSource0: demo%{{{}flavor:-plain}}.tar.gz\n",
+                marker
+            );
+            assert_eq!(
+                frozen(&spec, MacroDuplicatePolicy::Ambiguous, "SOURCE0"),
+                FrozenTag::Value("demo-plain.tar.gz".to_string()),
+                "{spec}"
+            );
+            let defined = format!("%define flavor mint\n{spec}");
+            assert_eq!(
+                frozen(&defined, MacroDuplicatePolicy::Ambiguous, "SOURCE0"),
+                FrozenTag::Value("demo.tar.gz".to_string()),
+                "{defined}"
+            );
+            let bare = format!(
+                "Name: demo\nVersion: 1\nSource0: demo%{{{}flavor}}.tar.gz\n",
+                marker
+            );
+            assert_eq!(
+                frozen(&bare, MacroDuplicatePolicy::Ambiguous, "SOURCE0"),
+                FrozenTag::Value("demo.tar.gz".to_string()),
+                "{bare}"
+            );
+            // A conditional statement wrapping a definition
+            // guards the defined name the same way in
+            // either order: the name is unresolvable, never
+            // a definite value and never absent.
+            let statement = format!(
+                "Name: demo\nVersion: 1\n%{{{}flavor:%global flavor plain}}\nSource0: demo-%{{flavor}}.tar.gz\n",
+                marker
+            );
+            let lines = spec_preamble_lines(&statement);
+            let (defs, _tags) =
+                collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::Ambiguous);
+            assert_eq!(defs.get("flavor"), Some(&None), "{statement}");
+        }
+    }
+
+    #[test]
     fn continuation_lines_are_not_preamble_facts() {
         // A definition body chains its backslash continuation
         // lines: a tag spelled there is body text, refused

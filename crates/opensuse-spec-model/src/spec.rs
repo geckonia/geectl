@@ -5659,6 +5659,26 @@ mod tests {
     }
 
     #[test]
+    fn parse_spec_keeps_negated_conditional_declaration_values() {
+        // The negated conditional in a declaration value
+        // stands as written in either marker order, bare
+        // form included: the entry is collected whole,
+        // never dropped or mangled.
+        let info = parse_spec(
+            "Name: demo\nVersion: 1\nSource0: demo%{?!flavor:-plain}.tar.gz\nSource1: demo%{!?flavor:-plain}.tar.gz\nSource2: demo%{?!flavor}.tar.gz\nPatch0: fix%{?!flavor:-plain}.patch\n",
+        );
+        assert_eq!(
+            info.sources,
+            [
+                "demo%{?!flavor:-plain}.tar.gz",
+                "demo%{!?flavor:-plain}.tar.gz",
+                "demo%{?!flavor}.tar.gz",
+            ]
+        );
+        assert_eq!(info.patches, ["fix%{?!flavor:-plain}.patch"]);
+    }
+
+    #[test]
     fn spec_info_merge_unions_specs() {
         // Two specs of one package: the first spec's tags stand,
         // the lists concatenate, and the second spec's own name

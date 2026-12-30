@@ -3664,9 +3664,35 @@ Prose Name: not a tag read
         let argument = construct.argument().expect("argument");
         assert_eq!(argument.text, "-a bar");
         assert_eq!(argument.separator, MacroArgumentSeparator::Whitespace);
-        let construct = parse_macro_construct("%{!?foo:fallback}", 0).expect("cond");
-        assert_eq!(construct.conditional(), Some(MacroConditional::IfUndefined));
-        assert_eq!(construct.argument().expect("arg").text, "fallback");
+        // The negated brace conditional reads in either
+        // marker order, bare and with a value: name,
+        // conditional, argument, and span agree.
+        for text in ["%{!?foo:fallback}", "%{?!foo:fallback}"] {
+            let construct = parse_macro_construct(text, 0).expect(text);
+            assert_eq!(construct.span, 0..text.len(), "{text}");
+            assert_eq!(construct.name(), Some("foo"), "{text}");
+            assert_eq!(
+                construct.conditional(),
+                Some(MacroConditional::IfUndefined),
+                "{text}"
+            );
+            assert_eq!(
+                construct.argument().expect("arg").text,
+                "fallback",
+                "{text}"
+            );
+        }
+        for text in ["%{!?foo}", "%{?!foo}"] {
+            let construct = parse_macro_construct(text, 0).expect(text);
+            assert_eq!(construct.span, 0..text.len(), "{text}");
+            assert_eq!(construct.name(), Some("foo"), "{text}");
+            assert_eq!(
+                construct.conditional(),
+                Some(MacroConditional::IfUndefined),
+                "{text}"
+            );
+            assert_eq!(construct.argument(), None, "{text}");
+        }
         let construct = parse_macro_construct("%{define:name body}", 0).expect("define");
         assert_eq!(construct.name(), Some("define"));
         assert_eq!(construct.argument().expect("arg").text, "name body");
