@@ -527,6 +527,15 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
                 if let Some(span) = span {
                     let span_len = span.span.end - i;
                     let inner = &rest[2..span_len - 1];
+                    // The negated conditional, in either
+                    // marker order, is no form this reader
+                    // expands: it stays literal, never read
+                    // as the defined-conditional below.
+                    if inner.starts_with("!?") || inner.starts_with("?!") {
+                        out.push_str(&value[i..i + span_len]);
+                        i += span_len;
+                        continue;
+                    }
                     let (optional, key) = match inner.strip_prefix('?') {
                         Some(key) => (true, key),
                         None => (false, inner),
@@ -1076,6 +1085,28 @@ mod tests {
         // per pass however many nest.
         let unterminated = "%{scope".repeat(200);
         assert_eq!(expand_macros(&unterminated, &defs), unterminated);
+    }
+
+    #[test]
+    fn expand_macros_negated_conditional_spellings_stay_literal() {
+        // The negated conditional reads in either marker
+        // order (`%{!?name:...}`, `%{?!name:...}`) and the
+        // bare forms beside it: this reader expands neither,
+        // so both spellings stay literal instead of the
+        // `?!` order reading as the defined-conditional and
+        // vanishing from a declaration value.
+        let mut defs = std::collections::HashMap::new();
+        defs.insert("flavor".to_string(), Some("mint".to_string()));
+        for value in [
+            "demo%{!?flavor:-plain}.tar.gz",
+            "demo%{?!flavor:-plain}.tar.gz",
+            "demo%{!?missing:-plain}.tar.gz",
+            "demo%{?!missing:-plain}.tar.gz",
+            "demo%{!?flavor}.tar.gz",
+            "demo%{?!flavor}.tar.gz",
+        ] {
+            assert_eq!(expand_macros(value, &defs), value, "{value}");
+        }
     }
 
     #[test]
