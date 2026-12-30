@@ -885,12 +885,20 @@ print(json.dumps({"request_id": 1, "git": {"head": "a" * 40}}))
 """
 
 
-def free_port():
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
+def free_ports(count):
+    # Hold every socket bound until all ports are allocated: closing
+    # one before allocating the next lets the kernel hand the same
+    # port back, and the harness refuses identical OBS/Gitea ports.
+    socks = []
+    try:
+        for _ in range(count):
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            socks.append(sock)
+        return [sock.getsockname()[1] for sock in socks]
+    finally:
+        for sock in socks:
+            sock.close()
 
 
 class HarnessShellTest(unittest.TestCase):
@@ -936,14 +944,15 @@ class HarnessShellTest(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(content)
             os.chmod(path, 0o755)
+        obs_port, gitea_port = free_ports(2)
         self.base_env = {
             "PATH": bin_dir + ":/usr/bin:/bin",
             "HOME": root,
             "STUB_STATE": self.state,
             "STUB_LOG": self.log,
             "CONSUMER_HARNESS_PROJECT": "stub-stack",
-            "CONSUMER_HARNESS_OBS_PORT": str(free_port()),
-            "CONSUMER_HARNESS_GITEA_PORT": str(free_port()),
+            "CONSUMER_HARNESS_OBS_PORT": str(obs_port),
+            "CONSUMER_HARNESS_GITEA_PORT": str(gitea_port),
             "GEECTL_BIN": os.path.join(bin_dir, "geectl-stub"),
             "OBS_SOURCE_DIR": os.path.join(root, "obs"),
         }
