@@ -2,7 +2,8 @@
 #
 # Strictness is intentional: only the permissive licenses already in
 # the dependency tree are allowed. A new dependency bringing any other
-# license fails `cargo deny check` in the weekly freshness workflow,
+# license fails `cargo deny check` in the weekly maintenance
+# workflow's freshness job,
 # and the fix is a deliberate PR (add the license here with a reason,
 # or replace the dependency) — never a silent relaxation.
 #

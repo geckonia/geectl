@@ -1,0 +1,101 @@
+# Weekly maintenance: one schedule runs the freshness,
+# lockfile-refresh, toolchain-pin, and pin-bump jobs of the
+# shared reusable workflow as independent jobs, so one job
+# failing does not skip the others and the run conclusion
+# is the one failure signal.
+#
+# Freshness FAILS on any outdated dependency, any
+# `cargo audit` advisory, any `cargo deny check` failure,
+# any unused dependency (`cargo machete`), or a stale
+# `Cargo.lock`; a freshness failure does not block feature
+# PRs, but it stays visible on the README badge. The
+# toolchain is derived from Cargo.toml `rust-version`.
+#
+# Writes authenticate with secrets.LOCKFILE_REFRESH_PAT
+# (the repo automation PAT: contents:write,
+# pull-requests:write and workflows:write on
+# geckonia/geectl; workflows:write is needed because pin
+# bump PRs touch workflow files): a PR opened with
+# GITHUB_TOKEN starts no workflows, so CI would never run
+# on it. Bump and refresh PRs are not auto-merged; they go
+# through the same CI + review gate as a Dependabot PR. A
+# re-run reuses the branch and PR a previous run left
+# behind.
+#
+# The lockfile toolchain is pinned to 1.100.1 (matching
+# rust-toolchain.toml) so the lockfile is written by the
+# same toolchain freshness checks with — move them
+# together.
+#
+# Toolchain-pin is resolve-only (max age zero): every
+# workflow pins dtolnay/rust-toolchain to the v1 tag
+# commit, the tag is immutable, and Dependabot tracks it.
+#
+# Pins: obs-build (release tarball in
+# tests/live/provision.sh, dated tags, version + sha256
+# rewritten as a pair after verifying the apk backend)
+# and shared-ci-actions (pins repeat across every
+# workflow; Dependabot's weekly cadence left them stale
+# across a tag burst, so this tracks the newest release
+# tag directly and rewrites every pin as a set via
+# scripts/pin-bump-shared-ci.py, one parser for detection
+# and rewriting). Adding a pin is adding an entry.
+name: maintenance
+
+on:
+  schedule:
+    # Weekly, Mondays 05:17 UTC, staggered from the
+    # codeql schedule.
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+# Least privilege: every write authenticates with the
+# PAT, so GITHUB_TOKEN needs read only.
+permissions:
+  contents: read
+
+# One maintenance run at a time; a dispatch queues behind
+# a pending weekly run instead of replacing it, and a
+# running run is never cancelled. The group names the
+# workflow alone, so a dispatch off any ref never races
+# the automation branches.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  maintenance:
+    uses: geckonia/shared-ci-actions/.github/workflows/maintenance.yml@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+    with:
+      token-name: LOCKFILE_REFRESH_PAT
+      rust-version-manifest: Cargo.toml
+      lockfile-rust-toolchain: "1.100.1"
+      toolchain-pin-max-age-days: "0"
+      toolchain-pin-branch: v1
+      pins: >-
+        [
+          {
+            "name": "obs-build",
+            "upstream": "openSUSE/obs-build",
+            "tag-pattern": "^[0-9]{8}$",
+            "current-command": "sed -n 's/^OBS_BUILD_VERSION=\"\\([0-9]\\{8\\}\\)\"$/\\1/p' tests/live/provision.sh",
+            "update-command": "set -euo pipefail\ntmp=\"$(mktemp -d)\"\ntrap 'rm -rf -- \"$tmp\"' EXIT\nurl=\"https://github.com/$UPSTREAM/archive/refs/tags/$LATEST.tar.gz\"\ncurl -fsSL --retry 3 --retry-delay 5 \\\n    --connect-timeout 10 --max-time 300 \\\n    -o \"$tmp/pin.tar.gz\" \"$url\"\n# The same extraction and required-files check as\n# provision.sh: strip one component, then all four\n# files at exactly the paths the install verifies.\n# A listing suffix match would pass an archive\n# whose apk modules sit at the wrong depth.\nmkdir -p \"$tmp/tree\"\ntar -xzf \"$tmp/pin.tar.gz\" -C \"$tmp/tree\" --strip-components=1\nfor apk_file in Build.pm Build/Apk.pm Build/Apkrepo.pm configs/alpine.conf; do\n    if [ ! -f \"$tmp/tree/$apk_file\" ]; then\n        echo \"obs-build $LATEST tarball has no $apk_file; not bumping the pin\" >&2\n        exit 1\n    fi\ndone\nsha256=\"$(sha256sum \"$tmp/pin.tar.gz\" | awk '{print $1}')\"\nsed -i \\\n    -e \"s/^OBS_BUILD_VERSION=\\\"$CURRENT\\\"$/OBS_BUILD_VERSION=\\\"$LATEST\\\"/\" \\\n    -e \"s|\\(OBS_BUILD_TARBALL_SHA256:-\\)[0-9a-f]\\{64\\}|\\1$sha256|\" \\\n    tests/live/provision.sh\ngrep -q \"^OBS_BUILD_VERSION=\\\"$LATEST\\\"$\" tests/live/provision.sh\ngrep -q \"OBS_BUILD_TARBALL_SHA256:-$sha256\" tests/live/provision.sh\necho \"obs-build pin bumped $CURRENT -> $LATEST (sha256 $sha256)\"\n",
+            "paths": "tests/live/provision.sh",
+            "branch": "pin-bump-obs-build",
+            "title": "chore(live): bump obs-build pin to {latest}",
+            "body": "Weekly pin bump: upstream released obs-build {latest}, newer than the {current} pin in tests/live/provision.sh. The tarball was downloaded, checked for the apk backend (Build.pm, Build/Apk.pm, Build/Apkrepo.pm, configs/alpine.conf), and its sha256 pinned alongside the version. Not auto-merged: same CI + review gate as a Dependabot PR."
+          },
+          {
+            "name": "shared-ci",
+            "upstream": "geckonia/shared-ci-actions",
+            "current-command": "python3 scripts/pin-bump-shared-ci.py current",
+            "update-command": "python3 scripts/pin-bump-shared-ci.py update",
+            "paths": ".github/workflows",
+            "branch": "pin-bump-shared-ci",
+            "title": "ci: bump shared-ci-actions pin to {latest}",
+            "body": "Weekly pin bump: shared-ci-actions {latest} replaces the {current} pin in every workflow. Not auto-merged: same CI + review gate as a Dependabot PR."
+          }
+        ]
+    secrets:
+      automation-token: ${{ secrets.LOCKFILE_REFRESH_PAT }}

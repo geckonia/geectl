@@ -19,7 +19,7 @@ See [docs/git-flow.md](docs/git-flow.md) for the flow diagrams and
 command sequences.
 
 [![test](https://github.com/geckonia/geectl/actions/workflows/test.yml/badge.svg)](https://github.com/geckonia/geectl/actions/workflows/test.yml)
-[![freshness](https://github.com/geckonia/geectl/actions/workflows/freshness.yml/badge.svg)](https://github.com/geckonia/geectl/actions/workflows/freshness.yml)
+[![maintenance](https://github.com/geckonia/geectl/actions/workflows/maintenance.yml/badge.svg)](https://github.com/geckonia/geectl/actions/workflows/maintenance.yml)
 [![CodeQL](https://github.com/geckonia/geectl/actions/workflows/codeql.yml/badge.svg)](https://github.com/geckonia/geectl/actions/workflows/codeql.yml)
 
 ## Scope gate
@@ -336,9 +336,10 @@ See [crates/opensuse-source-validator/README.md](crates/opensuse-source-validato
 
 ## Keeping dependencies fresh
 
-A weekly `freshness` workflow FAILS on any outdated dependency, any
-`cargo audit` advisory, any `cargo deny check` failure, any unused
-dependency (`cargo machete`), or a stale `Cargo.lock`. Dependabot (cargo +
+The weekly `maintenance` workflow's freshness job FAILS on any
+outdated dependency, any `cargo audit` advisory, any
+`cargo deny check` failure, any unused dependency
+(`cargo machete`), or a stale `Cargo.lock`. Dependabot (cargo +
 github-actions, weekly, no grouping except the github/codeql-action init + analyze pair, limit 100, no auto-merge) proposes
 the updates; the repo stays green by merging them promptly, not by
 relaxing the checks.

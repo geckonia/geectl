@@ -23,7 +23,7 @@
 # This job gates PRs: it is a required status check. When it regresses,
 # it blocks the merge until fixed. It runs
 # on every non-draft pull request, on every push to main, weekly
-# (Mondays 06:00 UTC, the same slot as the freshness workflow),
+# (Mondays 06:00 UTC, after the maintenance workflow),
 # and on demand.
 #
 # A second OBS instance (port 3001) is provisioned alongside the

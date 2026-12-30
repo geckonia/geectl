@@ -118,7 +118,7 @@ jobs:
           bash tests/local_build_e2e/test_provision_fixture.sh
           bash tests/gitea/test_provision_guards.sh
       # The shared-ci pin-bump commands are Python embedded in
-      # pin-bump.yml, not Rust: their fixture tests run here too
+      # maintenance.yml, not Rust: their fixture tests run here too
       # so a stale-checkout or unrewritten-pin regression fails
       # fast instead of on the weekly bump run.
       - name: Run the shared-ci pin-bump tests
