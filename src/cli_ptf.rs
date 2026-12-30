@@ -125,12 +125,9 @@ pub fn run_ptf(
         (None, Some(repository), Some(arch)) => cli_arms::with_obs(debug, instance, |client| {
             ptf::validate_bug(&bug)?;
             let checkout = working_copy::open_read_for(client, &dir)?;
-            if checkout.base.is_obs_empty() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "base-build detection needs a checkout with a revision: this checkout has no revision yet",
-                ));
-            }
+            // `obs_base_manifest` refuses a revisionless checkout:
+            // detection has no pinned sources to compare, and the
+            // refusal carries the --base-build remediation below.
             let pinned = working_copy::obs_base_manifest(&checkout)?;
             let released = ptf::ReleasedBuild {
                 project: release_project.as_deref().unwrap_or(&checkout.project),
