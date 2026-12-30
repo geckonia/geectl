@@ -18,6 +18,18 @@
 //! with the marker set fails the test: the job must wire it, so a
 //! silent skip would hide a broken fixture.
 //!
+//! The build test checks the fixture package out from the
+//! instance and builds that checkout through the build leaf's
+//! own sequence (run-mode service run, build gate, engine
+//! build) with the validator registry wired, exactly as the
+//! CLI leaf does: a checkout identical to the server is the
+//! representative local-build proof, and the gate must not
+//! refuse it as a submission carrying no `.changes` entry.
+//! The standalone `precommit` leaf still refuses the same
+//! tree, and the gate shapes beside it (a patch change before
+//! its changelog entry, an older EVR, a plain directory) pin
+//! the same split against the real server base.
+//!
 //! A second test runs the checked-in OBS `_service` service chain
 //! (recompress, cargo_vendor, cargo_audit) on a synthetic tarball:
 //! the service run makes no OBS client call, so the instance URL
@@ -30,14 +42,17 @@ use geectl::debug::Debug;
 use geectl::error::ErrorKind;
 use geectl::http::{Timeout, UreqClient, is_loopback_url};
 use geectl::local_build::{
-    BuildRequest, LocalBuild, ServiceRunMode, ServiceRunRecord, ServiceRunRequest,
+    BuildRequest, LocalBuild, PrecommitRecord, ServiceRunMode, ServiceRunRecord, ServiceRunRequest,
     selinux_enforcing,
 };
-use geectl::obs::ObsClient;
+use geectl::obs::{DryRun, ObsClient};
 use geectl::url::sanitize_url_for_error;
+use geectl::validators::ValidatorRegistry;
+use geectl::working_copy;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Whether the required-check marker is set:
 /// `GEECTL_LOCAL_BUILD_E2E_REQUIRED` present in the environment.
@@ -249,131 +264,70 @@ fn on_path(binary: &str) -> bool {
     })
 }
 
-/// Run `git` in `dir`, failing the test with the command's stderr
-/// when it exits non-zero.
-fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new("git")
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "tag.gpgsign=false",
-            "-c",
-            "push.gpgsign=false",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap_or_else(|err| panic!("cannot run git {}: {err}", args.join(" ")))
-}
-
-/// Run `git` in `dir`, failing the test unless it exits zero.
-fn run_git(dir: &Path, args: &[&str]) {
-    let output = git_output(dir, args);
+/// Check the fixture package out from the live instance: a real
+/// working copy of `geectl:e2e/geectl-e2e-hello`, identical to
+/// the server target the provision script uploaded. The temp
+/// dir owns the checkout and must outlive it.
+fn checkout_fixture_package(client: &ObsClient) -> (TempDir, PathBuf) {
+    let dir = TempDir::new();
+    let wc = working_copy::checkout(
+        client,
+        "geectl:e2e",
+        "geectl-e2e-hello",
+        None,
+        dir.path(),
+        None,
+        &DryRun::new(false),
+    )
+    .expect("checkout the fixture package")
+    .expect("checkout is live, not a dry run");
+    let root = wc.root.clone();
     assert!(
-        output.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
+        root.join("geectl-e2e-hello.spec").is_file(),
+        "the checkout carries no fixture spec: {}",
+        root.display()
     );
+    (dir, root)
 }
 
-/// Copy every entry of `src` into `dst`, recursing into
-/// subdirectories.
-fn copy_dir_contents(src: &Path, dst: &Path) {
-    for entry in fs::read_dir(src).expect("read fixture dir") {
-        let entry = entry.expect("read fixture entry");
-        let target = dst.join(entry.file_name());
-        let ty = entry.file_type().expect("fixture entry type");
-        if ty.is_dir() {
-            fs::create_dir_all(&target).expect("create staged subdir");
-            copy_dir_contents(&entry.path(), &target);
-        } else if ty.is_file() {
-            fs::copy(entry.path(), &target).expect("copy fixture file");
-        } else {
-            panic!("unexpected fixture entry type: {}", entry.path().display());
-        }
+/// The build leaf's gate sequence for `source`: the run-mode
+/// service run, then the build gate over its record, sharing
+/// `deadline` — the sequence `local-build build` runs before
+/// the engine, so the gate judges the tree as a local build,
+/// never as a submission.
+fn build_gate(build: &LocalBuild, source: &Path, deadline: std::time::Instant) -> PrecommitRecord {
+    let service_req = ServiceRunRequest::new(source.to_path_buf(), ServiceRunMode::Run).live();
+    let services = build
+        .service_run_with_deadline(&service_req, deadline)
+        .expect("run-mode service run succeeds");
+    build
+        .precommit_with_deadline(source, None, 3600, deadline, false, Some(&services))
+        .expect("build gate passes")
+}
+
+/// Assert the gate record names every rule in `rules` as
+/// skipped: a submission-delta rule a local build does not run
+/// reports skipped, never passed silently.
+fn assert_gate_skips(record: &PrecommitRecord, rules: &[&str]) {
+    for rule in rules {
+        assert!(
+            record
+                .skipped
+                .iter()
+                .any(|line| line.contains(&format!("skipped: {rule}: a local build"))),
+            "build gate does not name {rule} as skipped for a local build: {:?}",
+            record.skipped
+        );
     }
 }
 
-/// Stage the fixture as a git checkout: copy `tests/local_build_e2e`
-/// into a fresh temp dir and commit it there, so the staged source
-/// carries its own `.git`.
-///
-/// The engine's `copy_sources` takes the git branch whenever the
-/// source dir, its parent, or its grandparent holds `.git` — and
-/// then requires `git` on PATH in the container ("need git to check
-/// file status"). Pointing the build test at the checked-in
-/// fixture dir directly fails: its `.git` sits two parents up
-/// on the host — but only the source dir itself is bind-mounted
-/// into the
-/// container, so inside the container the parent and grandparent
-/// checks see the container's own empty parents and the git branch
-/// never runs: the build succeeds whether or not the container
-/// carries git, so a missing-git regression passes CI green. A staged
-/// checkout puts `.git` inside the mounted dir itself, so the git
-/// branch runs and the missing-git failure surfaces in CI.
-fn stage_fixture_as_git_checkout() -> TempDir {
-    assert!(
-        on_path("git"),
-        "git is not on PATH: staging the fixture as a checkout needs it"
-    );
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let staged = TempDir::new();
-    copy_dir_contents(&manifest_dir.join("tests/local_build_e2e"), staged.path());
-    run_git(
-        staged.path(),
-        &["-c", "init.defaultBranch=main", "init", "-q"],
-    );
-    run_git(staged.path(), &["add", "-A"]);
-    run_git(
-        staged.path(),
-        &[
-            "-c",
-            "user.name=geectl-e2e",
-            "-c",
-            "user.email=geectl-e2e@invalid",
-            "commit",
-            "-qm",
-            "e2e fixture",
-        ],
-    );
-    staged
-}
-
-/// The staging itself, without podman or a live instance: the
-/// staged fixture is a real checkout whose files are tracked and
-/// whose log answers, so the e2e build's git branch has what it
-/// needs. Runs on every `cargo test`, marker or not.
-#[test]
-fn staged_fixture_is_a_git_checkout() {
-    let staged = stage_fixture_as_git_checkout();
-    assert!(
-        staged.path().join(".git").is_dir(),
-        "staged fixture carries no .git"
-    );
-    let tracked = git_output(staged.path(), &["ls-files"]);
-    assert!(
-        tracked.status.success(),
-        "git ls-files failed: {}",
-        String::from_utf8_lossy(&tracked.stderr)
-    );
-    let tracked = String::from_utf8_lossy(&tracked.stdout);
-    assert!(
-        tracked.lines().any(|line| line == "geectl-e2e-hello.spec"),
-        "the spec is not tracked in the staged checkout: {tracked}"
-    );
-    let log = git_output(staged.path(), &["log", "-n1", "--pretty=format:%ct", "."]);
-    assert!(
-        log.status.success(),
-        "git log failed: {}",
-        String::from_utf8_lossy(&log.stderr)
-    );
-    assert!(
-        !String::from_utf8_lossy(&log.stdout).trim().is_empty(),
-        "git log answers no timestamp for the staged checkout"
-    );
-}
+/// The submission-delta rules: the ones that judge what a
+/// submission carries over its base, never the tree itself.
+const SUBMISSION_DELTA_RULES: [&str; 3] = [
+    "submission-carries-entry",
+    "patches-mentioned-in-changelog",
+    "version-downgrade",
+];
 
 #[test]
 fn real_podman_build_of_fixture_package_succeeds() {
@@ -408,20 +362,134 @@ fn real_podman_build_of_fixture_package_succeeds() {
             "rootless"
         }
     );
+    assert!(
+        on_path("git"),
+        "git is not on PATH: checking the fixture package out needs it"
+    );
     let cache = TempDir::new();
-    // The fixture is staged as a git checkout (see
-    // `stage_fixture_as_git_checkout`): the engine's copy_sources
-    // git branch only runs when `.git` is visible inside the
-    // container, and only the source dir itself is bind-mounted.
-    let staged = stage_fixture_as_git_checkout();
-    let source = staged.path().to_path_buf();
+    // The validator registry the CLI leaf wires on every
+    // local-build gate: without it the gate judges nothing and
+    // a submission rule leaking into a build passes unseen.
+    let validators = ValidatorRegistry::new();
+    let build = LocalBuild::new(Some(&client), cache.path().to_path_buf())
+        .with_validators(Some(&validators))
+        .with_debug(debug);
+    // The identical-checkout shape: the fixture package checked
+    // out from the server, unmodified. Building the exact
+    // committed tree is the representative proof for a package
+    // already uploaded, so the build gate must pass it and name
+    // the submission-delta rules as skipped; the standalone
+    // precommit leaf judges a submission and still refuses the
+    // same tree for carrying no new `.changes` entry.
+    let (_identical_dir, source) = checkout_fixture_package(&client);
+    let err = build
+        .precommit(&source, None, 3600, false)
+        .expect_err("standalone precommit passed a checkout identical to the server");
+    assert!(
+        format!("{err}").contains("submission-carries-entry"),
+        "standalone precommit refuses the identical tree on submission-carries-entry: {err}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+    let gate = build_gate(&build, &source, deadline);
+    assert_gate_skips(&gate, &SUBMISSION_DELTA_RULES);
+
+    // A patch change before its changelog entry: the tree a
+    // packager builds to prove the patch compiles, before the
+    // entry is written. The build gate passes it; the
+    // standalone leaf refuses it on the unmentioned patch.
+    let (_patched_dir, patched) = checkout_fixture_package(&client);
+    let spec_path = patched.join("geectl-e2e-hello.spec");
+    let spec = fs::read_to_string(&spec_path).expect("read the checked-out spec");
+    let patched_spec = spec
+        .replace(
+            "BuildArch:      noarch\n",
+            "BuildArch:      noarch\nPatch0:         fix.patch\n",
+        )
+        .replace("%prep\n", "%prep\n%patch -P 0 -p1\n");
+    assert_ne!(
+        patched_spec, spec,
+        "the patch edit did not land in the spec"
+    );
+    fs::write(&spec_path, patched_spec).expect("write the patched spec");
+    fs::write(
+        patched.join("fix.patch"),
+        "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+    )
+    .expect("write the patch");
+    let err = build
+        .precommit(&patched, None, 3600, false)
+        .expect_err("standalone precommit passed a patch change with no changelog entry");
+    assert!(
+        format!("{err}").contains("patches-mentioned-in-changelog"),
+        "standalone precommit refuses the unmentioned patch: {err}"
+    );
+    let gate = build_gate(
+        &build,
+        &patched,
+        std::time::Instant::now() + Duration::from_secs(3600),
+    );
+    assert_gate_skips(&gate, &SUBMISSION_DELTA_RULES);
+
+    // An older EVR than the server target: building it locally
+    // files no downgrade against the target, so the build gate
+    // passes it while the standalone leaf refuses it.
+    let (_older_dir, older) = checkout_fixture_package(&client);
+    let spec_path = older.join("geectl-e2e-hello.spec");
+    let spec = fs::read_to_string(&spec_path).expect("read the checked-out spec");
+    let older_spec = spec.replace("Version:        1.0", "Version:        0.9");
+    assert_ne!(
+        older_spec, spec,
+        "the version edit did not land in the spec"
+    );
+    fs::write(&spec_path, older_spec).expect("write the older spec");
+    let err = build
+        .precommit(&older, None, 3600, false)
+        .expect_err("standalone precommit passed an older EVR");
+    assert!(
+        format!("{err}").contains("version-downgrade"),
+        "standalone precommit refuses the older EVR: {err}"
+    );
+    let gate = build_gate(
+        &build,
+        &older,
+        std::time::Instant::now() + Duration::from_secs(3600),
+    );
+    assert_gate_skips(&gate, &SUBMISSION_DELTA_RULES);
+
+    // A plain directory: no checkout record names a base, so
+    // the gate has nothing to compare against and passes the
+    // tree as it stands, naming no submission-delta skip.
+    let plain = TempDir::new();
+    fs::copy(
+        source.join("geectl-e2e-hello.spec"),
+        plain.path().join("geectl-e2e-hello.spec"),
+    )
+    .expect("copy the fixture spec into a plain directory");
+    let gate = build_gate(
+        &build,
+        plain.path(),
+        std::time::Instant::now() + Duration::from_secs(3600),
+    );
+    assert!(
+        gate.skipped
+            .iter()
+            .all(|line| !line.contains("submission-carries-entry")),
+        "plain-directory gate names a base-relative skip with no base: {:?}",
+        gate.skipped
+    );
+
+    // The build itself, on the identical checkout, sharing the
+    // gate's deadline as the CLI leaf shares one budget across
+    // the service run, the gate, and the engine. The checkout
+    // is a git working copy, so the engine's copy_sources git
+    // branch runs: `.git` sits inside the bind-mounted source
+    // dir itself.
     let mut request =
         BuildRequest::new(source, "geectl:e2e", "standard", std::env::consts::ARCH).live();
     request.privileged = shape == Shape::Privileged;
-    let record = LocalBuild::new(Some(&client), cache.path().to_path_buf())
-        .with_debug(debug)
-        .build(&request)
-        .expect("local build succeeds");
+    let record = build
+        .build_with_deadline(&request, deadline)
+        .expect("local build of the identical checkout succeeds");
     assert_eq!(record.verdict, "green");
     assert_eq!(record.exit_code, 0);
     assert_eq!(
