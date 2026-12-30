@@ -30,6 +30,11 @@
 //! its changelog entry, an older EVR, a plain directory) pin
 //! the same split against the real server base.
 //!
+//! The same test then creates a brand-new empty package in the
+//! fixture project, checks it out before any revision exists,
+//! commits the fixture spec as its first revision, and builds
+//! that checkout: the first-package shape, end to end.
+//!
 //! A second test runs the checked-in OBS `_service` service chain
 //! (recompress, cargo_vendor, cargo_audit) on a synthetic tarball:
 //! the service run makes no OBS client call, so the instance URL
@@ -38,17 +43,19 @@
 // Integration tests drive the binary and the process environment directly, outside the library env seam.
 #![allow(clippy::disallowed_methods)]
 use geectl::auth::Credentials;
+use geectl::config::Config;
 use geectl::debug::Debug;
 use geectl::error::ErrorKind;
 use geectl::http::{Timeout, UreqClient, is_loopback_url};
 use geectl::local_build::{
-    BuildRequest, LocalBuild, PrecommitRecord, ServiceRunMode, ServiceRunRecord, ServiceRunRequest,
-    selinux_enforcing,
+    BuildRecord, BuildRequest, LocalBuild, PrecommitRecord, ServiceRunMode, ServiceRunRecord,
+    ServiceRunRequest, selinux_enforcing,
 };
-use geectl::obs::{DryRun, ObsClient};
+use geectl::obs::{DevelGuardBypass, DryRun, ObsClient};
 use geectl::url::sanitize_url_for_error;
 use geectl::validators::ValidatorRegistry;
 use geectl::working_copy;
+use geectl::working_copy::ServiceSkips;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -329,6 +336,90 @@ const SUBMISSION_DELTA_RULES: [&str; 3] = [
     "version-downgrade",
 ];
 
+/// A package name unique to this run: the rootless and
+/// privileged shapes run against the same instance in sequence,
+/// so the empty package each shape creates must not be the one
+/// the other shape already committed a first revision into.
+/// Only digits and hyphens past the prefix: a valid OBS name,
+/// and a valid spec `Name:`.
+fn unique_empty_package_name() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time is after the epoch")
+        .as_nanos();
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    format!("geectl-e2e-empty-{}-{nanos}-{n}", std::process::id())
+}
+
+/// Wait until the scheduler resolves `package`'s buildinfo in
+/// the fixture repository: a package committed seconds ago is
+/// registered by the backend asynchronously, and the buildinfo
+/// read answers 404 (or an unresolved error) until the
+/// scheduler has scanned the new revision. The repository's
+/// download-on-demand payload is already resolved for the
+/// fixture package, so this waits on registration, not on a
+/// fresh metadata fetch.
+fn wait_for_buildinfo(client: &ObsClient, package: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    let mut last;
+    loop {
+        match client.buildinfo("geectl:e2e", package, "standard", std::env::consts::ARCH) {
+            Ok(info) if info.error.is_none() && !info.bdeps.is_empty() => return,
+            Ok(info) => last = format!("error: {:?}, {} deps", info.error, info.bdeps.len()),
+            Err(err) => last = format!("{err}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "buildinfo for {package} did not resolve within 600s; last: {last}"
+        );
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// Assert a green engine build of `package`: verdict, exit
+/// code, container shape, engine and image identity, the built
+/// RPMs, and the copy_sources git branch (the log's
+/// source-mtime line, which only that branch writes for a
+/// checkout carrying no `_scmsync.obsinfo`).
+fn assert_green_build(record: &BuildRecord, package: &str, privileged: bool) {
+    assert_eq!(record.verdict, "green");
+    assert_eq!(record.exit_code, 0);
+    assert_eq!(
+        record.privileged, privileged,
+        "build record shape does not match the requested shape"
+    );
+    assert!(
+        record.engine_version.is_some(),
+        "engine answered no version; log: {}",
+        record.log_path.display()
+    );
+    assert!(
+        record.image_digest.is_some(),
+        "podman answered no image digest; log: {}",
+        record.log_path.display()
+    );
+    assert!(
+        !record.rpms.is_empty(),
+        "build record carries no RPMs; log: {}",
+        record.log_path.display()
+    );
+    for rpm in &record.rpms {
+        assert!(rpm.is_file(), "built RPM missing: {}", rpm.display());
+        assert!(
+            rpm.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(package)),
+            "unexpected RPM built: {}",
+            rpm.display()
+        );
+    }
+    let log = fs::read_to_string(&record.log_path).expect("read the build log");
+    assert!(
+        log.contains("setting source mtime to"),
+        "the build log carries no source-mtime line: copy_sources did not take the git branch; log: {}",
+        record.log_path.display()
+    );
+}
+
 #[test]
 fn real_podman_build_of_fixture_package_succeeds() {
     if !enabled() {
@@ -484,53 +575,118 @@ fn real_podman_build_of_fixture_package_succeeds() {
     // is a git working copy, so the engine's copy_sources git
     // branch runs: `.git` sits inside the bind-mounted source
     // dir itself.
-    let mut request =
-        BuildRequest::new(source, "geectl:e2e", "standard", std::env::consts::ARCH).live();
+    let mut request = BuildRequest::new(
+        source.clone(),
+        "geectl:e2e",
+        "standard",
+        std::env::consts::ARCH,
+    )
+    .live();
     request.privileged = shape == Shape::Privileged;
     let record = build
         .build_with_deadline(&request, deadline)
         .expect("local build of the identical checkout succeeds");
-    assert_eq!(record.verdict, "green");
-    assert_eq!(record.exit_code, 0);
-    assert_eq!(
-        record.privileged, request.privileged,
-        "build record shape does not match the requested shape"
-    );
+    assert_green_build(&record, "geectl-e2e-hello", request.privileged);
+
+    // The empty-package shape: a brand-new package in the
+    // fixture project has no revision yet, so checkout succeeds
+    // as an empty working copy on the empty OBS base, the first
+    // spec commits as revision 1, and that checkout builds.
+    // The spec is the fixture spec under the new package's
+    // name, so the build is the same ordinary shape as above.
+    let package = unique_empty_package_name();
+    client
+        .create_package(
+            "geectl:e2e",
+            &package,
+            "geectl local-build e2e empty package",
+            "Created by the local-build e2e test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create the empty package");
+    let empty_dir = TempDir::new();
+    let mut wc = working_copy::checkout(
+        &client,
+        "geectl:e2e",
+        &package,
+        None,
+        empty_dir.path(),
+        None,
+        &DryRun::new(false),
+    )
+    .expect("checkout the empty package")
+    .expect("checkout is live, not a dry run");
+    assert_eq!(wc.backend, working_copy::Backend::Obs);
     assert!(
-        record.engine_version.is_some(),
-        "engine answered no version; log: {}",
-        record.log_path.display()
+        matches!(&wc.base, working_copy::Base::Obs { rev, srcmd5 } if rev.is_empty() && srcmd5.is_empty()),
+        "the empty package stands on the empty OBS base: {:?}",
+        wc.base
     );
+    assert_eq!(wc.base.as_obs(), None, "the empty base carries no revision");
     assert!(
-        record.image_digest.is_some(),
-        "podman answered no image digest; log: {}",
-        record.log_path.display()
+        working_copy::status(&wc)
+            .expect("status the empty checkout")
+            .is_empty(),
+        "the empty checkout is clean"
     );
+    let spec_name = format!("{package}.spec");
     assert!(
-        !record.rpms.is_empty(),
-        "build record carries no RPMs; log: {}",
-        record.log_path.display()
+        !wc.root.join(&spec_name).exists(),
+        "the empty checkout already carries a spec"
     );
-    for rpm in &record.rpms {
-        assert!(rpm.is_file(), "built RPM missing: {}", rpm.display());
-        assert!(
-            rpm.file_name()
-                .is_some_and(|name| name.to_string_lossy().contains("geectl-e2e-hello")),
-            "unexpected RPM built: {}",
-            rpm.display()
-        );
-    }
-    // The git branch ran: copy_sources sets the source mtime from
-    // `git log` only on that branch (the fixture carries no
-    // `_scmsync.obsinfo`, the only other source of the timestamp),
-    // so the log line proves the branch ran rather than the plain
-    // copy.
-    let log = fs::read_to_string(&record.log_path).expect("read the build log");
+    let fixture_spec =
+        fs::read_to_string(source.join("geectl-e2e-hello.spec")).expect("read the fixture spec");
+    let spec = fixture_spec.replace("geectl-e2e-hello", &package);
+    assert_ne!(spec, fixture_spec, "the spec rename did not land");
+    fs::write(wc.root.join(&spec_name), &spec).expect("write the first spec");
+    working_copy::add(&wc, std::slice::from_ref(&spec_name), &DryRun::new(false))
+        .expect("stage the first spec");
+    let report = working_copy::commit(
+        &mut wc,
+        Some(&client),
+        &base,
+        &Config::default(),
+        "Initial commit",
+        ServiceSkips::none(),
+        true,
+        false,
+        None,
+        &DryRun::new(false),
+        DevelGuardBypass::Enforce,
+    )
+    .expect("commit the first spec")
+    .expect("commit is live, not a dry run");
     assert!(
-        log.contains("setting source mtime to"),
-        "the build log carries no source-mtime line: copy_sources did not take the git branch; log: {}",
-        record.log_path.display()
+        matches!(&report.landed, working_copy::Base::Obs { rev, .. } if rev == "1"),
+        "the first commit lands as revision 1: {:?}",
+        report.landed
     );
+    assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("1"));
+    assert!(
+        working_copy::status(&wc)
+            .expect("status after the first commit")
+            .is_empty(),
+        "the working copy is clean after the first commit"
+    );
+    // The committed checkout is identical to the server, so the
+    // build gate passes it naming the submission-delta rules as
+    // skipped, exactly as for the fixture package.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+    let gate = build_gate(&build, &wc.root, deadline);
+    assert_gate_skips(&gate, &SUBMISSION_DELTA_RULES);
+    wait_for_buildinfo(&client, &package);
+    let mut request = BuildRequest::new(
+        wc.root.clone(),
+        "geectl:e2e",
+        "standard",
+        std::env::consts::ARCH,
+    )
+    .live();
+    request.privileged = shape == Shape::Privileged;
+    let record = build
+        .build_with_deadline(&request, deadline)
+        .expect("local build of the first-revision checkout succeeds");
+    assert_green_build(&record, &package, request.privileged);
 }
 
 /// The checked-in OBS `_service` service chain runs for real:
