@@ -1,0 +1,36 @@
+name: yank
+
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: Space-separated versions to yank for all three crates
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  yank:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Yank versions
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          VERSIONS: ${{ inputs.versions }}
+        run: |
+          for crate in opensuse-spec-model opensuse-source-validator geectl; do
+            for version in $VERSIONS; do
+              yanked=$(curl -sf -H "User-Agent: geectl-yank" "https://crates.io/api/v1/crates/$crate/$version" | python3 -c "import json,sys; print(json.load(sys.stdin)['version']['yanked'])")
+              if [ "$yanked" = "True" ]; then
+                echo "$crate $version already yanked"
+              else
+                cargo yank --version "$version" "$crate"
+              fi
+            done
+          done
