@@ -63,6 +63,7 @@
 //! `!foo` and `-foo` parse as rich nodes only, and a
 //! leading `-` is never a capability name.
 
+use crate::document::parse_macro_construct_with_budget;
 use crate::version::Evr;
 use std::fmt;
 
@@ -591,10 +592,12 @@ enum Token<'a> {
 /// expressions: RPM lists are comma- or
 /// whitespace-separated (`a, b >= 1.0`, `a b`), a version
 /// bound belongs to the dep before it, a parenthesised
-/// boolean dep and a macro body stay whole (a comma or
-/// space inside either never splits), and an
-/// unparenthesised boolean keyword joins its sides into
-/// the one expression it spells. An empty comma segment
+/// boolean dep and a macro span stay whole (a comma or
+/// space inside either never splits, the `%[...]`
+/// expression form included), and an unparenthesised
+/// boolean keyword or a top-level `|`, spaced or
+/// attached to either side, joins its sides into the
+/// one expression it spells. An empty comma segment
 /// stays as an empty expression, never skipped: the list
 /// as written is malformed there, and skipping it would
 /// read the list as well-formed. A trailing comment names
@@ -626,7 +629,20 @@ pub fn split_dependency_list(value: &str) -> Vec<String> {
     let mut segments: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut depth = 0usize;
-    for ch in value.chars() {
+    let mut at = 0usize;
+    // One quote-simulation budget over every construct
+    // in the value, as a whole-line scan sizes it: a
+    // quoted closer in each otherwise resets the budget
+    // per construct and rescans the remaining suffix,
+    // quadratic on a quoted-closer chain.
+    let mut budget = value.len().saturating_mul(8).saturating_add(4096);
+    while at < value.len() {
+        if let Some(end) = macro_span_end(value, at, &mut budget) {
+            current.push_str(&value[at..end]);
+            at = end;
+            continue;
+        }
+        let ch = value[at..].chars().next().expect("char boundary");
         match ch {
             '(' | '{' => {
                 depth += 1;
@@ -639,6 +655,7 @@ pub fn split_dependency_list(value: &str) -> Vec<String> {
             ',' if depth == 0 => segments.push(std::mem::take(&mut current)),
             _ => current.push(ch),
         }
+        at += ch.len_utf8();
     }
     segments.push(current);
     // Phase two: within a segment, group whitespace tokens
@@ -656,7 +673,15 @@ pub fn split_dependency_list(value: &str) -> Vec<String> {
         let mut tokens: Vec<String> = Vec::new();
         let mut token = String::new();
         let mut depth = 0usize;
-        for ch in segment.chars() {
+        let mut at = 0usize;
+        let mut budget = segment.len().saturating_mul(8).saturating_add(4096);
+        while at < segment.len() {
+            if let Some(end) = macro_span_end(&segment, at, &mut budget) {
+                token.push_str(&segment[at..end]);
+                at = end;
+                continue;
+            }
+            let ch = segment[at..].chars().next().expect("char boundary");
             match ch {
                 '(' | '{' => {
                     depth += 1;
@@ -673,6 +698,7 @@ pub fn split_dependency_list(value: &str) -> Vec<String> {
                 }
                 _ => token.push(ch),
             }
+            at += ch.len_utf8();
         }
         if !token.is_empty() {
             tokens.push(token);
@@ -684,6 +710,12 @@ pub fn split_dependency_list(value: &str) -> Vec<String> {
                 || is_version_operator(&token)
                 || token_starts_with_operator(&token)
                 || expression_ends_with_operator(&expression)
+                // A top-level pipe attached to either side
+                // (`a| b`, `a |b`) is the same operator
+                // token the rich grammar tokenises, so it
+                // joins its sides like the spaced form.
+                || token.starts_with('|')
+                || expression.ends_with('|')
                 || matches!(
                     token.as_str(),
                     "|" | "and" | "or" | "with" | "without" | "if" | "else" | "unless" | "not"
@@ -719,6 +751,33 @@ pub fn split_dependency_list(value: &str) -> Vec<String> {
         }
     }
     expressions
+}
+
+/// The end of the macro construct at byte offset `at`,
+/// when one stands there: the whole span is macro text,
+/// so a comma or space inside it (the `%[...]`
+/// expression form above all, whose brackets neither
+/// splitting pass tracks) is never a list separator.
+/// A backslash-escaped `\%` opens no construct, and a
+/// `%` forming no construct (`%1`, a trailing `%`)
+/// spans nothing; both read as ordinary text. The
+/// two-byte `%%` and `%-` forms span their pair, which
+/// carries no separator either way. `budget` is the
+/// caller's shared quote-simulation budget over the
+/// whole walk, so adjacent constructs stay linear; a
+/// span the budget cannot cover reads longer, swallowing
+/// separators into one unjudged entry, never splitting
+/// inside a span.
+fn macro_span_end(text: &str, at: usize, budget: &mut usize) -> Option<usize> {
+    if text.as_bytes().get(at) != Some(&b'%') {
+        return None;
+    }
+    let escapes = text[..at].bytes().rev().take_while(|b| *b == b'\\').count();
+    if escapes % 2 == 1 {
+        return None;
+    }
+    let construct = parse_macro_construct_with_budget(text, at, budget)?;
+    (construct.span.end > at + 1).then_some(construct.span.end)
 }
 
 /// A version comparison operator token, the old SUSE
@@ -1650,6 +1709,62 @@ mod tests {
         // list as written is malformed there.
         assert_eq!(split_dependency_list("a,,b"), ["a", "", "b"]);
         assert_eq!(split_dependency_list(","), ["", ""]);
+    }
+
+    #[test]
+    fn split_dependency_list_keeps_macro_span_and_attached_pipe_whole() {
+        // An RPM expression bound is one macro span: the
+        // spaces (and any comma) inside `%[...]` are the
+        // expression's, never list separators, in either
+        // splitting pass.
+        assert_eq!(
+            split_dependency_list("foo >= %[%{major} + 1]"),
+            ["foo >= %[%{major} + 1]"]
+        );
+        assert_eq!(
+            split_dependency_list("foo >= %[1, 2], bar"),
+            ["foo >= %[1, 2]", "bar"]
+        );
+        // A top-level pipe attached to either side joins
+        // the alternatives into the one expression
+        // `parse_tagged` reads as an `Or`.
+        for value in ["a| b", "a |b", "a|b", "a | b"] {
+            assert_eq!(split_dependency_list(value), [value], "{value:?}");
+        }
+        // Siblings: the other macro forms and a bound on
+        // either side of the pipe stay whole too, and a
+        // following dep still splits off.
+        assert_eq!(
+            split_dependency_list("foo >= %(echo 1, 2), bar"),
+            ["foo >= %(echo 1, 2)", "bar"]
+        );
+        assert_eq!(split_dependency_list("a >= 1| b, c"), ["a >= 1| b", "c"]);
+        assert_eq!(split_dependency_list("a |b >= 1 c"), ["a |b >= 1", "c"]);
+        // An escaped percent opens no macro span; an
+        // even backslash run leaves the span standing.
+        assert_eq!(
+            split_dependency_list(r"\%[1, 2], bar"),
+            [r"\%[1", "2]", "bar"]
+        );
+        assert_eq!(
+            split_dependency_list(r"\\%[1, 2], bar"),
+            [r"\\%[1, 2]", "bar"]
+        );
+        // Adjacent quoted-closer constructs under the
+        // shared budget: the walk stays linear instead
+        // of rescanning the quote-bearing suffix per
+        // construct.
+        let value = "%{?x:\"}\"}".repeat(32_000);
+        let started = std::time::Instant::now();
+        assert_eq!(split_dependency_list(&value), [value.as_str()]);
+        #[cfg(not(debug_assertions))]
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "quoted-closer split took {:?}",
+            started.elapsed()
+        );
+        #[cfg(debug_assertions)]
+        let _ = started;
     }
 
     #[test]

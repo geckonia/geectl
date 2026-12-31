@@ -613,10 +613,12 @@ pub fn parse_spec(text: &str) -> SpecInfo {
 /// and record each typed: RPM lists are comma- or
 /// whitespace-separated (`a, b >= 1.0`, `a b`), a version
 /// bound belongs to the dep before it, a parenthesised
-/// boolean dep and a macro body stay whole (a comma or
-/// space inside either never splits), and an
-/// unparenthesised boolean keyword joins its sides into
-/// the one expression it spells. An empty comma segment
+/// boolean dep and a macro span stay whole (a comma or
+/// space inside either never splits, the `%[...]`
+/// expression form included), and an unparenthesised
+/// boolean keyword or a top-level `|`, spaced or
+/// attached to either side, joins its sides into the
+/// one expression it spells. An empty comma segment
 /// records as an unjudged empty entry, never skipped: the
 /// list as written is malformed there, and skipping it
 /// would read the list as well-formed.
@@ -5744,6 +5746,27 @@ mod tests {
         let texts: Vec<&str> = info.conflicts.iter().map(|d| d.text.as_str()).collect();
         assert_eq!(texts, ["a", "", "b>=1", "c >=2", "d>= 3"]);
         assert!(info.conflicts[1].dependency.is_none());
+        // A pipe attached to either side is one `Or`
+        // entry through the tag parser, never a detached
+        // standalone side; an expression-macro bound
+        // stays one recorded entry.
+        for value in ["a| b", "a |b"] {
+            let info = parse_spec(&format!("Name: foo\nConflicts: {value}\n"));
+            assert_eq!(info.conflicts.len(), 1, "{value:?}");
+            assert_eq!(info.conflicts[0].text, value);
+            assert_eq!(
+                info.conflicts[0]
+                    .dependency
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .as_deref(),
+                Some("(a or b)"),
+                "{value:?}"
+            );
+        }
+        let info = parse_spec("Name: foo\nConflicts: foo >= %[%{major} + 1]\n");
+        assert_eq!(info.conflicts.len(), 1);
+        assert_eq!(info.conflicts[0].text, "foo >= %[%{major} + 1]");
     }
 
     #[test]
