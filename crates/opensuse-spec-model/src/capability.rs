@@ -13,7 +13,19 @@
 //! capabilities: `and`/`or`/`with` chains, a single
 //! `without`, and a single `if`/`unless` with an optional
 //! `else`, one operator kind per parenthesised level,
-//! nesting through explicit parentheses. The tree is
+//! nesting through explicit parentheses. The old SUSE
+//! build-dependency spellings record in the same tree, in
+//! boolean operations as well as plain dependencies:
+//! `=>`/`=<` bounds convert to the typed `>=`/`<=`
+//! comparison, `a | b` alternatives (parenthesised or
+//! not) convert to an `or` chain, `!foo` converts to a
+//! `not` node, and `-foo` converts to a depreferred
+//! node - the prjconf `Prefer: -foo` ranking spelling,
+//! kept distinct from negation because a consumer ranks
+//! it, never excludes by it. Rendering is canonical
+//! (`>=`, `or`, `(not foo)`, `-foo`), so the typed tree
+//! is the conversion, never a token-filtered text. The
+//! tree is
 //! literal grammar only: which shapes a consumer judges,
 //! resolves, or refuses as unmodelled is consumer policy,
 //! read off the tree - a consumer that judges only some
@@ -22,10 +34,13 @@
 //!
 //! Parsing fails closed. A name outside the recorded
 //! capability charset, a malformed EVR, a mixed-operator
-//! level, an unparenthesised boolean, a stock prjconf
-//! operator spelling (`=>`, `=<`) in recorded dependency
-//! text, or nesting past the depth bound is unparsable,
-//! never widened into a judged capability.
+//! level, an unparenthesised boolean other than the old
+//! `|` alternatives, a dangling `|`/`!`/`-`, or nesting
+//! past the depth bound is unparsable, never widened
+//! into a judged capability. A plain [`Capability`]
+//! carries none of the old spellings but the bounds:
+//! `!foo` and `-foo` parse as rich nodes only, and a
+//! leading `-` is never a capability name.
 
 use crate::version::Evr;
 use std::fmt;
@@ -64,9 +79,9 @@ impl CapabilityOp {
     fn parse(text: &str) -> Option<Self> {
         match text {
             "<" => Some(Self::Less),
-            "<=" => Some(Self::LessEq),
+            "<=" | "=<" => Some(Self::LessEq),
             "=" => Some(Self::Equal),
-            ">=" => Some(Self::GreaterEq),
+            ">=" | "=>" => Some(Self::GreaterEq),
             ">" => Some(Self::Greater),
             _ => None,
         }
@@ -163,6 +178,14 @@ pub enum RichDependency {
     With(Vec<RichDependency>),
     /// `(a without b)`: `a` required, `b` excluded.
     Without(Box<RichDependency>, Box<RichDependency>),
+    /// `!foo`, `!(a or b)`, or `(not foo)`: the operand
+    /// excluded. The old prjconf removal spelling, typed
+    /// as negation for a consumer to judge.
+    Not(Box<RichDependency>),
+    /// `-foo`: the depreferred spelling. A ranking hint
+    /// over the plain capability leaf, never negation;
+    /// which list it ranks in is consumer policy.
+    Depreferred(Box<Capability>),
     /// `(required if trigger [else fallback])`.
     If {
         /// The capability required when the trigger fires.
@@ -195,12 +218,24 @@ impl RichDependency {
     /// is unparsable: an empty text, a malformed plain
     /// capability, a mixed-operator level, a second
     /// `without`/`if`/`unless`/`else` at one level, an
-    /// unparenthesised boolean, trailing text, or
-    /// nesting past the depth bound.
+    /// unparenthesised boolean other than `|` alternatives,
+    /// trailing text, or nesting past the depth bound.
     pub fn parse(text: &str) -> Option<Self> {
         let tokens = tokenize(text);
         let mut parser = Parser { tokens, pos: 0 };
-        let dependency = parser.operand(0)?;
+        let first = parser.operand(0)?;
+        // The old alternative spelling needs no
+        // parentheses: `a | b | c` is one `or` chain.
+        let dependency = if parser.peek() == Some(Token::Pipe) {
+            let mut sides = vec![first];
+            while parser.peek() == Some(Token::Pipe) {
+                parser.pos += 1;
+                sides.push(parser.operand(0)?);
+            }
+            RichDependency::Or(sides)
+        } else {
+            first
+        };
         if parser.pos != parser.tokens.len() {
             return None;
         }
@@ -225,6 +260,8 @@ impl RichDependency {
                     collect(left, out);
                     collect(right, out);
                 }
+                RichDependency::Not(inner) => collect(inner, out),
+                RichDependency::Depreferred(cap) => out.push(cap),
                 RichDependency::If {
                     required,
                     trigger,
@@ -282,6 +319,8 @@ impl fmt::Display for RichDependency {
             Self::Or(sides) => chain(f, sides, "or"),
             Self::With(sides) => chain(f, sides, "with"),
             Self::Without(left, right) => write!(f, "({left} without {right})"),
+            Self::Not(inner) => write!(f, "(not {inner})"),
+            Self::Depreferred(cap) => write!(f, "-{cap}"),
             Self::If {
                 required,
                 trigger,
@@ -312,6 +351,8 @@ impl fmt::Display for RichDependency {
 enum Token<'a> {
     Open,
     Close,
+    Pipe,
+    Bang,
     Word(&'a str),
 }
 
@@ -332,6 +373,11 @@ fn tokenize(text: &str) -> Vec<Token<'_>> {
         match c {
             '(' => tokens.push(Token::Open),
             ')' => tokens.push(Token::Close),
+            '|' => tokens.push(Token::Pipe),
+            // `!(...)` negates a group; a `!` before a word
+            // stays in the word, where the operand grammar
+            // judges `!foo` against `!=` and `!!foo`.
+            '!' if text[start + 1..].starts_with('(') => tokens.push(Token::Bang),
             _ => {
                 let mut depth = 0i32;
                 let mut end = text.len();
@@ -341,6 +387,13 @@ fn tokenize(text: &str) -> Vec<Token<'_>> {
                         break;
                     }
                     match c {
+                        '|' if depth == 0 => {
+                            end = at;
+                            tokens.push(Token::Word(&text[start..end]));
+                            tokens.push(Token::Pipe);
+                            end = usize::MAX;
+                            break;
+                        }
                         '(' => depth += 1,
                         ')' if depth == 0 => {
                             end = at;
@@ -386,8 +439,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// One operand: a parenthesised level or a plain
-    /// capability with an optional bound.
+    /// One operand: a parenthesised level, a negated or
+    /// depreferred old spelling, or a plain capability
+    /// with an optional bound.
     fn operand(&mut self, depth: usize) -> Option<RichDependency> {
         if depth > MAX_DEPTH {
             return None;
@@ -402,28 +456,51 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Some(dependency)
             }
-            Token::Word(name) => {
+            Token::Bang => {
                 self.pos += 1;
-                let (op, evr) = match self.peek() {
-                    Some(Token::Word(word)) if CapabilityOp::parse(word).is_some() => {
-                        self.pos += 1;
-                        (CapabilityOp::parse(word), Some(self.word()?))
-                    }
-                    // An operator-shaped word that is no
-                    // recorded operator (`=>`, `=<`, `!=`)
-                    // is malformed text, never a name or a
-                    // keyword the level could read past.
-                    Some(Token::Word(word)) if word.starts_with(['<', '>', '=', '!']) => {
-                        return None;
-                    }
-                    _ => (None, None),
-                };
-                Some(RichDependency::Capability(Capability::from_parts(
-                    name, op, evr,
-                )?))
+                Some(RichDependency::Not(Box::new(self.operand(depth)?)))
             }
-            Token::Close => None,
+            Token::Word(word) => {
+                self.pos += 1;
+                // The old spellings carry their prefix in
+                // the word: `!foo` negates the leaf, `-foo`
+                // deprecates it in ranking. A doubled or
+                // dangling prefix names no capability and
+                // refuses through the name grammar.
+                if let Some(name) = word.strip_prefix('!') {
+                    let leaf = self.capability(name)?;
+                    return Some(RichDependency::Not(Box::new(RichDependency::Capability(
+                        leaf,
+                    ))));
+                }
+                if let Some(name) = word.strip_prefix('-') {
+                    let leaf = self.capability(name)?;
+                    return Some(RichDependency::Depreferred(Box::new(leaf)));
+                }
+                Some(RichDependency::Capability(self.capability(word)?))
+            }
+            _ => None,
         }
+    }
+
+    /// One plain capability leaf under `name`, consuming
+    /// an optional bound. An operator-shaped word that is
+    /// no recorded operator (`!=`, `<>`) is malformed
+    /// text, never a name or a keyword the level could
+    /// read past; the old `=>`/`=<` bounds are recorded
+    /// operators and convert in [`CapabilityOp::parse`].
+    fn capability(&mut self, name: &str) -> Option<Capability> {
+        let (op, evr) = match self.peek() {
+            Some(Token::Word(word)) if CapabilityOp::parse(word).is_some() => {
+                self.pos += 1;
+                (CapabilityOp::parse(word), Some(self.word()?))
+            }
+            Some(Token::Word(word)) if word.starts_with(['<', '>', '=', '!']) => {
+                return None;
+            }
+            _ => (None, None),
+        };
+        Capability::from_parts(name, op, evr)
     }
 
     /// One parenthesised level: a single operand, a
@@ -433,13 +510,32 @@ impl<'a> Parser<'a> {
     /// left unconsumed, so the caller's close check
     /// refuses the whole text.
     fn level(&mut self, depth: usize) -> Option<RichDependency> {
+        // `(not foo)` is the canonical rendering of the
+        // `!foo` spelling, so it reads back as the same
+        // node; an unparenthesised `not` never reaches a
+        // level and refuses as a name.
+        if self.peek() == Some(Token::Word("not")) {
+            self.pos += 1;
+            return Some(RichDependency::Not(Box::new(self.operand(depth)?)));
+        }
         let first = self.operand(depth)?;
+        // `(a | b)` and `(a or b | c)` are one `or` chain:
+        // the old alternative spelling and the keyword
+        // name the same operator kind at this level.
+        if matches!(self.peek(), Some(Token::Pipe) | Some(Token::Word("or"))) {
+            let mut sides = vec![first];
+            while matches!(self.peek(), Some(Token::Pipe) | Some(Token::Word("or"))) {
+                self.pos += 1;
+                sides.push(self.operand(depth)?);
+            }
+            return Some(RichDependency::Or(sides));
+        }
         let keyword = match self.peek() {
             Some(Token::Word(word)) => word,
             _ => return Some(RichDependency::Group(Box::new(first))),
         };
         match keyword {
-            "and" | "or" | "with" => {
+            "and" | "with" => {
                 let mut sides = vec![first];
                 while self.peek() == Some(Token::Word(keyword)) {
                     self.pos += 1;
@@ -447,7 +543,6 @@ impl<'a> Parser<'a> {
                 }
                 Some(match keyword {
                     "and" => RichDependency::And(sides),
-                    "or" => RichDependency::Or(sides),
                     _ => RichDependency::With(sides),
                 })
             }
@@ -534,7 +629,11 @@ fn valid_capability_name(name: &str) -> bool {
     /// alphanumeric - a punctuation-only base (`-`, `..`,
     /// `-(foo)`) names no recorded capability.
     fn valid_base(base: &str) -> bool {
+        // A leading `-` is the depreferred spelling, never
+        // a name: `-foo` records as a rich node, and a
+        // plain capability carrying it is unparsable.
         !base.is_empty()
+            && !base.starts_with('-')
             && base.chars().all(charset)
             && base.chars().any(|c| c.is_ascii_alphanumeric())
     }
@@ -766,6 +865,12 @@ fn valid_capability_path(path: &str) -> bool {
         && !path.ends_with('/')
         && !path.split('/').any(|part| part == ".." || part == ".")
         && !path.contains("//")
+        // A `|` in a path is the old alternative
+        // spelling, never part of a file capability:
+        // the rich grammar splits it into an `or` chain,
+        // so a plain parse carrying it would name a leaf
+        // nothing provides.
+        && !path.contains('|')
         && !path.chars().any(|c| c.is_control())
 }
 
@@ -835,6 +940,8 @@ mod tests {
             ("foo <= 1", CapabilityOp::LessEq),
             ("foo = 1", CapabilityOp::Equal),
             ("foo > 1", CapabilityOp::Greater),
+            ("foo => 1", CapabilityOp::GreaterEq),
+            ("foo =< 1", CapabilityOp::LessEq),
         ] {
             assert_eq!(Capability::parse(text).expect(text).op, Some(op));
         }
@@ -871,9 +978,12 @@ mod tests {
             "foo >= 1.0-1-2",
             "foo >= .1",
             "foo >= 1.0-",
-            "foo => 1.0",
-            "foo =< 1.0",
             "foo != 1.0",
+            "!foo",
+            "-foo",
+            "foo | bar",
+            "/usr/bin/foo|/usr/bin/bar",
+            "bash:/usr/bin/foo|/usr/bin/bar",
             "foo>=1.0",
             "pkgconfig(",
             "pkgconfig(foo",
@@ -1002,6 +1112,109 @@ mod tests {
     }
 
     #[test]
+    fn old_suse_spellings_convert_typed() {
+        // Bounds convert to the typed comparison and
+        // render canonical, plain and inside boolean
+        // operations alike.
+        for (text, canonical) in [
+            ("foo => 1.0", "foo >= 1.0"),
+            ("foo =< 1.0", "foo <= 1.0"),
+            ("(foo => 1 or bar =< 2)", "(foo >= 1 or bar <= 2)"),
+            ("((a => 1) and (b =< 2))", "((a >= 1) and (b <= 2))"),
+        ] {
+            let parsed = RichDependency::parse(text).expect(text);
+            assert_eq!(parsed.to_string(), canonical, "{text:?}");
+            assert_eq!(RichDependency::parse(canonical), Some(parsed));
+        }
+        // Alternatives convert to one `or` chain,
+        // parenthesised, bare, spaced, or tight, mixed
+        // with the keyword at one level.
+        for text in ["a | b", "a|b", "(a | b)"] {
+            assert_eq!(
+                RichDependency::parse(text),
+                Some(RichDependency::Or(vec![cap("a"), cap("b")])),
+                "{text:?}"
+            );
+        }
+        for text in ["(a or b | c)", "(a | b or c)"] {
+            assert_eq!(
+                RichDependency::parse(text),
+                Some(RichDependency::Or(vec![cap("a"), cap("b"), cap("c")])),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            RichDependency::parse("foo => 1 | bar =< 2 | baz"),
+            Some(RichDependency::Or(vec![
+                bound("foo", CapabilityOp::GreaterEq, "1"),
+                bound("bar", CapabilityOp::LessEq, "2"),
+                cap("baz"),
+            ]))
+        );
+        // `!foo` is negation, `-foo` is depreferred
+        // ranking; the two never convert into each other,
+        // and both record inside boolean operations.
+        assert_eq!(
+            RichDependency::parse("!foo"),
+            Some(RichDependency::Not(Box::new(cap("foo"))))
+        );
+        assert_eq!(
+            RichDependency::parse("(not foo)"),
+            RichDependency::parse("!foo")
+        );
+        assert_eq!(
+            RichDependency::parse("!(a or b)"),
+            Some(RichDependency::Not(Box::new(RichDependency::Or(vec![
+                cap("a"),
+                cap("b")
+            ]))))
+        );
+        assert_eq!(
+            RichDependency::parse("-foo"),
+            Some(RichDependency::Depreferred(Box::new(Capability {
+                name: "foo".to_string(),
+                op: None,
+                evr: None,
+            })))
+        );
+        assert_eq!(
+            RichDependency::parse("((a and !b) or -c)"),
+            Some(RichDependency::Or(vec![
+                RichDependency::And(vec![cap("a"), RichDependency::Not(Box::new(cap("b"))),]),
+                RichDependency::Depreferred(Box::new(Capability {
+                    name: "c".to_string(),
+                    op: None,
+                    evr: None,
+                })),
+            ]))
+        );
+        assert_eq!(
+            RichDependency::parse("!foo >= 1"),
+            Some(RichDependency::Not(Box::new(bound(
+                "foo",
+                CapabilityOp::GreaterEq,
+                "1"
+            ))))
+        );
+        // Canonical rendering round-trips every node.
+        for (text, canonical) in [
+            ("!foo", "(not foo)"),
+            ("!(a or b)", "(not (a or b))"),
+            ("-foo", "-foo"),
+            ("a | b", "(a or b)"),
+            ("(!foo | -bar)", "((not foo) or -bar)"),
+        ] {
+            let parsed = RichDependency::parse(text).expect(text);
+            assert_eq!(parsed.to_string(), canonical, "{text:?}");
+            assert_eq!(RichDependency::parse(canonical), Some(parsed));
+        }
+        // The walk names negated and depreferred leaves.
+        let parsed = RichDependency::parse("(!a | -b)").expect("walk");
+        let names: Vec<&str> = parsed.capabilities().map(|cap| cap.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
     fn malformed_rich_shapes_refuse() {
         for text in [
             "()",
@@ -1018,13 +1231,29 @@ mod tests {
             "(a if b else c else d)",
             "(a else b)",
             "(a not b)",
-            "(not a)",
             "(a b)",
             "(a or b) c",
             "(a or b))",
             "((a or b)",
-            "(a => 1 or b)",
             "(a != 1 or b)",
+            "a |",
+            "| a",
+            "a || b",
+            "(a |)",
+            "(| a)",
+            "(a | b and c)",
+            "(a and b | c)",
+            "!",
+            "-",
+            "! foo",
+            "- foo",
+            "!!foo",
+            "--foo",
+            "!(a",
+            "(not)",
+            "(not a b)",
+            "not a",
+            "a | b and c",
             "(a >= or b)",
             "(a >= 1.0-1-2 or b)",
             "(oth/er or b)",
@@ -1061,6 +1290,18 @@ mod tests {
         ] {
             assert_eq!(Capability::parse(&capability.to_string()), None);
             assert_ne!(capability.to_string(), "foo");
+        }
+        // A hand-built name carrying an old spelling
+        // renders that spelling's text, which reparses
+        // as the rich node, never as the plain leaf.
+        for name in ["a|b", "!foo", "-foo"] {
+            let capability = Capability {
+                name: name.to_string(),
+                op: None,
+                evr: None,
+            };
+            assert_eq!(Capability::parse(&capability.to_string()), None);
+            assert!(RichDependency::parse(&capability.to_string()).is_some());
         }
         // A chain under two sides never renders as a group
         // or an empty level that reparses as another tree.
