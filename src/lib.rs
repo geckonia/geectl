@@ -179,6 +179,7 @@ pub mod buildcrab;
 pub mod capability {
     pub use opensuse_source_validator::capability::{
         Capability, CapabilityOp, DependencyTag, NamespaceKind, RichDependency,
+        split_dependency_list,
     };
 }
 pub mod changelog;

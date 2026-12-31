@@ -625,7 +625,7 @@ fn recorded_dependencies(
     value: &str,
     conditional: bool,
 ) -> Vec<SpecDependency> {
-    split_dep_expressions(value)
+    crate::capability::split_dependency_list(value)
         .into_iter()
         .map(|text| SpecDependency {
             dependency: RichDependency::parse_tagged(tag, &text),
@@ -635,132 +635,6 @@ fn recorded_dependencies(
         .collect()
 }
 
-fn split_dep_expressions(value: &str) -> Vec<String> {
-    // Phase one: split on top-level commas, tracking paren
-    // and brace depth so a comma inside a boolean dep, a
-    // namespace spelling (`modalias(of:N*T*Cqcom,msm8996*)`),
-    // or a macro body (`%{?foo:bar, baz}`) never splits.
-    let mut segments: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0usize;
-    for ch in value.chars() {
-        match ch {
-            '(' | '{' => {
-                depth += 1;
-                current.push(ch);
-            }
-            ')' | '}' => {
-                depth = depth.saturating_sub(1);
-                current.push(ch);
-            }
-            ',' if depth == 0 => segments.push(std::mem::take(&mut current)),
-            _ => current.push(ch),
-        }
-    }
-    segments.push(current);
-    // Phase two: within a segment, group whitespace tokens
-    // into expressions. A version operator and its EVR
-    // belong to the dep before them, glued or spaced; a
-    // boolean keyword, `|`, or a leading `!`/`-` joins the
-    // sides it operates on; parenthesised and macro tokens
-    // stay whole.
-    let mut expressions: Vec<String> = Vec::new();
-    for segment in segments {
-        if segment.trim().is_empty() {
-            expressions.push(String::new());
-            continue;
-        }
-        let mut tokens: Vec<String> = Vec::new();
-        let mut token = String::new();
-        let mut depth = 0usize;
-        for ch in segment.chars() {
-            match ch {
-                '(' | '{' => {
-                    depth += 1;
-                    token.push(ch);
-                }
-                ')' | '}' => {
-                    depth = depth.saturating_sub(1);
-                    token.push(ch);
-                }
-                _ if ch.is_whitespace() && depth == 0 => {
-                    if !token.is_empty() {
-                        tokens.push(std::mem::take(&mut token));
-                    }
-                }
-                _ => token.push(ch),
-            }
-        }
-        if !token.is_empty() {
-            tokens.push(token);
-        }
-        let mut expression = String::new();
-        let mut join_next = false;
-        for token in tokens {
-            let joins = join_next
-                || is_version_operator(&token)
-                || token_starts_with_operator(&token)
-                || expression_ends_with_operator(&expression)
-                || matches!(
-                    token.as_str(),
-                    "|" | "and" | "or" | "with" | "without" | "if" | "else" | "unless" | "not"
-                );
-            if !expression.is_empty() && !joins {
-                expressions.push(std::mem::take(&mut expression));
-            }
-            if !expression.is_empty() {
-                expression.push(' ');
-            }
-            // The next token joins when this one is an
-            // operator awaiting its operand: a version
-            // operator its EVR, a boolean keyword or `|`
-            // its right side, a bare `!`/`-` its operand.
-            join_next = is_version_operator(&token)
-                || matches!(
-                    token.as_str(),
-                    "|" | "!"
-                        | "-"
-                        | "and"
-                        | "or"
-                        | "with"
-                        | "without"
-                        | "if"
-                        | "else"
-                        | "unless"
-                        | "not"
-                );
-            expression.push_str(&token);
-        }
-        if !expression.is_empty() {
-            expressions.push(expression);
-        }
-    }
-    expressions
-}
-
-/// A version comparison operator token, the old SUSE
-/// spellings included: it binds the EVR after it to the
-/// dep before it.
-fn is_version_operator(token: &str) -> bool {
-    matches!(
-        token,
-        "<" | "<=" | "=" | "==" | ">" | ">=" | "!=" | "<>" | "=>" | "=<"
-    )
-}
-
-/// An operator glued to its EVR (`>=2.0`): the token
-/// continues the dep before it.
-fn token_starts_with_operator(token: &str) -> bool {
-    token.starts_with(['<', '>', '=']) || token.starts_with("!=")
-}
-
-/// The dep so far ends with a glued operator (`bar>=`):
-/// the next token is its EVR, never a dep of its own. A
-/// trailing `!` is negation awaiting its operand only
-/// when it stands alone, which the join rule reads.
-fn expression_ends_with_operator(expression: &str) -> bool {
-    expression.ends_with(['<', '>', '='])
-}
 impl SpecInfo {
     /// Merge another spec's facts into this one: the union of
     /// every spec file one package ships, for the check that
