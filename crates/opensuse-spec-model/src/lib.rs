@@ -30,10 +30,10 @@
 //!   grammar the source check judges, unjudged lines
 //!   reported with their reason. Generation, refusal, and
 //!   staleness policy stay in the consumers.
-//! - [`capability`]: the literal RPM capability and
+//! - [`capability`]: the RPM capability and
 //!   rich-dependency grammar (`Capability`,
-//!   `RichDependency`); which tree shapes a consumer
-//!   judges is consumer policy.
+//!   `MacroCapability`, `RichDependency`); which tree
+//!   shapes a consumer judges is consumer policy.
 //! - [`preamble`]: the spec preamble macro model — the
 //!   lines before the first section header, the definitions
 //!   and tags collected from them, bounded fail-closed

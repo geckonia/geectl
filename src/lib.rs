@@ -99,9 +99,10 @@
 //! - [`version`]: the one RPM version ordering and the typed
 //!   EVR (`[epoch:]version[-release]`) parsed fail-closed over
 //!   it, for consumers comparing EVRs.
-//! - [`capability`]: the literal RPM capability and
-//!   rich-dependency grammar (`Capability`, `RichDependency`)
-//!   parsed fail-closed; which tree shapes a consumer judges
+//! - [`capability`]: the RPM capability and
+//!   rich-dependency grammar (`Capability`,
+//!   `MacroCapability`, `RichDependency`) parsed
+//!   fail-closed; which tree shapes a consumer judges
 //!   is consumer policy.
 //! - [`working_copy`]: the git working copy — checkout, update,
 //!   status, diff, add, rm, addremove, commit, pull, and resolve
@@ -178,7 +179,7 @@ pub mod buildcrab;
 /// `geectl::version`.
 pub mod capability {
     pub use opensuse_source_validator::capability::{
-        Capability, CapabilityOp, DependencyTag, NamespaceKind, RichDependency,
+        Capability, CapabilityOp, DependencyTag, MacroCapability, NamespaceKind, RichDependency,
         split_dependency_list,
     };
 }

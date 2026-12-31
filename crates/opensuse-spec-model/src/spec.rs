@@ -30,11 +30,13 @@ pub use crate::document::{DirectiveLine, TagLine, parse_directive_line, parse_ta
 /// [`RichDependency::parse_tagged`] so the zypp spellings
 /// convert where they mean something (`packageand(...)`
 /// in `Supplements:`, `otherproviders(...)` in
-/// `Conflicts:`). An expression the literal grammar
-/// cannot judge — macro-bearing, malformed — stays
-/// recorded with `dependency: None`, never dropped: a
-/// consumer refuses it as unjudged instead of reading
-/// the tag as absent.
+/// `Conflicts:`). A macro-bearing leaf records as the
+/// macro node, atoms unexpanded, never as a literal
+/// capability. An expression the grammar cannot judge —
+/// a conditional macro alone, a malformed spelling —
+/// stays recorded with `dependency: None`, never
+/// dropped: a consumer refuses it as unjudged instead
+/// of reading the tag as absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SpecDependency {
@@ -5767,6 +5769,22 @@ mod tests {
         let info = parse_spec("Name: foo\nConflicts: foo >= %[%{major} + 1]\n");
         assert_eq!(info.conflicts.len(), 1);
         assert_eq!(info.conflicts[0].text, "foo >= %[%{major} + 1]");
+        assert!(matches!(
+            info.conflicts[0].dependency,
+            Some(RichDependency::MacroCapability(_))
+        ));
+        // A macro-bearing legacy spelling records typed
+        // with the bound normalised, atoms unexpanded.
+        let info = parse_spec("Name: foo\nConflicts: %{helper} =< %{version}\n");
+        assert_eq!(info.conflicts.len(), 1);
+        assert_eq!(
+            info.conflicts[0]
+                .dependency
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("%{helper} <= %{version}")
+        );
     }
 
     #[test]
