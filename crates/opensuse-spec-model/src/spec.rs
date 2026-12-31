@@ -1,14 +1,17 @@
 //! Parsing of spec files: the tags and lists the validation rules
 //! and the generator read — `Name:`, `Version:`, `Epoch:`,
 //! `Release:`, `License:`, `%changelog`, subpackages (`%package`),
-//! `Source:`/`Patch:` values, and `Requires:`/`BuildRequires:`
-//! lines. First occurrence wins for the tags; a value is the rest
+//! `Source:`/`Patch:` values, and every dependency tag's
+//! lines (`Requires:`/`BuildRequires:` as recorded values
+//! with conditional flags, the remaining dependency tags
+//! as typed [`SpecDependency`] entries). First occurrence wins for the tags; a value is the rest
 //! of the line, trimmed, macros left as-is.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::capability::{DependencyTag, RichDependency};
 use crate::text::has_suffix_ci;
 
 /// The single-line tag/directive readers and their line
@@ -19,8 +22,37 @@ use crate::text::has_suffix_ci;
 /// second line model.
 pub use crate::document::{DirectiveLine, TagLine, parse_directive_line, parse_tag_line};
 
+/// One dependency recorded from a dependency tag other
+/// than `Requires:`/`Provides:`/`BuildRequires:` (those
+/// keep their recorded-value lists on [`SpecInfo`]): one
+/// dep expression of the tag's comma/whitespace list,
+/// parsed tag-aware through
+/// [`RichDependency::parse_tagged`] so the zypp spellings
+/// convert where they mean something (`packageand(...)`
+/// in `Supplements:`, `otherproviders(...)` in
+/// `Conflicts:`). An expression the literal grammar
+/// cannot judge — macro-bearing, malformed — stays
+/// recorded with `dependency: None`, never dropped: a
+/// consumer refuses it as unjudged instead of reading
+/// the tag as absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SpecDependency {
+    /// The dep expression as recorded, `%name` expanded
+    /// as in `requires` for the runtime tags.
+    pub text: String,
+    /// Whether the tag sits inside a `%if` / `%ifarch` /
+    /// `%ifnarch` / `%ifos` / `%ifnos` block: the
+    /// condition is not evaluated (see [`parse_spec`]).
+    pub conditional: bool,
+    /// The typed dependency, or `None` when the recorded
+    /// expression is unjudged (see the type docs).
+    pub dependency: Option<RichDependency>,
+}
+
 /// The parsed facts of one spec file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SpecInfo {
     pub name: Option<String>,
     /// Whether the first `Name:` tag stands inside a
@@ -90,8 +122,47 @@ pub struct SpecInfo {
     /// `Provides:` values, in order, `%name` expanded as in
     /// `requires`.
     pub provides: Vec<String>,
+    /// Whether each `Provides:` value sits inside a
+    /// conditional block, in the same order as `provides`,
+    /// as in `requires_conditional`.
+    pub provides_conditional: Vec<bool>,
     /// `BuildRequires:` values, in order.
     pub build_requires: Vec<String>,
+    /// Whether each `BuildRequires:` value sits inside a
+    /// conditional block, in the same order as
+    /// `build_requires`, as in `requires_conditional`: a
+    /// guarded build dep is not an unconditional one, and
+    /// the condition is not evaluated here.
+    pub build_requires_conditional: Vec<bool>,
+    /// `PreReq:` entries, typed: the obsolete spelling rpm
+    /// merges into the built `Requires:` header with the
+    /// prereq sense, recorded distinct from `requires` so
+    /// a consumer judges the sense itself.
+    pub prerequires: Vec<SpecDependency>,
+    /// `OrderWithRequires:` entries, typed: ordering only,
+    /// never a requirement, recorded distinct from
+    /// `requires`.
+    pub order_with_requires: Vec<SpecDependency>,
+    /// `Conflicts:` entries, typed (`otherproviders(...)`
+    /// converts to its node).
+    pub conflicts: Vec<SpecDependency>,
+    /// `Obsoletes:` entries, typed.
+    pub obsoletes: Vec<SpecDependency>,
+    /// `Recommends:` entries, typed.
+    pub recommends: Vec<SpecDependency>,
+    /// `Suggests:` entries, typed.
+    pub suggests: Vec<SpecDependency>,
+    /// `Supplements:` entries, typed (`packageand(...)`
+    /// and the namespace spellings convert).
+    pub supplements: Vec<SpecDependency>,
+    /// `Enhances:` entries, typed.
+    pub enhances: Vec<SpecDependency>,
+    /// `BuildConflicts:` entries, typed.
+    pub build_conflicts: Vec<SpecDependency>,
+    /// `BuildPreReq:` entries, typed: the obsolete
+    /// `BuildRequires:` spelling, recorded distinct from
+    /// `build_requires`.
+    pub build_prerequires: Vec<SpecDependency>,
     /// The `Name:` values of the other spec files merged into
     /// this one (see [`SpecInfo::merge`]): each merged spec
     /// builds its own main package, so its name is a package
@@ -431,6 +502,8 @@ pub fn parse_spec(text: &str) -> SpecInfo {
         }
         if let Some(value) = tag_value(line, "Provides") {
             info.provides.push(name_macro.expand(value));
+            info.provides_conditional
+                .push(spec_line.conditional_depth() > 0);
         }
         // Bare, numbered, and macro-numbered definitions all
         // reference their file, through the one definition-shape
@@ -450,17 +523,253 @@ pub fn parse_spec(text: &str) -> SpecInfo {
         }
         if let Some(value) = requires_value(line, "BuildRequires") {
             info.build_requires.push(value.to_string());
+            info.build_requires_conditional
+                .push(spec_line.conditional_depth() > 0);
+        }
+        // The remaining dependency tags record typed, one
+        // entry per dep expression: dropping one reads as
+        // the tag being absent, which no consumer can
+        // distinguish from a spec that never carried it.
+        // Runtime tags expand `%name` as `requires` does;
+        // the build tags record as written, as
+        // `build_requires` does.
+        let conditional = spec_line.conditional_depth() > 0;
+        for (tag, dependency_tag, expand_name, list) in [
+            (
+                "PreReq",
+                DependencyTag::Requires,
+                true,
+                &mut info.prerequires,
+            ),
+            (
+                "OrderWithRequires",
+                DependencyTag::Requires,
+                true,
+                &mut info.order_with_requires,
+            ),
+            (
+                "Conflicts",
+                DependencyTag::Conflicts,
+                true,
+                &mut info.conflicts,
+            ),
+            (
+                "Obsoletes",
+                DependencyTag::Obsoletes,
+                true,
+                &mut info.obsoletes,
+            ),
+            (
+                "Recommends",
+                DependencyTag::Recommends,
+                true,
+                &mut info.recommends,
+            ),
+            (
+                "Suggests",
+                DependencyTag::Suggests,
+                true,
+                &mut info.suggests,
+            ),
+            (
+                "Supplements",
+                DependencyTag::Supplements,
+                true,
+                &mut info.supplements,
+            ),
+            (
+                "Enhances",
+                DependencyTag::Enhances,
+                true,
+                &mut info.enhances,
+            ),
+            (
+                "BuildConflicts",
+                DependencyTag::Other,
+                false,
+                &mut info.build_conflicts,
+            ),
+            (
+                "BuildPreReq",
+                DependencyTag::BuildRequires,
+                false,
+                &mut info.build_prerequires,
+            ),
+        ] {
+            if let Some(value) = requires_value(line, tag) {
+                let value = if expand_name {
+                    name_macro.expand(value)
+                } else {
+                    value.to_string()
+                };
+                list.extend(recorded_dependencies(dependency_tag, &value, conditional));
+            }
         }
     }
     info
+}
+
+/// Split one dependency tag value into its dep expressions
+/// and record each typed: RPM lists are comma- or
+/// whitespace-separated (`a, b >= 1.0`, `a b`), a version
+/// bound belongs to the dep before it, a parenthesised
+/// boolean dep and a macro body stay whole (a comma or
+/// space inside either never splits), and an
+/// unparenthesised boolean keyword joins its sides into
+/// the one expression it spells. An empty comma segment
+/// records as an unjudged empty entry, never skipped: the
+/// list as written is malformed there, and skipping it
+/// would read the list as well-formed.
+fn recorded_dependencies(
+    tag: DependencyTag,
+    value: &str,
+    conditional: bool,
+) -> Vec<SpecDependency> {
+    split_dep_expressions(value)
+        .into_iter()
+        .map(|text| SpecDependency {
+            dependency: RichDependency::parse_tagged(tag, &text),
+            text,
+            conditional,
+        })
+        .collect()
+}
+
+fn split_dep_expressions(value: &str) -> Vec<String> {
+    // Phase one: split on top-level commas, tracking paren
+    // and brace depth so a comma inside a boolean dep, a
+    // namespace spelling (`modalias(of:N*T*Cqcom,msm8996*)`),
+    // or a macro body (`%{?foo:bar, baz}`) never splits.
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '(' | '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' | '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => segments.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    segments.push(current);
+    // Phase two: within a segment, group whitespace tokens
+    // into expressions. A version operator and its EVR
+    // belong to the dep before them, glued or spaced; a
+    // boolean keyword, `|`, or a leading `!`/`-` joins the
+    // sides it operates on; parenthesised and macro tokens
+    // stay whole.
+    let mut expressions: Vec<String> = Vec::new();
+    for segment in segments {
+        if segment.trim().is_empty() {
+            expressions.push(String::new());
+            continue;
+        }
+        let mut tokens: Vec<String> = Vec::new();
+        let mut token = String::new();
+        let mut depth = 0usize;
+        for ch in segment.chars() {
+            match ch {
+                '(' | '{' => {
+                    depth += 1;
+                    token.push(ch);
+                }
+                ')' | '}' => {
+                    depth = depth.saturating_sub(1);
+                    token.push(ch);
+                }
+                _ if ch.is_whitespace() && depth == 0 => {
+                    if !token.is_empty() {
+                        tokens.push(std::mem::take(&mut token));
+                    }
+                }
+                _ => token.push(ch),
+            }
+        }
+        if !token.is_empty() {
+            tokens.push(token);
+        }
+        let mut expression = String::new();
+        let mut join_next = false;
+        for token in tokens {
+            let joins = join_next
+                || is_version_operator(&token)
+                || token_starts_with_operator(&token)
+                || expression_ends_with_operator(&expression)
+                || matches!(
+                    token.as_str(),
+                    "|" | "and" | "or" | "with" | "without" | "if" | "else" | "unless" | "not"
+                );
+            if !expression.is_empty() && !joins {
+                expressions.push(std::mem::take(&mut expression));
+            }
+            if !expression.is_empty() {
+                expression.push(' ');
+            }
+            // The next token joins when this one is an
+            // operator awaiting its operand: a version
+            // operator its EVR, a boolean keyword or `|`
+            // its right side, a bare `!`/`-` its operand.
+            join_next = is_version_operator(&token)
+                || matches!(
+                    token.as_str(),
+                    "|" | "!"
+                        | "-"
+                        | "and"
+                        | "or"
+                        | "with"
+                        | "without"
+                        | "if"
+                        | "else"
+                        | "unless"
+                        | "not"
+                );
+            expression.push_str(&token);
+        }
+        if !expression.is_empty() {
+            expressions.push(expression);
+        }
+    }
+    expressions
+}
+
+/// A version comparison operator token, the old SUSE
+/// spellings included: it binds the EVR after it to the
+/// dep before it.
+fn is_version_operator(token: &str) -> bool {
+    matches!(
+        token,
+        "<" | "<=" | "=" | "==" | ">" | ">=" | "!=" | "<>" | "=>" | "=<"
+    )
+}
+
+/// An operator glued to its EVR (`>=2.0`): the token
+/// continues the dep before it.
+fn token_starts_with_operator(token: &str) -> bool {
+    token.starts_with(['<', '>', '=']) || token.starts_with("!=")
+}
+
+/// The dep so far ends with a glued operator (`bar>=`):
+/// the next token is its EVR, never a dep of its own. A
+/// trailing `!` is negation awaiting its operand only
+/// when it stands alone, which the join rule reads.
+fn expression_ends_with_operator(expression: &str) -> bool {
+    expression.ends_with(['<', '>', '='])
 }
 impl SpecInfo {
     /// Merge another spec's facts into this one: the union of
     /// every spec file one package ships, for the check that
     /// reads a package's hard deps. Tags are first-wins (the
     /// first spec's `Name:` / `Version:` / `License:` stand);
-    /// the lists concatenate, `Requires:` with its
-    /// `requires_conditional` flags, subpackages deduplicated;
+    /// the lists concatenate, `Requires:`/`Provides:`/
+    /// `BuildRequires:` with their conditional flags and
+    /// the typed dependency lists whole, subpackages
+    /// deduplicated;
     /// the other spec's own `Name:` joins `other_names`, since
     /// it builds its own main package. Subpackage names and
     /// `Requires:`/`Provides:` values arrive already
@@ -508,7 +817,20 @@ impl SpecInfo {
         self.requires.extend(other.requires);
         self.requires_conditional.extend(other.requires_conditional);
         self.provides.extend(other.provides);
+        self.provides_conditional.extend(other.provides_conditional);
         self.build_requires.extend(other.build_requires);
+        self.build_requires_conditional
+            .extend(other.build_requires_conditional);
+        self.prerequires.extend(other.prerequires);
+        self.order_with_requires.extend(other.order_with_requires);
+        self.conflicts.extend(other.conflicts);
+        self.obsoletes.extend(other.obsoletes);
+        self.recommends.extend(other.recommends);
+        self.suggests.extend(other.suggests);
+        self.supplements.extend(other.supplements);
+        self.enhances.extend(other.enhances);
+        self.build_conflicts.extend(other.build_conflicts);
+        self.build_prerequires.extend(other.build_prerequires);
         self.context_inexact |= other.context_inexact;
         let mut seen_names: std::collections::HashSet<String> =
             self.other_names.iter().cloned().collect();
@@ -5444,6 +5766,127 @@ mod tests {
             ["plain", "guarded, also-guarded", "plain-again"]
         );
         assert_eq!(info.requires_conditional, [false, true, false]);
+    }
+
+    #[test]
+    fn parse_spec_records_every_dependency_tag_typed() {
+        use crate::capability::{NamespaceKind, RichDependency};
+        let info = parse_spec(
+            "Name: foo\nVersion: 2.0\nPreReq: /bin/sh\nSupplements: packageand(a:b:c), modalias(pci:v*d*)\nConflicts: otherproviders(foo-branding), oldfoo < 1.0\nRecommends: foo-doc\nSuggests: foo-extra\nEnhances: foo-base\nObsoletes: oldfoo\nOrderWithRequires: foo-helper\nBuildConflicts: badtool\nBuildPreReq: gcc\n%ifarch x86_64\nBuildRequires: arch-tool\nSupplements: arch-extra\n%endif\nBuildRequires: pkgconfig\nProvides: foo-bar = 2.0\n%if 0%{?sle_version}\nProvides: guarded-provides\n%endif\n",
+        );
+        // PreReq records distinct from Requires, typed plain.
+        assert!(info.requires.is_empty());
+        assert_eq!(info.prerequires.len(), 1);
+        assert_eq!(info.prerequires[0].text, "/bin/sh");
+        assert!(!info.prerequires[0].conditional);
+        assert_eq!(
+            info.prerequires[0]
+                .dependency
+                .as_ref()
+                .map(ToString::to_string),
+            Some("/bin/sh".to_string())
+        );
+        // Zypp spellings convert tag-aware in Supplements.
+        assert_eq!(info.supplements.len(), 3);
+        assert!(matches!(
+            info.supplements[0].dependency,
+            Some(RichDependency::And(_))
+        ));
+        assert_eq!(
+            info.supplements[0]
+                .dependency
+                .as_ref()
+                .map(ToString::to_string),
+            Some("(a and b and c)".to_string())
+        );
+        assert!(matches!(
+            info.supplements[1].dependency,
+            Some(RichDependency::Namespace {
+                kind: NamespaceKind::Modalias,
+                ..
+            })
+        ));
+        assert!(info.supplements[2].conditional);
+        assert_eq!(info.supplements[2].text, "arch-extra");
+        // otherproviders converts in Conflicts alone.
+        assert!(matches!(
+            info.conflicts[0].dependency,
+            Some(RichDependency::OtherProviders(_))
+        ));
+        assert_eq!(info.conflicts[1].text, "oldfoo < 1.0");
+        assert!(info.conflicts[1].dependency.is_some());
+        // Sibling dependency tags record, none dropped.
+        assert_eq!(info.recommends[0].text, "foo-doc");
+        assert_eq!(info.suggests[0].text, "foo-extra");
+        assert_eq!(info.enhances[0].text, "foo-base");
+        assert_eq!(info.obsoletes[0].text, "oldfoo");
+        assert_eq!(info.order_with_requires[0].text, "foo-helper");
+        assert_eq!(info.build_conflicts[0].text, "badtool");
+        assert_eq!(info.build_prerequires[0].text, "gcc");
+        for list in [
+            &info.recommends,
+            &info.suggests,
+            &info.enhances,
+            &info.obsoletes,
+            &info.order_with_requires,
+            &info.build_conflicts,
+            &info.build_prerequires,
+        ] {
+            assert_eq!(list.len(), 1);
+            assert!(list[0].dependency.is_some());
+            assert!(!list[0].conditional);
+        }
+        // Conditionality mirrors requires: guarded true,
+        // unguarded false, order kept.
+        assert_eq!(info.build_requires, ["arch-tool", "pkgconfig"]);
+        assert_eq!(info.build_requires_conditional, [true, false]);
+        assert_eq!(info.provides, ["foo-bar = 2.0", "guarded-provides"]);
+        assert_eq!(info.provides_conditional, [false, true]);
+    }
+
+    #[test]
+    fn parse_spec_dependency_lists_split_and_keep_unjudged() {
+        let info = parse_spec(
+            "Name: foo\nVersion: 2.0\nConflicts: a b >= 1.0, (c or d), e|f, %{?with_x:g} # note\nSupplements: packageand(), %{name}-lang\nRecommends(post): foo-doc\n",
+        );
+        let texts: Vec<&str> = info.conflicts.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts, ["a", "b >= 1.0", "(c or d)", "e|f", "%{?with_x:g}"]);
+        assert!(info.conflicts[..4].iter().all(|d| d.dependency.is_some()));
+        // Macro-bearing and malformed values stay recorded
+        // unjudged, never dropped.
+        assert!(info.conflicts[4].dependency.is_none());
+        assert_eq!(info.supplements.len(), 2);
+        assert_eq!(info.supplements[0].text, "packageand()");
+        assert!(info.supplements[0].dependency.is_none());
+        // %name expands as in Requires.
+        assert_eq!(info.supplements[1].text, "foo-lang");
+        assert!(info.supplements[1].dependency.is_some());
+        // Qualified weak-dependency tag reads as its tag.
+        assert_eq!(info.recommends[0].text, "foo-doc");
+        // Empty comma segments record unjudged, glued
+        // bounds stay with their dep, tags read
+        // case-insensitively.
+        let info = parse_spec("Name: foo\nconflicts: a,,b>=1 c >=2 d>= 3\n");
+        let texts: Vec<&str> = info.conflicts.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts, ["a", "", "b>=1", "c >=2", "d>= 3"]);
+        assert!(info.conflicts[1].dependency.is_none());
+    }
+
+    #[test]
+    fn spec_info_merge_unions_dependency_tags() {
+        let mut base = parse_spec(
+            "Name: foo\nVersion: 2.0\nSupplements: a\nBuildRequires: gcc\nProvides: foo-x\n",
+        );
+        let other = parse_spec(
+            "Name: foo-doc\nVersion: 2.0\nSupplements: b\nConflicts: c\n%ifarch x86_64\nBuildRequires: arch-tool\n%endif\n",
+        );
+        base.merge(other);
+        let texts: Vec<&str> = base.supplements.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts, ["a", "b"]);
+        assert_eq!(base.conflicts[0].text, "c");
+        assert_eq!(base.build_requires, ["gcc", "arch-tool"]);
+        assert_eq!(base.build_requires_conditional, [false, true]);
+        assert_eq!(base.provides_conditional, [false]);
     }
 
     #[test]
