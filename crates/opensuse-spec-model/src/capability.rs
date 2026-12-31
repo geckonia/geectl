@@ -24,9 +24,30 @@
 //! kept distinct from negation because a consumer ranks
 //! it, never excludes by it. Rendering is canonical
 //! (`>=`, `or`, `(not foo)`, `-foo`), so the typed tree
-//! is the conversion, never a token-filtered text. The
-//! tree is
-//! literal grammar only: which shapes a consumer judges,
+//! is the conversion, never a token-filtered text.
+//! The pre-boolean zypp spellings are tag-dependent, as
+//! libsolv reads them, and record through
+//! [`RichDependency::parse_tagged`]: `packageand(a:b:c)`
+//! in `Supplements` alone converts to an `and` over its
+//! operands (`pattern:foo` kept whole, empty operands
+//! skipped, namespace operands converting as in rich),
+//! `modalias(...)`/`language(...)`/`filesystem(...)`
+//! in `Supplements` record as
+//! namespace nodes, `locale(...)` and the split-provides
+//! `pkg:/file` form in `Provides` record as the forms
+//! that generate supplements, and `otherproviders(sym)`
+//! in `Conflicts` alone records as the self-conflict
+//! node. The solver `namespace:splitprovides(...)` and
+//! `namespace:otherproviders(...)` forms read back
+//! where they render. Inside a rich dependency only the namespace
+//! spellings recurse; `packageand` there is a plain
+//! recorded name, never converted. There is no zypp
+//! `packageor`/`packagenot`/`packagewith` spelling;
+//! those bases fail closed in every tag. In a tag where
+//! a spelling has no zypp meaning it is the plain
+//! recorded capability name RPM carries.
+//!
+//! The tree is literal grammar only: which shapes a consumer judges,
 //! resolves, or refuses as unmodelled is consumer policy,
 //! read off the tree - a consumer that judges only some
 //! shapes refuses the rest whole, never by filtering
@@ -123,6 +144,7 @@ impl Capability {
 
     fn from_parts(name: &str, op: Option<CapabilityOp>, evr: Option<&str>) -> Option<Self> {
         if !valid_capability_name(name)
+            || invented_zypp_base(name)
             || matches!(
                 name,
                 "and" | "or" | "with" | "without" | "if" | "else" | "unless" | "not"
@@ -158,6 +180,85 @@ impl fmt::Display for Capability {
     }
 }
 
+/// The dependency tag a dependency text was recorded
+/// under. The pre-boolean zypp spellings mean different
+/// things per tag, so conversion reads the tag; every
+/// other tag, known or not, reads plain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyTag {
+    /// `Provides:`
+    Provides,
+    /// `Requires:` and its qualified forms.
+    Requires,
+    /// `BuildRequires:`
+    BuildRequires,
+    /// `Conflicts:`
+    Conflicts,
+    /// `Obsoletes:`
+    Obsoletes,
+    /// `Recommends:`
+    Recommends,
+    /// `Suggests:`
+    Suggests,
+    /// `Supplements:`
+    Supplements,
+    /// `Enhances:`
+    Enhances,
+    /// Any other tag: no zypp conversion.
+    Other,
+}
+
+impl DependencyTag {
+    /// Read a tag name, case-insensitively, ignoring a
+    /// qualifier (`Requires(post)` reads as `Requires`).
+    pub fn from_name(name: &str) -> Self {
+        let base = name.split('(').next().unwrap_or(name).trim();
+        match base.to_ascii_lowercase().as_str() {
+            "provides" => Self::Provides,
+            "requires" | "prereq" | "orderwithrequires" => Self::Requires,
+            "buildrequires" => Self::BuildRequires,
+            "conflicts" => Self::Conflicts,
+            "obsoletes" => Self::Obsoletes,
+            "recommends" => Self::Recommends,
+            "suggests" => Self::Suggests,
+            "supplements" => Self::Supplements,
+            "enhances" => Self::Enhances,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// A zypp namespace a namespace dependency reads
+/// against: installed hardware, the selected language,
+/// a needed filesystem, or a package split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespaceKind {
+    /// `modalias(...)`
+    Modalias,
+    /// `language(...)`
+    Language,
+    /// `filesystem(...)`
+    Filesystem,
+    /// The supplement a split-provides generates.
+    SplitProvides,
+    /// `namespace:otherproviders(...)` inside a rich
+    /// dependency; the bare spelling in `Conflicts`
+    /// records as its own node instead.
+    OtherProviders,
+}
+
+impl NamespaceKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Modalias => "modalias",
+            Self::Language => "language",
+            Self::Filesystem => "filesystem",
+            Self::SplitProvides => "splitprovides",
+            Self::OtherProviders => "otherproviders",
+        }
+    }
+}
+
 /// One rich dependency: a plain capability, or a boolean
 /// tree over plain capabilities. Every boolean level is
 /// parenthesised in the text; [`RichDependency::Group`]
@@ -182,6 +283,39 @@ pub enum RichDependency {
     /// excluded. The old prjconf removal spelling, typed
     /// as negation for a consumer to judge.
     Not(Box<RichDependency>),
+    /// `otherproviders(sym)` in `Conflicts`: every other
+    /// provider of the symbol excluded, the recording
+    /// package itself excepted. Distinct from the plain
+    /// symbol, which would conflict with itself included.
+    OtherProviders(Box<Capability>),
+    /// A zypp namespace dependency, recorded
+    /// `modalias(...)`/`language(...)`/`filesystem(...)`
+    /// in `Supplements` or inside a rich dependency, and
+    /// rendering in the solver's `namespace:` form.
+    Namespace {
+        /// Which namespace reads the value.
+        kind: NamespaceKind,
+        /// The value inside the parentheses, as recorded.
+        value: String,
+    },
+    /// `locale(pkg:lang;...)` in `Provides`: the form
+    /// that generates a supplement on the package and
+    /// the selected language. Without a package the
+    /// languages alone are recorded.
+    Locale {
+        /// The package the languages belong to, if named.
+        package: Option<Box<Capability>>,
+        /// The language codes, as recorded.
+        languages: Vec<String>,
+    },
+    /// `pkg:/file` in `Provides`: the split-provides
+    /// form that generates a supplement for the split.
+    SplitProvides {
+        /// The package the file was split from.
+        package: Box<Capability>,
+        /// The split-off file path.
+        file: String,
+    },
     /// `-foo`: the depreferred spelling. A ranking hint
     /// over the plain capability leaf, never negation;
     /// which list it ranks in is consumer policy.
@@ -221,16 +355,46 @@ impl RichDependency {
     /// unparenthesised boolean other than `|` alternatives,
     /// trailing text, or nesting past the depth bound.
     pub fn parse(text: &str) -> Option<Self> {
+        Self::parse_tagged(DependencyTag::Other, text)
+    }
+
+    /// Parse one dependency text recorded under `tag`.
+    /// The zypp spellings convert only where libsolv
+    /// reads them: `packageand` and the namespace
+    /// spellings in `Supplements`, `otherproviders` in
+    /// `Conflicts`, `locale` and split-provides in
+    /// `Provides`; inside a rich dependency only the
+    /// namespace spellings recurse, in any tag.
+    pub fn parse_tagged(tag: DependencyTag, text: &str) -> Option<Self> {
         let tokens = tokenize(text);
-        let mut parser = Parser { tokens, pos: 0 };
-        let first = parser.operand(0)?;
+        // A top-level `|` makes the whole text a rich
+        // level, namespace operands included.
+        let mut depth = 0i32;
+        let rich = tokens.iter().any(|token| match token {
+            Token::Open => {
+                depth += 1;
+                false
+            }
+            Token::Close => {
+                depth -= 1;
+                false
+            }
+            Token::Pipe => depth == 0,
+            _ => false,
+        });
+        let mut parser = Parser {
+            tokens,
+            pos: 0,
+            tag,
+        };
+        let first = parser.operand(0, rich)?;
         // The old alternative spelling needs no
         // parentheses: `a | b | c` is one `or` chain.
         let dependency = if parser.peek() == Some(Token::Pipe) {
             let mut sides = vec![first];
             while parser.peek() == Some(Token::Pipe) {
                 parser.pos += 1;
-                sides.push(parser.operand(0)?);
+                sides.push(parser.operand(0, true)?);
             }
             RichDependency::Or(sides)
         } else {
@@ -261,6 +425,14 @@ impl RichDependency {
                     collect(right, out);
                 }
                 RichDependency::Not(inner) => collect(inner, out),
+                RichDependency::OtherProviders(cap) => out.push(cap),
+                RichDependency::Namespace { .. } => {}
+                RichDependency::Locale { package, .. } => {
+                    if let Some(package) = package {
+                        out.push(package);
+                    }
+                }
+                RichDependency::SplitProvides { package, .. } => out.push(package),
                 RichDependency::Depreferred(cap) => out.push(cap),
                 RichDependency::If {
                     required,
@@ -283,6 +455,48 @@ impl RichDependency {
         let mut out = Vec::new();
         collect(self, &mut out);
         out.into_iter()
+    }
+
+    /// The supplement a `Provides` form generates, when
+    /// this node is one: `locale(pkg:de)` supplements on
+    /// the package and the language, `locale(de;fr)` on
+    /// either language, and a split-provides on its
+    /// namespace. Every other node generates none.
+    pub fn generated_supplement(&self) -> Option<RichDependency> {
+        fn language(code: &str) -> RichDependency {
+            RichDependency::Namespace {
+                kind: NamespaceKind::Language,
+                value: code.to_string(),
+            }
+        }
+        match self {
+            RichDependency::Locale { package, languages } => {
+                let mut sides: Vec<RichDependency> =
+                    languages.iter().map(|code| language(code)).collect();
+                let languages = match sides.len() {
+                    0 => return None,
+                    1 => sides.pop().expect("one language"),
+                    _ => RichDependency::Or(sides),
+                };
+                Some(match package {
+                    Some(package) => RichDependency::And(vec![
+                        RichDependency::Capability((**package).clone()),
+                        languages,
+                    ]),
+                    None => languages,
+                })
+            }
+            RichDependency::SplitProvides { package, file } => {
+                if package.op.is_some() || package.evr.is_some() {
+                    return None;
+                }
+                Some(RichDependency::Namespace {
+                    kind: NamespaceKind::SplitProvides,
+                    value: format!("{}:{file}", package.name),
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -320,6 +534,17 @@ impl fmt::Display for RichDependency {
             Self::With(sides) => chain(f, sides, "with"),
             Self::Without(left, right) => write!(f, "({left} without {right})"),
             Self::Not(inner) => write!(f, "(not {inner})"),
+            Self::OtherProviders(cap) => write!(f, "otherproviders({cap})"),
+            Self::Namespace { kind, value } => {
+                write!(f, "namespace:{}({value})", kind.name())
+            }
+            Self::Locale { package, languages } => match package {
+                Some(package) => write!(f, "locale({package}:{})", languages.join(";")),
+                None => write!(f, "locale({})", languages.join(";")),
+            },
+            Self::SplitProvides { package, file } => {
+                write!(f, "{package}:{file}")
+            }
             Self::Depreferred(cap) => write!(f, "-{cap}"),
             Self::If {
                 required,
@@ -422,6 +647,7 @@ fn tokenize(text: &str) -> Vec<Token<'_>> {
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     pos: usize,
+    tag: DependencyTag,
 }
 
 impl<'a> Parser<'a> {
@@ -442,7 +668,7 @@ impl<'a> Parser<'a> {
     /// One operand: a parenthesised level, a negated or
     /// depreferred old spelling, or a plain capability
     /// with an optional bound.
-    fn operand(&mut self, depth: usize) -> Option<RichDependency> {
+    fn operand(&mut self, depth: usize, rich: bool) -> Option<RichDependency> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -458,7 +684,7 @@ impl<'a> Parser<'a> {
             }
             Token::Bang => {
                 self.pos += 1;
-                Some(RichDependency::Not(Box::new(self.operand(depth)?)))
+                Some(RichDependency::Not(Box::new(self.operand(depth, true)?)))
             }
             Token::Word(word) => {
                 self.pos += 1;
@@ -468,19 +694,107 @@ impl<'a> Parser<'a> {
                 // dangling prefix names no capability and
                 // refuses through the name grammar.
                 if let Some(name) = word.strip_prefix('!') {
-                    let leaf = self.capability(name)?;
-                    return Some(RichDependency::Not(Box::new(RichDependency::Capability(
-                        leaf,
-                    ))));
+                    // Negation is a rich level: namespace
+                    // spellings convert under it exactly as
+                    // inside parentheses, so `!foo` and
+                    // `(not foo)` stay the same node.
+                    // A tag-converting spelling under `!` has no negated form in
+                    // the rich grammar (only namespace
+                    // spellings recurse there), so it fails
+                    // closed instead of recording dead plain.
+                    if tag_spelling_attempted(self.tag, name) {
+                        return None;
+                    }
+                    let inner = self.leaf(name, true)?;
+                    return Some(RichDependency::Not(Box::new(inner)));
                 }
                 if let Some(name) = word.strip_prefix('-') {
+                    // Depreferred ranks a plain name; a
+                    // spelling that converts in this tag, or
+                    // a namespace spelling, has no ranking
+                    // form and fails closed.
+                    if attempted_base(name, &["modalias", "language", "filesystem"])
+                        || name.starts_with("namespace:")
+                        || tag_spelling_attempted(self.tag, name)
+                        || (self.tag == DependencyTag::Provides && name.contains(":/"))
+                    {
+                        return None;
+                    }
                     let leaf = self.capability(name)?;
                     return Some(RichDependency::Depreferred(Box::new(leaf)));
                 }
-                Some(RichDependency::Capability(self.capability(word)?))
+                self.leaf(word, rich)
             }
             _ => None,
         }
+    }
+
+    /// One leaf operand under `name`. Inside a rich
+    /// dependency only the namespace spellings convert;
+    /// at the top level the tag decides. A converted
+    /// spelling carries no bound of its own: an operator
+    /// after one is malformed text.
+    fn leaf(&mut self, name: &str, rich: bool) -> Option<RichDependency> {
+        let converted = if rich {
+            namespace_spelling(name)
+        } else {
+            match self.tag {
+                DependencyTag::Supplements => {
+                    packageand_spelling(name).or_else(|| namespace_spelling(name))
+                }
+                DependencyTag::Conflicts => otherproviders_spelling(name),
+                DependencyTag::Provides => {
+                    locale_spelling(name).or_else(|| splitprovides_spelling(name))
+                }
+                _ => None,
+            }
+        };
+        if converted.is_none() {
+            // A spelling in the tag that converts it, but
+            // malformed, fails closed: it never falls back
+            // to the plain recorded name.
+            let attempted: &[&str] = if rich {
+                &[
+                    "modalias(",
+                    "language(",
+                    "filesystem(",
+                    "namespace:modalias(",
+                    "namespace:language(",
+                    "namespace:filesystem(",
+                    "namespace:splitprovides(",
+                    "namespace:otherproviders(",
+                ]
+            } else {
+                match self.tag {
+                    DependencyTag::Supplements => &[
+                        "packageand(",
+                        "modalias(",
+                        "language(",
+                        "filesystem(",
+                        "namespace:modalias(",
+                        "namespace:language(",
+                        "namespace:filesystem(",
+                        "namespace:splitprovides(",
+                        "namespace:otherproviders(",
+                    ],
+                    DependencyTag::Conflicts => &["otherproviders("],
+                    DependencyTag::Provides => &["locale("],
+                    _ => &[],
+                }
+            };
+            if attempted.iter().any(|base| name.starts_with(base)) {
+                return None;
+            }
+        }
+        if let Some(dependency) = converted {
+            if matches!(self.peek(), Some(Token::Word(word))
+                if word.starts_with(['<', '>', '=', '!']))
+            {
+                return None;
+            }
+            return Some(dependency);
+        }
+        Some(RichDependency::Capability(self.capability(name)?))
     }
 
     /// One plain capability leaf under `name`, consuming
@@ -516,9 +830,14 @@ impl<'a> Parser<'a> {
         // level and refuses as a name.
         if self.peek() == Some(Token::Word("not")) {
             self.pos += 1;
-            return Some(RichDependency::Not(Box::new(self.operand(depth)?)));
+            if let Some(Token::Word(word)) = self.peek()
+                && tag_spelling_attempted(self.tag, word)
+            {
+                return None;
+            }
+            return Some(RichDependency::Not(Box::new(self.operand(depth, true)?)));
         }
-        let first = self.operand(depth)?;
+        let first = self.operand(depth, true)?;
         // `(a | b)` and `(a or b | c)` are one `or` chain:
         // the old alternative spelling and the keyword
         // name the same operator kind at this level.
@@ -526,7 +845,7 @@ impl<'a> Parser<'a> {
             let mut sides = vec![first];
             while matches!(self.peek(), Some(Token::Pipe) | Some(Token::Word("or"))) {
                 self.pos += 1;
-                sides.push(self.operand(depth)?);
+                sides.push(self.operand(depth, true)?);
             }
             return Some(RichDependency::Or(sides));
         }
@@ -539,7 +858,7 @@ impl<'a> Parser<'a> {
                 let mut sides = vec![first];
                 while self.peek() == Some(Token::Word(keyword)) {
                     self.pos += 1;
-                    sides.push(self.operand(depth)?);
+                    sides.push(self.operand(depth, true)?);
                 }
                 Some(match keyword {
                     "and" => RichDependency::And(sides),
@@ -548,15 +867,15 @@ impl<'a> Parser<'a> {
             }
             "without" => {
                 self.pos += 1;
-                let right = self.operand(depth)?;
+                let right = self.operand(depth, true)?;
                 Some(RichDependency::Without(Box::new(first), Box::new(right)))
             }
             "if" | "unless" => {
                 self.pos += 1;
-                let trigger = self.operand(depth)?;
+                let trigger = self.operand(depth, true)?;
                 let else_required = if self.peek() == Some(Token::Word("else")) {
                     self.pos += 1;
-                    Some(Box::new(self.operand(depth)?))
+                    Some(Box::new(self.operand(depth, true)?))
                 } else {
                     None
                 };
@@ -579,6 +898,249 @@ impl<'a> Parser<'a> {
             _ => Some(RichDependency::Group(Box::new(first))),
         }
     }
+}
+
+/// Whether `name` attempts a spelling with one of
+/// `bases`: the base followed by its parenthesis. A
+/// plain capability merely sharing the base name
+/// (`filesystem`, `locale`) attempts nothing.
+fn attempted_base(name: &str, bases: &[&str]) -> bool {
+    match name.split_once('(') {
+        Some((base, _)) => bases.contains(&base),
+        None => false,
+    }
+}
+
+/// Whether the tag converts a spelling `name` attempts:
+/// `packageand` in Supplements, `otherproviders` in
+/// Conflicts, `locale`/split-provides in Provides.
+fn tag_spelling_attempted(tag: DependencyTag, name: &str) -> bool {
+    match tag {
+        DependencyTag::Supplements => attempted_base(name, &["packageand"]),
+        DependencyTag::Conflicts => attempted_base(name, &["otherproviders"]),
+        DependencyTag::Provides => {
+            attempted_base(name, &["locale"]) || splitprovides_spelling(name).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `name` carries an invented zypp base zypp
+/// never had; those fail closed in every tag instead of
+/// recording as a plain leaf nothing provides.
+fn invented_zypp_base(name: &str) -> bool {
+    match name.split_once('(') {
+        Some((base, _)) => matches!(base, "packageor" | "packagenot" | "packagewith"),
+        None => false,
+    }
+}
+
+/// The single parenthesised group of a `base(...)`
+/// spelling, when the group closes the name.
+fn spelling_group<'a>(name: &'a str, base: &str) -> Option<&'a str> {
+    name.strip_prefix(base)?
+        .strip_prefix('(')?
+        .strip_suffix(')')
+}
+
+/// A plain-name operand of a zypp spelling: a recorded
+/// capability name with no bound and no nested zypp
+/// spelling of its own.
+fn plain_operand(text: &str) -> Option<Capability> {
+    let base = text.split('(').next().unwrap_or(text);
+    if matches!(base, "packageand" | "otherproviders") {
+        return None;
+    }
+    Capability::from_parts(text, None, None)
+}
+
+/// `packageand(a:b:c)` in `Supplements`: an `and` over
+/// the plain-name operands, empty operands skipped and
+/// a `pattern:foo` operand kept whole. One surviving
+/// operand is that dependency alone; none is malformed.
+fn packageand_spelling(name: &str) -> Option<RichDependency> {
+    let inner = spelling_group(name, "packageand")?;
+    let mut segments: Vec<&str> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (at, c) in inner.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ':' if depth == 0 => {
+                segments.push(&inner[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    segments.push(&inner[start..]);
+    let mut operands: Vec<RichDependency> = Vec::new();
+    let mut segments = segments.into_iter().peekable();
+    while let Some(segment) = segments.next() {
+        if segment.is_empty() {
+            continue;
+        }
+        // `pattern:foo` is one operand: the colon after
+        // `pattern` is the operand's own, not a separator.
+        let operand = if segment == "pattern" || segment == "namespace" {
+            match segments.next() {
+                Some(rest) if !rest.is_empty() => format!("{segment}:{rest}"),
+                // A trailing `namespace` segment is the
+                // plain operand; `pattern:` with nothing
+                // after it is malformed.
+                None if segment == "namespace" => segment.to_string(),
+                _ => return None,
+            }
+        } else {
+            segment.to_string()
+        };
+        // A namespace operand converts as it does inside
+        // a rich dependency; the rest are plain names.
+        operands.push(match namespace_spelling(&operand) {
+            Some(node) => node,
+            // A malformed namespace operand fails closed,
+            // never records as a plain leaf.
+            None if attempted_base(&operand, &["modalias", "language", "filesystem"])
+                || operand.starts_with("namespace:") =>
+            {
+                return None;
+            }
+            None => RichDependency::Capability(plain_operand(&operand)?),
+        });
+    }
+    match operands.len() {
+        0 => None,
+        1 => operands.pop(),
+        _ => Some(RichDependency::And(operands)),
+    }
+}
+
+/// `otherproviders(sym)` in `Conflicts`.
+fn otherproviders_spelling(name: &str) -> Option<RichDependency> {
+    let inner = spelling_group(name, "otherproviders")
+        .or_else(|| spelling_group(name, "namespace:otherproviders"))?;
+    Some(RichDependency::OtherProviders(Box::new(plain_operand(
+        inner,
+    )?)))
+}
+
+/// A namespace spelling, recorded bare
+/// (`modalias(...)`) or in the solver's `namespace:`
+/// form. The value grammar is each namespace's own.
+fn namespace_spelling(name: &str) -> Option<RichDependency> {
+    let (kind, value) = [
+        (NamespaceKind::Modalias, "modalias"),
+        (NamespaceKind::Language, "language"),
+        (NamespaceKind::Filesystem, "filesystem"),
+    ]
+    .into_iter()
+    .find_map(|(kind, base)| {
+        spelling_group(name, base)
+            .or_else(|| spelling_group(name, &format!("namespace:{base}")))
+            .map(|value| (kind, value))
+    })
+    .or_else(|| {
+        // The solver forms with no bare spelling: read
+        // back only in the `namespace:` form they render.
+        [
+            (NamespaceKind::SplitProvides, "splitprovides"),
+            (NamespaceKind::OtherProviders, "otherproviders"),
+        ]
+        .into_iter()
+        .find_map(|(kind, base)| {
+            spelling_group(name, &format!("namespace:{base}")).map(|value| (kind, value))
+        })
+    })?;
+    let valid = match kind {
+        NamespaceKind::Modalias => {
+            !value.is_empty()
+                && balanced_parens(value)
+                && value.chars().any(|c| c.is_ascii_alphanumeric() || c == '*')
+                && value.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(
+                            c,
+                            ':' | '*'
+                                | '?'
+                                | '['
+                                | ']'
+                                | '!'
+                                | '.'
+                                | '_'
+                                | '-'
+                                | '+'
+                                | '/'
+                                | '@'
+                                | ','
+                                | '('
+                                | ')'
+                        )
+                })
+        }
+        NamespaceKind::Language => value.split(';').all(valid_language_code),
+        NamespaceKind::Filesystem => {
+            value
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '+'))
+        }
+        NamespaceKind::SplitProvides => splitprovides_spelling(value).is_some(),
+        NamespaceKind::OtherProviders => plain_operand(value).is_some(),
+    };
+    if !valid {
+        return None;
+    }
+    Some(RichDependency::Namespace {
+        kind,
+        value: value.to_string(),
+    })
+}
+
+/// One language code as `language(...)` and `locale(...)`
+/// record it: `de`, `zh_CN`, `sr@Latn`.
+fn valid_language_code(code: &str) -> bool {
+    code.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '.' | '-'))
+}
+
+/// `locale(pkg:lang;...)` or `locale(lang;...)` in
+/// `Provides`.
+fn locale_spelling(name: &str) -> Option<RichDependency> {
+    let inner = spelling_group(name, "locale")?;
+    let (package, languages) = match inner.split_once(':') {
+        Some((package, languages)) => (Some(Box::new(plain_operand(package)?)), languages),
+        None => (None, inner),
+    };
+    let languages: Vec<String> = languages.split(';').map(str::to_string).collect();
+    if !languages.iter().all(|code| valid_language_code(code)) {
+        return None;
+    }
+    Some(RichDependency::Locale { package, languages })
+}
+
+/// `pkg:/file` in `Provides`: the split-provides form.
+fn splitprovides_spelling(name: &str) -> Option<RichDependency> {
+    let (package, path) = name.split_once(":/")?;
+    let file = format!("/{path}");
+    if !valid_capability_path(&file) || !balanced_parens(&file) {
+        return None;
+    }
+    Some(RichDependency::SplitProvides {
+        package: Box::new(plain_operand(package)?),
+        file,
+    })
 }
 
 /// Whether a capability name is in the RPM charset the
@@ -778,6 +1340,11 @@ fn valid_capability_name(name: &str) -> bool {
         if valid_base(name) {
             return true;
         }
+        // The `pattern:foo` capability zypp records for a
+        // pattern, kept whole as a plain name.
+        if let Some(rest) = name.strip_prefix("pattern:") {
+            return valid_base(rest);
+        }
         // The `name:/path` file provide: a plain base, a
         // colon, and an absolute valid path. Parentheses in
         // the path balance, as in a bare absolute path: a
@@ -911,6 +1478,11 @@ mod tests {
             "/usr/bin/foo",
             "bash:/usr/bin/bash",
             "locale(pkg:lang)",
+            "filesystem(xfs)",
+            "language(de)",
+            "packageand(a:b)",
+            "otherproviders(foo)",
+            "pattern:foo",
             "postscriptdriver(vendor;model;)",
             "gstreamer1(element-x)()(64bit)",
             "libfoo.so.1(GLIBC_2.2.5)(64bit)",
@@ -1014,6 +1586,12 @@ mod tests {
             "python3dist(foo[bar]baz)",
             "python3dist([bar])",
             "foo(bar[baz])",
+            "packageor(a:b)",
+            "packagenot(foo)",
+            "packagewith(a:b)",
+            "namespace:modalias(pci:v*d*)",
+            "pattern:",
+            "pattern:foo:bar",
         ] {
             assert_eq!(Capability::parse(text), None, "{text:?}");
         }
@@ -1212,6 +1790,260 @@ mod tests {
         let parsed = RichDependency::parse("(!a | -b)").expect("walk");
         let names: Vec<&str> = parsed.capabilities().map(|cap| cap.name.as_str()).collect();
         assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn zypp_spellings_are_tag_dependent() {
+        use DependencyTag::*;
+        // `packageand` converts in Supplements alone, to
+        // an `and` over plain names: multi-operand,
+        // `pattern:` kept, empties skipped.
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, "packageand(a:b:c)"),
+            Some(RichDependency::And(vec![cap("a"), cap("b"), cap("c")]))
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, "packageand(pattern:foo:bar)"),
+            Some(RichDependency::And(vec![cap("pattern:foo"), cap("bar")]))
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, "packageand(a::pattern:foo:)"),
+            Some(RichDependency::And(vec![cap("a"), cap("pattern:foo")]))
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, "packageand(:a:)"),
+            Some(cap("a"))
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(
+                Supplements,
+                "packageand(kernel-default:modalias(pci:v00008086d*))"
+            ),
+            Some(RichDependency::And(vec![
+                cap("kernel-default"),
+                RichDependency::Namespace {
+                    kind: NamespaceKind::Modalias,
+                    value: "pci:v00008086d*".to_string(),
+                },
+            ]))
+        );
+        // Elsewhere, and inside a rich dependency, it is
+        // the plain recorded name, never converted.
+        for tag in [Requires, Provides, Conflicts, Other] {
+            assert_eq!(
+                RichDependency::parse_tagged(tag, "packageand(a:b)"),
+                Some(cap("packageand(a:b)")),
+                "{tag:?}"
+            );
+        }
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, "(packageand(a:b) or c)"),
+            Some(RichDependency::Or(vec![cap("packageand(a:b)"), cap("c")]))
+        );
+        // Namespace spellings in Supplements, recursing
+        // inside rich dependencies in any tag.
+        for (text, kind, value) in [
+            ("modalias(pci:v*d*)", NamespaceKind::Modalias, "pci:v*d*"),
+            ("language(de)", NamespaceKind::Language, "de"),
+            ("filesystem(xfs)", NamespaceKind::Filesystem, "xfs"),
+        ] {
+            let node = RichDependency::Namespace {
+                kind,
+                value: value.to_string(),
+            };
+            assert_eq!(
+                RichDependency::parse_tagged(Supplements, text),
+                Some(node.clone()),
+                "{text}"
+            );
+            assert_eq!(
+                RichDependency::parse(&format!("({text} and foo)")),
+                Some(RichDependency::And(vec![node, cap("foo")])),
+                "{text}"
+            );
+            // A bare namespace spelling outside Supplements
+            // is the plain recorded name.
+            assert_eq!(
+                RichDependency::parse_tagged(Requires, text),
+                Some(cap(text)),
+                "{text}"
+            );
+        }
+        let parsed =
+            RichDependency::parse_tagged(Supplements, "modalias(pci:v*d*)").expect("namespace");
+        assert_eq!(parsed.to_string(), "namespace:modalias(pci:v*d*)");
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, &parsed.to_string()),
+            Some(parsed)
+        );
+        // `otherproviders` converts in Conflicts alone.
+        let parsed =
+            RichDependency::parse_tagged(Conflicts, "otherproviders(foo-branding)").expect("node");
+        assert_eq!(
+            parsed,
+            RichDependency::OtherProviders(Box::new(Capability {
+                name: "foo-branding".to_string(),
+                op: None,
+                evr: None,
+            }))
+        );
+        assert_eq!(parsed.to_string(), "otherproviders(foo-branding)");
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, "otherproviders(foo)"),
+            Some(cap("otherproviders(foo)"))
+        );
+        // `locale` and split-provides in Provides, with
+        // the supplement each generates.
+        let parsed = RichDependency::parse_tagged(Provides, "locale(foo:de;fr)").expect("locale");
+        assert_eq!(parsed.to_string(), "locale(foo:de;fr)");
+        assert_eq!(
+            parsed.generated_supplement(),
+            Some(RichDependency::And(vec![
+                cap("foo"),
+                RichDependency::Or(vec![
+                    RichDependency::Namespace {
+                        kind: NamespaceKind::Language,
+                        value: "de".to_string(),
+                    },
+                    RichDependency::Namespace {
+                        kind: NamespaceKind::Language,
+                        value: "fr".to_string(),
+                    },
+                ]),
+            ]))
+        );
+        let parsed = RichDependency::parse_tagged(Provides, "locale(de)").expect("locale");
+        assert_eq!(
+            parsed.generated_supplement(),
+            Some(RichDependency::Namespace {
+                kind: NamespaceKind::Language,
+                value: "de".to_string(),
+            })
+        );
+        let parsed =
+            RichDependency::parse_tagged(Provides, "foo:/usr/bin/bar").expect("splitprovides");
+        assert_eq!(parsed.to_string(), "foo:/usr/bin/bar");
+        assert_eq!(
+            parsed.generated_supplement(),
+            Some(RichDependency::Namespace {
+                kind: NamespaceKind::SplitProvides,
+                value: "foo:/usr/bin/bar".to_string(),
+            })
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(Requires, "foo:/usr/bin/bar"),
+            Some(cap("foo:/usr/bin/bar"))
+        );
+        // The walk names operands, the symbol, and the
+        // locale/split packages.
+        let parsed = RichDependency::parse_tagged(Supplements, "packageand(a:b)").expect("walk");
+        let names: Vec<&str> = parsed.capabilities().map(|cap| cap.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        // Negation shares the rich conversion, and the
+        // solver `namespace:` forms read back.
+        assert_eq!(
+            RichDependency::parse("!modalias(pci:v*d*)"),
+            RichDependency::parse("(not modalias(pci:v*d*))")
+        );
+        assert_eq!(RichDependency::parse("!modalias(pci:v*d*) >= 1"), None);
+        let generated = RichDependency::parse_tagged(Provides, "foo:/usr/bin/bar")
+            .expect("split")
+            .generated_supplement()
+            .expect("supplement");
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, &generated.to_string()),
+            Some(generated)
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(Conflicts, "namespace:otherproviders(foo)"),
+            RichDependency::parse_tagged(Conflicts, "otherproviders(foo)")
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, "modalias(of:N*T*Cqcom,msm8996*)")
+                .map(|node| node.to_string()),
+            Some("namespace:modalias(of:N*T*Cqcom,msm8996*)".to_string())
+        );
+        assert_eq!(DependencyTag::from_name("BuildConflicts"), Other);
+        // Plain base names attempt no spelling.
+        assert_eq!(
+            RichDependency::parse("-filesystem"),
+            Some(RichDependency::Depreferred(Box::new(Capability {
+                name: "filesystem".to_string(),
+                op: None,
+                evr: None
+            })))
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, "packageand(filesystem:bar)"),
+            Some(RichDependency::And(vec![cap("filesystem"), cap("bar")]))
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(Supplements, "packageand(foo:namespace)"),
+            Some(RichDependency::And(vec![cap("foo"), cap("namespace")]))
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(
+                Supplements,
+                "packageand(namespace:modalias(pci:v*d*):bar)"
+            )
+            .map(|node| node.to_string()),
+            Some("(namespace:modalias(pci:v*d*) and bar)".to_string())
+        );
+        assert!(
+            RichDependency::parse_tagged(
+                Supplements,
+                "modalias(of:NethernetT(null)Cfsl,imx6q-fec)"
+            )
+            .is_some()
+        );
+        // Invented siblings and malformed spellings fail
+        // closed in the tag that would convert them.
+        for (tag, text) in [
+            (Supplements, "packageor(a:b)"),
+            (Supplements, "packagenot(a)"),
+            (Supplements, "packagewith(a:b)"),
+            (Requires, "packageor(a:b)"),
+            (Supplements, "packageand()"),
+            (Supplements, "packageand(::)"),
+            (Supplements, "packageand(pattern:)"),
+            (Supplements, "packageand(a:b) >= 1"),
+            (Supplements, "modalias()"),
+            (Supplements, "language()"),
+            (Supplements, "filesystem()"),
+            (Conflicts, "otherproviders()"),
+            (Conflicts, "otherproviders(a:b)"),
+            (Provides, "locale()"),
+            (Provides, "locale(foo:)"),
+            (Provides, "locale(foo:de;)"),
+            (Provides, "foo:/usr/bin/bar("),
+            (Supplements, "-modalias(pci:v*d*)"),
+            (Supplements, "-packageand(a:b)"),
+            (Conflicts, "-otherproviders(foo)"),
+            (Supplements, "packageand(language(123):bar)"),
+            (Supplements, "packageand(modalias():bar)"),
+            (Supplements, "!packageand(a:b)"),
+            (Conflicts, "!otherproviders(foo) >= 1"),
+            (Provides, "!locale(foo:de)"),
+            (Provides, "!foo:/usr/bin/bar"),
+            (Supplements, "-language(123)"),
+            (Supplements, "(-packageand(a:b) or x)"),
+            (Supplements, "(!packageand(a:b) >= 1 or x)"),
+            (Supplements, "(not packageand(a:b))"),
+            (Conflicts, "x | !otherproviders(foo) >= 1"),
+            (Provides, "(not locale(foo:de))"),
+            (Provides, "(not foo:/usr/bin/bar)"),
+        ] {
+            assert_eq!(
+                RichDependency::parse_tagged(tag, text),
+                None,
+                "{tag:?} {text:?}"
+            );
+        }
+        // Tag names read case-insensitively, qualifier aside.
+        assert_eq!(DependencyTag::from_name("Supplements"), Supplements);
+        assert_eq!(DependencyTag::from_name("requires(post)"), Requires);
+        assert_eq!(DependencyTag::from_name("BuildRequires"), BuildRequires);
+        assert_eq!(DependencyTag::from_name("Summary"), Other);
     }
 
     #[test]

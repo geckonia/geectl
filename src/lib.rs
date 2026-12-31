@@ -177,7 +177,9 @@ pub mod buildcrab;
 /// `geectl::capability` paths compile beside
 /// `geectl::version`.
 pub mod capability {
-    pub use opensuse_source_validator::capability::{Capability, CapabilityOp, RichDependency};
+    pub use opensuse_source_validator::capability::{
+        Capability, CapabilityOp, DependencyTag, NamespaceKind, RichDependency,
+    };
 }
 pub mod changelog;
 pub mod checkout_record;
