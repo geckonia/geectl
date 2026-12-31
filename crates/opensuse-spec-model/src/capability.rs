@@ -587,13 +587,6 @@ enum Token<'a> {
     Word(&'a str),
 }
 
-/// Split dependency text into parenthesis and word
-/// tokens. A parenthesis at a token start is a boolean
-/// group; parentheses inside a word are the capability
-/// name's own (`pkgconfig(foo)`, `libfoo.so.1()(64bit)`)
-/// and stay in the word, balanced or not - the name
-/// grammar judges them. A `)` that closes no name group
-/// ends the word and is the boolean group's close.
 /// Split one dependency tag value into its dep
 /// expressions: RPM lists are comma- or
 /// whitespace-separated (`a, b >= 1.0`, `a b`), a version
@@ -604,9 +597,28 @@ enum Token<'a> {
 /// the one expression it spells. An empty comma segment
 /// stays as an empty expression, never skipped: the list
 /// as written is malformed there, and skipping it would
-/// read the list as well-formed. Each expression parses
+/// read the list as well-formed. A trailing comment names
+/// no dependency: the first `#` that begins a token ends
+/// the value, as in a spec tag line, while a `#` inside a
+/// token (`foo#bar`) is value text. A value that is empty,
+/// whitespace only, or comment only names no dependency
+/// and splits to no expressions. Each expression parses
 /// through [`RichDependency::parse_tagged`].
 pub fn split_dependency_list(value: &str) -> Vec<String> {
+    // The comment rule mirrors the spec tag reader, so a
+    // caller handing over a raw tag value and a caller
+    // handing over the reader's stripped value split the
+    // same list.
+    let value = match value
+        .char_indices()
+        .find(|(at, c)| *c == '#' && (*at == 0 || value[..*at].ends_with(char::is_whitespace)))
+    {
+        Some((at, _)) => value[..at].trim_end(),
+        None => value,
+    };
+    if value.trim().is_empty() {
+        return Vec::new();
+    }
     // Phase one: split on top-level commas, tracking paren
     // and brace depth so a comma inside a boolean dep, a
     // namespace spelling (`modalias(of:N*T*Cqcom,msm8996*)`),
@@ -733,6 +745,13 @@ fn expression_ends_with_operator(expression: &str) -> bool {
     expression.ends_with(['<', '>', '='])
 }
 
+/// Split dependency text into parenthesis and word
+/// tokens. A parenthesis at a token start is a boolean
+/// group; parentheses inside a word are the capability
+/// name's own (`pkgconfig(foo)`, `libfoo.so.1()(64bit)`)
+/// and stay in the word, balanced or not - the name
+/// grammar judges them. A `)` that closes no name group
+/// ends the word and is the boolean group's close.
 fn tokenize(text: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let mut chars = text.char_indices().peekable();
@@ -1604,6 +1623,33 @@ mod tests {
             op: Some(op),
             evr: Some(evr.to_string()),
         })
+    }
+
+    #[test]
+    fn split_dependency_list_empty_and_comment_contract() {
+        // Empty, whitespace-only, and comment-only values
+        // name no dependency.
+        for value in ["", "   ", "# note", "  # note"] {
+            assert_eq!(
+                split_dependency_list(value),
+                Vec::<String>::new(),
+                "{value:?}"
+            );
+        }
+        // A trailing comment ends the value; a `#` inside a
+        // token is value text and does not hide the comment
+        // after it.
+        assert_eq!(split_dependency_list("a # note"), ["a"]);
+        assert_eq!(
+            split_dependency_list("a, b >= 1.0 # note"),
+            ["a", "b >= 1.0"]
+        );
+        assert_eq!(split_dependency_list("foo#bar"), ["foo#bar"]);
+        assert_eq!(split_dependency_list("foo#bar # note"), ["foo#bar"]);
+        // An empty comma segment inside a list stays: the
+        // list as written is malformed there.
+        assert_eq!(split_dependency_list("a,,b"), ["a", "", "b"]);
+        assert_eq!(split_dependency_list(","), ["", ""]);
     }
 
     #[test]
