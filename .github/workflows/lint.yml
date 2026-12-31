@@ -50,7 +50,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       # Typos config auto-discovers from typos.toml.
-      - uses: geckonia/shared-ci-actions/lint@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
+      - uses: geckonia/shared-ci-actions/lint@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
         with:
           narration-scan: both
           narration-allowlist-file: .narration-allowlist
