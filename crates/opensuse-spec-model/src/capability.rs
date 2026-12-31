@@ -70,6 +70,7 @@ use std::fmt;
 /// versioned. Rich boolean dependencies are not a
 /// capability; they parse as [`RichDependency`] only.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capability {
     /// The capability name, exactly as recorded.
     pub name: String,
@@ -83,6 +84,7 @@ pub struct Capability {
 
 /// The comparison a versioned capability carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CapabilityOp {
     /// `<`
     Less,
@@ -185,12 +187,14 @@ impl fmt::Display for Capability {
 /// things per tag, so conversion reads the tag; every
 /// other tag, known or not, reads plain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DependencyTag {
     /// `Provides:`
     Provides,
     /// `Requires:` and its qualified forms.
     Requires,
-    /// `BuildRequires:`
+    /// `BuildRequires:` and its obsolete `BuildPreReq:`
+    /// spelling.
     BuildRequires,
     /// `Conflicts:`
     Conflicts,
@@ -216,7 +220,7 @@ impl DependencyTag {
         match base.to_ascii_lowercase().as_str() {
             "provides" => Self::Provides,
             "requires" | "prereq" | "orderwithrequires" => Self::Requires,
-            "buildrequires" => Self::BuildRequires,
+            "buildrequires" | "buildprereq" => Self::BuildRequires,
             "conflicts" => Self::Conflicts,
             "obsoletes" => Self::Obsoletes,
             "recommends" => Self::Recommends,
@@ -232,6 +236,7 @@ impl DependencyTag {
 /// against: installed hardware, the selected language,
 /// a needed filesystem, or a package split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NamespaceKind {
     /// `modalias(...)`
     Modalias,
@@ -266,6 +271,7 @@ impl NamespaceKind {
 /// (`(foo)`, `((a or b))`) so a consumer can tell it from
 /// the unparenthesised form and refuse it as policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RichDependency {
     /// A plain capability.
     Capability(Capability),
@@ -2043,6 +2049,8 @@ mod tests {
         assert_eq!(DependencyTag::from_name("Supplements"), Supplements);
         assert_eq!(DependencyTag::from_name("requires(post)"), Requires);
         assert_eq!(DependencyTag::from_name("BuildRequires"), BuildRequires);
+        assert_eq!(DependencyTag::from_name("BuildPreReq"), BuildRequires);
+        assert_eq!(DependencyTag::from_name("PreReq"), Requires);
         assert_eq!(DependencyTag::from_name("Summary"), Other);
     }
 
