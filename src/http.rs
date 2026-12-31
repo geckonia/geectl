@@ -1410,6 +1410,26 @@ pub trait HttpClient: Sync {
         body: &str,
         credentials: &Credentials,
     ) -> Result<String, GeectlError>;
+
+    /// DELETE with an XML body and explicit credentials: the OBS
+    /// staging workflow removes staged and excluded requests by
+    /// naming them in an XML document, so the body is part of the
+    /// operation, not an annotation. Like `delete` it is never
+    /// retried. The default implementation refuses: a client that
+    /// cannot send a DELETE body must not silently drop it and
+    /// delete something else.
+    fn delete_xml_with_body(
+        &self,
+        url: &str,
+        body: &str,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        let _ = (url, body, credentials);
+        Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "this HTTP client cannot send a DELETE body",
+        ))
+    }
 }
 
 /// A [`HttpClient`] backed by ureq, with bounded timeouts and the retry
@@ -3662,7 +3682,7 @@ impl UreqClient {
     fn delete_inner(
         &self,
         url: &str,
-        body: Option<&str>,
+        body: Option<(&str, &str)>,
         credentials: &Credentials,
     ) -> Result<String, GeectlError> {
         // A timeout means "unknown, check the server state",
@@ -3679,14 +3699,14 @@ impl UreqClient {
                 // asks for XML. Mutations ask for XML too, as a preventive
                 // measure.
                 let mut request = self.agent.delete(url).header("Accept", "application/xml");
-                if body.is_some() {
-                    request = request.header("Content-Type", "application/json");
+                if let Some((_, content_type)) = body {
+                    request = request.header("Content-Type", content_type);
                 }
                 let (request, applied) = self.apply_auth(request, url, credentials)?;
                 // A single attempt: DELETE is never retried.
                 Ok((
                     match body {
-                        Some(body) => {
+                        Some((body, _)) => {
                             self.debug_body("request", "DELETE", url, body);
                             // ureq types DELETE as bodyless, so a body-carrying
                             // DELETE goes through force_send_body, its escape hatch
@@ -5343,7 +5363,18 @@ impl HttpClient for UreqClient {
         // The JSON-body twin of delete: same single attempt, same
         // explicit credentials — the cancel of a Gitea review
         // request carries the reviewer list in the body.
-        self.delete_inner(url, Some(body), credentials)
+        self.delete_inner(url, Some((body, "application/json")), credentials)
+    }
+
+    fn delete_xml_with_body(
+        &self,
+        url: &str,
+        body: &str,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        // The XML-body twin of delete_json_with: same single
+        // attempt, same explicit credentials.
+        self.delete_inner(url, Some((body, "application/xml")), credentials)
     }
 }
 
@@ -13294,6 +13325,46 @@ pub(crate) mod tests {
         let url = format!("http://127.0.0.1:{port}/repos/geectl/probe/pulls/1/requested_reviewers");
         let err = client
             .delete_json_with(&url, "{}", &Credentials::None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        handle.join().expect("server thread");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn delete_xml_with_body_sends_xml_body_and_auth() {
+        let server = RequestCapture::serve("");
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url_for("/staging/openSUSE:Factory/excluded_requests");
+        assert_eq!(
+            client
+                .delete_xml_with_body(
+                    &url,
+                    "<excluded_requests><request id=\"123\"/></excluded_requests>",
+                    &Credentials::Bearer {
+                        token: "probe-token".into(),
+                    },
+                )
+                .unwrap(),
+            ""
+        );
+        let (method, content_type, auth, received_body) = server.captured();
+        assert_eq!(method, "DELETE");
+        assert_eq!(content_type.as_deref(), Some("application/xml"));
+        assert_eq!(auth.as_deref(), Some("Bearer probe-token"));
+        assert_eq!(
+            received_body,
+            "<excluded_requests><request id=\"123\"/></excluded_requests>"
+        );
+    }
+
+    #[test]
+    fn delete_xml_with_body_is_never_retried() {
+        let (port, count, handle) = serve_counting_500();
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = format!("http://127.0.0.1:{port}/staging/openSUSE:Factory/excluded_requests");
+        let err = client
+            .delete_xml_with_body(&url, "<excluded_requests/>", &Credentials::None)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         handle.join().expect("server thread");

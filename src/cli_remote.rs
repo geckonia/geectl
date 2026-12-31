@@ -109,15 +109,16 @@ use crate::obs::remote::{
     add_channels_option_suffix, aggregate_option_suffix, assert_obs_revision, release_option_suffix,
 };
 use crate::obs::{
-    AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag,
-    CreatePackageOptions, CreateTokenOptions, CreatedToken, DeletePackageOptions,
-    DeleteProjectOptions, DevelGuardBypass, DevelRecord, DirectoryListing, DownloadMaster, DryRun,
-    ExpandedLink, FACTORY_PROJECT, FilePatch, FilePatchStatus, GroupDefinition, HistoryEntry,
-    NamedRole, Notification, NotificationQuery, ObsClient, Owner, PackageDiff, PackageDiffStatus,
+    AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions,
+    BrokenPackage, BuildFlag, BuildingRepository, CreatePackageOptions, CreateTokenOptions,
+    CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass, DevelRecord,
+    DirectoryListing, DownloadMaster, DryRun, ExcludedRequest, ExpandedLink, FACTORY_PROJECT,
+    FilePatch, FilePatchStatus, GroupDefinition, HistoryEntry, MissingReview, NamedRole,
+    Notification, NotificationQuery, ObsClient, Owner, PackageDiff, PackageDiffStatus,
     PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch, ProjectMeta, PublishedVersion,
     ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, RevisionPatch, RevisionRange,
     RevisionSpec, RoleGrant, ScmsyncProjectList, SleMembership, SleMembershipKind, SourceFile,
-    StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
+    StagedRequest, StagingCheck, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
     parse_package_meta, parse_project_meta, validate_maintainer_change,
     validate_meta_devel_package, validate_meta_devel_project, validate_meta_file_grantees,
     validate_meta_scmsync, validate_meta_url, validate_role,
@@ -236,10 +237,11 @@ pub enum RemoteCommand {
         /// The workflow project the staging projects belong to.
         project: String,
         /// Leave out the staged, untracked, and obsolete request
-        /// lists.
+        /// lists and the missing reviews.
         #[arg(long)]
         no_requests: bool,
-        /// Leave out the overall state of each staging project.
+        /// Leave out the overall state, building repositories,
+        /// broken packages, and checks of each staging project.
         #[arg(long)]
         no_status: bool,
     },
@@ -250,12 +252,90 @@ pub enum RemoteCommand {
         /// The staging project name.
         name: String,
         /// Leave out the staged, untracked, and obsolete request
-        /// lists.
+        /// lists and the missing reviews.
         #[arg(long)]
         no_requests: bool,
-        /// Leave out the overall state of the staging project.
+        /// Leave out the overall state, building repositories,
+        /// broken packages, and checks of the staging project.
         #[arg(long)]
         no_status: bool,
+    },
+    /// List the requests excluded from a workflow project's
+    /// staging backlog, with the recorded reasons.
+    ListExcludedRequests {
+        /// The workflow project the exclusions belong to.
+        project: String,
+    },
+    /// Exclude a request from a workflow project's staging
+    /// backlog. A mutation: dry-run is the default (only the
+    /// plan is printed); `--live` performs the write. The
+    /// description is required and recorded with the exclusion.
+    ExcludeRequest {
+        /// The workflow project whose backlog excludes it.
+        project: String,
+        /// The request number to exclude.
+        request: u64,
+        /// Why the request is excluded, recorded with it.
+        #[arg(long)]
+        description: String,
+    },
+    /// Return an excluded request to a workflow project's
+    /// staging backlog. A mutation: dry-run is the default;
+    /// `--live` performs the write.
+    UnexcludeRequest {
+        /// The workflow project whose backlog it returns to.
+        project: String,
+        /// The request number to unexclude.
+        request: u64,
+    },
+    /// Stage a request into a staging project. A mutation:
+    /// dry-run is the default; `--live` performs the write.
+    /// `--remove-exclusion` also lifts a backlog exclusion on
+    /// the request in the same call.
+    StageRequest {
+        /// The workflow project the staging belongs to.
+        project: String,
+        /// The staging project name.
+        staging: String,
+        /// The request number to stage.
+        request: u64,
+        /// Also remove the request's backlog exclusion.
+        #[arg(long)]
+        remove_exclusion: bool,
+    },
+    /// Remove a request from a staging project, returning it
+    /// to the backlog. A mutation: dry-run is the default;
+    /// `--live` performs the write.
+    UnstageRequest {
+        /// The workflow project the staging belongs to.
+        project: String,
+        /// The staging project name.
+        staging: String,
+        /// The request number to remove.
+        request: u64,
+    },
+    /// Queue the accept of a staging project into its workflow
+    /// project; the server runs the accept as a background
+    /// job. A mutation: dry-run is the default; `--live`
+    /// performs the write. `--force` asks the server to accept
+    /// past its own staging checks.
+    AcceptStaging {
+        /// The workflow project the staging lands in.
+        project: String,
+        /// The staging project name.
+        staging: String,
+        /// Accept past the server's staging checks.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Register an existing project as a staging project of a
+    /// workflow. A mutation: dry-run is the default; `--live`
+    /// performs the write.
+    RegisterStaging {
+        /// The workflow project it registers with.
+        project: String,
+        /// The staging project name.
+        staging: String,
     },
     /// Show the commit history of a package.
     PackageLog {
@@ -1501,6 +1581,105 @@ pub fn run_remote(
             let mut payload = staging_project_json(&staging);
             payload["project"] = json!(project);
             Ok(CommandOutput::new(payload, text))
+        }
+        RemoteCommand::ListExcludedRequests { project } => {
+            let excluded = client.excluded_requests(&project)?;
+            let text = with_header(
+                &format!("project: {project}"),
+                render_excluded_requests(&excluded)?,
+            );
+            let payload = json!({
+                "project": project,
+                "excluded_requests": excluded.iter().map(|request| json!({
+                    "id": request.id,
+                    "package": request.package,
+                    "description": request.description,
+                })).collect::<Vec<_>>(),
+            });
+            Ok(CommandOutput::new(payload, text))
+        }
+        RemoteCommand::ExcludeRequest {
+            project,
+            request,
+            description,
+        } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            client.exclude_request(&project, request, &description, &dry_run)?;
+            Ok(staging_mutation_result(
+                json!({"project": project, "request": request, "description": description.trim()}),
+                format!("project: {project} request: {request}"),
+                format!("exclude request {request} from the {project} staging backlog"),
+                format!("excluded request {request} from the {project} staging backlog"),
+                &dry_run,
+            ))
+        }
+        RemoteCommand::UnexcludeRequest { project, request } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            client.unexclude_request(&project, request, &dry_run)?;
+            Ok(staging_mutation_result(
+                json!({"project": project, "request": request}),
+                format!("project: {project} request: {request}"),
+                format!("return excluded request {request} to the {project} staging backlog"),
+                format!("returned excluded request {request} to the {project} staging backlog"),
+                &dry_run,
+            ))
+        }
+        RemoteCommand::StageRequest {
+            project,
+            staging,
+            request,
+            remove_exclusion,
+        } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            client.stage_request(&project, &staging, request, remove_exclusion, &dry_run)?;
+            Ok(staging_mutation_result(
+                json!({"project": project, "staging": staging, "request": request, "remove_exclusion": remove_exclusion}),
+                format!("project: {project} staging: {staging} request: {request}"),
+                format!("stage request {request} into {staging}"),
+                format!("staged request {request} into {staging}"),
+                &dry_run,
+            ))
+        }
+        RemoteCommand::UnstageRequest {
+            project,
+            staging,
+            request,
+        } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            client.unstage_request(&project, &staging, request, &dry_run)?;
+            Ok(staging_mutation_result(
+                json!({"project": project, "staging": staging, "request": request}),
+                format!("project: {project} staging: {staging} request: {request}"),
+                format!("remove request {request} from staging {staging}"),
+                format!("removed request {request} from staging {staging}"),
+                &dry_run,
+            ))
+        }
+        RemoteCommand::AcceptStaging {
+            project,
+            staging,
+            force,
+        } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            client.accept_staging_project(&project, &staging, force, &dry_run)?;
+            Ok(staging_mutation_result(
+                json!({"project": project, "staging": staging, "force": force}),
+                format!("project: {project} staging: {staging}"),
+                format!("queue the accept of staging {staging} into {project}"),
+                format!("queued the accept of staging {staging} into {project}"),
+                &dry_run,
+            ))
+        }
+        RemoteCommand::RegisterStaging { project, staging } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            client.register_staging_project(&project, &staging, &dry_run)?;
+            Ok(staging_mutation_result(
+                json!({"project": project, "staging": staging}),
+                format!("project: {project} staging: {staging}"),
+                format!("register {staging} as a staging project of {project}"),
+                format!("registered {staging} as a staging project of {project}"),
+                &dry_run,
+            ))
         }
         RemoteCommand::PackageLog {
             project,
@@ -6707,7 +6886,109 @@ fn staging_project_json(project: &StagingProject) -> Value {
             .obsolete_requests
             .as_ref()
             .map(|requests| requests.iter().map(staged_request_json).collect::<Vec<_>>()),
+        "missing_reviews": project.missing_reviews.as_ref().map(|reviews| {
+            reviews.iter().map(missing_review_json).collect::<Vec<_>>()
+        }),
+        "building_repositories": project.building_repositories.as_ref().map(|repos| {
+            repos.iter().map(building_repository_json).collect::<Vec<_>>()
+        }),
+        "broken_packages": project.broken_packages.as_ref().map(|packages| {
+            packages.iter().map(broken_package_json).collect::<Vec<_>>()
+        }),
+        "missing_checks": project.missing_checks.as_ref().map(|checks| {
+            checks.iter().map(staging_check_json).collect::<Vec<_>>()
+        }),
+        "checks": project.checks.as_ref().map(|checks| {
+            checks.iter().map(staging_check_json).collect::<Vec<_>>()
+        }),
     })
+}
+
+fn missing_review_json(review: &MissingReview) -> Value {
+    json!({
+        "package": review.package,
+        "request": review.request,
+        "state": review.state,
+        "creator": review.creator,
+        "by_group": review.by_group,
+        "by_user": review.by_user,
+        "by_package": review.by_package,
+        "by_project": review.by_project,
+    })
+}
+
+fn building_repository_json(repo: &BuildingRepository) -> Value {
+    json!({
+        "repository": repo.repository,
+        "arch": repo.arch,
+        "state": repo.state,
+        "code": repo.code,
+        "final": repo.final_count,
+        "tobuild": repo.tobuild_count,
+    })
+}
+
+fn broken_package_json(package: &BrokenPackage) -> Value {
+    json!({
+        "project": package.project,
+        "package": package.package,
+        "repository": package.repository,
+        "arch": package.arch,
+        "state": package.state,
+    })
+}
+
+fn staging_check_json(check: &StagingCheck) -> Value {
+    json!({
+        "name": check.name,
+        "state": check.state,
+        "url": check.url,
+        "required": check.required,
+        "short_description": check.short_description,
+    })
+}
+
+/// One staging mutation result in both formats: the payload
+/// fields the caller states, the header naming the target, and
+/// the would-do or done line under the dry-run rule.
+fn staging_mutation_result(
+    payload: Value,
+    header: String,
+    would: String,
+    done: String,
+    dry_run: &DryRun,
+) -> CommandOutput {
+    let plan = if dry_run.enabled() {
+        Some(dry_run.plan())
+    } else {
+        None
+    };
+    let result_line = if dry_run.enabled() {
+        format!("dry-run: would {would}")
+    } else {
+        done
+    };
+    mutation_result(payload, header, result_line, dry_run.enabled(), plan)
+}
+
+fn render_excluded_requests(excluded: &[ExcludedRequest]) -> Result<String, GeectlError> {
+    if excluded.is_empty() {
+        return Ok("no excluded requests".to_string());
+    }
+    let rows: Vec<Vec<String>> = excluded
+        .iter()
+        .map(|request| {
+            vec![
+                request.id.to_string(),
+                request.package.clone().unwrap_or_else(|| "-".to_string()),
+                request
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    render_table(&["ID", "PACKAGE", "DESCRIPTION"], &rows)
 }
 
 /// A stored meta URL for show output: the stored value
@@ -9184,6 +9465,11 @@ fn render_staging_projects(projects: &[StagingProject]) -> Result<String, Geectl
         render_staged_requests(&mut lines, "staged", &project.staged_requests)?;
         render_staged_requests(&mut lines, "untracked", &project.untracked_requests)?;
         render_staged_requests(&mut lines, "obsolete", &project.obsolete_requests)?;
+        render_missing_reviews(&mut lines, &project.missing_reviews)?;
+        render_building_repositories(&mut lines, &project.building_repositories)?;
+        render_broken_packages(&mut lines, &project.broken_packages)?;
+        render_staging_checks(&mut lines, "missing checks", &project.missing_checks)?;
+        render_staging_checks(&mut lines, "checks", &project.checks)?;
         sections.push(lines.join("\n"));
     }
     Ok(sections.join("\n"))
@@ -9215,6 +9501,163 @@ fn render_staged_requests(
                 .collect();
             lines.push(render_table(
                 &["ID", "TYPE", "CREATOR", "STATE", "PACKAGE"],
+                &rows,
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn render_missing_reviews(
+    lines: &mut Vec<String>,
+    reviews: &Option<Vec<MissingReview>>,
+) -> Result<(), GeectlError> {
+    match reviews {
+        None => {}
+        Some(reviews) if reviews.is_empty() => lines.push("missing reviews: none".to_string()),
+        Some(reviews) => {
+            lines.push("missing reviews:".to_string());
+            let rows: Vec<Vec<String>> = reviews
+                .iter()
+                .map(|review| {
+                    let reviewer = review
+                        .by_group
+                        .as_ref()
+                        .map(|group| format!("group:{group}"))
+                        .or_else(|| review.by_user.clone())
+                        .or_else(|| {
+                            review
+                                .by_package
+                                .as_ref()
+                                .map(|package| format!("package:{package}"))
+                        })
+                        .or_else(|| {
+                            review
+                                .by_project
+                                .as_ref()
+                                .map(|project| format!("project:{project}"))
+                        })
+                        .unwrap_or_else(|| "-".to_string());
+                    vec![
+                        review.package.clone(),
+                        review
+                            .request
+                            .map(|request| request.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        review.state.clone().unwrap_or_else(|| "-".to_string()),
+                        review.creator.clone().unwrap_or_else(|| "-".to_string()),
+                        reviewer,
+                    ]
+                })
+                .collect();
+            lines.push(render_table(
+                &["PACKAGE", "REQUEST", "STATE", "CREATOR", "REVIEWER"],
+                &rows,
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn render_building_repositories(
+    lines: &mut Vec<String>,
+    repos: &Option<Vec<BuildingRepository>>,
+) -> Result<(), GeectlError> {
+    match repos {
+        None => {}
+        Some(repos) if repos.is_empty() => {
+            lines.push("building repositories: none".to_string());
+        }
+        Some(repos) => {
+            lines.push("building repositories:".to_string());
+            let rows: Vec<Vec<String>> = repos
+                .iter()
+                .map(|repo| {
+                    vec![
+                        repo.repository.clone(),
+                        repo.arch.clone(),
+                        repo.state.clone(),
+                        repo.code.clone().unwrap_or_else(|| "-".to_string()),
+                        repo.final_count
+                            .map(|count| count.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        repo.tobuild_count
+                            .map(|count| count.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                    ]
+                })
+                .collect();
+            lines.push(render_table(
+                &["REPOSITORY", "ARCH", "STATE", "CODE", "FINAL", "TO_BUILD"],
+                &rows,
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn render_broken_packages(
+    lines: &mut Vec<String>,
+    packages: &Option<Vec<BrokenPackage>>,
+) -> Result<(), GeectlError> {
+    match packages {
+        None => {}
+        Some(packages) if packages.is_empty() => {
+            lines.push("broken packages: none".to_string());
+        }
+        Some(packages) => {
+            lines.push("broken packages:".to_string());
+            let rows: Vec<Vec<String>> = packages
+                .iter()
+                .map(|package| {
+                    vec![
+                        package.project.clone().unwrap_or_else(|| "-".to_string()),
+                        package.package.clone(),
+                        package.repository.clone(),
+                        package.arch.clone().unwrap_or_else(|| "-".to_string()),
+                        package.state.clone(),
+                    ]
+                })
+                .collect();
+            lines.push(render_table(
+                &["PROJECT", "PACKAGE", "REPOSITORY", "ARCH", "STATE"],
+                &rows,
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn render_staging_checks(
+    lines: &mut Vec<String>,
+    label: &str,
+    checks: &Option<Vec<StagingCheck>>,
+) -> Result<(), GeectlError> {
+    match checks {
+        None => {}
+        Some(checks) if checks.is_empty() => lines.push(format!("{label}: none")),
+        Some(checks) => {
+            lines.push(format!("{label}:"));
+            let rows: Vec<Vec<String>> = checks
+                .iter()
+                .map(|check| {
+                    vec![
+                        check.name.clone(),
+                        check.state.clone().unwrap_or_else(|| "-".to_string()),
+                        check
+                            .required
+                            .map(|required| required.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        check
+                            .short_description
+                            .clone()
+                            .unwrap_or_else(|| "-".to_string()),
+                        check.url.clone().unwrap_or_else(|| "-".to_string()),
+                    ]
+                })
+                .collect();
+            lines.push(render_table(
+                &["NAME", "STATE", "REQUIRED", "DESCRIPTION", "URL"],
                 &rows,
             )?);
         }
@@ -15136,6 +15579,71 @@ mod tests {
     }
 
     #[test]
+    fn staging_workflow_leaves_parse_their_coordinates() {
+        assert!(matches!(
+            parse(&["geectl", "remote", "list-excluded-requests", "openSUSE:Factory"]),
+            RemoteCommand::ListExcludedRequests { project } if project == "openSUSE:Factory"
+        ));
+        assert!(matches!(
+            parse(&[
+                "geectl", "remote", "exclude-request", "openSUSE:Factory", "123",
+                "--description", "waiting",
+            ]),
+            RemoteCommand::ExcludeRequest { request: 123, description, .. }
+                if description == "waiting"
+        ));
+        assert!(matches!(
+            parse(&[
+                "geectl",
+                "remote",
+                "stage-request",
+                "openSUSE:Factory",
+                "openSUSE:Factory:Staging:A",
+                "123",
+                "--remove-exclusion",
+            ]),
+            RemoteCommand::StageRequest {
+                request: 123,
+                remove_exclusion: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "geectl",
+                "remote",
+                "accept-staging",
+                "openSUSE:Factory",
+                "openSUSE:Factory:Staging:A",
+            ]),
+            RemoteCommand::AcceptStaging { force: false, .. }
+        ));
+        // The exclusion reason is required at parse time, and a
+        // non-numeric request never parses as one.
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "remote",
+                "exclude-request",
+                "openSUSE:Factory",
+                "123",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "remote",
+                "stage-request",
+                "openSUSE:Factory",
+                "A",
+                "vim",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn staging_project_json_and_text_carry_state_and_requests() {
         let project = StagingProject {
             name: "openSUSE:Factory:Staging:A".to_string(),
@@ -15150,6 +15658,11 @@ mod tests {
             }]),
             untracked_requests: Some(vec![]),
             obsolete_requests: None,
+            missing_reviews: None,
+            building_repositories: None,
+            broken_packages: None,
+            missing_checks: None,
+            checks: None,
         };
         let payload = staging_project_json(&project);
         assert_eq!(payload["name"], "openSUSE:Factory:Staging:A");

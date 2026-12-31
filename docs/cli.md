@@ -287,6 +287,13 @@ directory's `.env` only.
 - `geectl remote list-projects` — List the top-level projects on the instance.
 - `geectl remote list-staging-projects <PROJECT>` — List the staging projects of a workflow project; key flags: --no-requests, --no-status
 - `geectl remote staging-project <PROJECT> <NAME>` — Show one staging project of a workflow project; key flags: --no-requests, --no-status
+- `geectl remote list-excluded-requests <PROJECT>` — List the requests excluded from a workflow project's staging backlog, with the recorded reasons.
+- `geectl remote exclude-request <PROJECT> <REQUEST> --description <TEXT>` — Exclude a request from the staging backlog; dry-run by default, `--live` performs the write.
+- `geectl remote unexclude-request <PROJECT> <REQUEST>` — Return an excluded request to the staging backlog; dry-run by default, `--live` performs the write.
+- `geectl remote stage-request <PROJECT> <STAGING> <REQUEST>` — Stage a request into a staging project; key flags: --remove-exclusion; dry-run by default, `--live` performs the write.
+- `geectl remote unstage-request <PROJECT> <STAGING> <REQUEST>` — Remove a request from a staging project; dry-run by default, `--live` performs the write.
+- `geectl remote accept-staging <PROJECT> <STAGING>` — Queue the accept of a staging project into its workflow project (the server runs it as a background job); key flags: --force; dry-run by default, `--live` performs the write.
+- `geectl remote register-staging <PROJECT> <STAGING>` — Register an existing project as a staging project of a workflow; dry-run by default, `--live` performs the write.
 - `geectl remote package-log <PROJECT> <PACKAGE>` — Show the commit history of a package; key flags: --range <RANGE>, --limit <LIMIT>
 - `geectl remote revision-patch <PROJECT> <PACKAGE> <REV>` — Show the per-file diff of one revision against the previous one.
 - `geectl remote project-meta <PROJECT>` — Show a project's meta (title, description, persons, repositories).

@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-register-staging 1  "geectl-remote-register-staging 0.6.1" 
+.SH NAME
+geectl\-remote\-register\-staging \- Register an existing project as a staging project of a workflow. A mutation: dry\-run is the default; `\-\-live` performs the write
+.SH SYNOPSIS
+\fBgeectl remote register\-staging\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fISTAGING\fR> 
+.SH DESCRIPTION
+Register an existing project as a staging project of a workflow. A mutation: dry\-run is the default; `\-\-live` performs the write
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The workflow project it registers with
+.TP
+<\fISTAGING\fR>
+The staging project name
+.SH VERSION
+v0.6.1
