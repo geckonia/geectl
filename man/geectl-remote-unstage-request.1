@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-unstage-request 1  "geectl-remote-unstage-request 0.6.1" 
+.SH NAME
+geectl\-remote\-unstage\-request \- Remove a request from a staging project, returning it to the backlog. A mutation: dry\-run is the default; `\-\-live` performs the write
+.SH SYNOPSIS
+\fBgeectl remote unstage\-request\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fISTAGING\fR> <\fIREQUEST\fR> 
+.SH DESCRIPTION
+Remove a request from a staging project, returning it to the backlog. A mutation: dry\-run is the default; `\-\-live` performs the write
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The workflow project the staging belongs to
+.TP
+<\fISTAGING\fR>
+The staging project name
+.TP
+<\fIREQUEST\fR>
+The request number to remove
+.SH VERSION
+v0.6.1

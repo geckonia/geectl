@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-unexclude-request 1  "geectl-remote-unexclude-request 0.6.1" 
+.SH NAME
+geectl\-remote\-unexclude\-request \- Return an excluded request to a workflow project\*(Aqs staging backlog. A mutation: dry\-run is the default; `\-\-live` performs the write
+.SH SYNOPSIS
+\fBgeectl remote unexclude\-request\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIREQUEST\fR> 
+.SH DESCRIPTION
+Return an excluded request to a workflow project\*(Aqs staging backlog. A mutation: dry\-run is the default; `\-\-live` performs the write
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The workflow project whose backlog it returns to
+.TP
+<\fIREQUEST\fR>
+The request number to unexclude
+.SH VERSION
+v0.6.1

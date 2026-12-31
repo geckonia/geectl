@@ -270,6 +270,7 @@ pub(crate) struct FakeHttp {
     post_calls: Mutex<Vec<(String, String, bool)>>,
     delete_calls: Mutex<Vec<(String, bool)>>,
     delete_json_calls: Mutex<Vec<(String, String, bool)>>,
+    delete_xml_calls: Mutex<Vec<(String, String, bool)>>,
     patch_calls: Mutex<Vec<(String, String, bool)>>,
     mutation_calls: Mutex<Vec<(String, String)>>,
     put_calls: Mutex<Vec<(String, String, bool)>>,
@@ -350,6 +351,7 @@ impl FakeHttp {
             post_calls: Mutex::new(Vec::new()),
             delete_calls: Mutex::new(Vec::new()),
             delete_json_calls: Mutex::new(Vec::new()),
+            delete_xml_calls: Mutex::new(Vec::new()),
             patch_calls: Mutex::new(Vec::new()),
             mutation_calls: Mutex::new(Vec::new()),
             put_calls: Mutex::new(Vec::new()),
@@ -1209,6 +1211,10 @@ impl FakeHttp {
 
     pub(crate) fn delete_json_calls(&self) -> Vec<(String, String, bool)> {
         self.delete_json_calls.lock().unwrap().clone()
+    }
+
+    pub(crate) fn delete_xml_calls(&self) -> Vec<(String, String, bool)> {
+        self.delete_xml_calls.lock().unwrap().clone()
     }
 
     pub(crate) fn patch_calls(&self) -> Vec<(String, String, bool)> {
@@ -2228,6 +2234,37 @@ impl HttpClient for FakeHttp {
             .lock()
             .unwrap()
             .push((url.to_string(), body.to_string(), authed));
+        self.deletes
+            .lock()
+            .unwrap()
+            .get(url)
+            .cloned()
+            .ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::NetworkError,
+                    format!("no canned DELETE response for {url}"),
+                )
+            })
+    }
+
+    fn delete_xml_with_body(
+        &self,
+        url: &str,
+        body: &str,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        let authed = !matches!(credentials, Credentials::None);
+        self.delete_xml_calls
+            .lock()
+            .unwrap()
+            .push((url.to_string(), body.to_string(), authed));
+        self.mutation_calls
+            .lock()
+            .unwrap()
+            .push(("DELETE".to_string(), url.to_string()));
+        if let Some(kind) = self.delete_errors.lock().unwrap().get(url).cloned() {
+            return Err(canned_error(kind, format!("canned DELETE error for {url}")));
+        }
         self.deletes
             .lock()
             .unwrap()

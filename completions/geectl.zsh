@@ -230,8 +230,8 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
-'--no-requests[Leave out the staged, untracked, and obsolete request lists]' \
-'--no-status[Leave out the overall state of each staging project]' \
+'--no-requests[Leave out the staged, untracked, and obsolete request lists and the missing reviews]' \
+'--no-status[Leave out the overall state, building repositories, broken packages, and checks of each staging project]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
@@ -244,8 +244,8 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
-'--no-requests[Leave out the staged, untracked, and obsolete request lists]' \
-'--no-status[Leave out the overall state of the staging project]' \
+'--no-requests[Leave out the staged, untracked, and obsolete request lists and the missing reviews]' \
+'--no-status[Leave out the overall state, building repositories, broken packages, and checks of the staging project]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
@@ -253,6 +253,101 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 ':project -- The workflow project the staging project belongs to:_default' \
 ':name -- The staging project name:_default' \
+&& ret=0
+;;
+(list-excluded-requests)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The workflow project the exclusions belong to:_default' \
+&& ret=0
+;;
+(exclude-request)
+_arguments "${_arguments_options[@]}" : \
+'--description=[Why the request is excluded, recorded with it]:DESCRIPTION:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The workflow project whose backlog excludes it:_default' \
+':request -- The request number to exclude:_default' \
+&& ret=0
+;;
+(unexclude-request)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The workflow project whose backlog it returns to:_default' \
+':request -- The request number to unexclude:_default' \
+&& ret=0
+;;
+(stage-request)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--remove-exclusion[Also remove the request'\''s backlog exclusion]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The workflow project the staging belongs to:_default' \
+':staging -- The staging project name:_default' \
+':request -- The request number to stage:_default' \
+&& ret=0
+;;
+(unstage-request)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The workflow project the staging belongs to:_default' \
+':staging -- The staging project name:_default' \
+':request -- The request number to remove:_default' \
+&& ret=0
+;;
+(accept-staging)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--force[Accept past the server'\''s staging checks]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The workflow project the staging lands in:_default' \
+':staging -- The staging project name:_default' \
+&& ret=0
+;;
+(register-staging)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The workflow project it registers with:_default' \
+':staging -- The staging project name:_default' \
 && ret=0
 ;;
 (package-log)
@@ -1184,6 +1279,34 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (staging-project)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list-excluded-requests)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(exclude-request)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(unexclude-request)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(stage-request)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(unstage-request)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(accept-staging)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(register-staging)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5326,6 +5449,34 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(list-excluded-requests)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(exclude-request)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(unexclude-request)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(stage-request)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(unstage-request)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(accept-staging)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(register-staging)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (package-log)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -8394,6 +8545,13 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'list-projects:List the top-level projects on the instance' \
 'list-staging-projects:List the staging projects of a workflow project' \
 'staging-project:Show one staging project of a workflow project' \
+'list-excluded-requests:List the requests excluded from a workflow project'\''s staging backlog, with the recorded reasons' \
+'exclude-request:Exclude a request from a workflow project'\''s staging backlog. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. The description is required and recorded with the exclusion' \
+'unexclude-request:Return an excluded request to a workflow project'\''s staging backlog. A mutation\: dry-run is the default; \`--live\` performs the write' \
+'stage-request:Stage a request into a staging project. A mutation\: dry-run is the default; \`--live\` performs the write. \`--remove-exclusion\` also lifts a backlog exclusion on the request in the same call' \
+'unstage-request:Remove a request from a staging project, returning it to the backlog. A mutation\: dry-run is the default; \`--live\` performs the write' \
+'accept-staging:Queue the accept of a staging project into its workflow project; the server runs the accept as a background job. A mutation\: dry-run is the default; \`--live\` performs the write. \`--force\` asks the server to accept past its own staging checks' \
+'register-staging:Register an existing project as a staging project of a workflow. A mutation\: dry-run is the default; \`--live\` performs the write' \
 'package-log:Show the commit history of a package' \
 'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF-8 is listed binary (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
@@ -8456,6 +8614,11 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'add-containers:Add the maintained containers for a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
     )
     _describe -t commands 'geectl help remote commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__accept-staging_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__accept-staging_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote accept-staging commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__add-channels_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__add-channels_commands() {
@@ -8552,6 +8715,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__download_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote download commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__exclude-request_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__exclude-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote exclude-request commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__expand-link_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__expand-link_commands() {
     local commands; commands=()
@@ -8566,6 +8734,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__group-members_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__link-target_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote link-target commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__list-excluded-requests_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__list-excluded-requests_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote list-excluded-requests commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__list-files_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__list-files_commands() {
@@ -8677,6 +8850,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__published-version_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote published-version commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__register-staging_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__register-staging_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote register-staging commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__release-package_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__release-package_commands() {
     local commands; commands=()
@@ -8752,6 +8930,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__sle-membership_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote sle-membership commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__stage-request_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__stage-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote stage-request commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__staging-project_commands() {
     local commands; commands=()
@@ -8767,10 +8950,20 @@ _geectl__subcmd__help__subcmd__remote__subcmd__undelete-project_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote undelete-project commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__unexclude-request_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__unexclude-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote unexclude-request commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__unlock_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__unlock_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote unlock commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__unstage-request_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__unstage-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote unstage-request commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__update-package-meta-from-spec_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__update-package-meta-from-spec_commands() {
@@ -9767,6 +9960,13 @@ _geectl__subcmd__remote_commands() {
 'list-projects:List the top-level projects on the instance' \
 'list-staging-projects:List the staging projects of a workflow project' \
 'staging-project:Show one staging project of a workflow project' \
+'list-excluded-requests:List the requests excluded from a workflow project'\''s staging backlog, with the recorded reasons' \
+'exclude-request:Exclude a request from a workflow project'\''s staging backlog. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. The description is required and recorded with the exclusion' \
+'unexclude-request:Return an excluded request to a workflow project'\''s staging backlog. A mutation\: dry-run is the default; \`--live\` performs the write' \
+'stage-request:Stage a request into a staging project. A mutation\: dry-run is the default; \`--live\` performs the write. \`--remove-exclusion\` also lifts a backlog exclusion on the request in the same call' \
+'unstage-request:Remove a request from a staging project, returning it to the backlog. A mutation\: dry-run is the default; \`--live\` performs the write' \
+'accept-staging:Queue the accept of a staging project into its workflow project; the server runs the accept as a background job. A mutation\: dry-run is the default; \`--live\` performs the write. \`--force\` asks the server to accept past its own staging checks' \
+'register-staging:Register an existing project as a staging project of a workflow. A mutation\: dry-run is the default; \`--live\` performs the write' \
 'package-log:Show the commit history of a package' \
 'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF-8 is listed binary (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
@@ -9831,6 +10031,11 @@ _geectl__subcmd__remote_commands() {
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl remote commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__accept-staging_commands] )) ||
+_geectl__subcmd__remote__subcmd__accept-staging_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote accept-staging commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__add-channels_commands] )) ||
 _geectl__subcmd__remote__subcmd__add-channels_commands() {
@@ -9927,6 +10132,11 @@ _geectl__subcmd__remote__subcmd__download_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote download commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__exclude-request_commands] )) ||
+_geectl__subcmd__remote__subcmd__exclude-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote exclude-request commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__expand-link_commands] )) ||
 _geectl__subcmd__remote__subcmd__expand-link_commands() {
     local commands; commands=()
@@ -9947,6 +10157,13 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'list-projects:List the top-level projects on the instance' \
 'list-staging-projects:List the staging projects of a workflow project' \
 'staging-project:Show one staging project of a workflow project' \
+'list-excluded-requests:List the requests excluded from a workflow project'\''s staging backlog, with the recorded reasons' \
+'exclude-request:Exclude a request from a workflow project'\''s staging backlog. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. The description is required and recorded with the exclusion' \
+'unexclude-request:Return an excluded request to a workflow project'\''s staging backlog. A mutation\: dry-run is the default; \`--live\` performs the write' \
+'stage-request:Stage a request into a staging project. A mutation\: dry-run is the default; \`--live\` performs the write. \`--remove-exclusion\` also lifts a backlog exclusion on the request in the same call' \
+'unstage-request:Remove a request from a staging project, returning it to the backlog. A mutation\: dry-run is the default; \`--live\` performs the write' \
+'accept-staging:Queue the accept of a staging project into its workflow project; the server runs the accept as a background job. A mutation\: dry-run is the default; \`--live\` performs the write. \`--force\` asks the server to accept past its own staging checks' \
+'register-staging:Register an existing project as a staging project of a workflow. A mutation\: dry-run is the default; \`--live\` performs the write' \
 'package-log:Show the commit history of a package' \
 'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF-8 is listed binary (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
@@ -10010,6 +10227,11 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl remote help commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__accept-staging_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__accept-staging_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help accept-staging commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__add-channels_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__add-channels_commands() {
@@ -10106,6 +10328,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__download_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help download commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__exclude-request_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__exclude-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help exclude-request commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__expand-link_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__expand-link_commands() {
     local commands; commands=()
@@ -10125,6 +10352,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__help_commands() {
 _geectl__subcmd__remote__subcmd__help__subcmd__link-target_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help link-target commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__list-excluded-requests_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__list-excluded-requests_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help list-excluded-requests commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__list-files_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__list-files_commands() {
@@ -10236,6 +10468,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__published-version_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help published-version commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__register-staging_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__register-staging_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help register-staging commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__release-package_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__release-package_commands() {
     local commands; commands=()
@@ -10311,6 +10548,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__sle-membership_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help sle-membership commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__stage-request_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__stage-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help stage-request commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__staging-project_commands() {
     local commands; commands=()
@@ -10326,10 +10568,20 @@ _geectl__subcmd__remote__subcmd__help__subcmd__undelete-project_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help undelete-project commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__unexclude-request_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__unexclude-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help unexclude-request commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__unlock_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__unlock_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help unlock commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__unstage-request_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__unstage-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help unstage-request commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__update-package-meta-from-spec_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__update-package-meta-from-spec_commands() {
@@ -10355,6 +10607,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__whois_commands() {
 _geectl__subcmd__remote__subcmd__link-target_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote link-target commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__list-excluded-requests_commands] )) ||
+_geectl__subcmd__remote__subcmd__list-excluded-requests_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote list-excluded-requests commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__list-files_commands] )) ||
 _geectl__subcmd__remote__subcmd__list-files_commands() {
@@ -10466,6 +10723,11 @@ _geectl__subcmd__remote__subcmd__published-version_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote published-version commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__register-staging_commands] )) ||
+_geectl__subcmd__remote__subcmd__register-staging_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote register-staging commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__release-package_commands] )) ||
 _geectl__subcmd__remote__subcmd__release-package_commands() {
     local commands; commands=()
@@ -10541,6 +10803,11 @@ _geectl__subcmd__remote__subcmd__sle-membership_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote sle-membership commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__stage-request_commands] )) ||
+_geectl__subcmd__remote__subcmd__stage-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote stage-request commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__remote__subcmd__staging-project_commands() {
     local commands; commands=()
@@ -10556,10 +10823,20 @@ _geectl__subcmd__remote__subcmd__undelete-project_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote undelete-project commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__unexclude-request_commands] )) ||
+_geectl__subcmd__remote__subcmd__unexclude-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote unexclude-request commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__unlock_commands] )) ||
 _geectl__subcmd__remote__subcmd__unlock_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote unlock commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__unstage-request_commands] )) ||
+_geectl__subcmd__remote__subcmd__unstage-request_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote unstage-request commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__update-package-meta-from-spec_commands] )) ||
 _geectl__subcmd__remote__subcmd__update-package-meta-from-spec_commands() {

@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-stage-request 1  "geectl-remote-stage-request 0.6.1" 
+.SH NAME
+geectl\-remote\-stage\-request \- Stage a request into a staging project. A mutation: dry\-run is the default; `\-\-live` performs the write. `\-\-remove\-exclusion` also lifts a backlog exclusion on the request in the same call
+.SH SYNOPSIS
+\fBgeectl remote stage\-request\fR [\fB\-\-remove\-exclusion\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fISTAGING\fR> <\fIREQUEST\fR> 
+.SH DESCRIPTION
+Stage a request into a staging project. A mutation: dry\-run is the default; `\-\-live` performs the write. `\-\-remove\-exclusion` also lifts a backlog exclusion on the request in the same call
+.SH OPTIONS
+.TP
+\fB\-\-remove\-exclusion\fR
+Also remove the request\*(Aqs backlog exclusion
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The workflow project the staging belongs to
+.TP
+<\fISTAGING\fR>
+The staging project name
+.TP
+<\fIREQUEST\fR>
+The request number to stage
+.SH VERSION
+v0.6.1

@@ -1,13 +1,16 @@
+use super::DryRun;
 use super::ObsClient;
 use super::common::open_xml_document;
 use super::elements;
 use super::meta_envelope;
+use super::parse_status_ok;
 use super::tag_attr;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
 use crate::url::build_url;
 use crate::xml::skip_xml_prolog;
+use crate::xml::xml_escape;
 use crate::xml::xml_unescape;
 
 /// A staged request in a staging project: the request id, its action
@@ -46,6 +49,112 @@ pub struct StagingProject {
     /// Obsolete staged requests, when the read asked for requests;
     /// None when it did not ask.
     pub obsolete_requests: Option<Vec<StagedRequest>>,
+    /// Reviews the staging still waits for, when the read
+    /// asked for requests (the server sends them with the
+    /// request lists, not the status sections); None when it
+    /// did not ask.
+    pub missing_reviews: Option<Vec<MissingReview>>,
+    /// Repository cells still building, when the read asked
+    /// for status; None when it did not ask.
+    pub building_repositories: Option<Vec<BuildingRepository>>,
+    /// Broken packages, when the read asked for status; None
+    /// when it did not ask.
+    pub broken_packages: Option<Vec<BrokenPackage>>,
+    /// Required checks that have not reported, when the read
+    /// asked for status; None when it did not ask.
+    pub missing_checks: Option<Vec<StagingCheck>>,
+    /// Reported required checks, when the read asked for
+    /// status; None when it did not ask.
+    pub checks: Option<Vec<StagingCheck>>,
+}
+/// A review a staging project still waits for: the package and
+/// request it blocks and who must review. Exactly the reviewer
+/// fields the server sent are present; a review naming no
+/// reviewer at all is a malformed response, never an anonymous
+/// wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingReview {
+    /// The package whose accept waits on the review.
+    pub package: String,
+    /// The request the review belongs to, when stated.
+    pub request: Option<u64>,
+    /// The review state (`new`, ...), when stated.
+    pub state: Option<String>,
+    /// The login that created the review, when stated.
+    pub creator: Option<String>,
+    /// The reviewing group, when the review is by group.
+    pub by_group: Option<String>,
+    /// The reviewing user, when the review is by user.
+    pub by_user: Option<String>,
+    /// The reviewing package, when the review is by package.
+    pub by_package: Option<String>,
+    /// The reviewing project, when the review is by project.
+    pub by_project: Option<String>,
+}
+
+/// A repository cell of a staging project still building.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildingRepository {
+    /// The repository name.
+    pub repository: String,
+    /// The architecture.
+    pub arch: String,
+    /// The cell state (`building`, `finished`, ...).
+    pub state: String,
+    /// The build code, when the server states it.
+    pub code: Option<String>,
+    /// Finished packages, when the server states the count.
+    pub final_count: Option<u64>,
+    /// Packages still to build, when the server states it.
+    pub tobuild_count: Option<u64>,
+}
+
+/// A broken package in a staging project: the cell a releaser
+/// rebuild decision judges from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenPackage {
+    /// The project holding the package, when stated.
+    pub project: Option<String>,
+    /// The package name.
+    pub package: String,
+    /// The repository of the broken cell.
+    pub repository: String,
+    /// The architecture of the broken cell, when stated.
+    pub arch: Option<String>,
+    /// The breakage state (`failed`, `unresolvable`, ...).
+    pub state: String,
+}
+
+/// One required check of a staging project: a missing check
+/// carries its pending state, a reported check its state, the
+/// short description, and the report URL when the server
+/// sends them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingCheck {
+    /// The check name.
+    pub name: String,
+    /// The reported state (`success`, `failure`, ...), absent
+    /// for a check that has not reported.
+    pub state: Option<String>,
+    /// The report URL, when stated.
+    pub url: Option<String>,
+    /// Whether the check is required, when stated.
+    pub required: Option<bool>,
+    /// The short description, when stated.
+    pub short_description: Option<String>,
+}
+
+/// A request excluded from a staging workflow: parked out of
+/// the backlog until the exclusion is removed, with the reason
+/// the releaser recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcludedRequest {
+    /// The request number.
+    pub id: u64,
+    /// The request's first target package, when stated.
+    pub package: Option<String>,
+    /// Why it is excluded, when a reason was recorded.
+    pub description: Option<String>,
 }
 
 /// Options for a staging read: which optional sections the server
@@ -53,9 +162,11 @@ pub struct StagingProject {
 /// wants the staged requests and the overall state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StagingReadOptions {
-    /// Include the staged, untracked, and obsolete request lists.
+    /// Include the staged, untracked, and obsolete request
+    /// lists and the missing reviews.
     pub requests: bool,
-    /// Include the overall state of each staging project.
+    /// Include the overall state of each staging project and
+    /// its building repositories, broken packages, and checks.
     pub status: bool,
 }
 
@@ -103,6 +214,11 @@ fn staging_project_from(open_tag: &str, inner: &str) -> Option<StagingProject> {
         staged_requests: parse_request_list(inner, "staged_requests").ok()?,
         untracked_requests: parse_request_list(inner, "untracked_requests").ok()?,
         obsolete_requests: parse_request_list(inner, "obsolete_requests").ok()?,
+        missing_reviews: parse_missing_reviews(inner).ok()?,
+        building_repositories: parse_building_repositories(inner).ok()?,
+        broken_packages: parse_broken_packages(inner).ok()?,
+        missing_checks: parse_staging_checks(inner, "missing_checks", "check").ok()?,
+        checks: parse_staging_checks(inner, "checks", "check").ok()?,
     })
 }
 
@@ -151,7 +267,7 @@ fn parse_staged_request(element: &str) -> Result<StagedRequest, GeectlError> {
     let Some(state) = tag_attr(element, "state") else {
         return Err(missing("state"));
     };
-    let package = tag_attr(element, "package").map(|p| xml_unescape(&p));
+    let package = staging_opt_attr(element, "package");
     let superseded_by = match tag_attr(element, "superseded_by") {
         Some(raw) if !raw.is_empty() => Some(raw.parse::<u64>().map_err(|_| {
             GeectlError::new(
@@ -169,6 +285,270 @@ fn parse_staged_request(element: &str) -> Result<StagedRequest, GeectlError> {
         package,
         superseded_by,
     })
+}
+
+/// One section of a staging project: the child elements of
+/// `<list>`, or None when the block is absent — the server
+/// sends each section only when the read asked for the option
+/// that carries it (missing reviews ride with requests; the
+/// building, broken, and check sections ride with status), so
+/// an absent section never reads as an empty one. A present
+/// section whose children miss required attributes fails the
+/// whole parse in the callers below, never a skipped row.
+fn status_section(
+    inner: &str,
+    list: &str,
+    child: &str,
+) -> Result<Option<Vec<(String, String)>>, GeectlError> {
+    let mut out = Vec::new();
+    let mut present = false;
+    for (_, block_inner) in elements(inner, list)? {
+        present = true;
+        out.extend(elements(&block_inner, child)?);
+    }
+    Ok(if present { Some(out) } else { None })
+}
+
+fn staging_attr(element: &str, section: &str, attr: &str) -> Result<String, GeectlError> {
+    tag_attr(element, attr)
+        .map(|value| xml_unescape(&value))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS staging response: {section} is missing {attr}"),
+            )
+        })
+}
+
+fn staging_opt_attr(element: &str, attr: &str) -> Option<String> {
+    tag_attr(element, attr)
+        .map(|value| xml_unescape(&value))
+        .filter(|value| !value.is_empty())
+}
+
+fn staging_opt_bool(element: &str, section: &str, attr: &str) -> Result<Option<bool>, GeectlError> {
+    match tag_attr(element, attr).as_deref() {
+        None | Some("") => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(raw) => Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected OBS staging response: {section} {attr} {raw:?} is not a boolean"),
+        )),
+    }
+}
+
+fn staging_opt_number(
+    element: &str,
+    section: &str,
+    attr: &str,
+) -> Result<Option<u64>, GeectlError> {
+    match tag_attr(element, attr) {
+        Some(raw) if !raw.is_empty() => raw.parse::<u64>().map(Some).map_err(|_| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS staging response: {section} {attr} {raw:?} is not a number"
+                ),
+            )
+        }),
+        _ => Ok(None),
+    }
+}
+
+fn parse_missing_reviews(inner: &str) -> Result<Option<Vec<MissingReview>>, GeectlError> {
+    let Some(rows) = status_section(inner, "missing_reviews", "review")? else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for (element, _) in rows {
+        let review = MissingReview {
+            package: staging_attr(&element, "missing review", "package")?,
+            request: staging_opt_number(&element, "missing review", "request")?,
+            state: staging_opt_attr(&element, "state"),
+            creator: staging_opt_attr(&element, "creator"),
+            by_group: staging_opt_attr(&element, "by_group"),
+            by_user: staging_opt_attr(&element, "by_user"),
+            by_package: staging_opt_attr(&element, "by_package"),
+            by_project: staging_opt_attr(&element, "by_project"),
+        };
+        if review.by_group.is_none()
+            && review.by_user.is_none()
+            && review.by_package.is_none()
+            && review.by_project.is_none()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS staging response: missing review names no reviewer",
+            ));
+        }
+        out.push(review);
+    }
+    Ok(Some(out))
+}
+
+fn parse_building_repositories(
+    inner: &str,
+) -> Result<Option<Vec<BuildingRepository>>, GeectlError> {
+    let Some(rows) = status_section(inner, "building_repositories", "repo")? else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for (element, _) in rows {
+        out.push(BuildingRepository {
+            repository: staging_attr(&element, "building repository", "name")?,
+            arch: staging_attr(&element, "building repository", "arch")?,
+            state: staging_attr(&element, "building repository", "state")?,
+            code: staging_opt_attr(&element, "code"),
+            final_count: staging_opt_number(&element, "building repository", "final")?,
+            tobuild_count: staging_opt_number(&element, "building repository", "to_build")?,
+        });
+    }
+    Ok(Some(out))
+}
+
+fn parse_broken_packages(inner: &str) -> Result<Option<Vec<BrokenPackage>>, GeectlError> {
+    let Some(rows) = status_section(inner, "broken_packages", "package")? else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for (element, _) in rows {
+        out.push(BrokenPackage {
+            project: staging_opt_attr(&element, "project"),
+            package: staging_attr(&element, "broken package", "package")?,
+            repository: staging_attr(&element, "broken package", "repository")?,
+            arch: staging_opt_attr(&element, "arch"),
+            state: staging_attr(&element, "broken package", "state")?,
+        });
+    }
+    Ok(Some(out))
+}
+
+fn parse_staging_checks(
+    inner: &str,
+    list: &str,
+    child: &str,
+) -> Result<Option<Vec<StagingCheck>>, GeectlError> {
+    let Some(rows) = status_section(inner, list, child)? else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for (element, row_inner) in rows {
+        let text_of = |tag: &str| -> Result<Option<String>, GeectlError> {
+            let found = elements(&row_inner, tag)?;
+            Ok(found
+                .first()
+                .map(|(_, text)| xml_unescape(text.trim()))
+                .filter(|text| !text.is_empty()))
+        };
+        let attr_state = staging_opt_attr(&element, "state");
+        let child_state = text_of("state")?;
+        let state = match (attr_state, child_state) {
+            (Some(attr), Some(child)) if attr != child => {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "unexpected OBS staging response: staging check state disagrees with itself",
+                ));
+            }
+            (Some(attr), _) => Some(attr),
+            (None, child) => child,
+        };
+        out.push(StagingCheck {
+            name: staging_attr(&element, "staging check", "name")?,
+            state,
+            url: text_of("url")?,
+            required: staging_opt_bool(&element, "staging check", "required")?,
+            short_description: text_of("short_description")?,
+        });
+    }
+    Ok(Some(out))
+}
+
+/// Parse an `<excluded_requests>` document. None when the body
+/// is not that document, and a row missing its id or carrying
+/// an unparsable one fails the parse: an exclusion list that
+/// silently dropped a row would read as a request back in the
+/// backlog.
+pub(crate) fn parse_excluded_requests(body: &str) -> Option<Vec<ExcludedRequest>> {
+    let body = skip_xml_prolog(body).ok()?;
+    let body = body.trim();
+    if !body.starts_with("<excluded_requests") {
+        return None;
+    }
+    let doc = open_xml_document(body, "excluded_requests", "staging").ok()?;
+    let mut out = Vec::new();
+    for (element, _) in elements(doc.inner.unwrap_or_default(), "request").ok()? {
+        let id = tag_attr(&element, "id")?.parse::<u64>().ok()?;
+        if id == 0 {
+            return None;
+        }
+        out.push(ExcludedRequest {
+            id,
+            package: staging_opt_attr(&element, "package"),
+            description: staging_opt_attr(&element, "description"),
+        });
+    }
+    Some(out)
+}
+
+fn validate_staging_name(what: &str, name: &str) -> Result<(), GeectlError> {
+    if valid_obs_name(name) {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS {what} name: {name:?}"),
+        ))
+    }
+}
+
+fn validate_staging_request(request: u64) -> Result<(), GeectlError> {
+    if request == 0 {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "invalid OBS request id: 0",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// The recorded exclusion reason, trimmed: required, bounded,
+/// and free of control characters, so the backlog listing
+/// stays one readable line per exclusion.
+fn validate_exclusion_description(description: &str) -> Result<&str, GeectlError> {
+    let description = description.trim();
+    if description.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "excluding a request requires a description",
+        ));
+    }
+    if description.chars().count() > 4096 {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "exclusion description must be at most 4096 characters",
+        ));
+    }
+    if description.chars().any(|c| c.is_control()) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "exclusion description must not contain control characters",
+        ));
+    }
+    Ok(description)
+}
+
+fn staging_status_ok(body: &str, what: &str) -> Result<(), GeectlError> {
+    if parse_status_ok(body) {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected OBS staging response for {what}"),
+        ))
+    }
 }
 
 impl<'a> ObsClient<'a> {
@@ -250,6 +630,317 @@ impl<'a> ObsClient<'a> {
             ));
         }
         Ok(projects.remove(0))
+    }
+
+    /// List the requests excluded from workflow project
+    /// `workflow_project` (`GET
+    /// /staging/<workflow_project>/excluded_requests`): the
+    /// requests a releaser parked out of the backlog, with the
+    /// recorded reason. Requires credentials. An unexpected
+    /// response is an error, never an empty list.
+    pub fn excluded_requests(
+        &self,
+        workflow_project: &str,
+    ) -> Result<Vec<ExcludedRequest>, GeectlError> {
+        validate_staging_name("workflow project", workflow_project)?;
+        let url = build_url(
+            &self.base,
+            &["staging", workflow_project, "excluded_requests"],
+            &[],
+        );
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_excluded_requests(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS excluded-requests response for {workflow_project}"),
+            )
+        })
+    }
+
+    /// Exclude request `request` from workflow project
+    /// `workflow_project` (`POST
+    /// /staging/<workflow_project>/excluded_requests`), parking
+    /// it out of the backlog with `description` as the recorded
+    /// reason. The reason is required: an exclusion nobody can
+    /// explain later is how requests vanish. Requires
+    /// credentials; dry-run records the plan and posts nothing.
+    /// Success is the `<status code="ok"/>` body; any other body
+    /// is a server error, never success.
+    pub fn exclude_request(
+        &self,
+        workflow_project: &str,
+        request: u64,
+        description: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        validate_staging_name("workflow project", workflow_project)?;
+        validate_staging_request(request)?;
+        let description = validate_exclusion_description(description)?;
+        if !dry_run.allow(&format!(
+            "exclude request {request} from the {workflow_project} staging backlog ({description})"
+        )) {
+            return Ok(());
+        }
+        let url = build_url(
+            &self.base,
+            &["staging", workflow_project, "excluded_requests"],
+            &[],
+        );
+        let body = format!(
+            "<excluded_requests><request id=\"{request}\" description=\"{}\"/></excluded_requests>",
+            xml_escape(description)
+        );
+        let response = self.http.post(&url, &body, &self.credentials)?;
+        staging_status_ok(&response, &format!("exclude request {request}"))
+    }
+
+    /// Remove request `request`'s exclusion from workflow
+    /// project `workflow_project` (`DELETE
+    /// /staging/<workflow_project>/excluded_requests` with the
+    /// request named in the body), returning it to the backlog.
+    /// Requires credentials; dry-run records the plan and sends
+    /// nothing. Success is the `<status code="ok"/>` body; any
+    /// other body is a server error, never success.
+    pub fn unexclude_request(
+        &self,
+        workflow_project: &str,
+        request: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        validate_staging_name("workflow project", workflow_project)?;
+        validate_staging_request(request)?;
+        if !dry_run.allow(&format!(
+            "return excluded request {request} to the {workflow_project} staging backlog"
+        )) {
+            return Ok(());
+        }
+        let url = build_url(
+            &self.base,
+            &["staging", workflow_project, "excluded_requests"],
+            &[],
+        );
+        let body = format!("<excluded_requests><request id=\"{request}\"/></excluded_requests>");
+        let response = self
+            .http
+            .delete_xml_with_body(&url, &body, &self.credentials)?;
+        staging_status_ok(&response, &format!("unexclude request {request}"))
+    }
+
+    /// Stage request `request` into staging project `staging`
+    /// of workflow project `workflow_project` (`POST
+    /// /staging/<workflow_project>/staging_projects/<staging>/staged_requests`):
+    /// the select step of the staging workflow. The server
+    /// links the request's submit into the staging project
+    /// and opens its staging review; a delete request is
+    /// recorded as staged without a link. `remove_exclusion`
+    /// also lifts a backlog exclusion on the request in the
+    /// same call — an explicit choice, never a side effect of
+    /// selecting. Requires credentials; dry-run records the
+    /// plan and posts nothing. Success is the
+    /// `<status code="ok"/>` body; any other body is a server
+    /// error, never success.
+    pub fn stage_request(
+        &self,
+        workflow_project: &str,
+        staging: &str,
+        request: u64,
+        remove_exclusion: bool,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        validate_staging_name("workflow project", workflow_project)?;
+        validate_staging_name("staging project", staging)?;
+        validate_staging_request(request)?;
+        let exclusion = if remove_exclusion {
+            ", removing its backlog exclusion"
+        } else {
+            ""
+        };
+        if !dry_run.allow(&format!(
+            "stage request {request} into {staging} of {workflow_project}{exclusion}"
+        )) {
+            return Ok(());
+        }
+        let query: &[(&str, &str)] = if remove_exclusion {
+            &[("remove_exclusion", "1")]
+        } else {
+            &[]
+        };
+        let url = build_url(
+            &self.base,
+            &[
+                "staging",
+                workflow_project,
+                "staging_projects",
+                staging,
+                "staged_requests",
+            ],
+            query,
+        );
+        let body = format!("<requests><request id=\"{request}\"/></requests>");
+        let response = self.http.post(&url, &body, &self.credentials)?;
+        staging_status_ok(&response, &format!("stage request {request}"))
+    }
+
+    /// Remove request `request` from staging project `staging`
+    /// of workflow project `workflow_project` (`DELETE
+    /// /staging/<workflow_project>/staging_projects/<staging>/staged_requests`
+    /// with the request named in the body): the unselect step,
+    /// returning the request to the backlog. The server
+    /// removes the request from wherever it is staged and
+    /// ignores the staging named in the route, so this leaf
+    /// first reads the named staging and refuses when the
+    /// request is not staged there: a typo must never unstage
+    /// a request from another staging. Requires credentials;
+    /// dry-run still reads the named staging, records the
+    /// plan, and sends nothing. Success is the
+    /// `<status code="ok"/>` body; any other body is a server
+    /// error, never success.
+    pub fn unstage_request(
+        &self,
+        workflow_project: &str,
+        staging: &str,
+        request: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        validate_staging_name("workflow project", workflow_project)?;
+        validate_staging_name("staging project", staging)?;
+        validate_staging_request(request)?;
+        let project = self.staging_project(
+            workflow_project,
+            staging,
+            StagingReadOptions {
+                requests: true,
+                status: false,
+            },
+        )?;
+        let staged = project.staged_requests.as_deref().unwrap_or_default();
+        if !staged.iter().any(|staged| staged.id == request) {
+            return Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("request {request} is not staged in {staging} of {workflow_project}"),
+            ));
+        }
+        if !dry_run.allow(&format!(
+            "remove request {request} from staging {staging} of {workflow_project}"
+        )) {
+            return Ok(());
+        }
+        let url = build_url(
+            &self.base,
+            &[
+                "staging",
+                workflow_project,
+                "staging_projects",
+                staging,
+                "staged_requests",
+            ],
+            &[],
+        );
+        let body = format!("<requests><request id=\"{request}\"/></requests>");
+        let response = self
+            .http
+            .delete_xml_with_body(&url, &body, &self.credentials)?;
+        staging_status_ok(&response, &format!("unstage request {request}"))
+    }
+
+    /// Accept staging project `staging` of workflow project
+    /// `workflow_project` (`POST
+    /// /staging/<workflow_project>/staging_projects/<staging>/accept`):
+    /// the server queues the accept as a background job, so a
+    /// success body means the accept is queued, not that the
+    /// staged requests have landed in the workflow project. `force` asks the server to
+    /// accept past its own staging checks — a deliberate
+    /// override the caller states, never a default; without it
+    /// the server refuses a staging that is not acceptable.
+    /// Judging acceptability (builds, checks, reviews) is the
+    /// caller's gate work, read through
+    /// [`ObsClient::staging_project`]; this leaf only performs
+    /// the accept the caller decided. Requires credentials;
+    /// dry-run records the plan and posts nothing. Success is
+    /// the `<status code="ok"/>` body; any other body is a
+    /// server error, never success.
+    pub fn accept_staging_project(
+        &self,
+        workflow_project: &str,
+        staging: &str,
+        force: bool,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        validate_staging_name("workflow project", workflow_project)?;
+        validate_staging_name("staging project", staging)?;
+        let forced = if force { " (force)" } else { "" };
+        if !dry_run.allow(&format!(
+            "queue the accept of staging {staging} into {workflow_project}{forced}"
+        )) {
+            return Ok(());
+        }
+        let query: &[(&str, &str)] = if force { &[("force", "1")] } else { &[] };
+        let url = build_url(
+            &self.base,
+            &[
+                "staging",
+                workflow_project,
+                "staging_projects",
+                staging,
+                "accept",
+            ],
+            query,
+        );
+        let response = self.http.post(&url, "", &self.credentials)?;
+        staging_status_ok(&response, &format!("accept staging {staging}"))
+    }
+
+    /// Register staging project `staging` with the staging
+    /// workflow of `workflow_project` (`POST
+    /// /staging/<workflow_project>/staging_projects`): the step
+    /// that makes an existing project a staging project of the
+    /// workflow, as adi staging creation ends with. Creating
+    /// the project itself, its links, and its frozen state are
+    /// the caller's composition over the project leaves; this
+    /// leaf only registers it. The server creates a missing
+    /// project on this route, so this leaf first reads the
+    /// staging project's meta and refuses when it does not
+    /// exist: a typo must never create a project. Requires
+    /// credentials; dry-run still reads the meta, records the
+    /// plan, and posts nothing. Success is the
+    /// `<status code="ok"/>` body; any other body is a server
+    /// error, never success.
+    pub fn register_staging_project(
+        &self,
+        workflow_project: &str,
+        staging: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        validate_staging_name("workflow project", workflow_project)?;
+        validate_staging_name("staging project", staging)?;
+        match self.project_meta(staging) {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(GeectlError::new(
+                    ErrorKind::NotFound,
+                    format!(
+                        "staging project {staging} does not exist; create it before registering it with {workflow_project}"
+                    ),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+        if !dry_run.allow(&format!(
+            "register {staging} as a staging project of {workflow_project}"
+        )) {
+            return Ok(());
+        }
+        let url = build_url(
+            &self.base,
+            &["staging", workflow_project, "staging_projects"],
+            &[],
+        );
+        let body = format!(
+            "<workflow><staging_project>{}</staging_project></workflow>",
+            xml_escape(staging)
+        );
+        let response = self.http.post(&url, &body, &self.credentials)?;
+        staging_status_ok(&response, &format!("register staging {staging}"))
     }
 }
 
@@ -484,5 +1175,285 @@ mod tests {
             .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn parse_staging_projects_reads_status_sections() {
+        let body = "<staging_project name=\"openSUSE:Factory:Staging:A\" state=\"testing\"><staged_requests count=\"0\"/><missing_reviews><review request=\"123\" state=\"new\" package=\"vim\" creator=\"alice\" by_group=\"factory-staging\"/></missing_reviews><building_repositories><repo name=\"standard\" arch=\"x86_64\" code=\"building\" state=\"building\" to_build=\"2\" final=\"10\"/></building_repositories><broken_packages><package project=\"openSUSE:Factory:Staging:A\" package=\"vim\" repository=\"standard\" arch=\"x86_64\" state=\"failed\"/></broken_packages><missing_checks><check name=\"openqa\" state=\"pending\" required=\"true\"/></missing_checks><checks><check name=\"installcheck\" required=\"true\"><state>success</state><short_description>install ok</short_description><url>https://example.invalid/report</url></check></checks></staging_project>";
+        let projects = parse_staging_projects(body).unwrap();
+        let project = &projects[0];
+        let reviews = project.missing_reviews.as_ref().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].package, "vim");
+        assert_eq!(reviews[0].request, Some(123));
+        assert_eq!(reviews[0].by_group.as_deref(), Some("factory-staging"));
+        assert_eq!(reviews[0].state.as_deref(), Some("new"));
+        assert_eq!(reviews[0].creator.as_deref(), Some("alice"));
+        let repos = project.building_repositories.as_ref().unwrap();
+        assert_eq!(repos[0].repository, "standard");
+        assert_eq!(repos[0].code.as_deref(), Some("building"));
+        assert_eq!(repos[0].final_count, Some(10));
+        assert_eq!(repos[0].tobuild_count, Some(2));
+        let broken = project.broken_packages.as_ref().unwrap();
+        assert_eq!(broken[0].package, "vim");
+        assert_eq!(broken[0].state, "failed");
+        let missing = project.missing_checks.as_ref().unwrap();
+        assert_eq!(missing[0].name, "openqa");
+        assert_eq!(missing[0].state.as_deref(), Some("pending"));
+        assert_eq!(missing[0].required, Some(true));
+        let checks = project.checks.as_ref().unwrap();
+        assert_eq!(checks[0].state.as_deref(), Some("success"));
+        assert_eq!(checks[0].required, Some(true));
+        assert_eq!(checks[0].short_description.as_deref(), Some("install ok"));
+        assert_eq!(
+            checks[0].url.as_deref(),
+            Some("https://example.invalid/report")
+        );
+    }
+
+    #[test]
+    fn parse_staging_projects_status_sections_absent_are_none_and_malformed_fail() {
+        let projects = parse_staging_projects(LIST_BODY).unwrap();
+        assert_eq!(projects[0].missing_reviews, None);
+        assert_eq!(projects[0].broken_packages, None);
+        assert_eq!(projects[0].checks, None);
+        for section in [
+            "<missing_reviews><review package=\"vim\"/></missing_reviews>",
+            "<missing_reviews><review request=\"1\" by_user=\"alice\"/></missing_reviews>",
+            "<building_repositories><repo name=\"standard\" state=\"building\"/></building_repositories>",
+            "<missing_reviews><review package=\"vim\" by_user=\"\"/></missing_reviews>",
+            "<checks><check name=\"openqa\" required=\"yes\"/></checks>",
+            "<checks><check name=\"openqa\" state=\"pending\"><state>success</state></check></checks>",
+            "<broken_packages><package package=\"vim\" state=\"failed\"/></broken_packages>",
+            "<checks><check><state>success</state></check></checks>",
+        ] {
+            let body = format!(
+                "<staging_project name=\"openSUSE:Factory:Staging:A\">{section}</staging_project>"
+            );
+            assert!(
+                parse_staging_projects(&body).is_none(),
+                "malformed section must fail: {section}"
+            );
+        }
+    }
+
+    #[test]
+    fn excluded_requests_reads_rows_and_rejects_foreign_documents() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/staging/openSUSE:Factory/excluded_requests",
+            "<excluded_requests><request id=\"123\" package=\"vim\" description=\"waiting on upstream\"/><request id=\"124\"/></excluded_requests>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let excluded = client.excluded_requests("openSUSE:Factory").unwrap();
+        assert_eq!(excluded.len(), 2);
+        assert_eq!(excluded[0].id, 123);
+        assert_eq!(
+            excluded[0].description.as_deref(),
+            Some("waiting on upstream")
+        );
+        assert_eq!(excluded[0].package.as_deref(), Some("vim"));
+        assert_eq!(excluded[1].package, None);
+        assert_eq!(excluded[1].description, None);
+        assert!(parse_excluded_requests("<collection/>").is_none());
+        assert!(
+            parse_excluded_requests("<excluded_requests><request/></excluded_requests>").is_none()
+        );
+        assert_eq!(
+            parse_excluded_requests("<excluded_requests/>").unwrap(),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn staging_mutations_post_the_typed_documents_and_dry_run_posts_nothing() {
+        use crate::obs::DryRun;
+        let base = "https://api.opensuse.org/staging/openSUSE:Factory";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("{base}/staging_projects/openSUSE:Factory:Staging:A?requests=1"),
+                "<staging_project name=\"openSUSE:Factory:Staging:A\"><staged_requests count=\"1\"><request id=\"123\" type=\"submit\" creator=\"alice\" state=\"new\" package=\"vim\"/></staged_requests><untracked_requests count=\"0\"/><obsolete_requests count=\"0\"/></staging_project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory:Staging:A/_meta",
+                "<project name=\"openSUSE:Factory:Staging:A\"><title>Staging A</title><description>staging</description></project>",
+            )
+            .with_post(&format!("{base}/excluded_requests"), "<status code=\"ok\"/>")
+            .with_delete(&format!("{base}/excluded_requests"), "<status code=\"ok\"/>")
+            .with_post(
+                &format!(
+                    "{base}/staging_projects/openSUSE:Factory:Staging:A/staged_requests?remove_exclusion=1"
+                ),
+                "<status code=\"ok\"/>",
+            )
+            .with_delete(
+                &format!("{base}/staging_projects/openSUSE:Factory:Staging:A/staged_requests"),
+                "<status code=\"ok\"/>",
+            )
+            .with_post(
+                &format!("{base}/staging_projects/openSUSE:Factory:Staging:A/accept"),
+                "<status code=\"ok\"/>",
+            )
+            .with_post(&format!("{base}/staging_projects"), "<status code=\"ok\"/>");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        client
+            .exclude_request("openSUSE:Factory", 123, "waiting <upstream>", &live)
+            .unwrap();
+        client
+            .unexclude_request("openSUSE:Factory", 123, &live)
+            .unwrap();
+        client
+            .stage_request(
+                "openSUSE:Factory",
+                "openSUSE:Factory:Staging:A",
+                123,
+                true,
+                &live,
+            )
+            .unwrap();
+        client
+            .unstage_request("openSUSE:Factory", "openSUSE:Factory:Staging:A", 123, &live)
+            .unwrap();
+        client
+            .accept_staging_project(
+                "openSUSE:Factory",
+                "openSUSE:Factory:Staging:A",
+                false,
+                &live,
+            )
+            .unwrap();
+        client
+            .register_staging_project("openSUSE:Factory", "openSUSE:Factory:Staging:A", &live)
+            .unwrap();
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 4);
+        assert!(
+            posts[0]
+                .1
+                .contains("description=\"waiting &lt;upstream&gt;\""),
+            "exclusion description must be escaped: {}",
+            posts[0].1
+        );
+        assert_eq!(posts[1].1, "<requests><request id=\"123\"/></requests>");
+        assert_eq!(
+            posts[3].1,
+            "<workflow><staging_project>openSUSE:Factory:Staging:A</staging_project></workflow>"
+        );
+        let deletes = http.delete_xml_calls();
+        assert_eq!(deletes.len(), 2);
+        assert_eq!(
+            deletes[0].1,
+            "<excluded_requests><request id=\"123\"/></excluded_requests>"
+        );
+        assert_eq!(deletes[1].1, "<requests><request id=\"123\"/></requests>");
+        // Dry-run validates and plans, sends nothing.
+        let dry = DryRun::new(true);
+        client
+            .stage_request(
+                "openSUSE:Factory",
+                "openSUSE:Factory:Staging:A",
+                124,
+                false,
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(http.post_calls().len(), 4);
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line.contains("stage request 124"))
+        );
+        // The accept is queued server-side, so the recorded
+        // plan says queue, not a landed accept.
+        client
+            .accept_staging_project(
+                "openSUSE:Factory",
+                "openSUSE:Factory:Staging:A",
+                false,
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(http.post_calls().len(), 4);
+        assert!(
+            dry.plan().iter().any(|line| line.contains(
+                "queue the accept of staging openSUSE:Factory:Staging:A into openSUSE:Factory"
+            )),
+            "dry-run plan must say the accept is queued: {:?}",
+            dry.plan()
+        );
+    }
+
+    #[test]
+    fn staging_mutations_refuse_invalid_input_and_unexpected_bodies() {
+        use crate::obs::DryRun;
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/staging/openSUSE:Factory/staging_projects/openSUSE:Factory:Staging:A/accept?force=1",
+            "<status code=\"error\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        for err in [
+            client.exclude_request("openSUSE:Factory", 0, "reason", &live),
+            client.exclude_request("openSUSE:Factory", 1, "  ", &live),
+            client.stage_request("bad/project", "openSUSE:Factory:Staging:A", 1, false, &live),
+            client.unstage_request("openSUSE:Factory", "bad/name", 1, &live),
+        ] {
+            assert_eq!(err.unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+        assert!(http.post_calls().is_empty());
+        assert!(http.delete_xml_calls().is_empty());
+        let err = client
+            .accept_staging_project(
+                "openSUSE:Factory",
+                "openSUSE:Factory:Staging:A",
+                true,
+                &live,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn unstage_refuses_a_request_staged_elsewhere_and_register_refuses_a_missing_project() {
+        use crate::obs::DryRun;
+        let base = "https://api.opensuse.org/staging/openSUSE:Factory";
+        // Staging A holds request 999, not 123: unstaging 123
+        // from A must refuse before the DELETE, because the
+        // server would remove 123 from wherever it is staged.
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("{base}/staging_projects/openSUSE:Factory:Staging:A?requests=1"),
+                "<staging_project name=\"openSUSE:Factory:Staging:A\"><staged_requests count=\"1\"><request id=\"999\" type=\"submit\" creator=\"alice\" state=\"new\"/></staged_requests><untracked_requests count=\"0\"/><obsolete_requests count=\"0\"/></staging_project>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory:Staging:Z/_meta",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        for dry_run in [DryRun::new(false), DryRun::new(true)] {
+            let err = client
+                .unstage_request(
+                    "openSUSE:Factory",
+                    "openSUSE:Factory:Staging:A",
+                    123,
+                    &dry_run,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::NotFound);
+            assert!(err.to_string().contains("not staged in"), "{err}");
+            // Registering a missing project refuses before the
+            // POST that would create it, dry-run included.
+            let err = client
+                .register_staging_project(
+                    "openSUSE:Factory",
+                    "openSUSE:Factory:Staging:Z",
+                    &dry_run,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::NotFound);
+            assert!(err.to_string().contains("does not exist"), "{err}");
+        }
+        assert!(http.delete_xml_calls().is_empty());
+        assert!(http.post_calls().is_empty());
     }
 }

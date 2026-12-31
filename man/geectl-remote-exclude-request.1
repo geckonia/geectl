@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-exclude-request 1  "geectl-remote-exclude-request 0.6.1" 
+.SH NAME
+geectl\-remote\-exclude\-request \- Exclude a request from a workflow project\*(Aqs staging backlog. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the write. The description is required and recorded with the exclusion
+.SH SYNOPSIS
+\fBgeectl remote exclude\-request\fR [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-description\fR> <\fIPROJECT\fR> <\fIREQUEST\fR> 
+.SH DESCRIPTION
+Exclude a request from a workflow project\*(Aqs staging backlog. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the write. The description is required and recorded with the exclusion
+.SH OPTIONS
+.TP
+\fB\-\-description\fR \fI<DESCRIPTION>\fR
+Why the request is excluded, recorded with it
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The workflow project whose backlog excludes it
+.TP
+<\fIREQUEST\fR>
+The request number to exclude
+.SH VERSION
+v0.6.1

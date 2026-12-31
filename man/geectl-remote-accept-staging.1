@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-accept-staging 1  "geectl-remote-accept-staging 0.6.1" 
+.SH NAME
+geectl\-remote\-accept\-staging \- Queue the accept of a staging project into its workflow project; the server runs the accept as a background job. A mutation: dry\-run is the default; `\-\-live` performs the write. `\-\-force` asks the server to accept past its own staging checks
+.SH SYNOPSIS
+\fBgeectl remote accept\-staging\fR [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fISTAGING\fR> 
+.SH DESCRIPTION
+Queue the accept of a staging project into its workflow project; the server runs the accept as a background job. A mutation: dry\-run is the default; `\-\-live` performs the write. `\-\-force` asks the server to accept past its own staging checks
+.SH OPTIONS
+.TP
+\fB\-\-force\fR
+Accept past the server\*(Aqs staging checks
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The workflow project the staging lands in
+.TP
+<\fISTAGING\fR>
+The staging project name
+.SH VERSION
+v0.6.1
