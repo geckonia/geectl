@@ -9,8 +9,9 @@ fail-closed expansion and frozen tag values (`preamble`), the
 line-indexed document model with comment
 blocks, conditional context, and the macro-span contract plus
 the single-line tag/directive readers over the same line types
-(`document`, re-exported from `spec`), the literal capability and
-rich-dependency grammar (`capability`), the literal prjconf
+(`document`, re-exported from `spec`), the capability and
+rich-dependency grammar (`capability`, macro-bearing leaves
+recorded unexpanded as their own node), the literal prjconf
 grammar — line kinds, conditional recognition, macro
 definitions, bounded macro expansion and `%if` condition
 evaluation, fail-closed (`prjconf`) — the one RPM version

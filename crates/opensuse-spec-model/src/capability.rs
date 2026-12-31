@@ -1,4 +1,4 @@
-//! The literal RPM capability and rich-dependency grammar.
+//! The RPM capability and rich-dependency grammar.
 //!
 //! A capability is a name, optionally bounded by a
 //! comparison operator and an EVR (`libfoo.so.1()(64bit)`,
@@ -47,11 +47,31 @@
 //! a spelling has no zypp meaning it is the plain
 //! recorded capability name RPM carries.
 //!
-//! The tree is literal grammar only: which shapes a consumer judges,
-//! resolves, or refuses as unmodelled is consumer policy,
-//! read off the tree - a consumer that judges only some
-//! shapes refuses the rest whole, never by filtering
-//! tokens out of the text before parsing.
+//! A macro-bearing leaf records as its own node,
+//! [`RichDependency::MacroCapability`], never as a literal
+//! [`Capability`]: the name and EVR atoms keep their macro
+//! spans as written (`%{name} => %{version}` converts to
+//! the typed `>=` bound over the unexpanded atoms, so a
+//! consumer converts the spelling without token-filtering
+//! text), and expansion is the consumer's state, not the
+//! grammar's. A macro atom is literal segments and macro
+//! constructs in one token - a plain or brace invocation,
+//! an expression, or a shell construct - whose literal
+//! segments judge in the recorded name/EVR grammar with
+//! each construct standing as one atom segment. A
+//! conditional construct (`%{?dist}`) records only as a
+//! segment of a larger atom (`1.0%{?dist}`): an atom made
+//! of conditional constructs alone can expand to nothing,
+//! so it names no capability and fails closed, as do a
+//! parameter or unsupported construct, an unclosed or
+//! inexact span, a brace argument carrying dependency
+//! structure (whitespace, `|`, a comparison), and a
+//! definition keyword in dependency position. Which
+//! shapes a consumer judges, resolves, expands, or refuses
+//! as unmodelled is consumer policy, read off the tree -
+//! a consumer that judges only some shapes refuses the
+//! rest whole, never by filtering tokens out of the text
+//! before parsing.
 //!
 //! Parsing fails closed. A name outside the recorded
 //! capability charset, a malformed EVR, a mixed-operator
@@ -59,11 +79,15 @@
 //! `|` alternatives, a dangling `|`/`!`/`-`, or nesting
 //! past the depth bound is unparsable, never widened
 //! into a judged capability. A plain [`Capability`]
-//! carries none of the old spellings but the bounds:
-//! `!foo` and `-foo` parse as rich nodes only, and a
-//! leading `-` is never a capability name.
+//! carries no macro text and none of the old spellings
+//! but the bounds: `!foo` and `-foo` parse as rich nodes
+//! only, a leading `-` is never a capability name, and
+//! the depreferred `-foo` ranking form carries no macro
+//! leaf.
 
-use crate::document::parse_macro_construct_with_budget;
+use crate::document::{
+    MacroArgumentSeparator, MacroConstruct, MacroConstructKind, parse_macro_construct_with_budget,
+};
 use crate::version::Evr;
 use std::fmt;
 
@@ -146,7 +170,13 @@ impl Capability {
     }
 
     fn from_parts(name: &str, op: Option<CapabilityOp>, evr: Option<&str>) -> Option<Self> {
-        if !valid_capability_name(name)
+        // A literal capability carries no macro text: a
+        // macro-bearing name records as the macro leaf
+        // instead, in a path or split-provides spelling
+        // exactly as in a plain name, never as a recorded
+        // name a consumer could judge literally.
+        if name.contains('%')
+            || !valid_capability_name(name)
             || invented_zypp_base(name)
             || matches!(
                 name,
@@ -181,6 +211,280 @@ impl fmt::Display for Capability {
             (None, None) => f.write_str(&self.name),
         }
     }
+}
+
+/// One macro-bearing capability leaf: a name atom, an
+/// EVR atom, or both carrying macro spans, optionally
+/// bounded. The atoms stand exactly as written, macro
+/// spans unexpanded: which capability the leaf names
+/// after expansion is the consumer's state, so this is
+/// never a literal [`Capability`] a consumer may judge
+/// by name or EVR. Rendering normalises the bound
+/// (`=>`/`=<` record as `>=`/`<=`) and preserves the
+/// atoms, so the typed tree converts a legacy spelling
+/// without token-filtering text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MacroCapability {
+    /// The name atom, exactly as written.
+    pub name: String,
+    /// The comparison, when the leaf is versioned.
+    pub op: Option<CapabilityOp>,
+    /// The EVR atom, when the leaf is versioned.
+    /// `op` and `evr` are both present or both absent in
+    /// every parsed leaf.
+    pub evr: Option<String>,
+}
+
+impl MacroCapability {
+    /// Parse one plain macro-bearing capability string.
+    /// `None` is unparsable: a literal capability with no
+    /// macro segment (that is [`Capability`]), a rich
+    /// (boolean) dependency, a malformed name or EVR
+    /// atom, an operator with no EVR, or an EVR with no
+    /// operator.
+    pub fn parse(text: &str) -> Option<Self> {
+        let tokens = tokenize(text.trim());
+        let words: Vec<&str> = tokens
+            .iter()
+            .map(|token| match token {
+                Token::Word(word) => Some(*word),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let (name, op, evr) = match words.as_slice() {
+            [name] => (*name, None, None),
+            [name, op, evr] => (*name, Some(CapabilityOp::parse(op)?), Some(*evr)),
+            _ => return None,
+        };
+        Self::from_parts(name, op, evr)
+    }
+
+    fn from_parts(name: &str, op: Option<CapabilityOp>, evr: Option<&str>) -> Option<Self> {
+        if matches!(
+            name,
+            "and" | "or" | "with" | "without" | "if" | "else" | "unless" | "not"
+        ) || invented_zypp_base(name)
+        {
+            return None;
+        }
+        let name_macro = macro_name_atom(name)?;
+        let evr_macro = match evr {
+            Some(evr) => macro_evr_atom(evr)?,
+            None => false,
+        };
+        if !name_macro && !evr_macro {
+            return None;
+        }
+        Some(Self {
+            name: name.to_string(),
+            op,
+            evr: evr.map(str::to_string),
+        })
+    }
+}
+
+impl fmt::Display for MacroCapability {
+    /// The canonical rendering: `name` or `name op evr`,
+    /// the atoms as written and the bound normalised. A
+    /// hand-built mismatched bound renders both parts as
+    /// written, text [`MacroCapability::parse`] refuses,
+    /// never the bare name with the bound dropped.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.op, &self.evr) {
+            (Some(op), Some(evr)) => write!(f, "{} {op} {evr}", self.name),
+            (Some(op), None) => write!(f, "{} {op}", self.name),
+            (None, Some(evr)) => write!(f, "{} {evr}", self.name),
+            (None, None) => f.write_str(&self.name),
+        }
+    }
+}
+
+/// Whether a name atom is well-formed, and whether it
+/// carries a macro segment. The literal segments judge
+/// in the recorded capability grammar with each macro
+/// construct standing as one atom segment, so
+/// `%{name}-devel`, `pkgconfig(%{foo})`, and
+/// `/usr/%{libdir}/foo` record while a literal segment
+/// outside the charset refuses. A leading macro segment
+/// before a `/` stands as a path prefix (`%{bindir}/foo`
+/// is a file capability once expanded), never as a
+/// relative path.
+fn macro_name_atom(name: &str) -> Option<bool> {
+    let (substituted, macro_segments) = substitute_macro_atom(name, "x")?;
+    let substituted = match substituted.strip_prefix("x/") {
+        Some(rest) if name.starts_with('%') => format!("/x/{rest}"),
+        _ => substituted,
+    };
+    valid_capability_name(&substituted).then_some(macro_segments > 0)
+}
+
+/// Whether an EVR atom is well-formed, and whether it
+/// carries a macro segment. The literal segments judge
+/// as an EVR with each macro construct standing as one
+/// atom segment, so `%{version}`, `1.0%{?dist}`, and
+/// `%{epoch}:%{version}-%{release}` record while a
+/// second separator or an empty component refuses.
+fn macro_evr_atom(evr: &str) -> Option<bool> {
+    let (substituted, macro_segments) = substitute_macro_atom(evr, "0")?;
+    Evr::parse(&substituted).map(|_| macro_segments > 0)
+}
+
+/// One atom with every macro construct replaced by
+/// `placeholder`, and the count of macro segments it
+/// carried. `None` is a malformed atom: an empty atom, a
+/// literal `%` forming no construct, an escaped or
+/// parameter or unsupported construct, an unclosed or
+/// inexact span, a brace argument carrying dependency
+/// structure, a definition keyword, or an atom made of
+/// conditional constructs alone, which can expand to
+/// nothing and names no capability. A conditional
+/// construct records as a segment of a larger atom,
+/// beside literal text or an unconditional construct.
+fn substitute_macro_atom(atom: &str, placeholder: &str) -> Option<(String, usize)> {
+    if atom.is_empty() {
+        return None;
+    }
+    let mut substituted = String::with_capacity(atom.len());
+    let mut macro_segments = 0usize;
+    let mut unconditional = false;
+    let mut literal = false;
+    let mut budget = atom.len().saturating_mul(8).saturating_add(4096);
+    let mut at = 0usize;
+    while at < atom.len() {
+        if atom.as_bytes()[at] == b'%' {
+            let escapes = atom[..at].bytes().rev().take_while(|b| *b == b'\\').count();
+            if escapes % 2 == 1 {
+                return None;
+            }
+            let construct = parse_macro_construct_with_budget(atom, at, &mut budget)?;
+            unconditional |= macro_segment(&construct, 0)?;
+            macro_segments += 1;
+            substituted.push_str(placeholder);
+            at = construct.span.end;
+            continue;
+        }
+        let ch = atom[at..].chars().next().expect("char boundary");
+        literal = true;
+        substituted.push(ch);
+        at += ch.len_utf8();
+    }
+    if macro_segments > 0 && !unconditional && !literal {
+        return None;
+    }
+    Some((substituted, macro_segments))
+}
+
+/// Whether one macro construct records as an atom
+/// segment, and whether it is unconditional: a plain or
+/// brace invocation, an expression, or a shell
+/// construct, closed and exact, with no definition
+/// keyword and no brace argument carrying dependency
+/// structure. Escaped, parameter, unsupported, and
+/// non-construct `%` forms name no segment. The one
+/// judgement for a construct in an atom and for a
+/// construct nested in a brace argument, so the two
+/// positions never drift.
+fn macro_segment(construct: &MacroConstruct<'_>, depth: usize) -> Option<bool> {
+    if depth > MAX_DEPTH || !construct.closed || !construct.exact {
+        return None;
+    }
+    match &construct.kind {
+        MacroConstructKind::Plain {
+            name, conditional, ..
+        } => {
+            if conditional.is_none() && definition_keyword(name) {
+                return None;
+            }
+            Some(conditional.is_none())
+        }
+        MacroConstructKind::Brace {
+            name,
+            conditional,
+            argument,
+            ..
+        } => {
+            if conditional.is_none() && definition_keyword(name) {
+                return None;
+            }
+            if let Some(argument) = argument {
+                // A whitespace-separated argument is an
+                // invocation with arguments, not one atom
+                // segment; a colon argument records only
+                // when it carries no dependency structure
+                // of its own.
+                if argument.separator != MacroArgumentSeparator::Colon
+                    || (conditional.is_none() && argument.text.is_empty())
+                    || !valid_macro_argument(argument.text, depth + 1)
+                {
+                    return None;
+                }
+            }
+            Some(conditional.is_none())
+        }
+        MacroConstructKind::Shell | MacroConstructKind::Expression => Some(true),
+        MacroConstructKind::Escaped
+        | MacroConstructKind::Parameter { .. }
+        | MacroConstructKind::Unsupported
+        | MacroConstructKind::Other => None,
+    }
+}
+
+/// A definition keyword in dependency position: the
+/// construct defines or loads a macro, it invokes none,
+/// so it names no capability atom. The conditional form
+/// is the generic conditional value form and records as
+/// a conditional segment instead.
+fn definition_keyword(name: &str) -> bool {
+    matches!(name, "define" | "global" | "undefine" | "load" | "include")
+}
+
+/// Whether a brace argument carries no dependency
+/// structure: no whitespace, alternative, list, comment,
+/// or comparison spelling in its literal text, and every
+/// nested construct a well-formed atom segment of its
+/// own. The argument stands as written inside the atom;
+/// judging it here is what keeps a conditional value
+/// spelling a whole dependency (`%{?foo:bar >= 1}`) from
+/// recording as one leaf.
+fn valid_macro_argument(argument: &str, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let mut budget = argument.len().saturating_mul(8).saturating_add(4096);
+    let mut at = 0usize;
+    while at < argument.len() {
+        if argument.as_bytes()[at] == b'%' {
+            let escapes = argument[..at]
+                .bytes()
+                .rev()
+                .take_while(|b| *b == b'\\')
+                .count();
+            if escapes % 2 == 1 {
+                return false;
+            }
+            let Some(construct) = parse_macro_construct_with_budget(argument, at, &mut budget)
+            else {
+                return false;
+            };
+            if macro_segment(&construct, depth).is_none() {
+                return false;
+            }
+            at = construct.span.end;
+            continue;
+        }
+        let ch = argument[at..].chars().next().expect("char boundary");
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '|' | ',' | ';' | '#' | '<' | '>' | '=' | '!' | '"' | '\'' | '\\'
+            )
+        {
+            return false;
+        }
+        at += ch.len_utf8();
+    }
+    true
 }
 
 /// The dependency tag a dependency text was recorded
@@ -276,6 +580,12 @@ impl NamespaceKind {
 pub enum RichDependency {
     /// A plain capability.
     Capability(Capability),
+    /// A macro-bearing capability leaf, atoms unexpanded.
+    /// Distinct from the literal leaf in every position,
+    /// rich operands included, so a consumer judging
+    /// literal shapes refuses it whole instead of reading
+    /// macro text as a recorded name or EVR.
+    MacroCapability(MacroCapability),
     /// A parenthesised single operand.
     Group(Box<RichDependency>),
     /// `(a and b ...)`: every side required.
@@ -414,11 +724,17 @@ impl RichDependency {
     }
 
     /// Every plain capability the dependency names, in
-    /// text order, across all branches.
+    /// text order, across all branches. A macro-bearing
+    /// leaf names no literal capability and is not
+    /// walked here; [`RichDependency::macro_capabilities`]
+    /// names those leaves, so a consumer judging literal
+    /// shapes can refuse a macro-bearing tree whole
+    /// instead of judging the literal branches alone.
     pub fn capabilities(&self) -> impl Iterator<Item = &Capability> {
         fn collect<'a>(dependency: &'a RichDependency, out: &mut Vec<&'a Capability>) {
             match dependency {
                 RichDependency::Capability(cap) => out.push(cap),
+                RichDependency::MacroCapability(_) => {}
                 RichDependency::Group(inner) => collect(inner, out),
                 RichDependency::And(sides)
                 | RichDependency::Or(sides)
@@ -441,6 +757,55 @@ impl RichDependency {
                 }
                 RichDependency::SplitProvides { package, .. } => out.push(package),
                 RichDependency::Depreferred(cap) => out.push(cap),
+                RichDependency::If {
+                    required,
+                    trigger,
+                    else_required,
+                }
+                | RichDependency::Unless {
+                    required,
+                    trigger,
+                    else_required,
+                } => {
+                    collect(required, out);
+                    collect(trigger, out);
+                    if let Some(fallback) = else_required {
+                        collect(fallback, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect(self, &mut out);
+        out.into_iter()
+    }
+
+    /// Every macro-bearing leaf a parsed dependency
+    /// carries, in text order, across all branches.
+    pub fn macro_capabilities(&self) -> impl Iterator<Item = &MacroCapability> {
+        fn collect<'a>(dependency: &'a RichDependency, out: &mut Vec<&'a MacroCapability>) {
+            match dependency {
+                RichDependency::MacroCapability(cap) => out.push(cap),
+                RichDependency::Capability(_)
+                | RichDependency::OtherProviders(_)
+                | RichDependency::Namespace { .. }
+                | RichDependency::Locale { .. }
+                | RichDependency::SplitProvides { .. }
+                | RichDependency::Depreferred(_) => {}
+                RichDependency::Group(inner) | RichDependency::Not(inner) => {
+                    collect(inner, out);
+                }
+                RichDependency::And(sides)
+                | RichDependency::Or(sides)
+                | RichDependency::With(sides) => {
+                    for side in sides {
+                        collect(side, out);
+                    }
+                }
+                RichDependency::Without(left, right) => {
+                    collect(left, out);
+                    collect(right, out);
+                }
                 RichDependency::If {
                     required,
                     trigger,
@@ -535,6 +900,7 @@ impl fmt::Display for RichDependency {
         }
         match self {
             Self::Capability(cap) => write!(f, "{cap}"),
+            Self::MacroCapability(cap) => write!(f, "{cap}"),
             Self::Group(inner) => write!(f, "({inner})"),
             Self::And(sides) => chain(f, sides, "and"),
             Self::Or(sides) => chain(f, sides, "or"),
@@ -810,57 +1176,66 @@ fn expression_ends_with_operator(expression: &str) -> bool {
 /// name's own (`pkgconfig(foo)`, `libfoo.so.1()(64bit)`)
 /// and stay in the word, balanced or not - the name
 /// grammar judges them. A `)` that closes no name group
-/// ends the word and is the boolean group's close.
+/// ends the word and is the boolean group's close. A
+/// macro construct inside a word stays whole, spaces,
+/// pipes, and parentheses in its span included, so a
+/// macro atom is one word for the leaf grammar to judge
+/// and a construct interior never reads as boolean
+/// structure; an unclosed construct swallows the rest
+/// of the text into its word and refuses there, never
+/// splitting into pieces that could parse apart.
 fn tokenize(text: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
-    let mut chars = text.char_indices().peekable();
-    while let Some((start, c)) = chars.next() {
+    let mut budget = text.len().saturating_mul(8).saturating_add(4096);
+    let mut at = 0usize;
+    while at < text.len() {
+        let c = text[at..].chars().next().expect("char boundary");
         if c.is_whitespace() {
+            at += c.len_utf8();
             continue;
         }
         match c {
-            '(' => tokens.push(Token::Open),
-            ')' => tokens.push(Token::Close),
-            '|' => tokens.push(Token::Pipe),
+            '(' => {
+                tokens.push(Token::Open);
+                at += 1;
+            }
+            ')' => {
+                tokens.push(Token::Close);
+                at += 1;
+            }
+            '|' => {
+                tokens.push(Token::Pipe);
+                at += 1;
+            }
             // `!(...)` negates a group; a `!` before a word
             // stays in the word, where the operand grammar
             // judges `!foo` against `!=` and `!!foo`.
-            '!' if text[start + 1..].starts_with('(') => tokens.push(Token::Bang),
+            '!' if text[at + 1..].starts_with('(') => {
+                tokens.push(Token::Bang);
+                at += 1;
+            }
             _ => {
+                let start = at;
                 let mut depth = 0i32;
-                let mut end = text.len();
-                for (at, c) in chars.by_ref() {
+                while at < text.len() {
+                    if let Some(end) = macro_span_end(text, at, &mut budget) {
+                        at = end;
+                        continue;
+                    }
+                    let c = text[at..].chars().next().expect("char boundary");
                     if c.is_whitespace() {
-                        end = at;
                         break;
                     }
                     match c {
-                        '|' if depth == 0 => {
-                            end = at;
-                            tokens.push(Token::Word(&text[start..end]));
-                            tokens.push(Token::Pipe);
-                            end = usize::MAX;
-                            break;
-                        }
+                        '|' if depth == 0 => break,
                         '(' => depth += 1,
-                        ')' if depth == 0 => {
-                            end = at;
-                            // The close is its own token;
-                            // re-read it next round by
-                            // rewinding the iterator is not
-                            // possible, so push it after.
-                            tokens.push(Token::Word(&text[start..end]));
-                            tokens.push(Token::Close);
-                            end = usize::MAX;
-                            break;
-                        }
+                        ')' if depth == 0 => break,
                         ')' => depth -= 1,
                         _ => {}
                     }
+                    at += c.len_utf8();
                 }
-                if end != usize::MAX {
-                    tokens.push(Token::Word(&text[start..end]));
-                }
+                tokens.push(Token::Word(&text[start..at]));
             }
         }
     }
@@ -939,7 +1314,6 @@ impl<'a> Parser<'a> {
                     if attempted_base(name, &["modalias", "language", "filesystem"])
                         || name.starts_with("namespace:")
                         || tag_spelling_attempted(self.tag, name)
-                        || (self.tag == DependencyTag::Provides && name.contains(":/"))
                     {
                         return None;
                     }
@@ -966,9 +1340,16 @@ impl<'a> Parser<'a> {
         while let RichDependency::Group(grouped) = unwrapped {
             unwrapped = grouped;
         }
-        if let RichDependency::Capability(capability) = unwrapped
-            && tag_spelling_attempted(self.tag, &capability.name)
-        {
+        // The leaf name judges the same literal or
+        // macro-bearing: parenthesising a converting
+        // spelling with a macro operand smuggles it past
+        // the check exactly as the literal spelling does.
+        let leaf_name = match unwrapped {
+            RichDependency::Capability(capability) => Some(capability.name.as_str()),
+            RichDependency::MacroCapability(capability) => Some(capability.name.as_str()),
+            _ => None,
+        };
+        if leaf_name.is_some_and(|name| tag_spelling_attempted(self.tag, name)) {
             return None;
         }
         Some(RichDependency::Not(Box::new(inner)))
@@ -1039,26 +1420,62 @@ impl<'a> Parser<'a> {
             }
             return Some(dependency);
         }
-        Some(RichDependency::Capability(self.capability(name)?))
+        // A macro-bearing split-provides spelling in
+        // `Provides` attempts the converting form, whose
+        // generated supplement no unexpanded atom can
+        // judge: it fails closed there, exactly as a
+        // macro `locale(...)` operand does, instead of
+        // recording as a plain leaf. In every other tag
+        // the same text is the plain recorded name and
+        // records as the macro leaf.
+        if !rich
+            && self.tag == DependencyTag::Provides
+            && contains_outside_macro(name, ":/")
+            && name.contains('%')
+        {
+            return None;
+        }
+        self.capability_leaf(name)
+    }
+
+    /// The bound after a leaf name, when one stands: an
+    /// operator word and its EVR word. An operator-shaped
+    /// word that is no recorded operator (`!=`, `<>`) is
+    /// malformed text, never a name or a keyword the
+    /// level could read past; the old `=>`/`=<` bounds
+    /// are recorded operators and convert in
+    /// [`CapabilityOp::parse`], over a macro EVR atom
+    /// exactly as over a literal EVR.
+    fn bound(&mut self) -> Option<(Option<CapabilityOp>, Option<&'a str>)> {
+        match self.peek() {
+            Some(Token::Word(word)) if CapabilityOp::parse(word).is_some() => {
+                self.pos += 1;
+                Some((CapabilityOp::parse(word), Some(self.word()?)))
+            }
+            Some(Token::Word(word)) if word.starts_with(['<', '>', '=', '!']) => None,
+            _ => Some((None, None)),
+        }
     }
 
     /// One plain capability leaf under `name`, consuming
-    /// an optional bound. An operator-shaped word that is
-    /// no recorded operator (`!=`, `<>`) is malformed
-    /// text, never a name or a keyword the level could
-    /// read past; the old `=>`/`=<` bounds are recorded
-    /// operators and convert in [`CapabilityOp::parse`].
+    /// an optional bound. A macro-bearing name or EVR
+    /// records as the macro leaf, never as the literal
+    /// capability; a malformed macro atom refuses whole,
+    /// with no literal fallback.
+    fn capability_leaf(&mut self, name: &str) -> Option<RichDependency> {
+        let (op, evr) = self.bound()?;
+        if name.contains('%') || evr.is_some_and(|evr| evr.contains('%')) {
+            MacroCapability::from_parts(name, op, evr).map(RichDependency::MacroCapability)
+        } else {
+            Capability::from_parts(name, op, evr).map(RichDependency::Capability)
+        }
+    }
+
+    /// One literal capability under `name`, consuming an
+    /// optional bound: the depreferred ranking leaf,
+    /// which carries no macro form.
     fn capability(&mut self, name: &str) -> Option<Capability> {
-        let (op, evr) = match self.peek() {
-            Some(Token::Word(word)) if CapabilityOp::parse(word).is_some() => {
-                self.pos += 1;
-                (CapabilityOp::parse(word), Some(self.word()?))
-            }
-            Some(Token::Word(word)) if word.starts_with(['<', '>', '=', '!']) => {
-                return None;
-            }
-            _ => (None, None),
-        };
+        let (op, evr) = self.bound()?;
         Capability::from_parts(name, op, evr)
     }
 
@@ -1151,6 +1568,29 @@ fn attempted_base(name: &str, bases: &[&str]) -> bool {
     }
 }
 
+/// Whether `needle` stands in `name` outside every
+/// macro construct: a `:/` inside one macro argument
+/// (`%{expand:/usr/bin/bar}`) is macro text, not the
+/// split-provides separator, while one beside the
+/// construct (`%{pkg}:/usr/bin/bar`) attempts that
+/// spelling. An unclosed construct swallows the rest
+/// as macro text and refuses in the leaf grammar.
+fn contains_outside_macro(name: &str, needle: &str) -> bool {
+    let mut budget = name.len().saturating_mul(8).saturating_add(4096);
+    let mut at = 0usize;
+    while at < name.len() {
+        if let Some(end) = macro_span_end(name, at, &mut budget) {
+            at = end;
+            continue;
+        }
+        if name[at..].starts_with(needle) {
+            return true;
+        }
+        at += name[at..].chars().next().expect("char boundary").len_utf8();
+    }
+    false
+}
+
 /// Whether the tag converts a spelling `name` attempts:
 /// `packageand` in Supplements, `otherproviders` in
 /// Conflicts, `locale`/split-provides in Provides.
@@ -1159,7 +1599,7 @@ fn tag_spelling_attempted(tag: DependencyTag, name: &str) -> bool {
         DependencyTag::Supplements => attempted_base(name, &["packageand"]),
         DependencyTag::Conflicts => attempted_base(name, &["otherproviders"]),
         DependencyTag::Provides => {
-            attempted_base(name, &["locale"]) || splitprovides_spelling(name).is_some()
+            attempted_base(name, &["locale"]) || contains_outside_macro(name, ":/")
         }
         _ => false,
     }
@@ -1374,7 +1814,10 @@ fn locale_spelling(name: &str) -> Option<RichDependency> {
 fn splitprovides_spelling(name: &str) -> Option<RichDependency> {
     let (package, path) = name.split_once(":/")?;
     let file = format!("/{path}");
-    if !valid_capability_path(&file) || !balanced_parens(&file) {
+    // A macro-bearing file generates no judgeable
+    // supplement: the converting form refuses it, and
+    // the leaf grammar records or refuses the atom.
+    if file.contains('%') || !valid_capability_path(&file) || !balanced_parens(&file) {
         return None;
     }
     Some(RichDependency::SplitProvides {
@@ -2113,6 +2556,255 @@ mod tests {
         let parsed = RichDependency::parse("(!a | -b)").expect("walk");
         let names: Vec<&str> = parsed.capabilities().map(|cap| cap.name.as_str()).collect();
         assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn macro_atoms_convert_typed() {
+        use DependencyTag::*;
+        fn macro_bound(name: &str, op: CapabilityOp, evr: &str) -> RichDependency {
+            RichDependency::MacroCapability(MacroCapability {
+                name: name.to_string(),
+                op: Some(op),
+                evr: Some(evr.to_string()),
+            })
+        }
+        // Macro name, macro EVR, and each legacy operator
+        // convert to the typed bound over the unexpanded
+        // atoms; the modern spellings record the same
+        // node, so the canonical rendering reparses as
+        // the same tree.
+        for (tag, text, canonical) in [
+            (Provides, "%{name} => %{version}", "%{name} >= %{version}"),
+            (Requires, "glibc => %{ver}", "glibc >= %{ver}"),
+            (Requires, "%{name} =< 2.0", "%{name} <= 2.0"),
+            (Requires, "%{name} >= %{version}", "%{name} >= %{version}"),
+            (Requires, "%{name} <= %{version}", "%{name} <= %{version}"),
+            (
+                Requires,
+                "%{name}-devel = %{version}-%{release}",
+                "%{name}-devel = %{version}-%{release}",
+            ),
+            (Requires, "foo => 1.0%{?dist}", "foo >= 1.0%{?dist}"),
+            (
+                Requires,
+                "foo =< %{epoch}:%{version}",
+                "foo <= %{epoch}:%{version}",
+            ),
+            (
+                Requires,
+                "foo => %{?epoch:%{epoch}:}1.0",
+                "foo >= %{?epoch:%{epoch}:}1.0",
+            ),
+            (Requires, "%name => %version", "%name >= %version"),
+            (
+                Requires,
+                "pkgconfig(%{foo}) => %{ver}",
+                "pkgconfig(%{foo}) >= %{ver}",
+            ),
+            (
+                Requires,
+                "/usr/%{libdir}/foo => 1",
+                "/usr/%{libdir}/foo >= 1",
+            ),
+            (Requires, "%{bindir}/foo", "%{bindir}/foo"),
+            (Requires, "foo => %[%{major} + 1]", "foo >= %[%{major} + 1]"),
+            (Requires, "foo => %(echo 1)", "foo >= %(echo 1)"),
+            (
+                Requires,
+                "(%{a} => %{v} or b =< 2)",
+                "(%{a} >= %{v} or b <= 2)",
+            ),
+            (Requires, "foo | %{bar} =< %{v}", "(foo or %{bar} <= %{v})"),
+            (Requires, "!%{name}", "(not %{name})"),
+            (Provides, "%{expand:/usr/bin/bar}", "%{expand:/usr/bin/bar}"),
+            (
+                Provides,
+                "!%{expand:/usr/bin/bar}",
+                "(not %{expand:/usr/bin/bar})",
+            ),
+            (
+                Provides,
+                "(not %{expand:/usr/bin/bar})",
+                "(not %{expand:/usr/bin/bar})",
+            ),
+            (Requires, "!foo => %{v}", "(not foo >= %{v})"),
+        ] {
+            let parsed = RichDependency::parse_tagged(tag, text).expect(text);
+            assert_eq!(parsed.to_string(), canonical, "{text:?}");
+            assert_eq!(
+                RichDependency::parse_tagged(tag, canonical),
+                Some(parsed),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            RichDependency::parse_tagged(Provides, "%{name} => %{version}"),
+            Some(macro_bound(
+                "%{name}",
+                CapabilityOp::GreaterEq,
+                "%{version}"
+            ))
+        );
+        assert_eq!(
+            RichDependency::parse_tagged(Requires, "glibc =< %{ver}"),
+            Some(macro_bound("glibc", CapabilityOp::LessEq, "%{ver}"))
+        );
+        // A plain macro leaf and the standalone parser
+        // record the same node; a literal leaf is never a
+        // macro leaf and macro text is never a literal
+        // capability, path spellings included.
+        assert_eq!(
+            MacroCapability::parse("%{name} => %{version}"),
+            Some(MacroCapability {
+                name: "%{name}".to_string(),
+                op: Some(CapabilityOp::GreaterEq),
+                evr: Some("%{version}".to_string()),
+            })
+        );
+        assert_eq!(MacroCapability::parse("foo >= 1"), None);
+        assert_eq!(Capability::parse("%{name} >= %{version}"), None);
+        assert_eq!(Capability::parse("/usr/%{libdir}/foo"), None);
+        assert!(matches!(
+            RichDependency::parse("/usr/%{libdir}/foo"),
+            Some(RichDependency::MacroCapability(_))
+        ));
+        // The walks keep the leaves apart: a macro leaf
+        // names no literal capability, and the macro walk
+        // names it across branches.
+        let parsed = RichDependency::parse("(%{a} => %{v} or b)").expect("walk");
+        let literal: Vec<&str> = parsed.capabilities().map(|cap| cap.name.as_str()).collect();
+        assert_eq!(literal, ["b"]);
+        let macro_names: Vec<&str> = parsed
+            .macro_capabilities()
+            .map(|cap| cap.name.as_str())
+            .collect();
+        assert_eq!(macro_names, ["%{a}"]);
+        // A dependency list splits macro entries whole and
+        // each entry converts through the tag grammar.
+        let entries = split_dependency_list("%{name} => %{version}, glibc =< %{ver}");
+        assert_eq!(entries, ["%{name} => %{version}", "glibc =< %{ver}"]);
+        let rendered: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                RichDependency::parse_tagged(Requires, entry)
+                    .expect(entry)
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(rendered, ["%{name} >= %{version}", "glibc <= %{ver}"]);
+        // Tag-converting spellings with a macro operand
+        // fail closed in the tag that converts them and
+        // record as the plain macro leaf elsewhere, as
+        // the literal spellings do.
+        for (tag, text) in [
+            (Supplements, "packageand(%{a}:%{b})"),
+            (Provides, "locale(%{foo}:de)"),
+            (Conflicts, "otherproviders(%{foo})"),
+            (Supplements, "modalias(%{foo})"),
+            (Provides, "foo:/usr/%{name}"),
+            (Provides, "%{pkg}:/usr/bin/bar"),
+            // Negation carries no converting form either,
+            // parenthesised or not: parenthesising the
+            // spelling cannot smuggle it past the check.
+            (Provides, "!(locale(%{foo}:de))"),
+            (Provides, "(not locale(%{foo}:de))"),
+            (Supplements, "!(packageand(%{a}:%{b}))"),
+            (Conflicts, "!(otherproviders(%{foo}))"),
+            (Provides, "%{expand:/usr/bin/bar}:/usr/bin/baz"),
+            (Provides, "!(%{expand:/usr/bin/bar}:/usr/bin/baz)"),
+            (Provides, "!(foo:/usr/%{x})"),
+            (Provides, "(not foo:/usr/%{x})"),
+        ] {
+            assert_eq!(RichDependency::parse_tagged(tag, text), None, "{text:?}");
+        }
+        for (tag, text) in [
+            (Requires, "packageand(%{a}:%{b})"),
+            (Requires, "modalias(%{foo})"),
+            (Requires, "foo:/usr/%{name}"),
+        ] {
+            assert!(
+                matches!(
+                    RichDependency::parse_tagged(tag, text),
+                    Some(RichDependency::MacroCapability(_))
+                ),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_macro_atoms_refuse() {
+        use DependencyTag::*;
+        for text in [
+            // A conditional construct alone can expand to
+            // nothing, in either atom.
+            "%{?with_x:g}",
+            "%{?foo:bar} => 1",
+            "foo => %{?ver}",
+            "%?name => 1",
+            // Parameter, unsupported, definition, escaped,
+            // and unclosed constructs name no atom.
+            "%{1} => 1",
+            "%{{name}} => 1",
+            "%{define:foo} => 1",
+            "%define => 1",
+            "foo%%bar => %{v}",
+            r"\%{name} => 1",
+            "%{name => %{version}",
+            "foo => %[%{major} + 1",
+            "foo => %(echo 1",
+            // A brace argument carrying dependency
+            // structure is no atom segment.
+            "%{expand:foo bar} => 1",
+            "%{?foo:bar >= 1}",
+            "x%{?foo:bar|baz} => 1",
+            // Glued, dangling, and non-recorded operators
+            // refuse over macro atoms as over literal ones.
+            "%{name}=>%{version}",
+            "%{name} =>",
+            "=> %{version}",
+            "%{name} != %{v}",
+            "foo %{op} 1",
+            "%{name} => %{version} extra",
+            // Literal segments outside the name/EVR
+            // grammar refuse, keyword and invented bases
+            // included.
+            "and => %{v}",
+            "packageor(%{a}) => 1",
+            "oth/er => %{v}",
+            "foo => %{version}-%{release}-%{extra}",
+            "foo => ~%{version}",
+            // The depreferred ranking form carries no
+            // macro leaf, name or EVR.
+            "-%{name}",
+            "-foo => %{v}",
+        ] {
+            assert_eq!(
+                RichDependency::parse_tagged(Requires, text),
+                None,
+                "{text:?}"
+            );
+        }
+        // A hand-built mismatched bound renders both
+        // parts, never the bare name with the bound
+        // dropped, and the rendering refuses.
+        for leaf in [
+            MacroCapability {
+                name: "%{name}".to_string(),
+                op: Some(CapabilityOp::GreaterEq),
+                evr: None,
+            },
+            MacroCapability {
+                name: "foo".to_string(),
+                op: None,
+                evr: Some("%{version}".to_string()),
+            },
+        ] {
+            assert_eq!(MacroCapability::parse(&leaf.to_string()), None);
+            assert_ne!(leaf.to_string(), leaf.name);
+        }
+        assert_eq!(MacroCapability::parse("%{name} =>"), None);
+        assert_eq!(MacroCapability::parse("(%{name} => %{version})"), None);
     }
 
     #[test]
