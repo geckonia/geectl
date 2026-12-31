@@ -907,7 +907,7 @@ impl<'a> Parser<'a> {
             }
             Token::Bang => {
                 self.pos += 1;
-                Some(RichDependency::Not(Box::new(self.operand(depth, true)?)))
+                self.negated(depth)
             }
             Token::Word(word) => {
                 self.pos += 1;
@@ -950,6 +950,28 @@ impl<'a> Parser<'a> {
             }
             _ => None,
         }
+    }
+
+    /// A negated operand, shared by `!(...)` and
+    /// `(not ...)`: a tag-converting spelling has no
+    /// negated form in the rich grammar (only namespace
+    /// spellings recurse there), so it fails closed
+    /// instead of recording dead plain — looking through
+    /// single-operand `Group` wrappers, so parenthesising
+    /// the spelling cannot smuggle it past the check.
+    /// Genuine boolean operands (`!(a or b)`) stay valid.
+    fn negated(&mut self, depth: usize) -> Option<RichDependency> {
+        let inner = self.operand(depth, true)?;
+        let mut unwrapped = &inner;
+        while let RichDependency::Group(grouped) = unwrapped {
+            unwrapped = grouped;
+        }
+        if let RichDependency::Capability(capability) = unwrapped
+            && tag_spelling_attempted(self.tag, &capability.name)
+        {
+            return None;
+        }
+        Some(RichDependency::Not(Box::new(inner)))
     }
 
     /// One leaf operand under `name`. Inside a rich
@@ -1053,12 +1075,7 @@ impl<'a> Parser<'a> {
         // level and refuses as a name.
         if self.peek() == Some(Token::Word("not")) {
             self.pos += 1;
-            if let Some(Token::Word(word)) = self.peek()
-                && tag_spelling_attempted(self.tag, word)
-            {
-                return None;
-            }
-            return Some(RichDependency::Not(Box::new(self.operand(depth, true)?)));
+            return self.negated(depth);
         }
         let first = self.operand(depth, true)?;
         // `(a | b)` and `(a or b | c)` are one `or` chain:
@@ -2338,6 +2355,15 @@ mod tests {
             (Conflicts, "x | !otherproviders(foo) >= 1"),
             (Provides, "(not locale(foo:de))"),
             (Provides, "(not foo:/usr/bin/bar)"),
+            (Supplements, "(not (packageand(a:b)))"),
+            (Supplements, "!(packageand(a:b))"),
+            (Supplements, "(not ((packageand(a:b))))"),
+            (Conflicts, "(not (otherproviders(foo)))"),
+            (Conflicts, "!(otherproviders(foo))"),
+            (Provides, "(not (locale(foo:de)))"),
+            (Provides, "!(locale(foo:de))"),
+            (Provides, "(not (foo:/usr/bin/bar))"),
+            (Provides, "!(foo:/usr/bin/bar)"),
         ] {
             assert_eq!(
                 RichDependency::parse_tagged(tag, text),
