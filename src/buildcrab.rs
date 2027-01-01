@@ -26,11 +26,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorKind, GeectlError};
 
-/// The buildcrab commit the shipped pin names. The binary the
-/// caller supplies is expected to be built from this commit; the
-/// `info` probe proves the version, and the SHA is recorded in
-/// every plan and build record so a skew is diagnosable.
-pub const BUILDCRAB_PINNED_SHA: &str = "d6c2a0ea0599e0bc4127dc101ae442e89aec4f81";
+/// The buildcrab commit the shipped pin names: the `v0.1.0`
+/// release tag commit. The binary the caller supplies is
+/// expected to be built from this commit; the `info` probe
+/// proves the version, and the SHA is recorded in every plan
+/// and build record so a skew is diagnosable.
+pub const BUILDCRAB_PINNED_SHA: &str = "668fe11455df2040d8c6374f8f25231112b49e8d";
 /// The buildcrab version at [`BUILDCRAB_PINNED_SHA`]: the
 /// `engine_version` the `info` probe and every verdict must
 /// report, exactly.
