@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorKind, GeectlError};
 
-/// The buildcrab commit the shipped pin names: the `v0.1.1`
-/// release tag commit. The binary the caller supplies is
+/// The buildcrab commit the shipped pin names. The binary
+/// the caller supplies is
 /// expected to be built from this commit; the `info` probe
 /// proves the version, and the SHA is recorded in every plan
 /// and build record so a skew is diagnosable.
