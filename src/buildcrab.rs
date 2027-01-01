@@ -26,16 +26,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorKind, GeectlError};
 
-/// The buildcrab commit the shipped pin names: the `v0.1.0`
+/// The buildcrab commit the shipped pin names: the `v0.1.1`
 /// release tag commit. The binary the caller supplies is
 /// expected to be built from this commit; the `info` probe
 /// proves the version, and the SHA is recorded in every plan
 /// and build record so a skew is diagnosable.
-pub const BUILDCRAB_PINNED_SHA: &str = "668fe11455df2040d8c6374f8f25231112b49e8d";
+pub const BUILDCRAB_PINNED_SHA: &str = "955da676dc68156d8fd83dca7256831e9d776551";
 /// The buildcrab version at [`BUILDCRAB_PINNED_SHA`]: the
 /// `engine_version` the `info` probe and every verdict must
 /// report, exactly.
-pub const BUILDCRAB_PINNED_VERSION: &str = "0.1.0";
+pub const BUILDCRAB_PINNED_VERSION: &str = "0.1.1";
 /// The request/verdict contract version geectl speaks.
 pub const BUILDCRAB_CONTRACT_VERSION: u32 = 1;
 /// Where the delivered binary lands inside the build container.
