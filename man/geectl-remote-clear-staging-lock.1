@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-clear-staging-lock 1  "geectl-remote-clear-staging-lock 0.6.2" 
+.SH NAME
+geectl\-remote\-clear\-staging\-lock \- Clear the staging lock recorded on a workflow\*(Aqs staging container project. A mutation: dry\-run is the default; `\-\-live` performs the write
+.SH SYNOPSIS
+\fBgeectl remote clear\-staging\-lock\fR [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-namespace\fR> <\fIPROJECT\fR> 
+.SH DESCRIPTION
+Clear the staging lock recorded on a workflow\*(Aqs staging container project. A mutation: dry\-run is the default; `\-\-live` performs the write
+.SH OPTIONS
+.TP
+\fB\-\-namespace\fR \fI<NAMESPACE>\fR
+The lock attribute\*(Aqs namespace
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project carrying the lock attribute
+.SH VERSION
+v0.6.2

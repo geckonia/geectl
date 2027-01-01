@@ -382,6 +382,8 @@ pub use self::staging::ExcludedRequest;
 pub use self::staging::MissingReview;
 pub use self::staging::StagedRequest;
 pub use self::staging::StagingCheck;
+pub use self::staging::StagingLock;
+pub use self::staging::StagingLockTarget;
 pub use self::staging::StagingProject;
 pub use self::staging::StagingReadOptions;
 pub(crate) use self::types::ActionShape;

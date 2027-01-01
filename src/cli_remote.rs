@@ -118,10 +118,10 @@ use crate::obs::{
     PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch, ProjectMeta, PublishedVersion,
     ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, RevisionPatch, RevisionRange,
     RevisionSpec, RoleGrant, ScmsyncProjectList, SleMembership, SleMembershipKind, SourceFile,
-    StagedRequest, StagingCheck, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
-    parse_package_meta, parse_project_meta, validate_maintainer_change,
-    validate_meta_devel_package, validate_meta_devel_project, validate_meta_file_grantees,
-    validate_meta_scmsync, validate_meta_url, validate_role,
+    StagedRequest, StagingCheck, StagingLock, StagingLockTarget, StagingProject,
+    StagingReadOptions, TokenEntry, TokenOperation, parse_package_meta, parse_project_meta,
+    validate_maintainer_change, validate_meta_devel_package, validate_meta_devel_project,
+    validate_meta_file_grantees, validate_meta_scmsync, validate_meta_url, validate_role,
 };
 use crate::obs_name::{RoleKind, valid_obs_login, valid_obs_name, valid_role_name};
 use crate::output::CommandOutput;
@@ -336,6 +336,49 @@ pub enum RemoteCommand {
         project: String,
         /// The staging project name.
         staging: String,
+    },
+
+    /// Show the staging lock recorded on a workflow's staging
+    /// container project: who holds it, why, and since when, or
+    /// that no lock is recorded.
+    StagingLock {
+        /// The project carrying the lock attribute.
+        project: String,
+        /// The lock attribute's namespace.
+        #[arg(long)]
+        namespace: String,
+    },
+    /// Record a staging lock on a workflow's staging container
+    /// project. A mutation: dry-run is the default; `--live`
+    /// performs the write. Whether taking the lock is allowed
+    /// is the caller's judgement, read with `staging-lock`
+    /// first.
+    SetStagingLock {
+        /// The project carrying the lock attribute.
+        project: String,
+        /// The lock attribute's namespace.
+        #[arg(long)]
+        namespace: String,
+        /// The login holding the lock.
+        #[arg(long)]
+        user: String,
+        /// Why the lock is held.
+        #[arg(long)]
+        reason: String,
+        /// When the lock was taken, UTC
+        /// (`YYYY-MM-DDTHH:MM:SS.ffffff`); defaults to now.
+        #[arg(long)]
+        timestamp: Option<String>,
+    },
+    /// Clear the staging lock recorded on a workflow's staging
+    /// container project. A mutation: dry-run is the default;
+    /// `--live` performs the write.
+    ClearStagingLock {
+        /// The project carrying the lock attribute.
+        project: String,
+        /// The lock attribute's namespace.
+        #[arg(long)]
+        namespace: String,
     },
     /// Show the commit history of a package.
     PackageLog {
@@ -1678,6 +1721,79 @@ pub fn run_remote(
                 format!("project: {project} staging: {staging}"),
                 format!("register {staging} as a staging project of {project}"),
                 format!("registered {staging} as a staging project of {project}"),
+                &dry_run,
+            ))
+        }
+
+        RemoteCommand::StagingLock { project, namespace } => {
+            let target = StagingLockTarget {
+                project: project.clone(),
+                namespace: namespace.clone(),
+            };
+            let lock = client.staging_lock(&target)?;
+            let text = with_header(
+                &format!("project: {project} namespace: {namespace}"),
+                match &lock {
+                    Some(lock) => format!(
+                        "locked_by: {}\nreason: {}\ntimestamp: {}",
+                        lock.user, lock.reason, lock.timestamp
+                    ),
+                    None => "no staging lock".to_string(),
+                },
+            );
+            let payload = json!({
+                "project": project,
+                "namespace": namespace,
+                "lock": lock.as_ref().map(|lock| json!({
+                    "user": lock.user,
+                    "reason": lock.reason,
+                    "timestamp": lock.timestamp,
+                })),
+            });
+            Ok(CommandOutput::new(payload, text))
+        }
+        RemoteCommand::SetStagingLock {
+            project,
+            namespace,
+            user,
+            reason,
+            timestamp,
+        } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            let target = StagingLockTarget {
+                project: project.clone(),
+                namespace: namespace.clone(),
+            };
+            let timestamp = match timestamp {
+                Some(timestamp) => timestamp,
+                None => staging_lock_now()?,
+            };
+            let lock = StagingLock {
+                user: user.clone(),
+                reason: reason.clone(),
+                timestamp: timestamp.clone(),
+            };
+            client.set_staging_lock(&target, &lock, &dry_run)?;
+            Ok(staging_mutation_result(
+                json!({"project": project, "namespace": namespace, "user": user, "reason": reason, "timestamp": timestamp}),
+                format!("project: {project} namespace: {namespace}"),
+                format!("take the staging lock on {project} for {user} ({reason})"),
+                format!("took the staging lock on {project} for {user} ({reason})"),
+                &dry_run,
+            ))
+        }
+        RemoteCommand::ClearStagingLock { project, namespace } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            let target = StagingLockTarget {
+                project: project.clone(),
+                namespace: namespace.clone(),
+            };
+            client.clear_staging_lock(&target, &dry_run)?;
+            Ok(staging_mutation_result(
+                json!({"project": project, "namespace": namespace}),
+                format!("project: {project} namespace: {namespace}"),
+                format!("clear the staging lock on {project}"),
+                format!("cleared the staging lock on {project}"),
                 &dry_run,
             ))
         }
@@ -6946,6 +7062,42 @@ fn staging_check_json(check: &StagingCheck) -> Value {
         "required": check.required,
         "short_description": check.short_description,
     })
+}
+
+/// Now in UTC in the staging lock signature's timestamp shape
+/// (`YYYY-MM-DDTHH:MM:SS.ffffff`). The civil conversion is the
+/// `time` crate's calendar, like the other UTC renderings; a
+/// system clock before the epoch refuses instead of recording
+/// a lock every holder would judge long-expired.
+fn staging_lock_now() -> Result<String, GeectlError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                "system clock predates the Unix epoch; cannot take a staging lock",
+            )
+        })?;
+    staging_lock_timestamp(now.as_secs(), now.subsec_micros()).ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            "system clock is outside the staging lock timestamp range",
+        )
+    })
+}
+
+fn staging_lock_timestamp(epoch_secs: u64, micros: u32) -> Option<String> {
+    let nanos = epoch_secs as i128 * 1_000_000_000 + i128::from(micros) * 1_000;
+    let dt = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()?;
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{micros:06}",
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    ))
 }
 
 /// One staging mutation result in both formats: the payload
@@ -15451,6 +15603,77 @@ mod tests {
                 no_status: true,
             } if project == "openSUSE:Factory" && name == "A"
         ));
+    }
+
+    #[test]
+    fn staging_lock_commands_parse_project_namespace_and_signature_flags() {
+        let command = parse(&[
+            "geectl",
+            "remote",
+            "set-staging-lock",
+            "openSUSE:Factory:Staging",
+            "--namespace",
+            "openSUSE",
+            "--user",
+            "alice",
+            "--reason",
+            "hold: freeze",
+            "--timestamp",
+            "2027-01-01T08:00:00.123456",
+        ]);
+        assert!(matches!(
+            command,
+            RemoteCommand::SetStagingLock {
+                project,
+                namespace,
+                user,
+                reason,
+                timestamp: Some(timestamp),
+            } if project == "openSUSE:Factory:Staging"
+                && namespace == "openSUSE"
+                && user == "alice"
+                && reason == "hold: freeze"
+                && timestamp == "2027-01-01T08:00:00.123456"
+        ));
+        let command = parse(&[
+            "geectl",
+            "remote",
+            "staging-lock",
+            "openSUSE:Factory:Staging",
+            "--namespace",
+            "openSUSE",
+        ]);
+        assert!(matches!(
+            command,
+            RemoteCommand::StagingLock { project, namespace }
+                if project == "openSUSE:Factory:Staging" && namespace == "openSUSE"
+        ));
+        let command = parse(&[
+            "geectl",
+            "remote",
+            "clear-staging-lock",
+            "openSUSE:Factory:Staging",
+            "--namespace",
+            "openSUSE",
+        ]);
+        assert!(matches!(
+            command,
+            RemoteCommand::ClearStagingLock { project, namespace }
+                if project == "openSUSE:Factory:Staging" && namespace == "openSUSE"
+        ));
+    }
+
+    #[test]
+    fn staging_lock_timestamp_formats_epoch_and_leap_days() {
+        assert_eq!(
+            staging_lock_timestamp(0, 0).as_deref(),
+            Some("1970-01-01T00:00:00.000000")
+        );
+        // 2028-02-29T12:34:56 UTC.
+        assert_eq!(
+            staging_lock_timestamp(1_835_440_496, 123_456).as_deref(),
+            Some("2028-02-29T12:34:56.123456")
+        );
     }
 
     #[test]
