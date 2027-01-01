@@ -4,6 +4,7 @@ use super::common::open_xml_document;
 use super::elements;
 use super::meta_envelope;
 use super::parse_status_ok;
+use super::sole_element;
 use super::tag_attr;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -332,19 +333,14 @@ fn parse_staging_lock(
     let doc =
         open_xml_document(body.trim(), "attributes", "staging lock").map_err(|_| unexpected())?;
     let inner = doc.inner.unwrap_or_default();
-    let attributes = elements(inner, "attribute").map_err(|_| unexpected())?;
-    if attributes.is_empty() {
-        // Genuinely empty wrapper: no value assigned. Any
-        // other content is foreign, never an unlocked reading.
-        if inner.trim().is_empty() {
-            return Ok(None);
-        }
-        return Err(unexpected());
-    }
-    if attributes.len() != 1 {
-        return Err(unexpected());
-    }
-    let (tag, inner) = &attributes[0];
+    // The single attribute must be the wrapper's only
+    // non-whitespace content: a genuinely empty wrapper is
+    // no value assigned, and anything beside (or around) the
+    // attribute is foreign, never an unlocked reading.
+    let Some((tag, inner)) = sole_element(inner, "attribute").map_err(|_| unexpected())? else {
+        return Ok(None);
+    };
+    let (tag, inner) = (&tag, &inner);
     if tag_attr(tag, "namespace")
         .map(|v| xml_unescape(&v))
         .as_deref()
@@ -353,11 +349,9 @@ fn parse_staging_lock(
     {
         return Err(unexpected());
     }
-    let values = elements(inner, "value").map_err(|_| unexpected())?;
-    if values.len() > 1 {
-        return Err(unexpected());
-    }
-    let Some((_, value)) = values.first() else {
+    // Likewise the value: the attribute's only
+    // non-whitespace content, or no value at all.
+    let Some((_, value)) = sole_element(inner, "value").map_err(|_| unexpected())? else {
         return Ok(None);
     };
     let value = xml_unescape(value.trim());
@@ -1837,6 +1831,10 @@ mod tests {
             ),
             lock_http().with_get(url, "<attributes/>"),
             lock_http().with_get(url, "<attributes>\n</attributes>"),
+            lock_http().with_get(
+                url,
+                "<attributes>\n  <attribute namespace=\"openSUSE\" name=\"LockedBy\">\n    <value/>\n  </attribute>\n</attributes>",
+            ),
         ] {
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             assert_eq!(client.staging_lock(&lock_target()).unwrap(), None);
@@ -1855,6 +1853,16 @@ mod tests {
             "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>alice#select@2027-01-01T08:00:00.123456</value><value>bob#select@2027-01-01T08:00:00.123456</value></attribute></attributes>",
             "<collection/>",
             "<attributes>junk</attributes>",
+            "<attributes><unexpected/><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value/></attribute></attributes>",
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value/></attribute><unexpected/></attributes>",
+            "<attributes>junk<attribute namespace=\"openSUSE\" name=\"LockedBy\"><value/></attribute></attributes>",
+            "<attributes><unexpected><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value/></attribute></unexpected></attributes>",
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><unexpected/><value/></attribute></attributes>",
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\">junk<value/></attribute></attributes>",
+            "<attributes><!--x--><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value/></attribute></attributes>",
+            "<attributes><?pi x?><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value/></attribute></attributes>",
+            "<attributes><![CDATA[x]]><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value/></attribute></attributes>",
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><!--x--><value/></attribute></attributes>",
             "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>alice#select@2027-01-01T08:00:00.123456</value></attribute><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>bob#select@2027-01-01T08:00:00.123456</value></attribute></attributes>",
         ] {
             let http = lock_http().with_get(url, body);

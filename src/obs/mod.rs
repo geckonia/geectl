@@ -223,6 +223,7 @@ pub(crate) use self::common::quoted_attr_value;
 pub(crate) use self::common::request_block_matches_action;
 pub(crate) use self::common::resolve_general_ref;
 pub(crate) use self::common::single_element_text;
+pub(crate) use self::common::sole_element;
 pub use self::common::split_slash_segments;
 pub(crate) use self::common::status_data;
 pub(crate) use self::common::strip_xml_comments;

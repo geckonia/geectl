@@ -12,6 +12,8 @@ use crate::url::UrlBuilder;
 use crate::url::is_bare_authority;
 use crate::url::lowercase_scheme;
 use crate::url::normalize_authority;
+use crate::xml::XmlChild;
+use crate::xml::XmlChildren;
 use crate::xml::XmlDoc;
 use crate::xml::find_attr_raw;
 use crate::xml::xml_attr_blank;
@@ -1204,6 +1206,57 @@ pub(crate) fn elements(block: &str, tag: &str) -> Result<Vec<(String, String)>, 
         out.push((open.to_string(), block[tag_end..close_start].to_string()));
     }
     Ok(out)
+}
+
+/// The single `<tag ...>...</tag>` element in `block`, as
+/// `(opening-tag text, inner text)`, when it is the only
+/// non-whitespace content there: None when `block` holds only
+/// XML whitespace. Anything else — a sibling element, text,
+/// a comment, a processing instruction, a CDATA section, other
+/// markup, a second `<tag>`, or a `<tag>` nested inside another
+/// element — is a server error, never ignored beside the one
+/// element found. The fail-closed shape for a singleton read
+/// whose absence carries meaning: a malformed mixed response
+/// must not read as the element alone. Unlike [`elements`],
+/// which collects matching descendants and skips the rest,
+/// this judges the whole content through the shared child walk.
+pub(crate) fn sole_element(
+    block: &str,
+    tag: &str,
+) -> Result<Option<(String, String)>, GeectlError> {
+    let malformed = || {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected OBS response: malformed <{tag}> element"),
+        )
+    };
+    let mut found = None;
+    for child in XmlChildren::new(block) {
+        match child.map_err(|_| malformed())? {
+            XmlChild::Text { text, .. } if xml_content_blank(text) => {}
+            XmlChild::Element {
+                name,
+                tag_end,
+                close_start,
+                start,
+                self_closing,
+                ..
+            } if name == tag && found.is_none() => {
+                let open = &block[start + 1 + tag.len()..tag_end - 1];
+                if tag_has_duplicate_attr(open) {
+                    return Err(malformed());
+                }
+                let inner = if self_closing {
+                    String::new()
+                } else {
+                    block[tag_end..close_start].to_string()
+                };
+                found = Some((open.to_string(), inner));
+            }
+            _ => return Err(malformed()),
+        }
+    }
+    Ok(found)
 }
 
 /// The `<person userid role/>` and `<group groupid role/>` children
