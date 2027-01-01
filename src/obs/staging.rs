@@ -7,6 +7,7 @@ use super::parse_status_ok;
 use super::tag_attr;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::obs_name::valid_obs_login;
 use crate::obs_name::valid_obs_name;
 use crate::url::build_url;
 use crate::xml::skip_xml_prolog;
@@ -155,6 +156,198 @@ pub struct ExcludedRequest {
     pub package: Option<String>,
     /// Why it is excluded, when a reason was recorded.
     pub description: Option<String>,
+}
+
+/// Where a staging workflow's lock lives: the project carrying
+/// the lock attribute (the workflow's staging container, e.g.
+/// `openSUSE:Factory:Staging`) and the attribute namespace
+/// (`openSUSE`). The attribute name is fixed (`LockedBy`): this
+/// is the staging lock, not a generic attribute surface. Which
+/// project and namespace a workflow uses is the caller's
+/// configuration, stated here rather than derived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingLockTarget {
+    /// The project carrying the lock attribute.
+    pub project: String,
+    /// The lock attribute's namespace.
+    pub namespace: String,
+}
+
+/// A held staging lock: who holds it, why, and since when, in
+/// the signature shape the staging tools write
+/// (`<user>#<reason>@<timestamp>`). A reason starting `hold`
+/// is a manual hold other commands must not interrupt; any
+/// other reason names the running command. Judging expiry,
+/// ownership, and stale locks is the caller's gate work; this
+/// type only carries the recorded facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingLock {
+    /// The login holding the lock.
+    pub user: String,
+    /// Why the lock is held (`hold`, `hold: <message>`, or the
+    /// running command's name, optionally with a hold it runs
+    /// under in parentheses).
+    pub reason: String,
+    /// When the lock was taken, UTC, in the written shape
+    /// `YYYY-MM-DDTHH:MM:SS.ffffff`.
+    pub timestamp: String,
+}
+
+impl StagingLock {
+    /// The signature as written to the lock attribute.
+    fn signature(&self) -> String {
+        format!("{}#{}@{}", self.user, self.reason, self.timestamp)
+    }
+}
+
+/// Parse a lock signature. None when it is not the written
+/// shape: a lock nobody can parse is never read as no lock.
+fn parse_staging_lock_signature(signature: &str) -> Option<StagingLock> {
+    let (rest, timestamp) = signature.rsplit_once('@')?;
+    let (user, reason) = rest.split_once('#')?;
+    let lock = StagingLock {
+        user: user.to_string(),
+        reason: reason.to_string(),
+        timestamp: timestamp.to_string(),
+    };
+    validate_staging_lock(&lock).ok()?;
+    Some(lock)
+}
+
+/// The lock fields, judged before any write and on every read:
+/// a user name, a bounded reason free of the signature's own
+/// separators and control characters, and a timestamp in the
+/// written shape with in-range fields.
+fn validate_staging_lock(lock: &StagingLock) -> Result<(), GeectlError> {
+    let invalid = |what: &str| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid staging lock {what}"),
+        )
+    };
+    // The server login shape, minus `#`: the signature's own
+    // separator can never appear in the recorded user.
+    if !valid_obs_login(&lock.user) || lock.user.contains('#') {
+        return Err(invalid("user"));
+    }
+    let reason = lock.reason.trim();
+    if reason.is_empty()
+        || lock.reason.chars().count() > 4096
+        || reason
+            .chars()
+            .any(|c| c.is_control() || c == '@' || c == '#')
+    {
+        return Err(invalid("reason"));
+    }
+    if !valid_lock_timestamp(&lock.timestamp) {
+        return Err(invalid("timestamp"));
+    }
+    Ok(())
+}
+
+fn valid_lock_timestamp(timestamp: &str) -> bool {
+    let bytes = timestamp.as_bytes();
+    if bytes.len() != 26
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'.'
+    {
+        return false;
+    }
+    let field =
+        |range: std::ops::Range<usize>| -> Option<u32> { timestamp.get(range)?.parse().ok() };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        field(0..4),
+        field(5..7),
+        field(8..10),
+        field(11..13),
+        field(14..16),
+        field(17..19),
+    ) else {
+        return false;
+    };
+    // A real calendar date: a signature the staging tools'
+    // timestamp parser rejects reads there as no lock at all,
+    // so writing one would record a lock nobody else honours.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    timestamp[20..].chars().all(|c| c.is_ascii_digit())
+        && year >= 1
+        && (1..=days_in_month).contains(&day)
+        && hour < 24
+        && minute < 60
+        && second < 60
+}
+
+fn validate_staging_lock_target(target: &StagingLockTarget) -> Result<(), GeectlError> {
+    validate_staging_name("lock project", &target.project)?;
+    if !valid_obs_name(&target.namespace) || target.namespace.contains(':') {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid staging lock namespace: {:?}", target.namespace),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse the lock attribute document for `target`: the recorded
+/// lock, or None when the attribute carries no value (a cleared
+/// lock). A document naming another attribute, carrying more
+/// than one value, or holding an unparsable signature is an
+/// error, never an unlocked reading.
+fn parse_staging_lock(
+    body: &str,
+    target: &StagingLockTarget,
+) -> Result<Option<StagingLock>, GeectlError> {
+    let unexpected = || {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected OBS staging lock response for {}",
+                target.project
+            ),
+        )
+    };
+    let body = skip_xml_prolog(body).map_err(|_| unexpected())?;
+    let doc =
+        open_xml_document(body.trim(), "attributes", "staging lock").map_err(|_| unexpected())?;
+    let attributes =
+        elements(doc.inner.unwrap_or_default(), "attribute").map_err(|_| unexpected())?;
+    if attributes.len() != 1 {
+        return Err(unexpected());
+    }
+    let (tag, inner) = &attributes[0];
+    if tag_attr(tag, "namespace")
+        .map(|v| xml_unescape(&v))
+        .as_deref()
+        != Some(target.namespace.as_str())
+        || tag_attr(tag, "name").as_deref() != Some("LockedBy")
+    {
+        return Err(unexpected());
+    }
+    let values = elements(inner, "value").map_err(|_| unexpected())?;
+    if values.len() > 1 {
+        return Err(unexpected());
+    }
+    let Some((_, value)) = values.first() else {
+        return Ok(None);
+    };
+    let value = xml_unescape(value.trim());
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_staging_lock_signature(value.trim())
+        .map(Some)
+        .ok_or_else(unexpected)
 }
 
 /// Options for a staging read: which optional sections the server
@@ -942,6 +1135,134 @@ impl<'a> ObsClient<'a> {
         let response = self.http.post(&url, &body, &self.credentials)?;
         staging_status_ok(&response, &format!("register staging {staging}"))
     }
+
+    /// Refuse a lock target that cannot hold a lock: the
+    /// project must exist and the `LockedBy` attribute type
+    /// must be defined in the namespace. Both absences answer
+    /// the lock read with the same 404 as a cleared lock, so
+    /// without this a typo'd project or namespace would read
+    /// as unlocked — the fail-open a mutation gate must never
+    /// see.
+    fn verify_staging_lock_target(&self, target: &StagingLockTarget) -> Result<(), GeectlError> {
+        match self.project_meta(&target.project) {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(GeectlError::new(
+                    ErrorKind::NotFound,
+                    format!("staging lock project {} does not exist", target.project),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+        let url = build_url(
+            &self.base,
+            &["attribute", &target.namespace, "LockedBy", "_meta"],
+            &[],
+        );
+        match self.http.get_with(&url, &self.credentials) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!(
+                    "staging lock attribute {}:LockedBy is not defined",
+                    target.namespace
+                ),
+            )),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Read the staging lock at `target` (`GET
+    /// /source/<project>/_attribute/<namespace>:LockedBy`): the
+    /// recorded holder, or None when the attribute is absent or
+    /// cleared. An unparsable signature is a server error, never
+    /// an unlocked reading: a caller gating mutations on this
+    /// must fail closed. Requires credentials.
+    pub fn staging_lock(
+        &self,
+        target: &StagingLockTarget,
+    ) -> Result<Option<StagingLock>, GeectlError> {
+        validate_staging_lock_target(target)?;
+        self.verify_staging_lock_target(target)?;
+        let attribute = format!("{}:LockedBy", target.namespace);
+        let url = build_url(
+            &self.base,
+            &["source", &target.project, "_attribute", &attribute],
+            &[],
+        );
+        match self.http.get_with(&url, &self.credentials) {
+            Ok(body) => parse_staging_lock(&body, target),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Record `lock` as the staging lock at `target` (`POST
+    /// /source/<project>/_attribute`): taking or refreshing the
+    /// lock. Whether taking it is allowed — expiry, ownership,
+    /// a standing hold — is the caller's gate judgement, read
+    /// through [`ObsClient::staging_lock`] first; this leaf only
+    /// writes the signature the caller decided. Requires
+    /// credentials; dry-run still verifies the target, records
+    /// the plan, and posts nothing. Success is the
+    /// `<status code="ok"/>` body; any other body is a server
+    /// error, never success.
+    pub fn set_staging_lock(
+        &self,
+        target: &StagingLockTarget,
+        lock: &StagingLock,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        validate_staging_lock_target(target)?;
+        validate_staging_lock(lock)?;
+        self.verify_staging_lock_target(target)?;
+        if !dry_run.allow(&format!(
+            "take the staging lock on {} for {} ({})",
+            target.project, lock.user, lock.reason
+        )) {
+            return Ok(());
+        }
+        self.write_staging_lock(target, &lock.signature())
+    }
+
+    /// Clear the staging lock at `target`, writing the empty
+    /// value the staging tools release with. Whether clearing
+    /// is allowed — ownership, a standing hold — is the
+    /// caller's gate judgement. Requires credentials; dry-run
+    /// still verifies the target, records the plan, and posts
+    /// nothing. Success is the
+    /// `<status code="ok"/>` body; any other body is a server
+    /// error, never success.
+    pub fn clear_staging_lock(
+        &self,
+        target: &StagingLockTarget,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        validate_staging_lock_target(target)?;
+        self.verify_staging_lock_target(target)?;
+        if !dry_run.allow(&format!("clear the staging lock on {}", target.project)) {
+            return Ok(());
+        }
+        self.write_staging_lock(target, "")
+    }
+
+    fn write_staging_lock(
+        &self,
+        target: &StagingLockTarget,
+        signature: &str,
+    ) -> Result<(), GeectlError> {
+        let url = build_url(&self.base, &["source", &target.project, "_attribute"], &[]);
+        let body = format!(
+            "<attributes><attribute namespace=\"{}\" name=\"LockedBy\"><value>{}</value></attribute></attributes>",
+            xml_escape(&target.namespace),
+            xml_escape(signature)
+        );
+        let response = self.http.post(&url, &body, &self.credentials)?;
+        staging_status_ok(
+            &response,
+            &format!("write the staging lock on {}", target.project),
+        )
+    }
 }
 
 /// The query pairs for a staging read: `requests=1` and `status=1`
@@ -1455,5 +1776,234 @@ mod tests {
         }
         assert!(http.delete_xml_calls().is_empty());
         assert!(http.post_calls().is_empty());
+    }
+    fn lock_http() -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory:Staging/_meta",
+                "<project name=\"openSUSE:Factory:Staging\"><title>Staging</title><description>staging</description></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/attribute/openSUSE/LockedBy/_meta",
+                "<attribute name=\"LockedBy\" namespace=\"openSUSE\"/>",
+            )
+    }
+
+    fn lock_target() -> StagingLockTarget {
+        StagingLockTarget {
+            project: "openSUSE:Factory:Staging".to_string(),
+            namespace: "openSUSE".to_string(),
+        }
+    }
+
+    #[test]
+    fn staging_lock_reads_the_recorded_holder_and_absent_is_none() {
+        let url =
+            "https://api.opensuse.org/source/openSUSE:Factory:Staging/_attribute/openSUSE:LockedBy";
+        let http = lock_http().with_get(
+            url,
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>alice#hold: release freeze@2027-01-01T08:00:00.123456</value></attribute></attributes>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let lock = client.staging_lock(&lock_target()).unwrap().unwrap();
+        assert_eq!(lock.user, "alice");
+        assert_eq!(lock.reason, "hold: release freeze");
+        assert_eq!(lock.timestamp, "2027-01-01T08:00:00.123456");
+        // A cleared lock carries an empty value; an absent
+        // attribute is a 404. Both read as no lock.
+        for http in [
+            lock_http().with_get(
+                url,
+                "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value/></attribute></attributes>",
+            ),
+            lock_http().with_get_error(url, ErrorKind::NotFound),
+        ] {
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            assert_eq!(client.staging_lock(&lock_target()).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn staging_lock_unparsable_or_foreign_documents_fail_closed() {
+        let url =
+            "https://api.opensuse.org/source/openSUSE:Factory:Staging/_attribute/openSUSE:LockedBy";
+        for body in [
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>not a signature</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>alice#select@2027-13-01T08:00:00.123456</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"OBS\" name=\"LockedBy\"><value>alice#select@2027-01-01T08:00:00.123456</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"openSUSE\" name=\"Other\"><value>alice#select@2027-01-01T08:00:00.123456</value></attribute></attributes>",
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>alice#select@2027-01-01T08:00:00.123456</value><value>bob#select@2027-01-01T08:00:00.123456</value></attribute></attributes>",
+            "<collection/>",
+        ] {
+            let http = lock_http().with_get(url, body);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client.staging_lock(&lock_target()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{body}");
+        }
+    }
+
+    #[test]
+    fn staging_lock_set_and_clear_post_the_typed_document_and_dry_run_posts_nothing() {
+        use crate::obs::DryRun;
+        let url = "https://api.opensuse.org/source/openSUSE:Factory:Staging/_attribute";
+        let http = lock_http().with_post(url, "<status code=\"ok\"/>");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let lock = StagingLock {
+            user: "alice".to_string(),
+            reason: "hold: a <b> & c".to_string(),
+            timestamp: "2027-01-01T08:00:00.123456".to_string(),
+        };
+        let live = DryRun::new(false);
+        client
+            .set_staging_lock(&lock_target(), &lock, &live)
+            .unwrap();
+        client.clear_staging_lock(&lock_target(), &live).unwrap();
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(
+            posts[0].1,
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>alice#hold: a &lt;b&gt; &amp; c@2027-01-01T08:00:00.123456</value></attribute></attributes>"
+        );
+        assert_eq!(
+            posts[1].1,
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value></value></attribute></attributes>"
+        );
+        let dry = DryRun::new(true);
+        client
+            .set_staging_lock(&lock_target(), &lock, &dry)
+            .unwrap();
+        client.clear_staging_lock(&lock_target(), &dry).unwrap();
+        assert_eq!(http.post_calls().len(), 2);
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line.contains("take the staging lock on openSUSE:Factory:Staging"))
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line.contains("clear the staging lock on openSUSE:Factory:Staging"))
+        );
+    }
+
+    #[test]
+    fn staging_lock_refuses_invalid_input_before_any_write() {
+        use crate::obs::DryRun;
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let good = StagingLock {
+            user: "alice".to_string(),
+            reason: "select".to_string(),
+            timestamp: "2027-01-01T08:00:00.123456".to_string(),
+        };
+        for lock in [
+            StagingLock {
+                user: "al@ice".to_string(),
+                ..good.clone()
+            },
+            StagingLock {
+                reason: "se#lect".to_string(),
+                ..good.clone()
+            },
+            StagingLock {
+                reason: "  ".to_string(),
+                ..good.clone()
+            },
+            StagingLock {
+                timestamp: "2027-01-01 08:00:00".to_string(),
+                ..good.clone()
+            },
+            StagingLock {
+                timestamp: "2027-01-01T24:00:00.123456".to_string(),
+                ..good.clone()
+            },
+        ] {
+            let err = client
+                .set_staging_lock(&lock_target(), &lock, &live)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+        for target in [
+            StagingLockTarget {
+                project: "bad/project".to_string(),
+                namespace: "openSUSE".to_string(),
+            },
+            StagingLockTarget {
+                project: "openSUSE:Factory:Staging".to_string(),
+                namespace: "open:SUSE".to_string(),
+            },
+        ] {
+            assert_eq!(
+                client
+                    .clear_staging_lock(&target, &live)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                client.staging_lock(&target).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert!(http.post_calls().is_empty());
+    }
+    #[test]
+    fn staging_lock_typo_target_refuses_instead_of_reading_unlocked() {
+        use crate::obs::DryRun;
+        // A missing lock project and an undefined lock attribute
+        // type both 404 like a cleared lock; both refuse.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/source/openSUSE:Factory:Staging/_meta",
+            ErrorKind::NotFound,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.staging_lock(&lock_target()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory:Staging/_meta",
+                "<project name=\"openSUSE:Factory:Staging\"><title>Staging</title><description>staging</description></project>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/attribute/openSUSE/LockedBy/_meta",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .clear_staging_lock(&lock_target(), &DryRun::new(true))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.to_string().contains("is not defined"), "{err}");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn staging_lock_signature_judges_calendar_login_and_long_reasons() {
+        // Real calendar dates only, leap years included.
+        for timestamp in [
+            "2027-02-31T08:00:00.123456",
+            "2027-02-29T08:00:00.123456",
+            "0000-01-01T08:00:00.123456",
+            "2027-04-31T08:00:00.123456",
+        ] {
+            assert!(
+                parse_staging_lock_signature(&format!("alice#select@{timestamp}")).is_none(),
+                "{timestamp}"
+            );
+        }
+        assert!(parse_staging_lock_signature("alice#select@2028-02-29T08:00:00.123456").is_some());
+        // Server-valid logins round-trip; `#` never does.
+        assert!(
+            parse_staging_lock_signature("al ice$^#select@2027-01-01T08:00:00.123456").is_some()
+        );
+        assert!(parse_staging_lock_signature("a#select@2027-01-01T08:00:00.123456").is_none());
+        // A long hold message is recorded, not refused.
+        let reason = format!("hold: {}", "x".repeat(1000));
+        let lock =
+            parse_staging_lock_signature(&format!("alice#{reason}@2027-01-01T08:00:00.123456"))
+                .unwrap();
+        assert_eq!(lock.reason, reason);
     }
 }

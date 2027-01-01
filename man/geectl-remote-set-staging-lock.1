@@ -1,0 +1,30 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-set-staging-lock 1  "geectl-remote-set-staging-lock 0.6.2" 
+.SH NAME
+geectl\-remote\-set\-staging\-lock \- Record a staging lock on a workflow\*(Aqs staging container project. A mutation: dry\-run is the default; `\-\-live` performs the write. Whether taking the lock is allowed is the caller\*(Aqs judgement, read with `staging\-lock` first
+.SH SYNOPSIS
+\fBgeectl remote set\-staging\-lock\fR [\fB\-\-timestamp\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-namespace\fR> <\fB\-\-user\fR> <\fB\-\-reason\fR> <\fIPROJECT\fR> 
+.SH DESCRIPTION
+Record a staging lock on a workflow\*(Aqs staging container project. A mutation: dry\-run is the default; `\-\-live` performs the write. Whether taking the lock is allowed is the caller\*(Aqs judgement, read with `staging\-lock` first
+.SH OPTIONS
+.TP
+\fB\-\-namespace\fR \fI<NAMESPACE>\fR
+The lock attribute\*(Aqs namespace
+.TP
+\fB\-\-user\fR \fI<USER>\fR
+The login holding the lock
+.TP
+\fB\-\-reason\fR \fI<REASON>\fR
+Why the lock is held
+.TP
+\fB\-\-timestamp\fR \fI<TIMESTAMP>\fR
+When the lock was taken, UTC (`YYYY\-MM\-DDTHH:MM:SS.ffffff`); defaults to now
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project carrying the lock attribute
+.SH VERSION
+v0.6.2

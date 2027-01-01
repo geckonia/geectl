@@ -294,6 +294,9 @@ directory's `.env` only.
 - `geectl remote unstage-request <PROJECT> <STAGING> <REQUEST>` — Remove a request from a staging project; dry-run by default, `--live` performs the write.
 - `geectl remote accept-staging <PROJECT> <STAGING>` — Queue the accept of a staging project into its workflow project (the server runs it as a background job); key flags: --force; dry-run by default, `--live` performs the write.
 - `geectl remote register-staging <PROJECT> <STAGING>` — Register an existing project as a staging project of a workflow; dry-run by default, `--live` performs the write.
+- `geectl remote staging-lock <PROJECT> --namespace <NAMESPACE>` — Show the staging lock recorded on a workflow's staging container project.
+- `geectl remote set-staging-lock <PROJECT> --namespace <NAMESPACE> --user <USER> --reason <REASON> --timestamp <TIMESTAMP>` — Record a staging lock (timestamp defaults to now, UTC); dry-run by default, `--live` performs the write.
+- `geectl remote clear-staging-lock <PROJECT> --namespace <NAMESPACE>` — Clear the staging lock; dry-run by default, `--live` performs the write.
 - `geectl remote package-log <PROJECT> <PACKAGE>` — Show the commit history of a package; key flags: --range <RANGE>, --limit <LIMIT>
 - `geectl remote revision-patch <PROJECT> <PACKAGE> <REV>` — Show the per-file diff of one revision against the previous one.
 - `geectl remote project-meta <PROJECT>` — Show a project's meta (title, description, persons, repositories).

@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-staging-lock 1  "geectl-remote-staging-lock 0.6.2" 
+.SH NAME
+geectl\-remote\-staging\-lock \- Show the staging lock recorded on a workflow\*(Aqs staging container project: who holds it, why, and since when, or that no lock is recorded
+.SH SYNOPSIS
+\fBgeectl remote staging\-lock\fR [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-namespace\fR> <\fIPROJECT\fR> 
+.SH DESCRIPTION
+Show the staging lock recorded on a workflow\*(Aqs staging container project: who holds it, why, and since when, or that no lock is recorded
+.SH OPTIONS
+.TP
+\fB\-\-namespace\fR \fI<NAMESPACE>\fR
+The lock attribute\*(Aqs namespace
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project carrying the lock attribute
+.SH VERSION
+v0.6.2

@@ -350,6 +350,48 @@ _arguments "${_arguments_options[@]}" : \
 ':staging -- The staging project name:_default' \
 && ret=0
 ;;
+(staging-lock)
+_arguments "${_arguments_options[@]}" : \
+'--namespace=[The lock attribute'\''s namespace]:NAMESPACE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project carrying the lock attribute:_default' \
+&& ret=0
+;;
+(set-staging-lock)
+_arguments "${_arguments_options[@]}" : \
+'--namespace=[The lock attribute'\''s namespace]:NAMESPACE:_default' \
+'--user=[The login holding the lock]:USER:_default' \
+'--reason=[Why the lock is held]:REASON:_default' \
+'--timestamp=[When the lock was taken, UTC (\`YYYY-MM-DDTHH\:MM\:SS.ffffff\`); defaults to now]:TIMESTAMP:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project carrying the lock attribute:_default' \
+&& ret=0
+;;
+(clear-staging-lock)
+_arguments "${_arguments_options[@]}" : \
+'--namespace=[The lock attribute'\''s namespace]:NAMESPACE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project carrying the lock attribute:_default' \
+&& ret=0
+;;
 (package-log)
 _arguments "${_arguments_options[@]}" : \
 '--range=[Only entries in this revision range (\`FROM\:TO\`, either side may be empty; a side is a revision number or a srcmd5 (the source checksum of a revision, as \`remote package-log\` reports it in JSON))]:RANGE:_default' \
@@ -1307,6 +1349,18 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (register-staging)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(staging-lock)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set-staging-lock)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(clear-staging-lock)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5477,6 +5531,18 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(staging-lock)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set-staging-lock)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(clear-staging-lock)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (package-log)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -8552,6 +8618,9 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'unstage-request:Remove a request from a staging project, returning it to the backlog. A mutation\: dry-run is the default; \`--live\` performs the write' \
 'accept-staging:Queue the accept of a staging project into its workflow project; the server runs the accept as a background job. A mutation\: dry-run is the default; \`--live\` performs the write. \`--force\` asks the server to accept past its own staging checks' \
 'register-staging:Register an existing project as a staging project of a workflow. A mutation\: dry-run is the default; \`--live\` performs the write' \
+'staging-lock:Show the staging lock recorded on a workflow'\''s staging container project\: who holds it, why, and since when, or that no lock is recorded' \
+'set-staging-lock:Record a staging lock on a workflow'\''s staging container project. A mutation\: dry-run is the default; \`--live\` performs the write. Whether taking the lock is allowed is the caller'\''s judgement, read with \`staging-lock\` first' \
+'clear-staging-lock:Clear the staging lock recorded on a workflow'\''s staging container project. A mutation\: dry-run is the default; \`--live\` performs the write' \
 'package-log:Show the commit history of a package' \
 'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF-8 is listed binary (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
@@ -8639,6 +8708,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__aggregate-package_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__cat_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote cat commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__clear-staging-lock_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__clear-staging-lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote clear-staging-lock commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__convert-to-gitea_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__convert-to-gitea_commands() {
@@ -8925,6 +8999,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__set-project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote set-project-meta commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__set-staging-lock_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__set-staging-lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote set-staging-lock commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__sle-membership_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__sle-membership_commands() {
     local commands; commands=()
@@ -8934,6 +9013,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__sle-membership_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__stage-request_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote stage-request commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__staging-lock_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__staging-lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote staging-lock commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__staging-project_commands() {
@@ -9967,6 +10051,9 @@ _geectl__subcmd__remote_commands() {
 'unstage-request:Remove a request from a staging project, returning it to the backlog. A mutation\: dry-run is the default; \`--live\` performs the write' \
 'accept-staging:Queue the accept of a staging project into its workflow project; the server runs the accept as a background job. A mutation\: dry-run is the default; \`--live\` performs the write. \`--force\` asks the server to accept past its own staging checks' \
 'register-staging:Register an existing project as a staging project of a workflow. A mutation\: dry-run is the default; \`--live\` performs the write' \
+'staging-lock:Show the staging lock recorded on a workflow'\''s staging container project\: who holds it, why, and since when, or that no lock is recorded' \
+'set-staging-lock:Record a staging lock on a workflow'\''s staging container project. A mutation\: dry-run is the default; \`--live\` performs the write. Whether taking the lock is allowed is the caller'\''s judgement, read with \`staging-lock\` first' \
+'clear-staging-lock:Clear the staging lock recorded on a workflow'\''s staging container project. A mutation\: dry-run is the default; \`--live\` performs the write' \
 'package-log:Show the commit history of a package' \
 'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF-8 is listed binary (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
@@ -10056,6 +10143,11 @@ _geectl__subcmd__remote__subcmd__aggregate-package_commands() {
 _geectl__subcmd__remote__subcmd__cat_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote cat commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__clear-staging-lock_commands] )) ||
+_geectl__subcmd__remote__subcmd__clear-staging-lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote clear-staging-lock commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__convert-to-gitea_commands] )) ||
 _geectl__subcmd__remote__subcmd__convert-to-gitea_commands() {
@@ -10164,6 +10256,9 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'unstage-request:Remove a request from a staging project, returning it to the backlog. A mutation\: dry-run is the default; \`--live\` performs the write' \
 'accept-staging:Queue the accept of a staging project into its workflow project; the server runs the accept as a background job. A mutation\: dry-run is the default; \`--live\` performs the write. \`--force\` asks the server to accept past its own staging checks' \
 'register-staging:Register an existing project as a staging project of a workflow. A mutation\: dry-run is the default; \`--live\` performs the write' \
+'staging-lock:Show the staging lock recorded on a workflow'\''s staging container project\: who holds it, why, and since when, or that no lock is recorded' \
+'set-staging-lock:Record a staging lock on a workflow'\''s staging container project. A mutation\: dry-run is the default; \`--live\` performs the write. Whether taking the lock is allowed is the caller'\''s judgement, read with \`staging-lock\` first' \
+'clear-staging-lock:Clear the staging lock recorded on a workflow'\''s staging container project. A mutation\: dry-run is the default; \`--live\` performs the write' \
 'package-log:Show the commit history of a package' \
 'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF-8 is listed binary (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
@@ -10252,6 +10347,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__aggregate-package_commands() {
 _geectl__subcmd__remote__subcmd__help__subcmd__cat_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help cat commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__clear-staging-lock_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__clear-staging-lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help clear-staging-lock commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__convert-to-gitea_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__convert-to-gitea_commands() {
@@ -10543,6 +10643,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__set-project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help set-project-meta commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__set-staging-lock_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__set-staging-lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help set-staging-lock commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__sle-membership_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__sle-membership_commands() {
     local commands; commands=()
@@ -10552,6 +10657,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__sle-membership_commands() {
 _geectl__subcmd__remote__subcmd__help__subcmd__stage-request_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help stage-request commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__staging-lock_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__staging-lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help staging-lock commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__staging-project_commands() {
@@ -10798,6 +10908,11 @@ _geectl__subcmd__remote__subcmd__set-project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote set-project-meta commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__set-staging-lock_commands] )) ||
+_geectl__subcmd__remote__subcmd__set-staging-lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote set-staging-lock commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__sle-membership_commands] )) ||
 _geectl__subcmd__remote__subcmd__sle-membership_commands() {
     local commands; commands=()
@@ -10807,6 +10922,11 @@ _geectl__subcmd__remote__subcmd__sle-membership_commands() {
 _geectl__subcmd__remote__subcmd__stage-request_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote stage-request commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__staging-lock_commands] )) ||
+_geectl__subcmd__remote__subcmd__staging-lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote staging-lock commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__remote__subcmd__staging-project_commands() {
