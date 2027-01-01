@@ -4329,11 +4329,19 @@ fn e2e_flow_maintenance_submit_update_from_factory_accept_creates_incident() {
     let package = live_package();
     create_factory_package(&client, &package);
     let dry = DryRun::new(false);
+    // The maintenance update branches Factory itself: the fixture
+    // package exists in Factory with no recorded devel project, so
+    // the Factory-source guard needs the explicit override
+    // (`--no-devel-project`) forcing the Factory source.
+    let options = BranchOptions {
+        no_devel_project: true,
+        ..BranchOptions::default()
+    };
     let branched = client
         .branch_package(
             FACTORY_PROJECT,
             &package,
-            &BranchOptions::default(),
+            &options,
             &dry,
             DevelGuardBypass::Enforce,
         )

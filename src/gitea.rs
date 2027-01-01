@@ -7362,14 +7362,24 @@ impl<'a> GiteaClient<'a> {
             (source_project, "_project".to_string(), scmsync)
         } else {
             let meta = obs.package_meta(project, package)?;
-            let (source_project, source_package) = match (&meta.devel, options.no_devel_project) {
-                (Some((devel_project, devel_package)), false) => {
+            // The recorded devel: the meta's `<devel>`, or, for a
+            // Factory package whose meta records none, the
+            // devel-packages index. A failed index read
+            // propagates: the route is unknown, never silently
+            // the named project.
+            let recorded_devel = if options.no_devel_project {
+                None
+            } else {
+                obs.recorded_devel(project, package, meta.devel.as_ref())?
+            };
+            let (source_project, source_package) = match &recorded_devel {
+                Some((devel_project, devel_package)) => {
                     self.debug.emit(&format!(
                             "decision: forking from devel {devel_project}/{devel_package} instead of {project}/{package}"
                         ));
                     (devel_project.clone(), devel_package.clone())
                 }
-                _ => (project.to_string(), package.to_string()),
+                None => (project.to_string(), package.to_string()),
             };
             let scmsync = if source_project == project && source_package == package {
                 obs.package_scmsync(meta.scmsync, &source_project, &source_package)?
@@ -20591,6 +20601,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
                 &obsinfo,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "libstrophe\n",
             ),
             "openSUSE:Factory",
             "",
@@ -24087,6 +24101,83 @@ mod tests {
     }
 
     #[test]
+    fn branch_resolves_devel_from_the_index() {
+        // The Factory meta records no devel; only
+        // pkgs/_meta/devel_packages maps gsl to science, whose
+        // scmsync is adamm/gsl.git#factory. The fork resolves
+        // through the index, never the named Factory package.
+        let fork_body = repo_json("fbui", "gsl", Some(("adamm", "gsl")));
+        let gitea_http = fork_fixture(
+            FakeHttp::new().with_get(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "fbui"}"#,
+            ),
+            "adamm",
+            "gsl",
+            "https://src.opensuse.org/api/v1/repos/fbui/gsl",
+            &fork_body,
+        );
+        let named_meta = package_meta("openSUSE:Factory", "gsl", None, None);
+        let devel_meta = package_meta(
+            "science",
+            "gsl",
+            Some("https://src.opensuse.org/adamm/gsl.git#factory"),
+            None,
+        );
+        let obs_http = branch_source_repos_fixture(branch_target_fixture(FakeHttp::new(), "science")
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta",
+                &named_meta,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "gsl science\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/science/gsl/_meta",
+                &devel_meta,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/science/gsl?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgsl%23factory",
+                &fork_status("home:fbui:branches:science", "gsl", "science", "gsl"),
+            ), "science", "", None);
+        let result = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http),
+                "openSUSE:Factory",
+                "gsl",
+                &ForkOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.target_project, "home:fbui:branches:science");
+    }
+
+    #[test]
+    fn branch_index_failure_fails_closed() {
+        // Factory meta records no devel and the index cannot be
+        // read: no fork of the named package.
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta",
+            &package_meta("openSUSE:Factory", "gsl", None, None),
+        );
+        let err = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http),
+                "openSUSE:Factory",
+                "gsl",
+                &ForkOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(gitea_http.post_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+    }
+
+    #[test]
     fn branch_with_no_devel_project_forks_the_named_package() {
         // SYNTHETIC: the named meta combines `Factory/gsl`'s real
         // `<devel>` with `science/gsl`'s real scmsync value — no
@@ -24296,6 +24387,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/systemd/_meta",
                 &package_meta("openSUSE:Factory", "systemd", None, None),
             )
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "systemd\n")
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/systemd/_scmsync.obsinfo",
                 ErrorKind::NotFound,
@@ -24324,15 +24416,17 @@ mod tests {
     #[test]
     fn branch_refuses_a_repo_on_another_host() {
         let gitea_http = FakeHttp::new();
-        let obs_http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/openSUSE:Factory/systemd/_meta",
-            &package_meta(
-                "openSUSE:Factory",
-                "systemd",
-                Some("https://codeberg.org/other/foo#main"),
-                None,
-            ),
-        );
+        let obs_http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/systemd/_meta",
+                &package_meta(
+                    "openSUSE:Factory",
+                    "systemd",
+                    Some("https://codeberg.org/other/foo#main"),
+                    None,
+                ),
+            )
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "systemd\n");
         let err = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -24352,15 +24446,17 @@ mod tests {
         // the stored scmsync verbatim — the same stored-URL echo
         // as the convert refusals, from the meta read.
         let gitea_http = FakeHttp::new();
-        let obs_http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/openSUSE:Factory/systemd/_meta",
-            &package_meta(
-                "openSUSE:Factory",
-                "systemd",
-                Some("https://user:MARKER@codeberg.org/other/foo#main"),
-                None,
-            ),
-        );
+        let obs_http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/systemd/_meta",
+                &package_meta(
+                    "openSUSE:Factory",
+                    "systemd",
+                    Some("https://user:MARKER@codeberg.org/other/foo#main"),
+                    None,
+                ),
+            )
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "systemd\n");
         let err = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
