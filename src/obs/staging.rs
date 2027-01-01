@@ -257,8 +257,17 @@ fn valid_lock_timestamp(timestamp: &str) -> bool {
     {
         return false;
     }
-    let field =
-        |range: std::ops::Range<usize>| -> Option<u32> { timestamp.get(range)?.parse().ok() };
+    // ASCII digits only in every numeric field: `parse`
+    // alone accepts a leading `+`, which the staging tools'
+    // strptime rejects, so a signed field would record a
+    // lock they read as absent.
+    let field = |range: std::ops::Range<usize>| -> Option<u32> {
+        let text = timestamp.get(range)?;
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    };
     let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
         field(0..4),
         field(5..7),
@@ -300,10 +309,12 @@ fn validate_staging_lock_target(target: &StagingLockTarget) -> Result<(), Geectl
 }
 
 /// Parse the lock attribute document for `target`: the recorded
-/// lock, or None when the attribute carries no value (a cleared
-/// lock). A document naming another attribute, carrying more
-/// than one value, or holding an unparsable signature is an
-/// error, never an unlocked reading.
+/// lock, or None when no value is assigned (the server answers
+/// a defined type with no value on this project as an empty
+/// `<attributes/>` wrapper) or the value is cleared. A document
+/// naming another attribute, carrying more than one attribute
+/// or value, holding foreign content, or holding an unparsable
+/// signature is an error, never an unlocked reading.
 fn parse_staging_lock(
     body: &str,
     target: &StagingLockTarget,
@@ -320,8 +331,16 @@ fn parse_staging_lock(
     let body = skip_xml_prolog(body).map_err(|_| unexpected())?;
     let doc =
         open_xml_document(body.trim(), "attributes", "staging lock").map_err(|_| unexpected())?;
-    let attributes =
-        elements(doc.inner.unwrap_or_default(), "attribute").map_err(|_| unexpected())?;
+    let inner = doc.inner.unwrap_or_default();
+    let attributes = elements(inner, "attribute").map_err(|_| unexpected())?;
+    if attributes.is_empty() {
+        // Genuinely empty wrapper: no value assigned. Any
+        // other content is foreign, never an unlocked reading.
+        if inner.trim().is_empty() {
+            return Ok(None);
+        }
+        return Err(unexpected());
+    }
     if attributes.len() != 1 {
         return Err(unexpected());
     }
@@ -1138,11 +1157,9 @@ impl<'a> ObsClient<'a> {
 
     /// Refuse a lock target that cannot hold a lock: the
     /// project must exist and the `LockedBy` attribute type
-    /// must be defined in the namespace. Both absences answer
-    /// the lock read with the same 404 as a cleared lock, so
-    /// without this a typo'd project or namespace would read
-    /// as unlocked — the fail-open a mutation gate must never
-    /// see.
+    /// must be defined in the namespace, each absence named
+    /// instead of surfacing as a bare lookup failure on the
+    /// lock read or write itself.
     fn verify_staging_lock_target(&self, target: &StagingLockTarget) -> Result<(), GeectlError> {
         match self.project_meta(&target.project) {
             Ok(_) => {}
@@ -1174,10 +1191,14 @@ impl<'a> ObsClient<'a> {
 
     /// Read the staging lock at `target` (`GET
     /// /source/<project>/_attribute/<namespace>:LockedBy`): the
-    /// recorded holder, or None when the attribute is absent or
-    /// cleared. An unparsable signature is a server error, never
-    /// an unlocked reading: a caller gating mutations on this
-    /// must fail closed. Requires credentials.
+    /// recorded holder, or None when no value is assigned (an
+    /// empty `<attributes/>` wrapper) or the value is cleared.
+    /// A failed lookup — including a 404 after the target
+    /// preflight succeeded, when the project or attribute type
+    /// vanished under us — propagates as an error, and an
+    /// unparsable signature is a server error: neither is ever
+    /// an unlocked reading, so a caller gating mutations on
+    /// this fails closed. Requires credentials.
     pub fn staging_lock(
         &self,
         target: &StagingLockTarget,
@@ -1190,11 +1211,8 @@ impl<'a> ObsClient<'a> {
             &["source", &target.project, "_attribute", &attribute],
             &[],
         );
-        match self.http.get_with(&url, &self.credentials) {
-            Ok(body) => parse_staging_lock(&body, target),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_staging_lock(&body, target)
     }
 
     /// Record `lock` as the staging lock at `target` (`POST
@@ -1809,14 +1827,16 @@ mod tests {
         assert_eq!(lock.user, "alice");
         assert_eq!(lock.reason, "hold: release freeze");
         assert_eq!(lock.timestamp, "2027-01-01T08:00:00.123456");
-        // A cleared lock carries an empty value; an absent
-        // attribute is a 404. Both read as no lock.
+        // A cleared lock carries an empty value; a defined
+        // attribute type with no value assigned answers 200
+        // with an empty wrapper. Both read as no lock.
         for http in [
             lock_http().with_get(
                 url,
                 "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value/></attribute></attributes>",
             ),
-            lock_http().with_get_error(url, ErrorKind::NotFound),
+            lock_http().with_get(url, "<attributes/>"),
+            lock_http().with_get(url, "<attributes>\n</attributes>"),
         ] {
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             assert_eq!(client.staging_lock(&lock_target()).unwrap(), None);
@@ -1834,6 +1854,8 @@ mod tests {
             "<attributes><attribute namespace=\"openSUSE\" name=\"Other\"><value>alice#select@2027-01-01T08:00:00.123456</value></attribute></attributes>",
             "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>alice#select@2027-01-01T08:00:00.123456</value><value>bob#select@2027-01-01T08:00:00.123456</value></attribute></attributes>",
             "<collection/>",
+            "<attributes>junk</attributes>",
+            "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>alice#select@2027-01-01T08:00:00.123456</value></attribute><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>bob#select@2027-01-01T08:00:00.123456</value></attribute></attributes>",
         ] {
             let http = lock_http().with_get(url, body);
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -1918,6 +1940,10 @@ mod tests {
                 timestamp: "2027-01-01T24:00:00.123456".to_string(),
                 ..good.clone()
             },
+            StagingLock {
+                timestamp: "2027-+1-01T08:00:00.000000".to_string(),
+                ..good.clone()
+            },
         ] {
             let err = client
                 .set_staging_lock(&lock_target(), &lock, &live)
@@ -1977,6 +2003,17 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(err.to_string().contains("is not defined"), "{err}");
         assert!(http.post_calls().is_empty());
+        // A 404 on the lock read itself, after both preflight
+        // reads succeeded, is a failed lookup (the project or
+        // attribute type vanished under us), never an
+        // unlocked reading.
+        let http = lock_http().with_get_error(
+            "https://api.opensuse.org/source/openSUSE:Factory:Staging/_attribute/openSUSE:LockedBy",
+            ErrorKind::NotFound,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.staging_lock(&lock_target()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
     #[test]
@@ -1987,6 +2024,11 @@ mod tests {
             "2027-02-29T08:00:00.123456",
             "0000-01-01T08:00:00.123456",
             "2027-04-31T08:00:00.123456",
+            // Signed numeric fields: the staging tools'
+            // strptime rejects them, so they never round-trip.
+            "2027-+1-01T08:00:00.000000",
+            "+027-01-01T08:00:00.123456",
+            "2027-01-01T+8:00:00.123456",
         ] {
             assert!(
                 parse_staging_lock_signature(&format!("alice#select@{timestamp}")).is_none(),
