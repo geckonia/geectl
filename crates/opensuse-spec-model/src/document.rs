@@ -54,7 +54,8 @@
 //! both types, so the two paths name one model, never two.
 use crate::spec::{
     ConditionalKind, MacroClosers, ParserDirectiveKind, ScanStep, ScannerState, SectionKind,
-    TagNumber, consume_macro_number, is_rpm_whitespace, macro_definition_name,
+    TagNumber, conditional_branch, conditional_opener, consume_macro_number, is_rpm_whitespace,
+    macro_definition_name,
 };
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -1029,9 +1030,15 @@ impl DirectiveLine<'_> {
         crate::spec::spec_section_name(self.token)
     }
 
-    /// Whether this directive is a conditional directive
-    /// (see [`crate::spec::is_conditional_directive`]),
-    /// exact-case like rpm.
+    /// Whether this directive token is a lexical
+    /// conditional candidate (see
+    /// [`crate::spec::is_conditional_directive`]),
+    /// exact-case like rpm. This is spelling only, not an
+    /// active guard: `%ifup` answers true here, yet in a
+    /// scriptlet the document model reads it as shell text
+    /// ([`LineKind::Directive`]). Context-sensitive readers
+    /// judge [`LineKind::Conditional`] on the parsed
+    /// document, never this predicate alone.
     pub fn is_conditional(&self) -> bool {
         crate::spec::is_conditional_directive(self.token)
     }
@@ -1155,8 +1162,15 @@ pub struct SectionContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConditionalFrame<'a> {
-    /// The opener kind (`%if`, `%ifarch`, …).
+    /// The opener kind (`%if`, `%ifarch`, …); a
+    /// macro-defined opener (`%ifpython2`) carries
+    /// [`ConditionalKind::If`], named by
+    /// [`ConditionalFrame::opener_token`].
     pub kind: ConditionalKind,
+    /// The opener token as written (`%ifarch`,
+    /// `%if0%{?fedora}`, `%ifpython2`): the guard's name
+    /// for a consumer naming why a line stands guarded.
+    pub opener_token: &'a str,
     /// The 1-based line number of the opener.
     pub line: usize,
     /// The opener's expression as written.
@@ -1164,6 +1178,10 @@ pub struct ConditionalFrame<'a> {
     /// The branch in effect: the opener itself, or the
     /// `%elif`/`%else` form that last replaced it.
     pub branch_kind: ConditionalKind,
+    /// The branch directive token as written
+    /// (`%elif0%{?fedora}`), or the opener token while
+    /// the opener branch stands.
+    pub branch_token: &'a str,
     /// The 1-based line number of the branch directive.
     pub branch_line: usize,
     /// The branch directive's expression as written.
@@ -2225,16 +2243,49 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
                     token_span,
                     args,
                 })
-            } else if let Some(kind) = ConditionalKind::classify(token) {
+            } else if let Some(kind) = ConditionalKind::classify(token).or_else(|| {
+                // A glued native opener or a macro-defined
+                // opener (`%ifpython2`) opens the same
+                // block a native `%if` does. An unknown
+                // macro spelling in a scriptlet is shell
+                // text (`%ifup eth0`), not a guard; a
+                // known SUSE macro conditional guards
+                // there too.
+                conditional_opener(token)
+                    .filter(|opener| {
+                        !opener.macro_defined
+                            || opener.known_macro
+                            || !section.is_some_and(|section| section.kind.is_scriptlet())
+                    })
+                    .map(|opener| opener.kind)
+                    .or_else(|| conditional_branch(token))
+            }) {
+                // A glued native form carries its expression
+                // in the token (`%if0%{?fedora}`,
+                // `%elifarch%{?unknown} x86_64`): record it
+                // whole, not the empty remainder.
+                let expression = match token.strip_prefix(kind.as_str()) {
+                    Some(rest)
+                        if rest
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| ch == '%' || ch.is_ascii_digit()) =>
+                    {
+                        line_text[indent + kind.as_str().len()..].trim()
+                    }
+                    _ => args,
+                };
                 if top_level {
                     if kind.is_opener() {
                         conditionals = conditionals.push(ConditionalFrame {
                             kind,
+                            opener_token: token,
                             line: number,
-                            expression: args,
+                            expression,
                             branch_kind: kind,
+                            branch_token: token,
                             branch_line: number,
-                            branch_expression: args,
+                            branch_expression: expression,
                         });
                     } else if kind.is_branch() {
                         match conditionals.innermost() {
@@ -2253,8 +2304,9 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
                             Some(frame) => {
                                 let mut frame = frame.clone();
                                 frame.branch_kind = kind;
+                                frame.branch_token = token;
                                 frame.branch_line = number;
-                                frame.branch_expression = args;
+                                frame.branch_expression = expression;
                                 conditionals = conditionals.replace_innermost(frame);
                             }
                         }
@@ -2266,7 +2318,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
                     kind,
                     token,
                     token_span,
-                    expression: args,
+                    expression,
                 })
             } else if let Some(kind) = ParserDirectiveKind::classify(token) {
                 if top_level && kind == ParserDirectiveKind::Dnl {
@@ -2671,6 +2723,153 @@ Prose Name: not a tag read
         let else_line = doc.line(7).expect("line");
         assert_eq!(else_line.conditionals[0].branch_kind, ConditionalKind::Else);
         assert!(doc.unclosed_conditionals.is_empty());
+    }
+
+    #[test]
+    fn document_macro_conditional_openers_balance() {
+        // SUSE macro packages define conditional openers as
+        // macros (python singlespec `%ifpython2` /
+        // `%ifpython3` expand to an `%if` guard): the block
+        // they open is guarded, `%else` branches it, and
+        // `%endif` closes it with no issue, so exact tags
+        // after the block stand untainted.
+        let doc = parse_document(
+            "Name: foo\nVersion: 1.0\n%ifpython2\nRequires: python2-foo\n%else\nRequires: python3-foo\n%endif\n%ifpython3\nRequires: python3-bar\n%endif\nRelease: 1\n",
+        );
+        assert_eq!(doc.line(4).expect("line").conditional_depth(), 1);
+        assert_eq!(
+            doc.line(4).expect("line").conditionals[0].opener_token,
+            "%ifpython2"
+        );
+        assert_eq!(
+            doc.line(6).expect("line").conditionals[0].branch_kind,
+            ConditionalKind::Else
+        );
+        assert_eq!(doc.line(8).expect("line").conditional_depth(), 1);
+        assert_eq!(doc.line(11).expect("line").conditional_depth(), 0);
+        assert!(
+            doc.lines
+                .iter()
+                .all(|line| line.conditional_issue.is_none())
+        );
+        assert!(doc.unclosed_conditionals.is_empty());
+        // Nested inside a native guard, and a native guard
+        // nested inside it, balance by depth.
+        let nested = parse_document(
+            "%if 0%{?suse_version}\n%ifpython3\nName: a\n%ifarch x86_64\nName: b\n%endif\n%endif\n%endif\nName: foo\n",
+        );
+        assert_eq!(nested.line(5).expect("line").conditional_depth(), 3);
+        assert_eq!(nested.line(9).expect("line").conditional_depth(), 0);
+        assert!(
+            nested
+                .lines
+                .iter()
+                .all(|line| line.conditional_issue.is_none())
+        );
+        // An unclosed macro opener is visible, fail-closed.
+        let open = parse_document("%ifpython2\nName: foo\n");
+        assert_eq!(open.unclosed_conditionals.len(), 1);
+        assert_eq!(open.unclosed_conditionals[0].opener_token, "%ifpython2");
+        // A macro-shaped opener in a scriptlet is shell
+        // text, not a guard: `%ifup` opens nothing there.
+        let scriptlet = parse_document("%post\n%ifup eth0\n%package bar\nSummary: bar\n");
+        assert_eq!(scriptlet.line(4).expect("line").conditional_depth(), 0);
+        assert!(scriptlet.unclosed_conditionals.is_empty());
+        // A known SUSE macro conditional guards in a
+        // scriptlet too, parametric forms included.
+        let known = parse_document(
+            "%post\n%ifpython3\necho py3\n%endif\n%if_python_kind python311\necho kind\n%endif\necho done\n",
+        );
+        assert_eq!(known.line(3).expect("line").conditional_depth(), 1);
+        assert_eq!(known.line(6).expect("line").conditional_depth(), 1);
+        assert_eq!(known.line(8).expect("line").conditional_depth(), 0);
+        assert!(
+            known
+                .lines
+                .iter()
+                .all(|line| line.conditional_issue.is_none())
+        );
+        // Recorded asymmetry: an unknown macro spelling in
+        // a scriptlet opens nothing, so its `%endif` is
+        // unmatched and visible, fail-closed downstream.
+        let unknown = parse_document("%post\n%iffoo\necho x\n%endif\n");
+        assert_eq!(
+            unknown.line(4).expect("line").conditional_issue,
+            Some(ConditionalIssue::Unmatched)
+        );
+    }
+
+    #[test]
+    fn document_glued_conditional_openers_balance() {
+        // The expression glued to the keyword is the same
+        // guard: `%if0%{?fedora}` and `%ifarch%{?unknown}`
+        // open blocks `%endif` closes, no issue.
+        let doc = parse_document(
+            "%if0%{?fedora}\nVersion: 2.0\n%else\nVersion: 1.0\n%endif\n%ifarch%{?unknown} x86_64\nRequires: bar\n%endif\nRelease: 1\n",
+        );
+        assert_eq!(doc.line(2).expect("line").conditional_depth(), 1);
+        assert_eq!(doc.line(7).expect("line").conditional_depth(), 1);
+        assert_eq!(
+            doc.line(7).expect("line").conditionals[0].kind,
+            ConditionalKind::IfArch
+        );
+        assert_eq!(doc.line(9).expect("line").conditional_depth(), 0);
+        assert!(
+            doc.lines
+                .iter()
+                .all(|line| line.conditional_issue.is_none())
+        );
+        assert!(doc.unclosed_conditionals.is_empty());
+        // A glued `%elif` branches the open block the same
+        // way a glued opener opens one.
+        let branch = parse_document(
+            "%if 0\nName: a\n%elif0%{?fedora}\nName: b\n%elifarch%{?unknown} x86_64\nName: c\n%endif\n",
+        );
+        assert_eq!(
+            branch.line(4).expect("line").conditionals[0].branch_kind,
+            ConditionalKind::Elif
+        );
+        assert_eq!(branch.line(4).expect("line").conditionals[0].branch_line, 3);
+        assert_eq!(
+            branch.line(6).expect("line").conditionals[0].branch_kind,
+            ConditionalKind::ElifArch
+        );
+        assert_eq!(branch.line(6).expect("line").conditionals[0].branch_line, 5);
+        assert!(branch.unclosed_conditionals.is_empty());
+        // Literal scriptlet lines that merely start with a
+        // conditional keyword glued to unsupported text open
+        // nothing: the following section stands unguarded.
+        for literal in ["%if(0)", "%if.foo", "%if-1"] {
+            let text = format!("%post\n{literal}\n%files\n/foo\n");
+            let doc = parse_document(&text);
+            assert_eq!(
+                doc.line(3).expect("line").conditional_depth(),
+                0,
+                "{literal}"
+            );
+            assert!(doc.unclosed_conditionals.is_empty(), "{literal}");
+        }
+        // Build shell sections are scriptlets too: an
+        // unknown `%if<word>` there is shell text, while a
+        // known macro conditional still guards.
+        let build = parse_document("%build\n%ifup eth0\n%install\n%ifpython3\necho py3\n%endif\n");
+        assert_eq!(build.line(3).expect("line").conditional_depth(), 0);
+        assert_eq!(build.line(5).expect("line").conditional_depth(), 1);
+        assert!(build.unclosed_conditionals.is_empty());
+        // Glued forms record their expression and branch
+        // token whole.
+        assert_eq!(
+            branch.line(4).expect("line").conditionals[0].branch_token,
+            "%elif0%{?fedora}"
+        );
+        assert_eq!(
+            branch.line(4).expect("line").conditionals[0].branch_expression,
+            "0%{?fedora}"
+        );
+        assert_eq!(
+            branch.line(6).expect("line").conditionals[0].branch_expression,
+            "%{?unknown} x86_64"
+        );
     }
 
     #[test]
@@ -3374,6 +3573,15 @@ Prose Name: not a tag read
         assert_eq!(directive.name, "DESCRIPTION");
         assert_eq!(directive.section_name(), Some("description"));
         assert!(!parse_directive_line("%IF 1").unwrap().is_conditional());
+        // Lexical candidate only: `%ifup` spells a possible
+        // macro conditional, but in a scriptlet the document
+        // model reads it as shell text, not an active guard.
+        assert!(parse_directive_line("%ifup eth0").unwrap().is_conditional());
+        let scriptlet = parse_document("%post\n%ifup eth0\n");
+        assert!(matches!(
+            scriptlet.line(2).expect("line").kind,
+            LineKind::Directive(_)
+        ));
         assert!(!parse_directive_line("%DEFINE x y").unwrap().is_parser());
         for line in [
             "",

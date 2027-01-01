@@ -175,13 +175,16 @@ fn corpus_parses_with_exact_invariants() {
     // Classification snapshot over the whole corpus. A
     // deliberate grammar change updates these numbers in
     // the same commit, with the reclassified shapes named.
+    // Macro-defined conditional openers: the corpus's two
+    // `%ifpython2` lines classify conditional, not
+    // directive.
     let expected: BTreeMap<&str, usize> = [
         ("blank", 1187),
         ("body", 1874),
         ("comment", 877),
-        ("conditional", 494),
+        ("conditional", 496),
         ("continuation", 114),
-        ("directive", 446),
+        ("directive", 444),
         ("parser", 357),
         ("section", 1111),
         ("tag", 2304),
