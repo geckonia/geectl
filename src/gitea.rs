@@ -675,9 +675,9 @@ pub struct GiteaCommitStatus {
 /// A Gitea pull request: only the fields the read operations need
 /// are modelled — identity, title and body, state and merge flags,
 /// author, labels, and the head/base endpoints. A field the
-/// operation does not need is not parsed. Shaped like Gitea 1.24.7
-/// answers (`GET /api/v1/repos/{owner}/{repo}/pulls/{n}` and the
-/// list endpoint, which answers the same objects).
+/// operation does not need is not parsed (`GET
+/// /api/v1/repos/{owner}/{repo}/pulls/{n}` and the list
+/// endpoint, which answers the same objects).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GiteaPullRequest {
     /// The pull request number, unique per repo.
@@ -813,9 +813,8 @@ pub struct GiteaIssueRepository {
 /// A Gitea pull-request review: only the fields the read
 /// operations need are modelled — the id, the reviewer, the
 /// state, the body, the commit the review was recorded
-/// against, the dismissed flag, and when it was submitted. Shaped
-/// like Gitea 1.24.7 answers (`GET
-/// /api/v1/repos/{owner}/{repo}/pulls/{n}/reviews`).
+/// against, the dismissed flag, and when it was submitted
+/// (`GET /api/v1/repos/{owner}/{repo}/pulls/{n}/reviews`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GiteaReview {
     /// The server's numeric id for this review, when the wire
@@ -4258,9 +4257,8 @@ impl<'a> GiteaClient<'a> {
     /// source is verified to exist first: a missing source
     /// branch is `NotFound` naming it. A commit SHA is refused
     /// outright: Gitea resolves `old_branch_name` as a branch
-    /// name only, so a SHA answers 404 (proven against Gitea
-    /// 1.24.7) — no endpoint on this Gitea cuts a branch from
-    /// a bare SHA. A branch of the target name already existing
+    /// name only, so a SHA answers 404 — no endpoint on this
+    /// Gitea cuts a branch from a bare SHA. A branch of the target name already existing
     /// is a refusal naming it — at the pre-check, and at the
     /// create too: a 409 from the create means a branch of this
     /// name landed between the check and the create, and maps
@@ -4334,7 +4332,7 @@ impl<'a> GiteaClient<'a> {
         }
         // The create names the source branch: Gitea resolves
         // `old_branch_name` as a branch name only — a full
-        // commit SHA answers 404 (proven against Gitea 1.24.7),
+        // commit SHA answers 404,
         // so the resolved head SHA cannot ride in the request.
         // The pin is enforced below instead: the created head
         // must match the resolved source head, and a mismatch
@@ -9555,7 +9553,7 @@ mod tests {
         ObsClient::with_credentials(http, basic_credentials()).unwrap()
     }
 
-    /// A repo JSON body, shaped like Gitea 1.24.7 answers, with
+    /// A repo JSON body with
     /// unknown fields (`future_field`) at the top level and inside
     /// `owner` / `parent` to prove they are ignored. The default
     /// branch is `factory` — the real default of the `pool/*`
@@ -9602,7 +9600,7 @@ mod tests {
             .collect()
     }
 
-    /// A branch JSON body, shaped like Gitea 1.24.7 answers, with
+    /// A branch JSON body with
     /// an unknown field (`future_field`) to prove it is ignored.
     /// The commit id is a real-looking SHA; `pool/systemd`'s real
     /// branches are `factory`, `slfo-main`, `slfo-1.0` …
@@ -9616,7 +9614,7 @@ mod tests {
     fn branch_list_json(branches: &[String]) -> String {
         format!("[{}]", branches.join(","))
     }
-    /// A pull-request JSON body, shaped like Gitea 1.24.7 answers,
+    /// A pull-request JSON body
     /// with an unknown field (`future_field`) to prove it is
     /// ignored. The PR is `openSUSE/geectl#122`: the head is the
     /// `change-review-state` branch on the `scarabeusiv/geectl`
@@ -9649,7 +9647,7 @@ mod tests {
         )
     }
 
-    /// An issue-search JSON item, shaped like Gitea 1.24.7 answers
+    /// An issue-search JSON item
     /// for `GET /api/v1/repos/issues/search?type=pulls`: the issue
     /// fields plus the `pull_request` block and the `repository`
     /// block.
@@ -9665,7 +9663,7 @@ mod tests {
         (0..50).map(|n| issue_json(n, "open", false)).collect()
     }
 
-    /// A review JSON body, shaped like Gitea 1.24.7 answers.
+    /// A review JSON body.
     fn review_json(login: &str, state: &str, body: &str) -> String {
         format!(
             r#"{{"id": 1, "user": {{"login": "{login}"}}, "state": "{state}", "body": "{body}", "dismissed": false, "submitted_at": "2026-11-22T19:52:58Z", "future_field": "tolerated"}}"#
@@ -11045,9 +11043,8 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
-    /// A repo JSON body with the given description and website,
-    /// shaped like Gitea 1.24.7 answers: the edited repo the
-    /// PATCH response carries.
+    /// A repo JSON body with the given description and website:
+    /// the edited repo the PATCH response carries.
     fn repo_json_with_meta(owner: &str, name: &str, description: &str, website: &str) -> String {
         format!(
             r#"{{"id": 7, "owner": {{"login": "{owner}", "future_field": 1}}, "name": "{name}", "full_name": "{owner}/{name}", "description": "{description}", "website": "{website}", "empty": false, "private": false, "fork": false, "parent": null, "future_field": "tolerated", "html_url": "{BASE}/{owner}/{name}", "ssh_url": "gitea@src.opensuse.org:{owner}/{name}.git", "clone_url": "{BASE}/{owner}/{name}.git", "default_branch": "factory", "created_at": "2026-11-21T00:00:00Z"}}"#
@@ -11631,7 +11628,7 @@ mod tests {
         );
     }
 
-    /// A git-tree JSON body, shaped like Gitea 1.24.7 answers for
+    /// A git-tree JSON body for
     /// `GET /api/v1/repos/openSUSE/Leap/git/trees/{sha}` — the real
     /// top level of `openSUSE/Leap` at the `leap-16.1` head
     /// `4681fa13…`, fetched live: tree SHA `d0c6c7f9…`, truncated
@@ -12712,7 +12709,7 @@ mod tests {
         assert_eq!(tree.entries[0].size, None);
     }
 
-    /// A blob JSON body, shaped like Gitea 1.24.7 answers for
+    /// A blob JSON body for
     /// `GET /api/v1/repos/{owner}/{repo}/git/blobs/{sha}`.
     fn blob_json(sha: &str, content: &str) -> String {
         use base64::Engine as _;
@@ -13374,7 +13371,7 @@ mod tests {
         );
     }
 
-    /// A user-search JSON body, shaped like Gitea 1.24.7 answers
+    /// A user-search JSON body
     /// for `GET /api/v1/users/search`: the `ok` flag plus the
     /// `data` page of user objects. The unknown field proves it
     /// is ignored.
@@ -13574,7 +13571,7 @@ mod tests {
         assert_eq!(users.len(), 500);
     }
 
-    /// A repo-search JSON body, shaped like Gitea 1.24.7 answers
+    /// A repo-search JSON body
     /// for `GET /api/v1/repos/search`: the `ok` flag plus the
     /// `data` page of repository objects.
     fn repo_search_json(repos: &[String]) -> String {
@@ -24922,8 +24919,8 @@ mod tests {
         );
     }
 
-    /// A collaborator-permission JSON body, shaped like Gitea
-    /// 1.24.7 answers: the mode, the role name, and the user,
+    /// A collaborator-permission JSON body: the mode, the role
+    /// name, and the user,
     /// with an unknown field to prove it is ignored.
     fn collaborator_permission_json(user: &str, permission: &str) -> String {
         let role = match permission {
@@ -25274,7 +25271,7 @@ mod tests {
         assert!(http.delete_calls().is_empty());
     }
 
-    /// A team JSON body, shaped like Gitea 1.24.7 answers, with
+    /// A team JSON body with
     /// an unknown field to prove it is ignored. The top-level
     /// permission and the per-unit permission are separate on
     /// purpose: the server reports `none` on top for read and
