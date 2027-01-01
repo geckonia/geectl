@@ -194,7 +194,8 @@ api.opensuse.org: there the public key registers in SUSE ID
 profile, and the server then challenges `Signature`.
 api.opensuse.org rejects Bearer (OBS tokens are trigger-scoped
 only); Bearer serves instances supporting it, and Basic is a
-fallback only. OBS login takes a username and SSH key
+fallback only, refused for api.opensuse.org which rejects
+password auth. OBS login takes a username and SSH key
 (preferred), or a username and password as a fallback; a token
 login against api.opensuse.org fails with a 401 (upstream
 https://github.com/openSUSE/open-build-service/issues/20322). Gitea Bearer token credentials come from

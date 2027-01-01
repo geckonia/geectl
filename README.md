@@ -75,8 +75,9 @@ id.suse.com under Settings → Credentials → Keys — not on the OBS
 profile, and not on src.opensuse.org (keys registered there
 authenticate git/Gitea operations, not the OBS API). Other
 instances register the public key server-side as that instance
-requires. Basic (username + password) is a fallback only: a
-password source beside an SSH key for the same instance is
+requires. Basic (username + password) is a fallback only and is
+refused for api.opensuse.org, which rejects password auth:
+a password source beside an SSH key for the same instance is
 refused, so unset the password when the key is configured, and
 `config show` warns when Basic is the resolved credential.
 `GEECTL_OBS_APIKEY` is sent as `Authorization: Bearer`, which

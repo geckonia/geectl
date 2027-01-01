@@ -2665,7 +2665,10 @@ mod tests {
         let http = FakeHttp::new();
         assert!(http.get_calls().is_empty());
         let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
-        let _plain_pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
+        let _plain_ssh_key = RestoreVar::set(
+            "GEECTL_OBS_SSH_KEY",
+            "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s",
+        );
         match EnvObsAuth::credentials_for_call(
             "https://api.opensuse.org",
             "https://api.opensuse.org",
@@ -2674,8 +2677,8 @@ mod tests {
         )
         .unwrap()
         {
-            Credentials::Basic { .. } => {}
-            other => panic!("configured credentials resolve to basic auth, got {other:?}"),
+            Credentials::Signature { .. } => {}
+            other => panic!("configured credentials resolve to signature auth, got {other:?}"),
         }
     }
 

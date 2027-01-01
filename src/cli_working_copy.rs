@@ -3495,12 +3495,15 @@ mod tests {
         let _config_dir = TestTempDir::new("dry-run-creds");
         let _config = guard_example_config(&_config_dir);
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
-        let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
-        // An ambient API key or password file would refuse the Basic pair; keep them out.
+        let _key = RestoreVar::set(
+            "GEECTL_OBS_SSH_KEY",
+            "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s",
+        );
+        // An ambient API key or password file would shadow or refuse the SSH pair; keep them out.
         let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
         let _api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
         let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
-        let _ssh_key = RestoreVar::remove("GEECTL_OBS_SSH_KEY");
+        let _pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
         let http = FakeHttp::new();
         let endpoints = Endpoints {
             instances: vec![],

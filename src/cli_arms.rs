@@ -682,11 +682,14 @@ mod tests {
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
-        let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
+        let _key = RestoreVar::set(
+            "GEECTL_OBS_SSH_KEY",
+            "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s",
+        );
         let (base, credentials) = resolve_production_obs().unwrap();
         assert_eq!(base, DEFAULT_OBS_URL);
         assert!(
-            matches!(credentials, Credentials::Basic { ref username, .. } if username == "alice"),
+            matches!(credentials, Credentials::Signature { ref username, .. } if username == "alice"),
             "{credentials:?}"
         );
     }

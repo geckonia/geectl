@@ -25,8 +25,11 @@
 //!   (id.suse.com, Settings → Credentials → Keys), not on the
 //!   OBS profile; the server then challenges `Signature` and
 //!   no password crosses the wire. Username/password (Basic
-//!   auth) is a fallback only. An API token (Bearer) serves
-//!   instances supporting it: api.opensuse.org rejects Bearer,
+//!   auth) is a fallback only, and refused outright for
+//!   api.opensuse.org, which rejects it: resolving it there
+//!   would only trip the auth breaker. An API token (Bearer)
+//!   serves instances supporting it: api.opensuse.org rejects
+//!   Bearer,
 //!   because OBS tokens are trigger-scoped only, not a general
 //!   API credential.
 //! - Gitea: API token (Bearer), plus SSH keys for git operations.
@@ -451,7 +454,8 @@ pub enum CredentialForm {
     ObsSignature,
     /// OBS API token (Bearer).
     ObsBearer,
-    /// OBS username/password (Basic, fallback only).
+    /// OBS username/password (Basic, fallback only and
+    /// refused for api.opensuse.org).
     ObsBasic,
     /// Gitea API token (Bearer).
     GiteaBearer,
@@ -1425,7 +1429,7 @@ pub const OBS_APIKEY_FILE_VAR: &str = "GEECTL_OBS_APIKEY_FILE";
 /// source beside it in one scope is refused.
 pub const OBS_SSH_KEY_VAR: &str = "GEECTL_OBS_SSH_KEY";
 /// The credential-source hint appended to errors that need OBS credentials.
-pub const OBS_CREDENTIALS_HINT: &str = "(GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings \u{2192} Credentials \u{2192} Keys, not on the OBS profile); or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE] (Basic, fallback only); GEECTL_OBS_APIKEY[_FILE] (Bearer, only on instances supporting it \u{2014} api.opensuse.org rejects Bearer, OBS tokens are trigger-scoped only))";
+pub const OBS_CREDENTIALS_HINT: &str = "(GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings \u{2192} Credentials \u{2192} Keys, not on the OBS profile); or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE] (Basic, fallback only and refused for api.opensuse.org); GEECTL_OBS_APIKEY[_FILE] (Bearer, only on instances supporting it \u{2014} api.opensuse.org rejects Bearer, OBS tokens are trigger-scoped only))";
 /// The warning `config show` carries when the resolved OBS
 /// credential is Basic: Basic is a fallback only, and the SSH
 /// form is preferred.
@@ -1453,7 +1457,7 @@ pub fn obs_basic_fallback_warning(instance: Option<&str>) -> String {
 /// needs no unset; Bearer outranks Basic, so the Basic
 /// fallback does. Every such diagnostic renders this one
 /// hint, so the ordering cannot diverge between paths.
-pub const OBS_BEARER_USERNAME_GUIDANCE: &str = "set a username + SSH key (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY, or the _<ALIAS>-suffixed forms for an instance alias, preferred; SSH outranks the API key, so it need not be unset first; for api.opensuse.org register the public key in SUSE ID at id.suse.com), or unset the OBS API key first (GEECTL_OBS_APIKEY or its _<ALIAS> form) and use a username/password pair as a Basic fallback only (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or the _<ALIAS> forms; Bearer outranks Basic)";
+pub const OBS_BEARER_USERNAME_GUIDANCE: &str = "set a username + SSH key (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY, or the _<ALIAS>-suffixed forms for an instance alias, preferred; SSH outranks the API key, so it need not be unset first; for api.opensuse.org register the public key in SUSE ID at id.suse.com), or unset the OBS API key first (GEECTL_OBS_APIKEY or its _<ALIAS> form) and use a username/password pair as a Basic fallback only on instances that accept it, refused for api.opensuse.org (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or the _<ALIAS> forms; Bearer outranks Basic)";
 /// Environment variable holding the Gitea API token (Bearer). Set
 /// exactly one of this and [`GITEA_TOKEN_FILE_VAR`].
 pub const GITEA_TOKEN_VAR: &str = "GEECTL_GITEA_TOKEN";
@@ -1663,7 +1667,7 @@ fn ssh_and_basic_refusal(ssh_key_var: &str, basic_var: &str, basic_file_var: &st
     GeectlError::new(
         ErrorKind::ConfigError,
         format!(
-            "{ssh_key_var} and a password source ({basic_var} or {basic_file_var}) are both set for the same OBS instance: SSH Signature auth is preferred and a configured password is refused beside it — unset {basic_var} and {basic_file_var} to use the SSH key, or unset {ssh_key_var} to use Basic auth as a fallback only"
+            "{ssh_key_var} and a password source ({basic_var} or {basic_file_var}) are both set for the same OBS instance: SSH Signature auth is preferred and a configured password is refused beside it — unset {basic_var} and {basic_file_var} to use the SSH key, or unset {ssh_key_var} to use Basic auth as a fallback only on instances that accept it (refused for api.opensuse.org)"
         ),
     )
 }
@@ -2395,7 +2399,7 @@ fn obs_alias_credentials_hint(
     format!(
         "{login_var} and {ssh_key_var} (SSH Signature, preferred); \
          or {login_var} and {basic_var} (or {basic_file_var}) \
-         (Basic, fallback only); ({bearer_var} (or {bearer_file_var}) \
+         (Basic, fallback only and refused for api.opensuse.org); ({bearer_var} (or {bearer_file_var}) \
          Bearer only on instances supporting it)"
     )
 }
@@ -2443,7 +2447,7 @@ fn missing_obs_credentials(
             format!("no OBS credentials configured {plain}"),
         );
     }
-    let alias_vars = "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> (SSH Signature, preferred), or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (Basic, fallback only) (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> Bearer only on instances supporting it)";
+    let alias_vars = "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> (SSH Signature, preferred), or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (Basic, fallback only and refused for api.opensuse.org) (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> Bearer only on instances supporting it)";
     GeectlError::new(
         ErrorKind::MissingCredentials,
         format!(
@@ -2645,7 +2649,7 @@ fn select_obs_scope(
     // `\u{...}`, which TOML rejects, so the copied example
     // would not parse.
     let example = toml::Value::String(url.to_string());
-    let alias_hint = "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> (SSH Signature, preferred), or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (Basic, fallback only) (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> Bearer <redacted> on instances supporting it)";
+    let alias_hint = "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> (SSH Signature, preferred), or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (Basic, fallback only and refused for api.opensuse.org) (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> Bearer <redacted> on instances supporting it)";
     Ok(ObsScopeSelection::Unmatched {
         guidance: format!(
             "no instance alias matches it; add an [instances] entry for it in the config file (e.g. [instances] myinstance = {example}) and set {alias_hint} for that alias"
@@ -2675,6 +2679,48 @@ impl ObsScopeSelection {
     }
 }
 
+/// The production OBS API origin. Basic credentials are
+/// refused for it at resolution: the instance rejects
+/// password auth, so attempting it only trips the auth
+/// circuit breaker and risks the account lockout the
+/// precedence rules exist to prevent. SSH Signature is
+/// the route there; Basic remains a fallback for other
+/// instances that accept it.
+const PRODUCTION_OBS_URL: &str = "https://api.opensuse.org";
+
+/// Refuse a Basic credential that would win resolution
+/// for the production instance, naming the SSH form to
+/// configure instead. A set SSH key or Bearer token wins
+/// precedence before Basic, so only the password-only
+/// shape is refused here; the password-beside-key pair
+/// is refused by the scope rule itself.
+fn refuse_basic_on_production(
+    scope: &ObsScopeVars,
+    url: &str,
+    vars: VarLookup<'_>,
+) -> Result<(), GeectlError> {
+    if !same_api_url(url, PRODUCTION_OBS_URL).unwrap_or(false) {
+        return Ok(());
+    }
+    let basic_would_win = vars(&scope.ssh_key_var).is_none()
+        && vars(&scope.bearer_var).is_none()
+        && vars(&scope.bearer_file_var).is_none()
+        && (vars(&scope.basic_var).is_some() || vars(&scope.basic_file_var).is_some());
+    if basic_would_win {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "Basic auth is refused for {PRODUCTION_OBS_URL}: the instance rejects password auth, so a configured password ({basic} or {basic_file}) would only fail and trip the auth breaker — unset the password and configure SSH Signature auth ({login} + {ssh_key}; register the public key in SUSE ID at id.suse.com, Settings → Credentials → Keys, not on the OBS profile)",
+                basic = scope.basic_var.as_str(),
+                basic_file = scope.basic_file_var.as_str(),
+                login = scope.login_var,
+                ssh_key = scope.ssh_key_var.as_str(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve one selected scope — the single resolution
 /// rule. The nothing-configured sentinel is the inner
 /// result the strict and optional wrappers judge; it never
@@ -2695,6 +2741,7 @@ fn resolve_obs_selection(
             if alias.is_some() && also_default {
                 refuse_cross_scope_precedence(&scope, vars)?;
             }
+            refuse_basic_on_production(&scope, url, vars)?;
             resolve_obs_scope(&scope, vars, read_file, open_file)
         }
         ObsScopeSelection::Unmatched { guidance } => {
@@ -2796,7 +2843,7 @@ fn resolve_obs_scope(
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "{} is set but no SSH key ({}) or password source ({} or {}) is",
+                "{} is set but no SSH key ({}) or password source ({} or {}) is (a password source is refused for api.opensuse.org)",
                 scope.login_var, scope.ssh_key_var, scope.basic_var, scope.basic_file_var
             ),
         ));
@@ -5402,12 +5449,12 @@ mod tests {
                 "bearer",
             ),
             (
-                "plain basic",
+                "plain basic refused on production",
                 PROD,
                 PROD,
                 vec![],
                 vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")],
-                "basic",
+                "config",
             ),
             (
                 "plain ssh+password conflict",
@@ -5498,12 +5545,12 @@ mod tests {
                 "config",
             ),
             (
-                "alias=default empty, plain basic",
+                "alias=default empty, plain basic refused on production",
                 PROD,
                 PROD,
                 prod_alias.clone(),
                 vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")],
-                "basic",
+                "config",
             ),
             (
                 "alias=default bearer only, plain basic",
@@ -5543,6 +5590,39 @@ mod tests {
                 PROD,
                 custom_alias.clone(),
                 vec![("GEECTL_OBS_USERNAME_EXAMPLE", "alice")],
+                "config",
+            ),
+            (
+                "alias basic on custom instance",
+                CUSTOM,
+                PROD,
+                custom_alias.clone(),
+                vec![
+                    ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                    ("GEECTL_OBS_PASSWORD_EXAMPLE", "pw"),
+                ],
+                "basic",
+            ),
+            (
+                "prod alias basic refused on production",
+                PROD,
+                CUSTOM,
+                prod_alias.clone(),
+                vec![
+                    ("GEECTL_OBS_USERNAME_PROD", "alice"),
+                    ("GEECTL_OBS_PASSWORD_PROD", "pw"),
+                ],
+                "config",
+            ),
+            (
+                "plain password file refused on production",
+                PROD,
+                PROD,
+                vec![],
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_PASSWORD_FILE_VAR, "/run/secrets/obs-password"),
+                ],
                 "config",
             ),
             (
@@ -7567,13 +7647,60 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn basic_refused_on_production_names_ssh_and_hides_secret() {
+        // Every spelling of the production origin refuses a
+        // password-only configuration before any request, and
+        // the refusal names the SSH form without echoing the
+        // password, username, or password-file path.
+        for url in [
+            "https://api.opensuse.org",
+            "https://api.opensuse.org:443",
+            "https://API.OPENSUSE.ORG",
+        ] {
+            for env in [
+                vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "s3cr3t")],
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_PASSWORD_FILE_VAR, "/run/secrets/obs-password"),
+                ],
+            ] {
+                let map = vars(&env);
+                let err = resolve_obs_for_url(
+                    url,
+                    url,
+                    &instances(&[]),
+                    &lookup(&map),
+                    &reader(&empty_files()),
+                    &opener(&empty_files(), Some(0o100600)),
+                )
+                .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ConfigError, "{url}: {}", err.context);
+                assert!(
+                    err.context.contains("Basic auth is refused")
+                        && err.context.contains(OBS_SSH_KEY_VAR),
+                    "{url}: {}",
+                    err.context
+                );
+                assert!(
+                    !err.context.contains("s3cr3t")
+                        && !err.context.contains("alice")
+                        && !err.context.contains("/run/secrets/obs-password"),
+                    "{url}: {}",
+                    err.context
+                );
+            }
+        }
+    }
+
+    #[test]
     fn instance_flag_cross_scope_ssh_and_password_refused_when_alias_is_default() {
         // `--instance` is not an exception to the same-instance
         // rule: when the alias URL is also the configured
         // default, an SSH key in one scope beside a password
         // source in the other is refused in both directions
         // and both forms, never silently preferred or ignored.
-        let table = instances(&[("example", "https://api.opensuse.org")]);
+        let table = instances(&[("example", "https://obs.example.org")]);
         for map in [
             vars(&[
                 ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
@@ -7593,7 +7720,7 @@ mod tests {
         ] {
             let err = resolve_obs_for_instance(
                 "example",
-                "https://api.opensuse.org",
+                "https://obs.example.org",
                 &table,
                 &lookup(&map),
                 &reader(&empty_files()),
@@ -7604,7 +7731,7 @@ mod tests {
             assert!(!err.context.contains("s3cr3t"), "{}", err.context);
             let err = resolve_obs_for_instance_optional(
                 "example",
-                "https://api.opensuse.org",
+                "https://obs.example.org",
                 &table,
                 &lookup(&map),
                 &reader(&empty_files()),
@@ -7623,7 +7750,7 @@ mod tests {
         ]);
         let creds = resolve_obs_for_instance(
             "example",
-            "https://obs.example.org",
+            "https://other.example.org",
             &table,
             &lookup(&map),
             &reader(&empty_files()),
@@ -8000,8 +8127,8 @@ mod tests {
             (OBS_PASSWORD_VAR, "plain-secret"),
         ]);
         let creds = resolve_obs_for_url(
-            "https://api.opensuse.org",
-            "https://api.opensuse.org",
+            "https://obs.example.org",
+            "https://obs.example.org",
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
@@ -8015,8 +8142,8 @@ mod tests {
         // The same instance spelled with its default port still
         // takes the plain variables.
         let creds = resolve_obs_for_url(
-            "https://api.opensuse.org:443",
-            "https://api.opensuse.org",
+            "https://obs.example.org:443",
+            "https://obs.example.org",
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
@@ -8591,7 +8718,7 @@ mod tests {
                 "set GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_SSH_KEY_EXAMPLE \
                  (SSH Signature, preferred); or GEECTL_OBS_USERNAME_EXAMPLE and \
                  GEECTL_OBS_PASSWORD_EXAMPLE (or GEECTL_OBS_PASSWORD_FILE_EXAMPLE) \
-                 (Basic, fallback only); (GEECTL_OBS_APIKEY_EXAMPLE \
+                 (Basic, fallback only and refused for api.opensuse.org); (GEECTL_OBS_APIKEY_EXAMPLE \
                  (or GEECTL_OBS_APIKEY_FILE_EXAMPLE) Bearer only on instances \
                  supporting it)",
             )
@@ -9158,8 +9285,8 @@ mod tests {
         key_files: &HashMap<PathBuf, String>,
     ) -> Result<ResolvedCredential, GeectlError> {
         resolve_obs_for_url_with_descriptor(
-            "https://api.opensuse.org",
-            "https://api.opensuse.org",
+            "https://obs.example.org",
+            "https://obs.example.org",
             &[],
             &lookup(map),
             &reader(secret_files),
@@ -9304,7 +9431,7 @@ mod tests {
 
     #[test]
     fn obs_descriptor_alias_scope_shadows_plain_and_plain_serves_default() {
-        let table = instances(&[("example", "https://api.opensuse.org")]);
+        let table = instances(&[("example", "https://obs.example.org")]);
         // Any alias variable set selects the alias scope
         // wholesale, even when the alias URL is also the
         // default and the plain scope carries a credential.
@@ -9314,8 +9441,8 @@ mod tests {
             ("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token"),
         ]);
         let descriptor = resolve_obs_for_url_with_descriptor(
-            "https://api.opensuse.org",
-            "https://api.opensuse.org",
+            "https://obs.example.org",
+            "https://obs.example.org",
             &table,
             &lookup(&map),
             &reader(&empty_files()),
@@ -9335,8 +9462,8 @@ mod tests {
         // the plain scope is the effective scope.
         let map = vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")]);
         let descriptor = resolve_obs_for_url_with_descriptor(
-            "https://api.opensuse.org",
-            "https://api.opensuse.org",
+            "https://obs.example.org",
+            "https://obs.example.org",
             &table,
             &lookup(&map),
             &reader(&empty_files()),
@@ -9357,7 +9484,7 @@ mod tests {
         for descriptor in [
             resolve_obs_for_instance_with_descriptor(
                 "example",
-                "https://api.opensuse.org",
+                "https://obs.example.org",
                 &table,
                 &lookup(&map),
                 &reader(&secret),
@@ -9366,8 +9493,8 @@ mod tests {
             .map(|pair| pair.1)
             .unwrap(),
             resolve_for_call_with_descriptor(
-                "https://api.opensuse.org",
-                "https://api.opensuse.org",
+                "https://obs.example.org",
+                "https://obs.example.org",
                 Some("example"),
                 &table,
                 &lookup(&map),
@@ -10484,8 +10611,8 @@ mod tests {
         // otherwise, from the one resolution.
         assert_eq!(
             resolve_obs_for_url_optional_with_descriptor(
-                "https://api.opensuse.org",
-                "https://api.opensuse.org",
+                "https://obs.example.org",
+                "https://obs.example.org",
                 &[],
                 &lookup(&empty),
                 &reader(&empty_files()),
@@ -10497,8 +10624,8 @@ mod tests {
         );
         let map = vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")]);
         let (credentials, descriptor) = resolve_obs_for_url_optional_with_descriptor(
-            "https://api.opensuse.org",
-            "https://api.opensuse.org",
+            "https://obs.example.org",
+            "https://obs.example.org",
             &[],
             &lookup(&map),
             &reader(&empty_files()),

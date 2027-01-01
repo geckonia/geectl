@@ -20,7 +20,8 @@ use crate::url::lowercase_scheme;
 /// The client holds the HTTP client and validated OBS
 /// credentials ([`ObsCredentials`]: a username + SSH key
 /// (Signature, preferred), an API token (Bearer), or a
-/// username/password pair (Basic, fallback only)), resolved
+/// username/password pair (Basic, fallback only and
+/// refused for api.opensuse.org)), resolved
 /// by the caller through geectl's auth surface, e.g.
 /// `EnvObsAuth`, and refused at construction when they
 /// cannot authenticate OBS. There is no unauthenticated

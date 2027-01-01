@@ -16,7 +16,8 @@
 //! - [`auth`]: the credential types and resolution — OBS username
 //!   and SSH key (Signature, preferred; for api.opensuse.org the
 //!   public key registers in SUSE ID at id.suse.com), OBS
-//!   user/pass (Basic, fallback only), Gitea token (Bearer), and
+//!   user/pass (Basic, fallback only and refused for
+//!   api.opensuse.org), Gitea token (Bearer), and
 //!   the Gitea SSH key — resolved from environment variables or
 //!   mounted secret files. A consumer that must select, pass
 //!   through, mount, or fingerprint exactly the credential
