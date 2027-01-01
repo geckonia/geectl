@@ -444,6 +444,7 @@ struct PreambleScanner<'a> {
     macro_depths: [usize; 3],
     conditional_depth: usize,
     inactive_depth: Option<usize>,
+    section: Option<crate::spec::SectionKind>,
 }
 
 impl<'a> PreambleScanner<'a> {
@@ -455,6 +456,7 @@ impl<'a> PreambleScanner<'a> {
             macro_depths: [0; 3],
             conditional_depth: 0,
             inactive_depth: None,
+            section: None,
         }
     }
 }
@@ -500,27 +502,35 @@ impl<'a> Iterator for PreambleScanner<'a> {
         let truncated = truncated_token.is_some();
         let directive = truncated_token.unwrap_or(raw_directive);
         if !skipped {
-            match directive {
-                _ if is_conditional_open(directive) => {
+            let section = std::str::from_utf8(directive)
+                .ok()
+                .and_then(crate::spec::SectionKind::classify);
+            match raw_directive {
+                _ if is_conditional_open(raw_directive, self.section) => {
                     self.conditional_depth += 1;
-                    if directive == b"%if"
-                        && line.trim_ascii_start()[3..].trim_ascii() == b"0"
+                    if (directive == b"%if" && line.trim_ascii_start()[3..].trim_ascii() == b"0"
+                        || raw_directive == b"%if0")
                         && self.inactive_depth.is_none()
                     {
                         self.inactive_depth = Some(self.conditional_depth);
                     }
                 }
-                _ if conditional_kind(directive)
+                _ if conditional_kind(raw_directive, self.section)
                     .is_some_and(|kind| kind.is_branch() || kind.is_closer()) =>
                 {
                     if self.inactive_depth == Some(self.conditional_depth) {
                         self.inactive_depth = None;
                     }
-                    if conditional_kind(directive).is_some_and(|kind| kind.is_closer()) {
+                    if conditional_kind(raw_directive, self.section)
+                        .is_some_and(|kind| kind.is_closer())
+                    {
                         self.conditional_depth = self.conditional_depth.saturating_sub(1);
                     }
                 }
                 _ => {}
+            }
+            if section.is_some() {
+                self.section = section;
             }
         }
         Some(PreambleLine {
@@ -617,18 +627,33 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
     })
 }
 
-/// Whether a directive token opens a spec conditional, for
-/// the shared preamble scanner. Exact-case, like rpm:
-/// `ConditionalKind::classify` in the spec model, `%IF` and
-/// `%IfArch` open nothing.
-fn conditional_kind(directive: &[u8]) -> Option<crate::spec::ConditionalKind> {
-    std::str::from_utf8(directive)
-        .ok()
-        .and_then(crate::spec::ConditionalKind::classify)
+/// The conditional kind of a raw directive token, for the
+/// shared preamble scanner: the spec model's one grammar —
+/// native, glued (`%if0%{?suse_version}`,
+/// `%elif0%{?fedora}`), and macro-defined (`%ifpython2`)
+/// forms — exact-case, like rpm. An unknown macro spelling
+/// in a shell section is shell text, not a guard, mirroring
+/// the document model; a known one guards there too.
+fn conditional_kind(
+    directive: &[u8],
+    section: Option<crate::spec::SectionKind>,
+) -> Option<crate::spec::ConditionalKind> {
+    let token = std::str::from_utf8(directive).ok()?;
+    crate::spec::ConditionalKind::classify(token)
+        .or_else(|| {
+            crate::spec::conditional_opener(token)
+                .filter(|opener| {
+                    !opener.macro_defined
+                        || opener.known_macro
+                        || !section.is_some_and(|section| section.is_scriptlet())
+                })
+                .map(|opener| opener.kind)
+        })
+        .or_else(|| crate::spec::conditional_branch(token))
 }
 
-fn is_conditional_open(directive: &[u8]) -> bool {
-    conditional_kind(directive).is_some_and(|kind| kind.is_opener())
+fn is_conditional_open(directive: &[u8], section: Option<crate::spec::SectionKind>) -> bool {
+    conditional_kind(directive, section).is_some_and(|kind| kind.is_opener())
 }
 
 /// Whether a directive token opens a spec section.
@@ -819,6 +844,32 @@ mod tests {
                 .contains("no Release: tag"),
             "{}",
             release_value_range(else_upper).unwrap_err()
+        );
+    }
+
+    #[test]
+    fn macro_and_glued_conditionals_guard_release_scan() {
+        for spec in [
+            "%ifpython2\nRelease: 9\n%endif\nRelease: 1\n",
+            "%if0%{?suse_version}\nRelease: 9\n%endif\nRelease: 1\n",
+        ] {
+            assert!(
+                release_value_range(spec.as_bytes()).is_err(),
+                "{spec:?} guarded Release must not read unconditional"
+            );
+        }
+        // A glued `%elif` clears the literal-`%if 0`
+        // inactive block like `%else`: the Release after
+        // it is live but conditional, so the scan refuses
+        // it as conditional rather than reporting none.
+        let spec = "%if 0\nRelease: 9\n%elif0%{?fedora}\nRelease: 1\n%endif\n";
+        assert!(
+            release_value_range(spec.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("unconditional Release"),
+            "{}",
+            release_value_range(spec.as_bytes()).unwrap_err()
         );
     }
 

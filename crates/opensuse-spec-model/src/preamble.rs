@@ -26,9 +26,9 @@ use std::ops::Range;
 
 use crate::document::{MacroKind, macro_spans_budgeted, scan_line_openers};
 use crate::spec::{
-    SectionKind, consume_one_macro_number, macro_definition_argument_may_set_name,
-    macro_definition_may_set_name, parse_macro_definition, parse_macro_definition_argument,
-    parse_macro_undefinition,
+    SectionKind, conditional_opener, consume_one_macro_number,
+    macro_definition_argument_may_set_name, macro_definition_may_set_name, parse_macro_definition,
+    parse_macro_definition_argument, parse_macro_undefinition,
 };
 
 /// The brace-span depth at a byte offset, read from
@@ -327,30 +327,24 @@ fn spec_section_header(content: &str) -> Option<bool> {
     SectionKind::classify_name(name).map(|kind| kind == SectionKind::Changelog)
 }
 
-/// True for a conditional-opening directive: `%if` /
-/// `%ifarch` / `%ifnarch` / `%ifos` / `%ifnos`, spaced or
-/// with the expression glued to the keyword
-/// (`%if0%{?fedora}`, `%if(%{defined foo})`). A glued
-/// spelling is the keyword when what follows starts an
-/// expression -- a digit (`%if0%{?fedora}`), `(`, `%`, an
-/// operator -- while a letter or `_` makes a longer macro
-/// invocation (`%iffoo`), never a guard. `%else` /
-/// `%elif` (glued or spaced) open nothing: the branch stays at the depth
-/// the `%if` opened, so they need no handling here.
+/// True for a conditional-opening directive under the
+/// shared conditional-opener grammar
+/// ([`conditional_opener`]): native `%if` family spaced
+/// or glued (`%if0%{?fedora}`, `%ifarch%{?unknown}`),
+/// and macro-defined openers (`%ifpython2`). `%else` /
+/// `%elif` open nothing: the branch stays at the depth
+/// the opener opened, so they need no handling here.
+/// Case-insensitive, unlike the document model: this
+/// reader marks conservatively, so a `%IFARCH` spelling
+/// guards rather than exposing its facts as definite.
 fn spec_if_directive(directive: &str) -> bool {
-    // Longest keyword first: `%ifarch%{?unknown}` is the
-    // arch guard with the expression glued to it, not the
-    // `%if` keyword followed by a longer macro name.
-    for candidate in ["%ifnarch", "%ifarch", "%ifnos", "%ifos", "%if"] {
-        if let Some(rest) = strip_ascii_case_prefix(directive, candidate) {
-            return rest.is_empty()
-                || rest
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| !ch.is_ascii_alphabetic() && ch != '_');
-        }
-    }
-    false
+    // Every opener starts with `%`: ordinary tag tokens
+    // (`Name:`, `Version:`) never allocate a lowercase copy
+    // for the case-insensitive retry.
+    directive.starts_with('%')
+        && (conditional_opener(directive).is_some()
+            || (directive.chars().any(|ch| ch.is_ascii_uppercase())
+                && conditional_opener(&directive.to_ascii_lowercase()).is_some()))
 }
 
 /// True when `line` ends in an odd run of backslashes, so
@@ -2954,14 +2948,16 @@ mod tests {
             );
             assert!(!lines[lines.len() - 1].1, "release after endif: {spec:?}");
         }
-        // A longer macro name is an invocation, not a guard.
-        let lines = spec_preamble_lines("%iffoo\nVersion: 1.0\n");
+        // A longer macro name is a macro-defined opener
+        // (`%ifpython2` shape): its block stands guarded
+        // until the `%endif` that closes it.
+        let lines = spec_preamble_lines("%iffoo\nVersion: 1.0\n%endif\nRelease: 1\n");
         assert_eq!(
             lines
                 .iter()
                 .map(|(_, guarded)| *guarded)
                 .collect::<Vec<_>>(),
-            vec![false, false]
+            vec![false, true, true, false]
         );
         // A duplicated tag across branches is ambiguous, and
         // a guarded redefinition leaves the frozen spelling

@@ -8289,6 +8289,14 @@ impl TagAmbiguity {
         self.guarded_or_duplicated || self.unreliable_context
     }
 
+    /// Ambiguous only because the context is unreliable: no
+    /// guarded or duplicated spelling stands, so the reading
+    /// proves no downgrade and the comparison skips named
+    /// instead of refusing.
+    fn unreliable_only(self) -> bool {
+        self.unreliable_context && !self.guarded_or_duplicated
+    }
+
     /// The cause as a diagnostic clause, after "the filed
     /// Version: tag".
     fn reason(self) -> &'static str {
@@ -8310,9 +8318,16 @@ impl TagAmbiguity {
 /// duplicate the reader silently drops — would judge an EVR
 /// the spec does not carry: a guarded `Version: 9.9` over an
 /// `%else` `Version: 1.0` read as newer than a 2.0 base and
-/// the downgrade passed. Ambiguous deciding input refuses
-/// fail-closed, like a macro `Version:`; the branch is never
-/// picked here.
+/// the downgrade passed. Guarded or duplicated deciding
+/// input refuses fail-closed, like a macro `Version:`; the
+/// branch is never picked here. A reading ambiguous only
+/// through unreliable context proves no downgrade — a
+/// stray `%endif` leaves an absent `Epoch:` read that
+/// way — so that comparison records a named skip instead
+/// of refusing a spec nothing proves older. A balanced
+/// macro conditional (`%ifpython2`/`%endif`) is no such
+/// context: the spec model parses it as the guard it is,
+/// and the deciding tags judge exact.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct DecidingTagAmbiguity {
     name: TagAmbiguity,
@@ -8615,6 +8630,10 @@ enum DowngradeVerdict {
         side: &'static str,
         tag: &'static str,
         reason: &'static str,
+        /// Ambiguous only through unreliable context: no
+        /// downgrade is proven, so the comparison skips
+        /// named rather than refusing.
+        unreliable_only: bool,
     },
     /// An epoch+version tie whose differing release spellings
     /// claim no ordering: differing macro/counter skeletons,
@@ -8641,7 +8660,13 @@ enum DowngradeVerdict {
 
 impl DowngradeVerdict {
     fn is_error(&self) -> bool {
-        !matches!(self, DowngradeVerdict::Ok | DowngradeVerdict::Newer { .. })
+        match self {
+            DowngradeVerdict::Ok | DowngradeVerdict::Newer { .. } => false,
+            DowngradeVerdict::AmbiguousTag {
+                unreliable_only, ..
+            } => !unreliable_only,
+            _ => true,
+        }
     }
 }
 
@@ -8969,28 +8994,39 @@ fn downgrade_verdict(
     new_ambiguous: DecidingTagAmbiguity,
     base_ambiguous: DecidingTagAmbiguity,
 ) -> DowngradeVerdict {
-    // An ambiguous deciding tag refuses before any reading
-    // of it: the first occurrence the tag readers take may
-    // be the branch that does not build, a tag read in
-    // unreliable context may not stand where it reads, and
-    // an absent one may stand past the issue. The
-    // release is checked on the tie below, where it decides; an
+    // A guarded or duplicated deciding tag refuses before
+    // any reading of it: the first occurrence the tag
+    // readers take may be the branch that does not build.
+    // A tag ambiguous only through unreliable context — read
+    // after a broken conditional or an inexact span, or
+    // absent there — proves no downgrade either way, so the
+    // comparison skips named instead of refusing; a guarded
+    // or duplicated tag beside it still refuses, so the
+    // guarded reading is searched first. The release is
+    // checked on the tie below, where it decides; an
     // epoch+version decision stands whatever the release
     // spelling's shape.
-    for (ambiguous, side, tag) in [
+    let deciding = [
         (new_ambiguous.version, "filed", "Version"),
         (new_ambiguous.epoch, "filed", "Epoch"),
         (base_ambiguous.version, "target", "Version"),
         (base_ambiguous.epoch, "target", "Epoch"),
-    ] {
-        if ambiguous.is_ambiguous() {
+    ];
+    for (ambiguous, side, tag) in deciding {
+        if ambiguous.guarded_or_duplicated {
             return DowngradeVerdict::AmbiguousTag {
                 side,
                 tag,
                 reason: ambiguous.reason(),
+                unreliable_only: false,
             };
         }
     }
+    // Malformed or missing deciding input refuses ahead of
+    // the unreliable-context skip below: a macro or absent
+    // Version, or a macro Epoch, is unjudgeable on its own
+    // spelling whatever context the other tags stand in, and
+    // the skip must not mask it.
     let Some(filed) = new_spec.version.as_deref() else {
         return DowngradeVerdict::FiledVersionMissing;
     };
@@ -9009,6 +9045,80 @@ fn downgrade_verdict(
     let Some(current_epoch) = parse_epoch(base.epoch.as_deref()) else {
         return DowngradeVerdict::BaseEpochInvalid;
     };
+    // Exact, unequal epochs decide the ordering on their
+    // own: epoch dominates version, so an unreliable-only
+    // Version (or Release) reading cannot mask a proven
+    // epoch drop or bump. Guarded or duplicated deciding
+    // tags already refused above; only the unreliable-only
+    // skip below is bypassed, and only where both epochs
+    // themselves read exact.
+    if !new_ambiguous.epoch.unreliable_only()
+        && !base_ambiguous.epoch.unreliable_only()
+        && filed_epoch != current_epoch
+    {
+        return if filed_epoch < current_epoch {
+            DowngradeVerdict::Downgrade {
+                filed_epoch,
+                current_epoch,
+            }
+        } else {
+            DowngradeVerdict::Newer {
+                filed_epoch,
+                current_epoch,
+            }
+        };
+    }
+    if let Some((ambiguous, side, tag)) = deciding
+        .into_iter()
+        .find(|(ambiguous, _, _)| ambiguous.unreliable_only())
+    {
+        // No epoch+version ordering follows from an
+        // unreliable reading. Errors that do
+        // not depend on that ordering still refuse ahead of
+        // the skip: a guarded or duplicated Release, and on
+        // an apparent tie a missing or unorderable Release.
+        for (release_ambiguous, release_side) in [
+            (new_ambiguous.release, "filed"),
+            (base_ambiguous.release, "target"),
+        ] {
+            if release_ambiguous.guarded_or_duplicated {
+                return DowngradeVerdict::AmbiguousTag {
+                    side: release_side,
+                    tag: "Release",
+                    reason: release_ambiguous.reason(),
+                    unreliable_only: false,
+                };
+            }
+        }
+        let apparent_tie =
+            filed_epoch == current_epoch && compare_versions(filed, current) == Ordering::Equal;
+        if apparent_tie
+            && !new_ambiguous.release.unreliable_only()
+            && !base_ambiguous.release.unreliable_only()
+        {
+            let filed_release = new_spec.release.as_deref();
+            let current_release = base.release.as_deref();
+            if matches!(filed_release, None | Some(""))
+                || matches!(current_release, None | Some(""))
+            {
+                if !(filed_release.is_none() && current_release.is_none()) {
+                    return DowngradeVerdict::ReleaseMissing;
+                }
+            } else if let (Some(filed_release), Some(current_release)) =
+                (filed_release, current_release)
+                && filed_release != current_release
+                && release_ordering(filed_release, current_release).is_none()
+            {
+                return DowngradeVerdict::ReleaseUnjudgeable;
+            }
+        }
+        return DowngradeVerdict::AmbiguousTag {
+            side,
+            tag,
+            reason: ambiguous.reason(),
+            unreliable_only: true,
+        };
+    }
     match filed_epoch
         .cmp(&current_epoch)
         .then_with(|| compare_versions(filed, current))
@@ -9022,19 +9132,31 @@ fn downgrade_verdict(
             current_epoch,
         },
         Ordering::Equal => {
-            if new_ambiguous.release.is_ambiguous() {
-                return DowngradeVerdict::AmbiguousTag {
-                    side: "filed",
-                    tag: "Release",
-                    reason: new_ambiguous.release.reason(),
-                };
+            for (ambiguous, side) in [
+                (new_ambiguous.release, "filed"),
+                (base_ambiguous.release, "target"),
+            ] {
+                if ambiguous.guarded_or_duplicated {
+                    return DowngradeVerdict::AmbiguousTag {
+                        side,
+                        tag: "Release",
+                        reason: ambiguous.reason(),
+                        unreliable_only: false,
+                    };
+                }
             }
-            if base_ambiguous.release.is_ambiguous() {
-                return DowngradeVerdict::AmbiguousTag {
-                    side: "target",
-                    tag: "Release",
-                    reason: base_ambiguous.release.reason(),
-                };
+            for (ambiguous, side) in [
+                (new_ambiguous.release, "filed"),
+                (base_ambiguous.release, "target"),
+            ] {
+                if ambiguous.unreliable_only() {
+                    return DowngradeVerdict::AmbiguousTag {
+                        side,
+                        tag: "Release",
+                        reason: ambiguous.reason(),
+                        unreliable_only: true,
+                    };
+                }
             }
             let filed_release = new_spec.release.as_deref();
             let current_release = base.release.as_deref();
@@ -9207,7 +9329,7 @@ impl SourceValidator for SpecShapeValidator {
             };
             match parsed.version.as_deref() {
                 None => {
-                    if !downgrade_judges(&identity) {
+                    if !downgrade_errors(&identity) {
                         findings.push(Finding::error(
                             "spec-version-missing",
                             format!("{name}: no Version: tag"),
@@ -9228,8 +9350,9 @@ impl SourceValidator for SpecShapeValidator {
                 }
                 Some(version) if version.contains('%') => {
                     // A macro version's expansion decides the dash
-                    // rule too, so the warning is the whole voice.
-                    if !downgrade_judges(&identity) {
+                    // rule too, so the warning is the whole voice
+                    // unless the guard itself errors on it.
+                    if !downgrade_errors(&identity) {
                         findings.push(Finding::warning(
                             "spec-version-macro",
                             format!("{name}: Version: {version} contains a macro"),
@@ -11509,8 +11632,10 @@ pub struct EvrDowngrade {
 /// not be judged (each named — ambiguous identity, an unreadable
 /// deciding input, an identity that cannot be established beside
 /// a match), the matched specs newer than the base, and the
-/// recorded skip when no comparison ran. Empty downgrades, empty
-/// unjudgeable, and no skip is the only pass; the newer list is
+/// recorded skip for a comparison that did not run, which
+/// can stand beside proven verdicts for other specs. Empty
+/// downgrades, empty unjudgeable, and no skip is the only
+/// pass; the newer list is
 /// how a consumer tells "files are older in the target" from a
 /// tie without re-deriving the comparison.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -11522,8 +11647,10 @@ pub struct EvrDowngradeJudgement {
     /// Matched specs whose filed EVR is newer than the base,
     /// each named with both EVRs, rendered bounded.
     pub newer: Vec<String>,
-    /// The recorded skip when no comparison ran: no base, a
-    /// spec-less side, or disjoint spec sets. A skip is never a
+    /// The recorded skip when a comparison did not run: no
+    /// base, a spec-less side, disjoint spec sets, or a
+    /// deciding tag ambiguous only through unreliable
+    /// context, which proves no downgrade. A skip is never a
     /// silent pass — it rides the registry's skipped lines.
     pub skipped: Option<String>,
 }
@@ -11568,7 +11695,13 @@ fn evr_spelling(spec: &SpecIdentity, epoch: u64) -> String {
 /// after a broken conditional or an inexact span — is
 /// unjudgeable the same way, with the actual cause named:
 /// the first occurrence may be the branch that does not
-/// build, so no ordering is guessed from it. An ambiguous
+/// build, so no ordering is guessed from it. A deciding tag
+/// ambiguous only through unreliable context is the
+/// exception: nothing proves a downgrade, so that
+/// comparison records a named skip instead of refusing —
+/// unless both epochs read exact and unequal, where the
+/// epoch ordering alone proves the verdict whatever the
+/// unreliable reading says. An ambiguous
 /// `Name:` is no identity for matching or the genuinely-new /
 /// simply-removed judgement, but a spec matched to its
 /// base by file name still judges its EVR: the file
@@ -11694,7 +11827,25 @@ pub fn judge_evr_downgrade(
                 filed_evr: evr_spelling(new_spec, filed_epoch),
                 target_evr: evr_spelling(matched, current_epoch),
             }),
-            DowngradeVerdict::AmbiguousTag { side, tag, reason } => {
+            DowngradeVerdict::AmbiguousTag {
+                side,
+                tag,
+                reason,
+                unreliable_only: true,
+            } => {
+                let skip = format!(
+                    "skipped: version-downgrade: {}: cannot compare versions: the {side} {tag}: tag {reason}, so no downgrade verdict exists",
+                    new_spec.file
+                );
+                match &mut judgement.skipped {
+                    Some(existing) => {
+                        existing.push_str("; ");
+                        existing.push_str(&skip);
+                    }
+                    None => judgement.skipped = Some(skip),
+                }
+            }
+            DowngradeVerdict::AmbiguousTag { side, tag, reason, .. } => {
                 judgement.unjudgeable.push(format!(
                     "{}: cannot compare versions: the {side} {tag}: tag {reason}, so no ordering exists",
                     new_spec.file
@@ -11823,7 +11974,9 @@ pub fn judge_evr_downgrade(
 /// downgrade the live filing refuses. The judgement itself is
 /// [`judge_evr_downgrade`]; this validator renders its proven
 /// downgrades and unjudgeable comparisons as error findings and
-/// its recorded skip through `skipped`. An intentional
+/// its recorded skip — including a deciding tag ambiguous
+/// only through unreliable context, which proves no
+/// downgrade — through `skipped`. An intentional
 /// downgrade has no silent path here: it refuses, and a
 /// consumer with a recorded decision applies that policy over
 /// the judgement's exact EVR pairs (or the registry's force
@@ -15924,24 +16077,25 @@ mod tests {
             let judgement = judge_evr_downgrade(&new, Some(&base));
             assert!(judgement.downgrades.is_empty(), "{label}: {judgement:?}");
             assert!(judgement.newer.is_empty(), "{label}: {judgement:?}");
-            assert_eq!(judgement.unjudgeable.len(), 1, "{label}: {judgement:?}");
             if label.contains("conditional issue") {
                 // Neither guarded nor duplicated: the broken
-                // conditional is the cause, and the diagnostic
-                // names it instead of a guard that is not there.
+                // conditional is the cause, nothing proves a
+                // downgrade, and the comparison skips named
+                // instead of refusing.
+                assert!(judgement.unjudgeable.is_empty(), "{label}: {judgement:?}");
+                let skipped = judgement.skipped.expect("named skip");
+                assert!(skipped.contains("unreliable context"), "{label}: {skipped}");
                 assert!(
-                    judgement.unjudgeable[0].contains("unreliable context"),
-                    "{label}: {judgement:?}"
-                );
-                assert!(
-                    !judgement.unjudgeable[0].contains("guarded or duplicated"),
-                    "{label}: {judgement:?}"
+                    !skipped.contains("guarded or duplicated"),
+                    "{label}: {skipped}"
                 );
             } else {
+                assert_eq!(judgement.unjudgeable.len(), 1, "{label}: {judgement:?}");
                 assert!(
                     judgement.unjudgeable[0].contains("guarded or duplicated"),
                     "{label}: {judgement:?}"
                 );
+                assert!(judgement.skipped.is_none(), "{label}: {judgement:?}");
             }
         }
         // The mirror: a guarded deciding tag on the base side
@@ -16017,16 +16171,11 @@ mod tests {
             ),
         )]);
         let judgement = judge_evr_downgrade(&new, Some(&base));
-        assert_eq!(judgement.unjudgeable.len(), 1, "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
         assert!(judgement.newer.is_empty(), "{judgement:?}");
-        assert!(
-            judgement.unjudgeable[0].contains("unreliable context"),
-            "{judgement:?}"
-        );
-        assert!(
-            !judgement.unjudgeable[0].contains("guarded or duplicated"),
-            "{judgement:?}"
-        );
+        let skipped = judgement.skipped.expect("named skip");
+        assert!(skipped.contains("unreliable context"), "{skipped}");
+        assert!(!skipped.contains("guarded or duplicated"), "{skipped}");
         // A guarded Name: matched by file name still judges
         // the EVR: identity is only unreadable for matching.
         let new = EffectivePackage::new(vec![(
@@ -16078,16 +16227,24 @@ mod tests {
         ] {
             let new = EffectivePackage::new(vec![("foo.spec".to_string(), text.to_string())]);
             let judgement = judge_evr_downgrade(&new, Some(&base));
-            assert_eq!(judgement.unjudgeable.len(), 1, "{label}: {judgement:?}");
+            if label == "absent version" {
+                // Missing deciding input refuses ahead of
+                // the unreliable-context skip.
+                assert_eq!(judgement.unjudgeable.len(), 1, "{label}: {judgement:?}");
+                assert!(judgement.skipped.is_none(), "{label}: {judgement:?}");
+                continue;
+            }
+            assert!(judgement.unjudgeable.is_empty(), "{label}: {judgement:?}");
+            let skipped = judgement.skipped.expect("named skip");
             assert!(
-                judgement.unjudgeable[0].contains(&format!(
+                skipped.contains(&format!(
                     "{side_tag} is read, or its absence is read, in unreliable context"
                 )),
-                "{label}: {judgement:?}"
+                "{label}: {skipped}"
             );
             assert!(
-                !judgement.unjudgeable[0].contains("guarded or duplicated"),
-                "{label}: {judgement:?}"
+                !skipped.contains("guarded or duplicated"),
+                "{label}: {skipped}"
             );
         }
         // The mirror on the target side names the absence too.
@@ -16097,13 +16254,192 @@ mod tests {
             "Name: foo\nVersion: 2.0\n%else\nRelease: 1\n".to_string(),
         )]);
         let judgement = judge_evr_downgrade(&new, Some(&absent_epoch_base));
-        assert_eq!(judgement.unjudgeable.len(), 1, "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+        let skipped = judgement.skipped.expect("named skip");
         assert!(
-            judgement.unjudgeable[0].contains(
+            skipped.contains(
                 "the target Epoch: tag is read, or its absence is read, in unreliable context"
             ),
+            "{skipped}"
+        );
+    }
+
+    #[test]
+    fn version_downgrade_unreliable_context_skips_named_not_refuses() {
+        // python-XlsxWriter shape: Name/Version/Release read
+        // exact, Epoch absent, and the singlespec
+        // %ifpython2/%endif pair is the balanced macro
+        // conditional it is, so every deciding tag judges
+        // exact: same version passes with no skip, and a
+        // lower Version is the proven downgrade it spells.
+        let base = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "3.2.9")]);
+        let xlsx_shape = "Name: foo\nVersion: 3.2.9\nRelease: 1\n%ifpython2\nProvides: python-foo = %{version}\n%endif\n%python_subpackages\n";
+        let new = EffectivePackage::new(vec![("foo.spec".to_string(), xlsx_shape.to_string())]);
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert!(judgement.downgrades.is_empty(), "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+        assert!(judgement.newer.is_empty(), "{judgement:?}");
+        assert!(judgement.skipped.is_none(), "{judgement:?}");
+        assert!(
+            VersionDowngradeValidator
+                .validate(&new, Some(&base), tumbleweed_ctx())
+                .is_empty()
+        );
+        assert!(
+            VersionDowngradeValidator
+                .skipped(&new, Some(&base), tumbleweed_ctx())
+                .is_empty()
+        );
+
+        let lower = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 1.0\nRelease: 0\n%ifpython2\nProvides: python-foo\n%endif\n"
+                .to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&lower, Some(&base));
+        assert_eq!(judgement.downgrades.len(), 1, "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+        assert!(judgement.skipped.is_none(), "{judgement:?}");
+
+        // A genuinely broken conditional — a stray %endif
+        // with no opener — still leaves the absent Epoch
+        // read in unreliable context: no proven downgrade,
+        // so the comparison records a named skip instead
+        // of refusing.
+        let stray = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 1.0\nRelease: 0\n%endif\n".to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&stray, Some(&base));
+        assert!(judgement.downgrades.is_empty(), "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+        let skipped = judgement.skipped.expect("named skip");
+        assert!(
+            skipped.starts_with("skipped: version-downgrade:"),
+            "{skipped}"
+        );
+        assert!(skipped.contains("the filed Epoch: tag"), "{skipped}");
+        assert!(skipped.contains("unreliable context"), "{skipped}");
+
+        // Exact, unequal epochs decide the ordering even
+        // when the Version reading is unreliable-only: the
+        // stray %endif taints the Version after it, but both
+        // epochs were read exact before it, so the epoch
+        // drop is a proven downgrade and the epoch bump is
+        // newer, whatever the Version spellings say.
+        for (filed_epoch, base_epoch, downgrade) in [(1, 2, true), (2, 1, false)] {
+            let new = EffectivePackage::new(vec![(
+                "foo.spec".to_string(),
+                format!("Name: foo\nEpoch: {filed_epoch}\n%endif\nVersion: 2\nRelease: 1\n"),
+            )]);
+            let epoch_base = EffectivePackage::new(vec![(
+                "foo.spec".to_string(),
+                format!("Name: foo\nEpoch: {base_epoch}\nVersion: 1\nRelease: 1\n"),
+            )]);
+            let judgement = judge_evr_downgrade(&new, Some(&epoch_base));
+            assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+            assert!(judgement.skipped.is_none(), "{judgement:?}");
+            if downgrade {
+                assert_eq!(judgement.downgrades.len(), 1, "{judgement:?}");
+                assert!(judgement.newer.is_empty(), "{judgement:?}");
+            } else {
+                assert_eq!(judgement.newer.len(), 1, "{judgement:?}");
+                assert!(judgement.downgrades.is_empty(), "{judgement:?}");
+            }
+        }
+
+        // Guarded Release beside unreliable context refuses
+        // even off the tie: the refusal does not depend on
+        // the ordering the unreliable reading cannot prove.
+        let guarded_release = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 9.9\n%if 0\nRelease: 9\n%else\nRelease: 0\n%endif\n%endif\n"
+                .to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&guarded_release, Some(&base));
+        assert_eq!(judgement.unjudgeable.len(), 1, "{judgement:?}");
+        assert!(
+            judgement.unjudgeable[0].contains("Release"),
             "{judgement:?}"
         );
+        assert!(judgement.skipped.is_none(), "{judgement:?}");
+
+        // On an epoch+version tie, a Release absent in
+        // unreliable context skips named: Epoch and Version
+        // read exact before the stray %endif, the release
+        // reading is the unreliable part.
+        let tie = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nEpoch: 0\nVersion: 3.2.9\n%endif\n".to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&tie, Some(&base));
+        assert!(judgement.downgrades.is_empty(), "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+        let skipped = judgement.skipped.expect("named skip");
+        assert!(skipped.contains("Release"), "{skipped}");
+
+        // Apparent tie with an empty exact Release beside
+        // an unreliable absent Epoch refuses ahead of the
+        // skip: the missing release is proven, the epoch
+        // reading is not.
+        let tie_missing = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 3.2.9\nRelease:\n%endif\n".to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&tie_missing, Some(&base));
+        assert_eq!(judgement.unjudgeable.len(), 1, "{judgement:?}");
+        assert!(judgement.skipped.is_none(), "{judgement:?}");
+
+        // With Epoch present and read exact before the
+        // conditional issue, every deciding tag stands exact
+        // and the same lower Version is a proven downgrade.
+        let proven = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nEpoch: 0\nVersion: 1.0\nRelease: 0\n%ifpython2\nProvides: python-foo\n%endif\n"
+                .to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&proven, Some(&base));
+        assert_eq!(judgement.downgrades.len(), 1, "{judgement:?}");
+        assert!(judgement.unjudgeable.is_empty(), "{judgement:?}");
+        assert!(judgement.skipped.is_none(), "{judgement:?}");
+
+        // Guarded ambiguity still refuses: only the
+        // unreliable-only reading skips. The duplicated
+        // Version is guarded; the balanced singlespec pair
+        // beside it taints nothing.
+        let guarded = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 3.2.9\nRelease: 0\n%if 0\nVersion: 9.9\n%endif\n%ifpython2\nProvides: python-foo\n%endif\n"
+                .to_string(),
+        )]);
+        let judgement = judge_evr_downgrade(&guarded, Some(&base));
+        assert_eq!(judgement.unjudgeable.len(), 1, "{judgement:?}");
+        assert!(
+            judgement.unjudgeable[0].contains("guarded or duplicated"),
+            "{judgement:?}"
+        );
+        assert!(judgement.skipped.is_none(), "{judgement:?}");
+
+        // Macro or missing deciding values remain
+        // unjudgeable errors, alone and beside unreliable
+        // context: the skip never masks them.
+        for text in [
+            "Name: foo\nEpoch: %{epoch}\nVersion: 3.2.9\nRelease: 0\n",
+            "Name: foo\nVersion: %{version}\nRelease: 0\n",
+            "Name: foo\nVersion: %version\nRelease: 0\n",
+            "Name: foo\nVersion: %{version}\nRelease: 0\n%ifpython2\nProvides: python-foo\n%endif\n",
+            "Name: foo\nRelease: 0\n%ifpython2\nProvides: python-foo\n%endif\n",
+            "Name: foo\nVersion: 3.2.9\nRelease: 0\n%else\nEpoch: %{epoch}\n",
+            // Guarded Release on an apparent tie.
+            "Name: foo\nVersion: 3.2.9\n%if 0\nRelease: 9\n%else\nRelease: 0\n%endif\n%ifpython2\nProvides: python-foo\n%endif\n",
+            // Empty Release read exact on an apparent tie.
+            "Name: foo\nVersion: 3.2.9\nRelease:\n%ifpython2\nProvides: python-foo\n%endif\n",
+        ] {
+            let new = EffectivePackage::new(vec![("foo.spec".to_string(), text.to_string())]);
+            let judgement = judge_evr_downgrade(&new, Some(&base));
+            assert_eq!(judgement.unjudgeable.len(), 1, "{text}: {judgement:?}");
+            assert!(judgement.skipped.is_none(), "{text}: {judgement:?}");
+        }
     }
 
     #[test]

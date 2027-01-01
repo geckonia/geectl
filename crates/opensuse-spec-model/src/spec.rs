@@ -781,6 +781,50 @@ pub enum SectionKind {
 }
 
 impl SectionKind {
+    /// Whether this section's body is shell: the build
+    /// sections and the install/remove/trigger script
+    /// sections, where a `%if<word>` spelling is shell
+    /// text unless it is a known macro conditional. One
+    /// taxonomy for every reader judging scriptlet
+    /// standing.
+    pub fn is_scriptlet(self) -> bool {
+        matches!(
+            self,
+            SectionKind::Prep
+                | SectionKind::GenerateBuildRequires
+                | SectionKind::Conf
+                | SectionKind::Build
+                | SectionKind::Install
+                | SectionKind::Check
+                | SectionKind::Clean
+                | SectionKind::Pre
+                | SectionKind::Post
+                | SectionKind::PreUn
+                | SectionKind::PostUn
+                | SectionKind::PreTrans
+                | SectionKind::PostTrans
+                | SectionKind::PreUnTrans
+                | SectionKind::PostUnTrans
+                | SectionKind::VerifyScript
+                | SectionKind::Trigger
+                | SectionKind::TriggerIn
+                | SectionKind::TriggerUn
+                | SectionKind::TriggerPostUn
+                | SectionKind::TriggerPreIn
+                | SectionKind::FileTrigger
+                | SectionKind::FileTriggerIn
+                | SectionKind::FileTriggerUn
+                | SectionKind::FileTriggerPostUn
+                | SectionKind::TransFileTrigger
+                | SectionKind::TransFileTriggerIn
+                | SectionKind::TransFileTriggerUn
+                | SectionKind::TransFileTriggerPostUn
+                | SectionKind::SePolicy
+        )
+    }
+}
+
+impl SectionKind {
     /// Every section directive token and its kind, canonical
     /// spelling first in each pair.
     const TABLE: &[(&str, SectionKind)] = &[
@@ -1005,14 +1049,162 @@ impl ConditionalKind {
     }
 }
 
-/// Whether a directive token is a conditional directive: the
-/// boolean form of [`ConditionalKind::classify`], exact and
-/// exact-case (`%IF` is none). One set for every reader
-/// that must not
-/// mistake a conditional for content — list sections in
-/// `parse_spec` and in the patch scan alike.
+/// A conditional opener as written in a spec: a native
+/// rpm opener, the same opener with its expression glued
+/// to the keyword (`%if0%{?fedora}`,
+/// `%ifarch%{?unknown}`), or a macro-defined opener from
+/// a SUSE macro package (`%ifpython2` / `%ifpython3`
+/// from python singlespec expand to an `%if` guard).
+/// The condition is never evaluated: lines under any of
+/// these stand guarded, `%else`/`%elif` branch the
+/// block, and `%endif` closes it, so an exact tag after
+/// the block stands untainted instead of reading in
+/// unreliable context behind an unmatched `%endif`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ConditionalOpener {
+    /// The guard kind: the native kind, or
+    /// [`ConditionalKind::If`] for a macro-defined opener.
+    pub kind: ConditionalKind,
+    /// Whether the opener is macro-defined (`%ifpython2`)
+    /// rather than a native rpm keyword, glued or not.
+    /// An unknown macro spelling in a scriptlet is shell
+    /// text (`%ifup eth0`), not a guard; a known one
+    /// guards there too (see `known_macro`).
+    pub macro_defined: bool,
+    /// Whether a macro-defined opener is a known SUSE
+    /// macro-package conditional (python singlespec
+    /// `%ifpython2`, `%ifpypy3`, `%ifpycache`,
+    /// `%if_python_kind`): those guard in scriptlets
+    /// too, where an unknown `%if<word>` spelling is
+    /// shell text instead.
+    pub known_macro: bool,
+}
+
+/// Classify a directive token as a conditional opener,
+/// exact-case like rpm (`%IF` opens nothing), or `None`
+/// when it opens no conditional block. A macro-defined
+/// opener is `%if` glued to a lowercase macro name
+/// (`%ifpython2`, `%ifpython3`): the shape SUSE macro
+/// packages define conditional logic in, recognised
+/// systematically rather than name by name, so the next
+/// ecosystem's opener balances the same way. Whether
+/// the macro truly expands to a guard is not judged —
+/// treating the block as guarded is the fail-closed
+/// reading, and an unclosed block stays visible.
+pub fn conditional_opener(token: &str) -> Option<ConditionalOpener> {
+    if let Some(kind) = ConditionalKind::classify(token) {
+        return kind.is_opener().then_some(ConditionalOpener {
+            kind,
+            macro_defined: false,
+            known_macro: false,
+        });
+    }
+    if let Some(kind) = glued_conditional_kind(
+        token,
+        &[
+            ConditionalKind::IfNArch,
+            ConditionalKind::IfArch,
+            ConditionalKind::IfNos,
+            ConditionalKind::IfOs,
+            ConditionalKind::If,
+        ],
+    ) {
+        return Some(ConditionalOpener {
+            kind,
+            macro_defined: false,
+            known_macro: false,
+        });
+    }
+    let name = token.strip_prefix("%if")?;
+    let mut chars = name.chars();
+    if chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+    {
+        // The known SUSE macro-package conditionals:
+        // python singlespec flavor guards, whose flavor
+        // set drifts with each python release, so the
+        // pattern is judged, never an enumerated list.
+        let known_macro = name == "pycache"
+            || name == "_python_kind"
+            || name == "_not_python_kind"
+            || name == "pypy3"
+            || name.strip_prefix("python").is_some_and(|flavor| {
+                !flavor.is_empty() && flavor.chars().all(|ch| ch.is_ascii_digit())
+            });
+        return Some(ConditionalOpener {
+            kind: ConditionalKind::If,
+            macro_defined: true,
+            known_macro,
+        });
+    }
+    None
+}
+
+/// A native conditional with its expression glued to the
+/// keyword, or `None` when the glue is no supported
+/// expression shape. Longest keyword first:
+/// `%ifarch%{?unknown}` is the arch guard with a macro
+/// expansion glued to it, not `%if` followed by a longer
+/// macro name. Supported glue starts a macro expansion
+/// (`%if%{?fedora}`, `%elifarch%{?unknown}`) or, for the
+/// plain `%if` / `%elif` expression forms, a digit
+/// (`%if0%{?fedora}`, `%elif0%{?fedora}`). Anything else
+/// glued to the keyword (`%if(0)`, `%if.foo`, `%if-1`,
+/// `%ifarchx`) is literal text or a macro name, never a
+/// conditional: in a scriptlet rpm preserves such lines
+/// and a following section stands unguarded.
+fn glued_conditional_kind(token: &str, candidates: &[ConditionalKind]) -> Option<ConditionalKind> {
+    candidates.iter().copied().find(|candidate| {
+        token.strip_prefix(candidate.as_str()).is_some_and(|rest| {
+            rest.chars().next().is_some_and(|ch| {
+                ch == '%'
+                    || (ch.is_ascii_digit()
+                        && matches!(candidate, ConditionalKind::If | ConditionalKind::Elif))
+            })
+        })
+    })
+}
+
+/// Classify a directive token as a conditional branch,
+/// exact-case like rpm, or `None` when it branches no
+/// block: a native `%else` / `%elif` form, or the same
+/// `%elif` form with its expression glued to the keyword
+/// (`%elif0%{?fedora}`, `%elifarch%{?unknown}`) under the
+/// shared glued grammar ([`conditional_opener`]).
+pub fn conditional_branch(token: &str) -> Option<ConditionalKind> {
+    if let Some(kind) = ConditionalKind::classify(token) {
+        return kind.is_branch().then_some(kind);
+    }
+    glued_conditional_kind(
+        token,
+        &[
+            ConditionalKind::ElifArch,
+            ConditionalKind::ElifOs,
+            ConditionalKind::Elif,
+        ],
+    )
+}
+
+/// Whether a directive token is a lexical conditional
+/// candidate: a native conditional
+/// ([`ConditionalKind::classify`]), a glued native opener
+/// or branch, or a macro-defined opener
+/// ([`conditional_opener`]), exact-case (`%IF` is none).
+/// One set for every reader that must not mistake a
+/// conditional for content — list sections in
+/// `parse_spec` and in the patch scan alike. Lexical is
+/// not active: whether the line actually guards depends
+/// on context (an unknown macro spelling such as `%ifup`
+/// is shell text in a scriptlet), so context-sensitive
+/// readers judge the document model's
+/// `LineKind::Conditional`, never this predicate alone.
 pub fn is_conditional_directive(token: &str) -> bool {
     ConditionalKind::classify(token).is_some()
+        || conditional_opener(token).is_some()
+        || conditional_branch(token).is_some()
 }
 
 /// A parser directive rpm evaluates before section parsing,
@@ -5300,6 +5492,51 @@ mod tests {
         assert_eq!(ConditionalKind::classify_name("elifnarch"), None);
         assert_eq!(ConditionalKind::classify_name("elifnos"), None);
         assert!(!is_conditional_directive("%elifnarch"));
+        // Macro-defined and glued openers are conditional
+        // directives, never native kinds.
+        assert_eq!(ConditionalKind::classify("%ifpython2"), None);
+        assert!(is_conditional_directive("%ifpython2"));
+        assert!(is_conditional_directive("%if0%{?fedora}"));
+        assert!(is_conditional_directive("%ifarch%{?unknown}"));
+        assert!(is_conditional_directive("%ifup"));
+        assert!(is_conditional_directive("%elif0%{?fedora}"));
+        assert!(is_conditional_directive("%elifarch%{?unknown}"));
+        for literal in [
+            "%if(0)",
+            "%if.foo",
+            "%if-1",
+            "%elif(0)",
+            "%elif.foo",
+            "%elif-1",
+        ] {
+            assert_eq!(conditional_opener(literal), None, "{literal}");
+            assert!(!is_conditional_directive(literal), "{literal}");
+        }
+        assert_eq!(
+            conditional_opener("%ifpython311")
+                .map(|opener| (opener.macro_defined, opener.known_macro)),
+            Some((true, true))
+        );
+        assert_eq!(
+            conditional_opener("%ifpycache").map(|opener| opener.known_macro),
+            Some(true)
+        );
+        assert_eq!(
+            conditional_opener("%if_python_kind").map(|opener| opener.known_macro),
+            Some(true)
+        );
+        assert_eq!(
+            conditional_opener("%iffoo").map(|opener| (opener.macro_defined, opener.known_macro)),
+            Some((true, false))
+        );
+        assert_eq!(
+            conditional_opener("%ifarch%{?unknown}")
+                .map(|opener| (opener.kind, opener.macro_defined)),
+            Some((ConditionalKind::IfArch, false))
+        );
+        assert_eq!(conditional_opener("%IF"), None);
+        assert_eq!(conditional_opener("%ifPython2"), None);
+        assert_eq!(conditional_opener("%else"), None);
         assert!(!is_conditional_directive("%elifnos"));
 
         let directives: Vec<_> = ParserDirectiveKind::iter().collect();
