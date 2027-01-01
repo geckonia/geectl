@@ -143,6 +143,12 @@ pub struct BranchPackageArgs {
     #[arg(long)]
     target_package: Option<String>,
     /// Ignore the devel project when resolving the link source.
+    /// Branching openSUSE:Factory directly is refused when the
+    /// package has a recorded devel project outside Factory
+    /// and when an existing package has no recorded devel; a
+    /// recorded devel of Factory itself is allowed. This flag
+    /// is the explicit override forcing the Factory source,
+    /// but a scmsync-managed Factory source still refuses.
     #[arg(long)]
     no_devel_project: bool,
     /// Branch a package that does not exist yet.

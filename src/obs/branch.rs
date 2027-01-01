@@ -9,6 +9,7 @@ use super::DevelGuardBypass;
 use super::DirectoryListing;
 use super::DryRun;
 use super::ExpandedPin;
+use super::FACTORY_PROJECT;
 use super::LinkOptions;
 use super::LinkRevision;
 use super::MaintenanceBranchOptions;
@@ -640,9 +641,26 @@ pub(crate) enum BranchPostOutcome<T> {
 /// resolved source `(project, package, url)` when it is one,
 /// and every source the branch link may legitimately name,
 /// for verifying a landed target's linkinfo.
+/// A devel package's scmsync source and the lookup failure
+/// that left it unverified, when the read failed.
+type DevelScmsyncLookup = (Option<(String, String, String)>, Option<GeectlError>);
+
 struct BranchSourceResolution {
     scmsync_source: Option<(String, String, String)>,
     expected_sources: Vec<(String, String)>,
+    /// The recorded devel pair the resolution read, when
+    /// `no_devel_project` did not suppress the follow.
+    recorded_devel: Option<(String, String)>,
+    /// The named source package exists (its meta read
+    /// answered, rather than 404).
+    source_exists: bool,
+    /// A non-404 failure reading the recorded external
+    /// devel package's meta or obsinfo, captured for the
+    /// Factory guard's advice: branching Factory refuses
+    /// either way, but a failed lookup must not read as a
+    /// confirmed non-SCM devel. Other shapes propagate the
+    /// failure from the resolution instead.
+    devel_scmsync_lookup_error: Option<GeectlError>,
 }
 
 /// Disable a package-meta flag element (`build`/`publish`)
@@ -1098,25 +1116,39 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// The scmsync-managed source a branch of `package` in `project`
-    /// would resolve to, if it is one: the source package itself, or
-    /// its devel package when one is registered and
-    /// `no_devel_project` is false. The scmsync URL is the resolved
-    /// source meta's `<scmsync>` text, or its `_scmsync.obsinfo`
-    /// `url` + `revision` when the meta carries none — Factory
-    /// packages carry no `<scmsync>` in meta; a blank value counts
-    /// as none. Both metas are read authenticated: a package that
-    /// exists but is hidden from the public read is still refused
-    /// here, where a public read would have answered NotFound and
-    /// let the branch freeze a snapshot. None when neither the meta
-    /// nor the `_scmsync.obsinfo` carries one, and None when an
+    /// Resolve the source a branch of `package` in `project`
+    /// would link, once: the recorded devel package when one
+    /// is registered and `no_devel_project` is false, else
+    /// the named package itself. The Factory guard and the
+    /// live branch judge this same resolution, so a route
+    /// the guard would refuse can never be observed by a
+    /// second, independent meta read and still POST to
+    /// Factory, and no meta or obsinfo GET repeats.
+    ///
+    /// The scmsync URL is the resolved source meta's
+    /// `<scmsync>` text, or its `_scmsync.obsinfo` `url` +
+    /// `revision` when the meta carries none — Factory
+    /// packages carry no `<scmsync>` in meta; a blank value
+    /// counts as none. Both metas are read authenticated: a
+    /// package that exists but is hidden from the public
+    /// read is still refused here, where a public read would
+    /// have answered NotFound and let the branch freeze a
+    /// snapshot. No scmsync source when neither the meta nor
+    /// the `_scmsync.obsinfo` carries one, and none when an
     /// authenticated read answers 404 — a genuinely missing
-    /// source is not refused here; the branch POST produces the
-    /// authoritative error. A 410 is gone for good, not missing,
-    /// and propagates like any other meta-read error.
-    /// A project-level scmsync with no per-package `<scmsync>` marker
-    /// is deliberately not detected: only the resolved source's own
-    /// meta or its `_scmsync.obsinfo` decides.
+    /// source is not refused here; the branch POST produces
+    /// the authoritative error. A 410 is gone for good, not
+    /// missing, and propagates like any other meta-read
+    /// error. A project-level scmsync with no per-package
+    /// `<scmsync>` marker is deliberately not detected: only
+    /// the resolved source's own meta or its
+    /// `_scmsync.obsinfo` decides.
+    ///
+    /// A missing Factory package can still carry a
+    /// devel-packages index entry naming its devel: the
+    /// index is consulted on a meta 404 too, so a dropped
+    /// package steers like a present one. No meta and no
+    /// index entry is the new-package shape.
     ///
     /// The resolution also carries every source the branch
     /// link may legitimately name — the package itself, the
@@ -1125,7 +1157,7 @@ impl<'a> ObsClient<'a> {
     /// devel package's meta lives in when it is inherited —
     /// for verifying a landed branch target's linkinfo after
     /// a 5xx.
-    fn scmsync_managed_branch_source(
+    fn resolve_branch_source(
         &self,
         project: &str,
         package: &str,
@@ -1136,66 +1168,260 @@ impl<'a> ObsClient<'a> {
         // good, and reading it as absent would let the branch
         // proceed past the scmsync guard on a dead source.
         let meta = match self.package_meta(project, package) {
-            Ok(meta) => meta,
-            Err(err) if err.status() == Some(404) => {
+            Ok(meta) => Some(meta),
+            Err(err) if err.status() == Some(404) => None,
+            Err(err) => return Err(err),
+        };
+        let Some(meta) = meta else {
+            // Missing source. Only Factory consults the index
+            // here (and only without the override): a recorded
+            // devel still steers the guard, and its scmsync
+            // state decides the advice.
+            if project != FACTORY_PROJECT || no_devel_project {
                 return Ok(BranchSourceResolution {
                     scmsync_source: None,
                     expected_sources,
+                    recorded_devel: None,
+                    source_exists: false,
+                    devel_scmsync_lookup_error: None,
                 });
             }
-            Err(err) => return Err(err),
+            let recorded_devel = self.devel_packages_lookup(package)?;
+            let Some((devel_project, devel_package)) = &recorded_devel else {
+                return Ok(BranchSourceResolution {
+                    scmsync_source: None,
+                    expected_sources,
+                    recorded_devel: None,
+                    source_exists: false,
+                    devel_scmsync_lookup_error: None,
+                });
+            };
+            if !expected_sources.contains(&(devel_project.clone(), devel_package.clone())) {
+                expected_sources.push((devel_project.clone(), devel_package.clone()));
+            }
+            // A recorded devel naming the missing package
+            // itself needs no second meta read: the 404
+            // above already answered it.
+            let (scmsync_source, devel_scmsync_lookup_error) =
+                if devel_project == project && devel_package == package {
+                    (None, None)
+                } else {
+                    self.devel_scmsync_source(devel_project, devel_package, &mut expected_sources)?
+                };
+            return Ok(BranchSourceResolution {
+                scmsync_source,
+                expected_sources,
+                recorded_devel,
+                source_exists: false,
+                devel_scmsync_lookup_error,
+            });
         };
         if meta.project != project || meta.name != package {
             expected_sources.push((meta.project.clone(), meta.name.clone()));
         }
-        if !no_devel_project
-            && let Some(devel) = &meta.devel
+        // The recorded devel: the meta's `<devel>`, or, for a
+        // Factory package whose meta records none, the
+        // devel-packages index. A failed index read propagates:
+        // the route is unknown, never silently the named source.
+        let recorded_devel = if no_devel_project {
+            None
+        } else {
+            self.recorded_devel(project, package, meta.devel.as_ref())?
+        };
+        if let Some(devel) = &recorded_devel
             && !expected_sources.contains(devel)
         {
             expected_sources.push(devel.clone());
         }
-        let (source_project, source_package) = match (&meta.devel, no_devel_project) {
-            (Some((devel_project, devel_package)), false) => {
-                (devel_project.clone(), devel_package.clone())
-            }
-            _ => (project.to_string(), package.to_string()),
+        let (source_project, source_package) = match &recorded_devel {
+            Some((devel_project, devel_package)) => (devel_project.clone(), devel_package.clone()),
+            None => (project.to_string(), package.to_string()),
         };
-        let scmsync = if source_project == project && source_package == package {
-            self.package_scmsync(meta.scmsync, &source_project, &source_package)?
+        let (scmsync_source, devel_scmsync_lookup_error) = if source_project == project
+            && source_package == package
+        {
+            let scmsync = self.package_scmsync(meta.scmsync, &source_project, &source_package)?;
+            let source = scmsync
+                .filter(|url| !url.trim().is_empty())
+                .map(|url| (source_project, source_package, url));
+            (source, None)
+        } else if project == FACTORY_PROJECT && source_project != FACTORY_PROJECT {
+            // The guard refuses Factory either way; capture
+            // a lookup failure for its advice instead of
+            // masking it as a confirmed non-SCM devel.
+            self.devel_scmsync_source(&source_project, &source_package, &mut expected_sources)?
         } else {
-            match self.package_meta(&source_project, &source_package) {
-                Ok(devel_meta) => {
-                    // The devel package may itself be inherited
-                    // through a project link: its meta then
-                    // names the owning project, and a landed
-                    // branch's linkinfo names that pair, not
-                    // the registered devel pair — both are
-                    // legitimate original sources.
-                    let resolved = (devel_meta.project.clone(), devel_meta.name.clone());
-                    if !expected_sources.contains(&resolved) {
-                        expected_sources.push(resolved);
-                    }
-                    self.package_scmsync(devel_meta.scmsync, &source_project, &source_package)?
-                }
-                Err(err) if err.status() == Some(404) => {
-                    return Ok(BranchSourceResolution {
-                        scmsync_source: None,
-                        expected_sources,
-                    });
-                }
-                Err(err) => return Err(err),
+            // The devel package is the branch source: its
+            // meta and obsinfo reads propagate, like the
+            // named source's.
+            let (source, lookup_error) =
+                self.devel_scmsync_source(&source_project, &source_package, &mut expected_sources)?;
+            if let Some(err) = lookup_error {
+                return Err(err);
             }
+            (source, None)
         };
-        match scmsync {
-            Some(url) if !url.trim().is_empty() => Ok(BranchSourceResolution {
-                scmsync_source: Some((source_project, source_package, url)),
-                expected_sources,
-            }),
-            _ => Ok(BranchSourceResolution {
-                scmsync_source: None,
-                expected_sources,
-            }),
+        Ok(BranchSourceResolution {
+            scmsync_source,
+            expected_sources,
+            recorded_devel,
+            source_exists: true,
+            devel_scmsync_lookup_error,
+        })
+    }
+
+    /// The scmsync source of a recorded devel package, read
+    /// once: its meta, then its obsinfo when the meta
+    /// carries no `<scmsync>`. A missing devel package
+    /// (404) is no scmsync source and no lookup error — the
+    /// missing-package fallback. Any other failure (403,
+    /// 5xx, a malformed obsinfo) returns as the lookup
+    /// error beside no source, for the caller to propagate
+    /// or surface in its refusal. The devel package may
+    /// itself be inherited through a project link: its meta
+    /// then names the owning project, and a landed branch's
+    /// linkinfo names that pair, not the registered devel
+    /// pair — both join `expected_sources`.
+    fn devel_scmsync_source(
+        &self,
+        devel_project: &str,
+        devel_package: &str,
+        expected_sources: &mut Vec<(String, String)>,
+    ) -> Result<DevelScmsyncLookup, GeectlError> {
+        let devel_meta = match self.package_meta(devel_project, devel_package) {
+            Ok(meta) => meta,
+            Err(err) if err.status() == Some(404) => return Ok((None, None)),
+            Err(err) => return Ok((None, Some(err))),
+        };
+        let resolved = (devel_meta.project.clone(), devel_meta.name.clone());
+        if !expected_sources.contains(&resolved) {
+            expected_sources.push(resolved);
         }
+        match self.package_scmsync(devel_meta.scmsync, devel_project, devel_package) {
+            Ok(scmsync) => Ok((
+                scmsync
+                    .filter(|url| !url.trim().is_empty())
+                    .map(|url| (devel_project.to_string(), devel_package.to_string(), url)),
+                None,
+            )),
+            Err(err) => Ok((None, Some(err))),
+        }
+    }
+
+    /// The refusal for branching a scmsync-managed Factory
+    /// package directly: its sources live in git, so the route
+    /// is a fork plus a scmsync branch package, never a plain
+    /// OBS branch freezing a snapshot.
+    fn scmsync_factory_refusal(project: &str, package: &str, url: &str) -> GeectlError {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to branch {project}/{package} directly: it is scmsync-managed (syncs from {}); branch the git repository instead: fork it with gitea repo-fork and create the branch package from the fork with remote create-package --scmsync <fork-url>#<branch>",
+                crate::url::sanitize_url_for_error(url),
+            ),
+        )
+    }
+
+    /// Refuse branching `openSUSE:Factory` directly, judged
+    /// on the one resolution the live branch also uses: the
+    /// branch belongs on the devel package, and a Factory
+    /// branch links the wrong source. The recorded devel is
+    /// the Factory meta's `<devel>` or the devel-packages
+    /// index entry; a failed lookup propagates, so an unknown
+    /// route never branches Factory silently. An existing
+    /// Factory package with no recorded devel also refuses:
+    /// the registration may simply be missing or broken, so
+    /// forcing Factory is an explicit decision, never the
+    /// silent default. `--no-devel-project` is that explicit
+    /// override, but a scmsync-managed Factory source still
+    /// refuses, override or not. A package that does not
+    /// exist in Factory yet and carries no index entry
+    /// proceeds, which is the `--new-package` shape, as does
+    /// a recorded devel of Factory itself (unless that
+    /// source is scmsync-managed). A scmsync-managed devel
+    /// steers to the git route instead of an OBS branch of
+    /// the devel project; a failed devel scmsync lookup
+    /// refuses with the SCM route unverified, never as a
+    /// confirmed non-SCM package. Runs before the dry-run
+    /// plan, so a plan never promises a refused branch.
+    fn refuse_factory_direct_branch(
+        project: &str,
+        package: &str,
+        options: &BranchOptions,
+        resolution: &BranchSourceResolution,
+    ) -> Result<(), GeectlError> {
+        if project != FACTORY_PROJECT {
+            return Ok(());
+        }
+        if options.no_devel_project {
+            // The override forces the Factory source without
+            // consulting the index, but a scmsync-managed
+            // Factory package still cannot be branched.
+            if let Some((_, _, url)) = &resolution.scmsync_source {
+                return Err(Self::scmsync_factory_refusal(project, package, url));
+            }
+            return Ok(());
+        }
+        let Some((devel_project, devel_package)) = &resolution.recorded_devel else {
+            // No recorded devel. A package that does not exist
+            // in Factory yet is the new-package shape and
+            // proceeds; an existing one refuses, and a
+            // scmsync-managed one steers to git first.
+            if !resolution.source_exists {
+                return Ok(());
+            }
+            if let Some((_, _, url)) = &resolution.scmsync_source {
+                return Err(Self::scmsync_factory_refusal(project, package, url));
+            }
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to branch {project}/{package} directly: it has no recorded devel project (neither its package meta nor the devel-packages index records one); check the devel registration, or pass --no-devel-project to force the Factory source"
+                ),
+            ));
+        };
+        if devel_project == FACTORY_PROJECT {
+            // Factory is the recorded route, but a
+            // scmsync-managed source still cannot be branched.
+            // Name the requested package and the resolved
+            // devel source, which may carry a different name.
+            if let Some((_, _, url)) = &resolution.scmsync_source {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to branch {project}/{package} directly: its recorded devel source {devel_project}/{devel_package} is scmsync-managed (syncs from {}); branch the git repository instead: fork it with gitea repo-fork and create the branch package from the fork with remote create-package --scmsync <fork-url>#<branch>",
+                        crate::url::sanitize_url_for_error(url),
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        if let Some((_, _, url)) = &resolution.scmsync_source {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to branch {project}/{package} directly: its devel package {devel_project}/{devel_package} is scmsync-managed (syncs from {}); branch the git repository instead with branch create --project {devel_project} --package {devel_package}, or pass --no-devel-project to force the Factory source",
+                    crate::url::sanitize_url_for_error(url),
+                ),
+            ));
+        }
+        if let Some(err) = &resolution.devel_scmsync_lookup_error {
+            // The devel meta or obsinfo read failed (not a
+            // 404): keep refusing Factory, but the SCM route
+            // is unverified, not confirmed non-SCM.
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to branch {project}/{package} directly: its devel package is {devel_project}/{devel_package}, but the SCM route could not be verified (devel lookup failed: {err}); branch that instead (--project {devel_project} --package {devel_package}), or pass --no-devel-project to force the Factory source"
+                ),
+            ));
+        }
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to branch {project}/{package} directly: its devel package is {devel_project}/{devel_package}; branch that instead (--project {devel_project} --package {devel_package}), or pass --no-devel-project to force the Factory source"
+            ),
+        ))
     }
 
     /// Branch package `package` in project `project` on OBS (`POST
@@ -1237,7 +1463,11 @@ impl<'a> ObsClient<'a> {
     /// error. A plain branch of a non-SCM source is one meta GET,
     /// one obsinfo GET, one branch-target probe GET, and one POST;
     /// a devel branch adds the devel source's meta read (and its
-    /// obsinfo read when its meta carries no scmsync).
+    /// obsinfo read when its meta carries no scmsync). The
+    /// Factory guard reads the same resolution, so a Factory
+    /// branch — override included — adds no second meta or
+    /// obsinfo GET; a Factory package whose meta records no
+    /// devel adds the one devel-packages index GET.
     ///
     /// A server 5xx (or an ambiguous may-have-applied error)
     /// from the branch POST retries for a bounded 30 s when
@@ -1272,6 +1502,13 @@ impl<'a> ObsClient<'a> {
     /// Success is the server's `<status code="ok"/>` carrying the
     /// branch target as `<data>` elements; any other body is a server
     /// error, never success.
+    /// Branching `openSUSE:Factory` directly is refused when
+    /// the package has a recorded devel project (meta or
+    /// devel-packages index) and when an existing package has
+    /// no recorded devel at all, in dry-run and live, unless
+    /// `no_devel_project` forces the Factory source; see
+    /// [`Self::refuse_factory_direct_branch`].
+    ///
     /// `bypass` bypasses the opt-in devel-project write guard
     /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
     /// guard refuses branching into the package's devel project
@@ -1352,6 +1589,18 @@ impl<'a> ObsClient<'a> {
                 bypass,
             )?;
         }
+        // The Factory guard judges the same single resolution
+        // the live branch uses, before the dry-run plan. Other
+        // projects resolve after the plan, as before: a dry
+        // run there reads no source meta.
+        let factory_resolution = if project == FACTORY_PROJECT {
+            let resolution =
+                self.resolve_branch_source(project, package, options.no_devel_project)?;
+            Self::refuse_factory_direct_branch(project, package, options, &resolution)?;
+            Some(resolution)
+        } else {
+            None
+        };
         // The dry-run guard: in dry-run the branch is recorded in the
         // plan and nothing is branched — The target is named when it is
         // known: the explicit target, or the server default when the
@@ -1415,7 +1664,11 @@ impl<'a> ObsClient<'a> {
         let BranchSourceResolution {
             scmsync_source,
             expected_sources,
-        } = self.scmsync_managed_branch_source(project, package, options.no_devel_project)?;
+            ..
+        } = match factory_resolution {
+            Some(resolution) => resolution,
+            None => self.resolve_branch_source(project, package, options.no_devel_project)?,
+        };
         if let Some((source_project, source_package, scmsync)) = scmsync_source {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -6482,6 +6735,859 @@ mod tests {
         );
         assert!(http.post_calls().is_empty());
     }
+
+    #[test]
+    fn branch_package_factory_source_refuses_when_devel_recorded() {
+        // cardsy/abbaye shape: the Factory meta records no devel,
+        // only pkgs/_meta/devel_packages maps the package to
+        // games. actkbd shape: the Factory meta records utilities.
+        // Either way branching Factory directly is refused, in
+        // dry-run and live, naming the devel route and the
+        // explicit override.
+        for (package, devel, meta_devel) in [
+            ("cardsy", "games", None),
+            ("abbaye", "games", None),
+            ("actkbd", "utilities", Some("utilities")),
+        ] {
+            for dry in [true, false] {
+                let meta = match meta_devel {
+                    Some(project) => format!(
+                        "<package name=\"{package}\" project=\"openSUSE:Factory\"><devel project=\"{project}\" package=\"{package}\"/></package>"
+                    ),
+                    None => format!(
+                        "<package name=\"{package}\" project=\"openSUSE:Factory\"></package>"
+                    ),
+                };
+                let devel_meta =
+                    format!("<package name=\"{package}\" project=\"{devel}\"></package>");
+                let mut http = FakeHttp::new()
+                    .with_get(
+                        &format!(
+                            "https://api.opensuse.org/source/openSUSE:Factory/{package}/_meta"
+                        ),
+                        &meta,
+                    )
+                    .with_get(
+                        &format!("https://api.opensuse.org/source/{devel}/{package}/_meta"),
+                        &devel_meta,
+                    )
+                    .with_get_error(
+                        &format!(
+                            "https://api.opensuse.org/source/{devel}/{package}/_scmsync.obsinfo"
+                        ),
+                        ErrorKind::NotFound,
+                    );
+                if meta_devel.is_none() {
+                    http = http.with_get(
+                        crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                        &format!("{package} {devel}\n"),
+                    );
+                }
+                let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+                let err = client
+                    .branch_package(
+                        "openSUSE:Factory",
+                        package,
+                        &BranchOptions::default(),
+                        &DryRun::new(dry),
+                        DevelGuardBypass::Enforce,
+                    )
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput, "{package} dry={dry}");
+                assert!(
+                    err.to_string().contains(&format!("{devel}/{package}")),
+                    "refusal names the devel route: {err}"
+                );
+                assert!(
+                    err.to_string().contains("--no-devel-project"),
+                    "refusal names the override: {err}"
+                );
+                assert!(http.post_calls().is_empty(), "{package} dry={dry}");
+            }
+        }
+    }
+
+    #[test]
+    fn branch_package_factory_source_with_override_branches_factory() {
+        // The explicit override forces the Factory source even
+        // when the index records a devel project.
+        let meta = "<package name=\"cardsy\" project=\"openSUSE:Factory\"></package>";
+        let body = "<status code=\"ok\"><summary>Ok</summary>\
+            <data name=\"target_project\">home:scarabeus_iv:branches:openSUSE:Factory</data>\
+            <data name=\"target_package\">cardsy</data>\
+            <data name=\"project\">openSUSE:Factory</data>\
+            <data name=\"package\">cardsy</data></status>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/cardsy/_meta",
+                meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/cardsy/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/openSUSE:Factory/cardsy?cmd=branch&ignoredevel=1",
+                body,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = BranchOptions {
+            no_devel_project: true,
+            ..BranchOptions::default()
+        };
+        let result = client
+            .branch_package(
+                "openSUSE:Factory",
+                "cardsy",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert!(result.is_some());
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn branch_package_factory_source_without_devel_refuses() {
+        // Existing Factory package, no devel in the meta and a
+        // one-field or absent index entry: no devel is recorded,
+        // so branching Factory directly refuses in dry-run and
+        // live, naming the explicit override. A pool repo
+        // existing changes nothing; only the override forces it.
+        for index in ["foo\n", "other games\n"] {
+            for dry in [true, false] {
+                let meta = "<package name=\"foo\" project=\"openSUSE:Factory\"></package>";
+                let http = FakeHttp::new()
+                    .with_get(
+                        "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                        meta,
+                    )
+                    .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, index)
+                    .with_get_error(
+                        "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo",
+                        ErrorKind::NotFound,
+                    );
+                let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+                let err = client
+                    .branch_package(
+                        "openSUSE:Factory",
+                        "foo",
+                        &BranchOptions::default(),
+                        &DryRun::new(dry),
+                        DevelGuardBypass::Enforce,
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::InvalidInput,
+                    "index={index:?} dry={dry}"
+                );
+                assert!(
+                    err.to_string().contains("no recorded devel"),
+                    "refusal names the missing registration: {err}"
+                );
+                assert!(
+                    err.to_string().contains("--no-devel-project"),
+                    "refusal names the override: {err}"
+                );
+                assert!(http.post_calls().is_empty(), "index={index:?} dry={dry}");
+            }
+        }
+    }
+
+    #[test]
+    fn branch_package_factory_source_without_devel_override_branches() {
+        // The explicit override forces the Factory source for an
+        // existing package with no recorded devel, sending
+        // ignoredevel=1.
+        let meta = "<package name=\"foo\" project=\"openSUSE:Factory\"></package>";
+        let body = "<status code=\"ok\"><summary>Ok</summary>\
+            <data name=\"target_project\">home:scarabeus_iv:branches:openSUSE:Factory</data>\
+            <data name=\"target_package\">foo</data>\
+            <data name=\"project\">openSUSE:Factory</data>\
+            <data name=\"package\">foo</data></status>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                meta,
+            )
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "foo\n")
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=branch&ignoredevel=1",
+                body,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = BranchOptions {
+            no_devel_project: true,
+            ..BranchOptions::default()
+        };
+        let result = client
+            .branch_package(
+                "openSUSE:Factory",
+                "foo",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert!(result.is_some());
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn branch_package_factory_without_devel_scmsync_steers_to_git_dry_run() {
+        // No recorded devel, but the Factory package itself is
+        // scmsync-managed, via obsinfo or meta: the dry run
+        // refuses and steers to git like the live guard, with
+        // and without the override. A malformed obsinfo fails
+        // closed in dry-run too.
+        let url = "https://src.opensuse.org/pool/foo#main";
+        for (meta, obsinfo) in [
+            (
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
+                Some(
+                    "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/pool/foo\nrevision: main\n",
+                ),
+            ),
+            (
+                format!(
+                    "<package name=\"foo\" project=\"openSUSE:Factory\"><scmsync>{url}</scmsync></package>"
+                ),
+                None,
+            ),
+        ] {
+            for no_devel_project in [false, true] {
+                let mut http = FakeHttp::new()
+                    .with_get(
+                        "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                        &meta,
+                    )
+                    .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "foo\n");
+                if let Some(body) = obsinfo {
+                    http = http.with_get(
+                        "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo",
+                        body,
+                    );
+                }
+                let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+                let options = BranchOptions {
+                    no_devel_project,
+                    ..BranchOptions::default()
+                };
+                let err = client
+                    .branch_package(
+                        "openSUSE:Factory",
+                        "foo",
+                        &options,
+                        &DryRun::new(true),
+                        DevelGuardBypass::Enforce,
+                    )
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+                assert!(err.to_string().contains(url), "{err}");
+                assert!(err.to_string().contains("git"), "{err}");
+                assert!(http.post_calls().is_empty());
+            }
+        }
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "foo\n")
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo",
+                "mtime: 1774534342\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .branch_package(
+                "openSUSE:Factory",
+                "foo",
+                &BranchOptions::default(),
+                &DryRun::new(true),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("without a usable url and revision"),
+            "{err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_factory_source_lookup_failure_fails_closed() {
+        // The meta records no devel and the index cannot be read:
+        // the route is unknown, never silently Factory.
+        let meta = "<package name=\"cardsy\" project=\"openSUSE:Factory\"></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/cardsy/_meta",
+            meta,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .branch_package(
+                "openSUSE:Factory",
+                "cardsy",
+                &BranchOptions::default(),
+                &DryRun::new(true),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_factory_source_scmsync_devel_steers_to_git() {
+        // The index records the devel and the devel package is
+        // scmsync-managed: the refusal names the git route, not
+        // an OBS branch of the devel project.
+        let scmsync = "https://src.opensuse.org/games/cardsy#main";
+        let meta = "<package name=\"cardsy\" project=\"openSUSE:Factory\"></package>";
+        let devel_meta = format!(
+            "<package name=\"cardsy\" project=\"games\"><scmsync>{scmsync}</scmsync></package>"
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/cardsy/_meta",
+                meta,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "cardsy games\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/games/cardsy/_meta",
+                &devel_meta,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .branch_package(
+                "openSUSE:Factory",
+                "cardsy",
+                &BranchOptions::default(),
+                &DryRun::new(true),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("games/cardsy"), "{err}");
+        assert!(err.to_string().contains(scmsync), "{err}");
+        assert!(err.to_string().contains("branch create"), "{err}");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_devel_source_passes() {
+        // Branching the devel project itself is the route.
+        let meta = "<package name=\"cardsy\" project=\"games\"></package>";
+        let body = "<status code=\"ok\"><summary>Ok</summary>\
+            <data name=\"target_project\">home:scarabeus_iv:branches:games</data>\
+            <data name=\"target_package\">cardsy</data>\
+            <data name=\"project\">games</data>\
+            <data name=\"package\">cardsy</data></status>";
+        let http = FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/games/cardsy/_meta", meta)
+            .with_get_error(
+                "https://api.opensuse.org/source/games/cardsy/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/games/cardsy?cmd=branch",
+                body,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let result = client
+            .branch_package(
+                "games",
+                "cardsy",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert!(result.is_some());
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn branch_package_factory_guard_edge_shapes() {
+        // --new-package on an existing Factory package and
+        // --maintenance do not exempt the guard; a dropped
+        // package (meta 404, index entry present) steers too;
+        // a missing devel package (404) still refuses
+        // generically, naming the devel route.
+        for options in [
+            BranchOptions {
+                new_package: true,
+                ..BranchOptions::default()
+            },
+            BranchOptions {
+                maintenance: true,
+                ..BranchOptions::default()
+            },
+        ] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/cardsy/_meta",
+                    "<package name=\"cardsy\" project=\"openSUSE:Factory\"></package>",
+                )
+                .with_get(
+                    crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                    "cardsy games\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/games/cardsy/_meta",
+                    "<package name=\"cardsy\" project=\"games\"></package>",
+                )
+                .with_get_error(
+                    "https://api.opensuse.org/source/games/cardsy/_scmsync.obsinfo",
+                    ErrorKind::NotFound,
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .branch_package(
+                    "openSUSE:Factory",
+                    "cardsy",
+                    &options,
+                    &DryRun::new(true),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("games/cardsy"), "{err}");
+            assert!(http.post_calls().is_empty());
+        }
+        // Dropped package: meta 404, index still maps it.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/openSUSE:Factory/cardsy/_meta",
+                ErrorKind::NotFound,
+                404,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "cardsy games\n",
+            )
+            .with_get_error_status(
+                "https://api.opensuse.org/source/games/cardsy/_meta",
+                ErrorKind::NotFound,
+                404,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .branch_package(
+                "openSUSE:Factory",
+                "cardsy",
+                &BranchOptions::default(),
+                &DryRun::new(true),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("games/cardsy"), "{err}");
+        assert!(err.to_string().contains("--no-devel-project"), "{err}");
+    }
+
+    #[test]
+    fn branch_package_factory_missing_without_index_plans() {
+        // The new-package shape: no Factory meta, no index
+        // entry, so no recorded devel and the dry run plans.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                ErrorKind::NotFound,
+                404,
+            )
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "foo\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let result = client
+            .branch_package(
+                "openSUSE:Factory",
+                "foo",
+                &BranchOptions {
+                    new_package: true,
+                    ..BranchOptions::default()
+                },
+                &DryRun::new(true),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert!(result.is_none());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_factory_missing_index_devel_is_itself_single_meta_get() {
+        // Missing Factory/foo whose index entry names
+        // Factory/foo itself: the meta 404 already answered
+        // the devel read, so no second _meta GET repeats.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                ErrorKind::NotFound,
+                404,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo openSUSE:Factory\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let result = client
+            .branch_package(
+                "openSUSE:Factory",
+                "foo",
+                &BranchOptions::default(),
+                &DryRun::new(true),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert!(result.is_none());
+        let meta_gets = http
+            .get_calls()
+            .iter()
+            .filter(|url| url.0.ends_with("/_meta"))
+            .count();
+        assert_eq!(meta_gets, 1, "one meta GET: {:?}", http.get_calls());
+    }
+
+    #[test]
+    fn branch_package_factory_devel_is_factory_passes() {
+        // The recorded devel is Factory itself: Factory is the
+        // route.
+        let meta = "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"openSUSE:Factory\" package=\"foo\"/></package>";
+        let body = "<status code=\"ok\"><summary>Ok</summary>\
+            <data name=\"target_project\">home:scarabeus_iv:branches:openSUSE:Factory</data>\
+            <data name=\"target_package\">foo</data>\
+            <data name=\"project\">openSUSE:Factory</data>\
+            <data name=\"package\">foo</data></status>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=branch",
+                body,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let result = client
+            .branch_package(
+                "openSUSE:Factory",
+                "foo",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert!(result.is_some());
+    }
+
+    #[test]
+    fn branch_package_factory_devel_is_factory_scmsync_refuses_dry_run() {
+        // Recorded devel is Factory itself, but the package is
+        // scmsync-managed: dry-run refuses and steers to git
+        // like the live downstream guard.
+        let meta = "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"openSUSE:Factory\" package=\"foo\"/></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                meta,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/pool/foo\nrevision: main\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .branch_package(
+                "openSUSE:Factory",
+                "foo",
+                &BranchOptions::default(),
+                &DryRun::new(true),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("scmsync-managed"), "{err}");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_factory_devel_is_factory_renamed_scmsync_refuses_dry_run() {
+        // Recorded devel is Factory under a different package
+        // name: the live guard resolves the source to that
+        // package, so the dry run checks its scmsync state,
+        // not the named package's.
+        let meta = "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"openSUSE:Factory\" package=\"bar\"/></package>";
+        let bar_meta = "<package name=\"bar\" project=\"openSUSE:Factory\"></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                meta,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                bar_meta,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/pool/bar\nrevision: main\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .branch_package(
+                "openSUSE:Factory",
+                "foo",
+                &BranchOptions::default(),
+                &DryRun::new(true),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("scmsync-managed"), "{err}");
+        // The refusal names the requested package and
+        // identifies bar as the resolved devel source.
+        assert!(
+            err.to_string()
+                .contains("refusing to branch openSUSE:Factory/foo directly"),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("devel source openSUSE:Factory/bar"),
+            "{err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_factory_guard_and_live_share_one_resolution() {
+        // The guard and the live branch judge one resolution:
+        // a meta that changes between reads (Factory devel
+        // first, external devel second) is read exactly once,
+        // so the live POST can never observe a devel route
+        // the guard did not judge. The override path likewise
+        // reads the meta and obsinfo once each.
+        let meta_factory_devel = "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"openSUSE:Factory\" package=\"foo\"/></package>";
+        let meta_external_devel = "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"games\" package=\"foo\"/></package>";
+        let body = "<status code=\"ok\"><summary>Ok</summary>\
+            <data name=\"target_project\">home:scarabeus_iv:branches:openSUSE:Factory</data>\
+            <data name=\"target_package\">foo</data>\
+            <data name=\"project\">openSUSE:Factory</data>\
+            <data name=\"package\">foo</data></status>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                &[meta_factory_devel, meta_external_devel],
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=branch",
+                body,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let result = client
+            .branch_package(
+                "openSUSE:Factory",
+                "foo",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert!(result.is_some());
+        assert_eq!(http.post_calls().len(), 1);
+        let meta_gets = http
+            .get_calls()
+            .iter()
+            .filter(|(url, _)| url.ends_with("/openSUSE:Factory/foo/_meta"))
+            .count();
+        assert_eq!(meta_gets, 1, "one meta GET: {:?}", http.get_calls());
+
+        let options = BranchOptions {
+            no_devel_project: true,
+            ..BranchOptions::default()
+        };
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                meta_external_devel,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=branch&ignoredevel=1",
+                body,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let result = client
+            .branch_package(
+                "openSUSE:Factory",
+                "foo",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert!(result.is_some());
+        let meta_gets = http
+            .get_calls()
+            .iter()
+            .filter(|(url, _)| url.ends_with("/_meta"))
+            .count();
+        assert_eq!(meta_gets, 1, "one meta GET: {:?}", http.get_calls());
+        let obsinfo_gets = http
+            .whole_file_get_calls()
+            .iter()
+            .filter(|(url, _)| url.ends_with("/_scmsync.obsinfo"))
+            .count();
+        assert_eq!(
+            obsinfo_gets,
+            1,
+            "one obsinfo GET: {:?}",
+            http.whole_file_get_calls()
+        );
+    }
+
+    #[test]
+    fn branch_package_factory_devel_lookup_failure_surfaces_unverified() {
+        // A 403 on the devel meta or a malformed devel
+        // obsinfo keeps refusing Factory, but the advice says
+        // the SCM route could not be verified instead of
+        // reading as a confirmed non-SCM devel. A missing
+        // devel package (404) keeps the generic advice.
+        let meta = "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"games\" package=\"foo\"/></package>";
+        for (tag, http, unverified) in [
+            (
+                "devel-meta-403",
+                FakeHttp::new()
+                    .with_get(
+                        "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                        meta,
+                    )
+                    .with_get_error_status(
+                        "https://api.opensuse.org/source/games/foo/_meta",
+                        ErrorKind::AuthFailed,
+                        403,
+                    ),
+                true,
+            ),
+            (
+                "devel-obsinfo-malformed",
+                FakeHttp::new()
+                    .with_get(
+                        "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                        meta,
+                    )
+                    .with_get(
+                        "https://api.opensuse.org/source/games/foo/_meta",
+                        "<package name=\"foo\" project=\"games\"></package>",
+                    )
+                    .with_get(
+                        "https://api.opensuse.org/source/games/foo/_scmsync.obsinfo",
+                        "not an obsinfo record\n",
+                    ),
+                true,
+            ),
+            (
+                "devel-missing",
+                FakeHttp::new()
+                    .with_get(
+                        "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                        meta,
+                    )
+                    .with_get_error(
+                        "https://api.opensuse.org/source/games/foo/_meta",
+                        ErrorKind::NotFound,
+                    ),
+                false,
+            ),
+        ] {
+            for dry in [true, false] {
+                let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+                let err = client
+                    .branch_package(
+                        "openSUSE:Factory",
+                        "foo",
+                        &BranchOptions::default(),
+                        &DryRun::new(dry),
+                        DevelGuardBypass::Enforce,
+                    )
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput, "{tag} dry={dry}");
+                assert!(
+                    err.to_string().contains("games/foo"),
+                    "{tag} dry={dry}: {err}"
+                );
+                assert!(
+                    err.to_string().contains("--no-devel-project"),
+                    "{tag} dry={dry}: {err}"
+                );
+                assert_eq!(
+                    err.to_string().contains("could not be verified"),
+                    unverified,
+                    "{tag} dry={dry}: {err}"
+                );
+                assert!(http.post_calls().is_empty(), "{tag} dry={dry}");
+            }
+        }
+    }
+
+    #[test]
+    fn branch_package_factory_scmsync_devel_via_obsinfo_steers_to_git() {
+        // The devel meta carries no <scmsync>; its obsinfo does.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/cardsy/_meta",
+                "<package name=\"cardsy\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "cardsy games\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/games/cardsy/_meta",
+                "<package name=\"cardsy\" project=\"games\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/games/cardsy/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/games/cardsy\nrevision: main\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .branch_package(
+                "openSUSE:Factory",
+                "cardsy",
+                &BranchOptions::default(),
+                &DryRun::new(true),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("branch create"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("https://src.opensuse.org/games/cardsy#main"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn branch_package_no_devel_project_branches_scmsync_devel_source() {
         // `no_devel_project` skips the devel follow: the source itself

@@ -22603,11 +22603,12 @@ fn update_continue_dry_run_plans_nothing_without_a_rebase() {
 /// no credentials it fails closed (51) instead of planning, and
 /// with valid credentials the dry run plans (or reaches the leaf's
 /// own failure) and the live run reaches the operation (which
-/// fails on the dead URL with them) — except the `meta` and
-/// `service` rows, whose dry runs read after the gate: the meta
-/// merge reads the current meta (the dead URL with credentials)
-/// and the trigger reads the `_service` file (the dead URL in
-/// both states). A malformed credential value (a NUL byte in the
+/// fails on the dead URL with them) — except the `meta`,
+/// `service` and `branch` rows, whose dry runs read after the
+/// gate: the meta merge reads the current meta (the dead URL
+/// with credentials), the trigger reads the `_service` file
+/// (the dead URL in both states), and branching Factory reads
+/// the recorded devel project before planning. A malformed credential value (a NUL byte in the
 /// password) cannot cross execve, so that state is not covered here.
 #[test]
 fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
@@ -22806,7 +22807,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
                 "vim",
             ],
             dry_absent: Expected::OperationMissingCredentials,
-            dry_valid: Expected::Plan,
+            dry_valid: Expected::NetworkError,
             live_absent: Expected::OperationMissingCredentials,
             live_valid: Expected::NetworkError,
             resolves_obs: true,

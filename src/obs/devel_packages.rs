@@ -245,6 +245,39 @@ impl<'a> ObsClient<'a> {
             .map(|project| (project.clone(), package.to_string())))
     }
 
+    /// The recorded devel pair for a package whose meta the
+    /// caller already read: the meta's `<devel>` when present,
+    /// else, for a Factory package, the devel-packages index
+    /// entry. A failed index read propagates: the route is
+    /// unknown, never silently no devel. Branch source
+    /// resolution shares this precedence so the OBS and git
+    /// branch paths cannot drift.
+    pub(crate) fn recorded_devel(
+        &self,
+        project: &str,
+        package: &str,
+        meta_devel: Option<&(String, String)>,
+    ) -> Result<Option<(String, String)>, GeectlError> {
+        if let Some((devel_project, devel_package)) = meta_devel {
+            // Both halves come from network XML: a devel name
+            // that is not a valid OBS name is unexpected server
+            // data, never a route to name or follow.
+            for (label, value) in [("project", devel_project), ("package", devel_package)] {
+                if !valid_obs_name(value) {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!("invalid OBS {label} name: {value:?}"),
+                    ));
+                }
+            }
+            return Ok(Some((devel_project.clone(), devel_package.clone())));
+        }
+        if project == super::FACTORY_PROJECT {
+            return self.devel_packages_lookup(package);
+        }
+        Ok(None)
+    }
+
     /// Whether `source_project` is a known devel project of
     /// `openSUSE:Factory`: named in the Factory `OSRT:Config`
     /// `devel-whitelist`, or a value in the Factory
