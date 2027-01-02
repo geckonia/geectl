@@ -3,6 +3,8 @@ use super::ObsClient;
 use super::common::open_xml_document;
 use super::elements;
 use super::meta_envelope;
+use super::parse_revision;
+use super::parse_status_code;
 use super::parse_status_ok;
 use super::sole_element;
 use super::tag_attr;
@@ -199,6 +201,131 @@ impl StagingLock {
     fn signature(&self) -> String {
         format!("{}#{}@{}", self.user, self.reason, self.timestamp)
     }
+}
+
+/// One frozen link of a staging project: a package of a
+/// linked project pinned at the source revision the freeze
+/// recorded. The wire shape groups packages under their
+/// project (`<frozenlink project="..."><package
+/// name="..." srcmd5="..." vrev="..."/></frozenlink>`), so
+/// the package named here is the package in `project`;
+/// there is no separate local name to carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenLink {
+    /// The linked project the package is frozen from.
+    pub project: String,
+    /// The package in `project`.
+    pub package: String,
+    /// The frozen source revision: the package's `srcmd5`
+    /// at freeze time, 32 hex digits.
+    pub srcmd5: String,
+    /// The version revision within `srcmd5`, when recorded.
+    pub vrev: Option<String>,
+}
+
+fn validate_frozen_links(links: &[FrozenLink]) -> Result<(), GeectlError> {
+    if links.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "setting frozen links requires a non-empty frozen link set",
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for link in links {
+        validate_staging_name("frozen link project", &link.project)?;
+        validate_staging_name("frozen link package", &link.package)?;
+        if link.srcmd5.len() != 32 || !link.srcmd5.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid frozen link srcmd5 for {}/{}: {:?}",
+                    link.project, link.package, link.srcmd5
+                ),
+            ));
+        }
+        if let Some(vrev) = &link.vrev
+            && (vrev.is_empty() || !vrev.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid frozen link vrev for {}/{}: {vrev:?}",
+                    link.project, link.package
+                ),
+            ));
+        }
+        if !seen.insert((&link.project, &link.package)) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "frozen link set names {}/{} twice",
+                    link.project, link.package
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `_frozenlinks` document for `links`, grouped under
+/// each linked project in first-seen order.
+fn render_frozen_links(links: &[FrozenLink]) -> String {
+    let mut projects: Vec<&str> = Vec::new();
+    for link in links {
+        if !projects.contains(&link.project.as_str()) {
+            projects.push(&link.project);
+        }
+    }
+    let mut body = String::from("<frozenlinks>");
+    for project in projects {
+        body.push_str(&format!("<frozenlink project=\"{}\">", xml_escape(project)));
+        for link in links.iter().filter(|link| link.project == project) {
+            body.push_str(&format!(
+                "<package name=\"{}\" srcmd5=\"{}\"",
+                xml_escape(&link.package),
+                xml_escape(&link.srcmd5.to_ascii_lowercase())
+            ));
+            if let Some(vrev) = &link.vrev {
+                body.push_str(&format!(" vrev=\"{}\"", xml_escape(vrev)));
+            }
+            body.push_str("/>");
+        }
+        body.push_str("</frozenlink>");
+    }
+    body.push_str("</frozenlinks>");
+    body
+}
+
+/// A required-check name as recorded on a built repository:
+/// bounded, one token, no control characters.
+fn validate_required_checks(checks: &[String]) -> Result<(), GeectlError> {
+    if checks.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "setting staging required checks requires a non-empty check list",
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for check in checks {
+        if check.is_empty()
+            || check.chars().count() > 128
+            || check
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid staging required check name: {check:?}"),
+            ));
+        }
+        if !seen.insert(check) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("staging required check list names {check} twice"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Parse a lock signature. None when it is not the written
@@ -1258,6 +1385,161 @@ impl<'a> ObsClient<'a> {
         self.write_staging_lock(target, "")
     }
 
+    /// Set the frozen link set of staging project `project`
+    /// (`PUT /source/<project>/_project/_frozenlinks?meta=1`):
+    /// the whole `_frozenlinks` document is replaced with
+    /// `links`, grouped under each linked project. Whether
+    /// freezing is due — the set itself, the staging lock,
+    /// build state — is the caller's gate judgement; this
+    /// leaf only writes the set the caller decided. An empty
+    /// or duplicated set, a malformed name, and a `srcmd5`
+    /// that is not 32 hex digits are refused before anything
+    /// is written: an accidental empty set must never wipe a
+    /// freeze. Requires credentials; dry-run records the
+    /// plan and puts nothing. Success is the `<status
+    /// code="ok"/>` or `<revision>` body; any other body is
+    /// a server error, never success, and an ambiguous
+    /// failure may have landed and says so.
+    pub fn set_frozen_links(
+        &self,
+        project: &str,
+        links: &[FrozenLink],
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        validate_staging_name("staging project", project)?;
+        validate_frozen_links(links)?;
+        if !dry_run.allow(&format!("set {} frozen links on {project}", links.len())) {
+            return Ok(());
+        }
+        let url = build_url(
+            &self.base,
+            &["source", project, "_project", "_frozenlinks"],
+            &[("meta", "1")],
+        );
+        let body = self
+            .http
+            .put_file(&url, &render_frozen_links(links), &self.credentials)
+            .map_err(|err| {
+                if err.is_ambiguous_mutation_failure() {
+                    err.with_may_have_applied()
+                } else {
+                    err
+                }
+            })?;
+        if parse_status_ok(&body) || parse_revision(&body).is_some() {
+            return Ok(());
+        }
+        let err = GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected OBS staging response for set frozen links on {project}"),
+        );
+        Err(if parse_status_code(&body).is_some() {
+            err.with_definitively_not_applied()
+        } else {
+            err.with_may_have_applied()
+        })
+    }
+
+    /// Record `checks` as required checks of `repository` in
+    /// staging project `project`, for every architecture the
+    /// repository builds for (`POST
+    /// /status_reports/built_repositories/<project>/<repository>/<arch>/required_checks`,
+    /// one check per post, the shape the staging tools
+    /// write). Which checks a staging requires is the
+    /// caller's supplied fact, never derived here; the
+    /// repository is named by the caller because a project
+    /// carries several and only one is the staging's main
+    /// repository. The project meta is read first — in
+    /// dry-run too — and a repository the meta does not
+    /// carry, or one with no architecture, is refused naming
+    /// it instead of posting nowhere. The posts apply in
+    /// check-then-architecture order and may partially
+    /// apply: a failure names the check and architecture it
+    /// stopped at and how many posts already landed.
+    /// Requires credentials. Success is the `<status
+    /// code="ok"/>` body on every post; any other body is a
+    /// server error, never success.
+    pub fn set_staging_required_checks(
+        &self,
+        project: &str,
+        repository: &str,
+        checks: &[String],
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        validate_staging_name("staging project", project)?;
+        validate_staging_name("repository", repository)?;
+        validate_required_checks(checks)?;
+        let meta = self.project_meta(project)?;
+        let repo = meta
+            .repositories
+            .iter()
+            .find(|repo| repo.name == repository)
+            .ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::NotFound,
+                    format!("project {project} has no repository {repository}"),
+                )
+            })?;
+        let mut archs: Vec<&str> = Vec::new();
+        for arch in &repo.arch {
+            if !archs.contains(&arch.as_str()) {
+                archs.push(arch);
+            }
+        }
+        if archs.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "repository {repository} of {project} builds for no architecture; required checks have nowhere to record"
+                ),
+            ));
+        }
+        if !dry_run.allow(&format!(
+            "record {} required checks on {project}/{repository} for {} architectures",
+            checks.len(),
+            archs.len()
+        )) {
+            return Ok(());
+        }
+        let mut landed = 0usize;
+        for check in checks {
+            for arch in &archs {
+                let url = build_url(
+                    &self.base,
+                    &[
+                        "status_reports",
+                        "built_repositories",
+                        project,
+                        repository,
+                        arch,
+                        "required_checks",
+                    ],
+                    &[],
+                );
+                let body = format!(
+                    "<required_checks><name>{}</name></required_checks>",
+                    xml_escape(check)
+                );
+                let stopped = |err: GeectlError| {
+                    err.with_context(format!(
+                        "stopped recording required check {check} for {project}/{repository}/{arch}; {landed} posts already landed"
+                    ))
+                };
+                let response = self
+                    .http
+                    .post(&url, &body, &self.credentials)
+                    .map_err(stopped)?;
+                staging_status_ok(
+                    &response,
+                    &format!("record required check {check} on {project}/{repository}/{arch}"),
+                )
+                .map_err(stopped)?;
+                landed += 1;
+            }
+        }
+        Ok(())
+    }
+
     fn write_staging_lock(
         &self,
         target: &StagingLockTarget,
@@ -2055,5 +2337,131 @@ mod tests {
             parse_staging_lock_signature(&format!("alice#{reason}@2027-01-01T08:00:00.123456"))
                 .unwrap();
         assert_eq!(lock.reason, reason);
+    }
+    fn frozen_link(project: &str, package: &str) -> FrozenLink {
+        FrozenLink {
+            project: project.to_string(),
+            package: package.to_string(),
+            srcmd5: "0123456789abcdef0123456789abcdef".to_string(),
+            vrev: Some("3".to_string()),
+        }
+    }
+
+    #[test]
+    fn set_frozen_links_puts_the_grouped_document() {
+        let url = "https://api.opensuse.org/source/openSUSE:Factory:Staging:A/_project/_frozenlinks?meta=1";
+        let http = FakeHttp::new().with_put(url, "<status code=\"ok\"/>");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let links = vec![
+            frozen_link("openSUSE:Factory", "gcc"),
+            frozen_link("openSUSE:Factory:Staging:adi:1", "binutils"),
+            FrozenLink {
+                vrev: None,
+                ..frozen_link("openSUSE:Factory", "glibc")
+            },
+        ];
+        client
+            .set_frozen_links("openSUSE:Factory:Staging:A", &links, &DryRun::new(false))
+            .unwrap();
+        let calls = http.put_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, url);
+        assert_eq!(
+            calls[0].1.as_str(),
+            "<frozenlinks><frozenlink project=\"openSUSE:Factory\"><package name=\"gcc\" srcmd5=\"0123456789abcdef0123456789abcdef\" vrev=\"3\"/><package name=\"glibc\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></frozenlink><frozenlink project=\"openSUSE:Factory:Staging:adi:1\"><package name=\"binutils\" srcmd5=\"0123456789abcdef0123456789abcdef\" vrev=\"3\"/></frozenlink></frozenlinks>"
+        );
+        // Dry-run records the plan and puts nothing.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        client
+            .set_frozen_links("openSUSE:Factory:Staging:A", &links, &DryRun::new(true))
+            .unwrap();
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_frozen_links_refuses_empty_duplicate_and_malformed_sets() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        for links in [
+            Vec::new(),
+            vec![
+                frozen_link("openSUSE:Factory", "gcc"),
+                frozen_link("openSUSE:Factory", "gcc"),
+            ],
+            vec![FrozenLink {
+                srcmd5: "42".to_string(),
+                ..frozen_link("openSUSE:Factory", "gcc")
+            }],
+            vec![FrozenLink {
+                vrev: Some("x".to_string()),
+                ..frozen_link("openSUSE:Factory", "gcc")
+            }],
+        ] {
+            let err = client
+                .set_frozen_links("openSUSE:Factory:Staging:A", &links, &DryRun::new(false))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+        }
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_staging_required_checks_posts_per_check_and_arch() {
+        let meta = "<project name=\"openSUSE:Factory:Staging:adi:12\"><title/><description/><repository name=\"standard\"><arch>x86_64</arch><arch>aarch64</arch></repository><repository name=\"images\"><arch>x86_64</arch></repository></project>";
+        let mut http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory:Staging:adi:12/_meta",
+            meta,
+        );
+        for arch in ["x86_64", "aarch64"] {
+            http = http.with_post(
+                &format!(
+                    "https://api.opensuse.org/status_reports/built_repositories/openSUSE:Factory:Staging:adi:12/standard/{arch}/required_checks"
+                ),
+                "<status code=\"ok\"/>",
+            );
+        }
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        client
+            .set_staging_required_checks(
+                "openSUSE:Factory:Staging:adi:12",
+                "standard",
+                &["openqa".to_string(), "repo-checker".to_string()],
+                &DryRun::new(false),
+            )
+            .unwrap();
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls[0].1,
+            "<required_checks><name>openqa</name></required_checks>"
+        );
+        assert!(
+            calls[0].0.ends_with("/x86_64/required_checks"),
+            "{}",
+            calls[0].0
+        );
+        assert!(
+            calls[1].0.ends_with("/aarch64/required_checks"),
+            "{}",
+            calls[1].0
+        );
+        assert_eq!(
+            calls[2].1,
+            "<required_checks><name>repo-checker</name></required_checks>"
+        );
+        // A repository the meta does not carry refuses by
+        // name, before any post; dry-run still reads meta.
+        let err = client
+            .set_staging_required_checks(
+                "openSUSE:Factory:Staging:adi:12",
+                "missing",
+                &["openqa".to_string()],
+                &DryRun::new(true),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.to_string().contains("missing"), "{err}");
+        assert_eq!(http.post_calls().len(), 4);
     }
 }

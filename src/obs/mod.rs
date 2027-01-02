@@ -380,6 +380,7 @@ pub use self::sle::SleRoutingConfig;
 pub use self::staging::BrokenPackage;
 pub use self::staging::BuildingRepository;
 pub use self::staging::ExcludedRequest;
+pub use self::staging::FrozenLink;
 pub use self::staging::MissingReview;
 pub use self::staging::StagedRequest;
 pub use self::staging::StagingCheck;

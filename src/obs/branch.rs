@@ -4010,6 +4010,111 @@ impl<'a> ObsClient<'a> {
         Ok(set)
     }
 
+    /// Set the link of `project`/`package` to point inside
+    /// its own project at `target_package`, pinned at
+    /// `revision` (a revision number or an md5): the repair
+    /// end state for a staging link that points outside its
+    /// staging project or follows its target unpinned.
+    /// `target_project` must be `project` itself — a local
+    /// link pointing elsewhere is a contradiction this leaf
+    /// refuses rather than writes. An existing `_link` is
+    /// edited in place: its patches and `baserev` stand,
+    /// only the target and pin move, and a `vrev` left from
+    /// another revision is dropped. A package with no link
+    /// yet is linked through [`ObsClient::link_package`],
+    /// meta included. Whether the repair is due is the
+    /// caller's gate judgement; this leaf only writes the
+    /// end state the caller decided. Requires credentials;
+    /// dry-run records the plan and writes nothing. Success
+    /// is the backend's `<revision>` document on the
+    /// `_link` PUT; any other body is a server error, never
+    /// success. `bypass` bypasses the opt-in devel-project
+    /// write guard; a maintained-product project is refused
+    /// before the plan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_local_link(
+        &self,
+        project: &str,
+        package: &str,
+        target_project: &str,
+        target_package: &str,
+        revision: &str,
+        dry_run: &DryRun,
+        bypass: DevelGuardBypass,
+    ) -> Result<(), GeectlError> {
+        for (label, value) in [
+            ("project", project),
+            ("package", package),
+            ("project", target_project),
+            ("package", target_package),
+        ] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        if target_project != project {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "a local link of {project}/{package} must point inside {project}, not {target_project}"
+                ),
+            ));
+        }
+        let pinned = (!revision.is_empty() && revision.bytes().all(|b| b.is_ascii_digit()))
+            || (revision.len() == 32 && revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !pinned {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid pinned link revision for {project}/{package}: {revision:?} (a revision number or md5)"
+                ),
+            ));
+        }
+        refuse_maintained_product_target(self, project, "set-local-link", dry_run)?;
+        refuse_devel_project_target(self, project, package, "set-local-link", bypass)?;
+        if !dry_run.allow(&format!(
+            "set local link {project}/{package} to {target_package} at {revision}{}",
+            plan_bypass_suffix(bypass)
+        )) {
+            return Ok(());
+        }
+        let link_url = build_url(&self.base, &["source", project, package, "_link"], &[]);
+        match self.http.get_with(&link_url, &self.credentials) {
+            Ok(link_body) => {
+                let mut doc = XmlDoc::parse(&link_body)?;
+                doc.remove_root_attr("project");
+                doc.set_root_attr("package", target_package);
+                doc.set_root_attr("rev", revision);
+                doc.remove_root_attr("vrev");
+                let put_url = build_url(
+                    &self.base,
+                    &["source", project, package, "_link"],
+                    &[(
+                        "comment",
+                        format!("Set local link to {target_package} at {revision}").as_str(),
+                    )],
+                );
+                self.put_link_doc(&put_url, &doc.render(), project, package)
+            }
+            Err(err) if err.status() == Some(404) => self.link_package(
+                target_project,
+                target_package,
+                project,
+                package,
+                &LinkOptions {
+                    revision: Some(revision.to_string()),
+                    ..LinkOptions::default()
+                },
+                &DryRun::new(false),
+                bypass,
+            ),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Set the link revision on an already-fetched `_link` document:
     /// resolve the revision when the mode needs it, apply the
     /// `rev`/`vrev` attributes, and PUT the link back. The `_link`
@@ -5031,6 +5136,58 @@ mod tests {
                 "{body}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn set_local_link_moves_and_pins_an_existing_link_preserving_patches() {
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("openSUSE:Factory:Staging:A")
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory:Staging:A/gcc13/_link",
+                "<link project=\"openSUSE:Factory\" package=\"gcc13\" vrev=\"2\"><patches><apply name=\"fix.patch\"/></patches></link>",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/openSUSE:Factory:Staging:A/gcc13/_link?comment=Set%20local%20link%20to%20gcc13%20at%207",
+                "<revision rev=\"2\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        client
+            .set_local_link(
+                "openSUSE:Factory:Staging:A",
+                "gcc13",
+                "openSUSE:Factory:Staging:A",
+                "gcc13",
+                "7",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        let calls = http.put_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1,
+            "<link package=\"gcc13\" rev=\"7\"><patches><apply name=\"fix.patch\"/></patches></link>"
+        );
+        // A target outside the project and an unpinned
+        // revision shape refuse before any write.
+        for (target, revision) in [
+            ("openSUSE:Factory", "7"),
+            ("openSUSE:Factory:Staging:A", "latest"),
+        ] {
+            let err = client
+                .set_local_link(
+                    "openSUSE:Factory:Staging:A",
+                    "gcc13",
+                    target,
+                    "gcc13",
+                    revision,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+        }
+        assert_eq!(http.put_calls().len(), 1);
     }
 
     #[test]
