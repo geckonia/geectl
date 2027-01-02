@@ -251,8 +251,15 @@ release, there is no version line, and the tarball change is listed.
 A `-m` message naming signal
 handling is refused outright. A packaging-only change has no version
 line and no header to nest under, so its lines stay flat first-level
-bullets. The upstream NEWS section for the new version, extracted from the source
-tarball on disk, arrives as a `TODO` highlights slot (up to 15 lines,
+bullets. Source add/remove lines never list `_link`: a branch package
+carries it where the target does not, and the link is OBS linkage, not
+a source change; `_service`, `_constraints` and `_multibuild` are
+genuine package content and stay listed. With no target, a documented
+base version covers its snapshot-suffixed spec version (documented
+`2.0`, spec `2.0+git...`), so a hotfix stays a flat bullet instead of
+re-emitting the version header; a further numeric component (`2.0.1`)
+is a different release and still heads the entry. The upstream NEWS
+section for the new version, extracted from the source tarball on disk, arrives as a `TODO` highlights slot (up to 15 lines,
 wrapped at 67 columns) — the human distills it; the slot counts as
 non-substantive.
 
