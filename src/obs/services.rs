@@ -1013,9 +1013,11 @@ impl ObsClient<'_> {
 
     /// Read the service run state of package `package` in project
     /// `project`, from the directory listing. `Ok(None)` when the
-    /// listing carries no `<serviceinfo>` (no run recorded). The
-    /// read carries the client's credentials. A missing package
-    /// is [`ErrorKind::NotFound`]; a listing with an unknown service
+    /// listing carries no `<serviceinfo>` (no run recorded). A
+    /// codeless identity-only `<serviceinfo>` reads as a state
+    /// whose code is `None`. The read carries the client's
+    /// credentials. A missing package is
+    /// [`ErrorKind::NotFound`]; a listing with an unknown service
     /// code is a malformed response ([`ErrorKind::ServerError`]).
     ///
     /// The `_project` package reads the project's own service state
@@ -1031,7 +1033,10 @@ impl ObsClient<'_> {
         match &state {
             Some(state) => self.debug.emit(&format!(
                 "service_state {project}/{package}: {}",
-                state.code
+                match state.code {
+                    Some(code) => code.to_string(),
+                    None => "no run code".to_string(),
+                }
             )),
             None => self.debug.emit(&format!(
                 "service_state {project}/{package}: no serviceinfo"
@@ -2186,7 +2191,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             Some(ServiceState {
-                code: ServiceCode::Running,
+                code: Some(ServiceCode::Running),
                 xsrcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
                 lsrcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
                 error: None,
@@ -2206,7 +2211,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             Some(ServiceState {
-                code: ServiceCode::Failed,
+                code: Some(ServiceCode::Failed),
                 xsrcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
                 lsrcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
                 error: Some(
@@ -2234,7 +2239,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             Some(ServiceState {
-                code: ServiceCode::Failed,
+                code: Some(ServiceCode::Failed),
                 xsrcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
                 lsrcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
                 error: Some("badlinewithbell\nandbidi".to_string()),
@@ -2268,7 +2273,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             Some(ServiceState {
-                code: ServiceCode::Succeeded,
+                code: Some(ServiceCode::Succeeded),
                 xsrcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
                 lsrcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
                 error: None,
@@ -2297,6 +2302,8 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 .kind(),
             ErrorKind::ServerError
         );
+        // A bare element carries neither a run code nor the
+        // local service identity: malformed, not a state.
         let http = fake_with(&dir_with_serviceinfo("<serviceinfo/>"), None);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
@@ -2305,6 +2312,27 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 .unwrap_err()
                 .kind(),
             ErrorKind::ServerError
+        );
+    }
+
+    #[test]
+    fn service_state_codeless_identity_only() {
+        // The identity-only shape: the local service md5 with
+        // no expanded result and no run code. The state reads
+        // with a `None` code, never a guessed run state.
+        let http = fake_with(
+            &dir_with_serviceinfo("<serviceinfo lsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/>"),
+            None,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.service_state("openSUSE:Factory", "foo").unwrap(),
+            Some(ServiceState {
+                code: None,
+                xsrcmd5: None,
+                lsrcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+                error: None,
+            })
         );
     }
 
@@ -2354,7 +2382,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             Some(ServiceState {
-                code: ServiceCode::Failed,
+                code: Some(ServiceCode::Failed),
                 xsrcmd5: None,
                 lsrcmd5: None,
                 error: None,

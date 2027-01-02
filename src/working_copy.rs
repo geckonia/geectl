@@ -10625,7 +10625,7 @@ fn commit_obs(
                     )
                 })?;
             match state {
-                Some(state) if state.code == ServiceCode::Running => {
+                Some(state) if state.code == Some(ServiceCode::Running) => {
                     if Instant::now() >= deadline {
                         return Err(GeectlError::new(
                             ErrorKind::Timeout,
@@ -10637,7 +10637,7 @@ fn commit_obs(
                     }
                     std::thread::sleep(POLL_INTERVAL);
                 }
-                Some(state) if state.code == ServiceCode::Failed => {
+                Some(state) if state.code == Some(ServiceCode::Failed) => {
                     return Err(GeectlError::new(
                         ErrorKind::ServiceFailed,
                         format!(

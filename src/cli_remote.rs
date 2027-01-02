@@ -7384,11 +7384,13 @@ fn package_diff_status(status: PackageDiffStatus) -> &'static str {
 /// link's expansion error on the plain listing. The service
 /// legs mirror the link legs in the stage model:
 /// `service_code` is the service run's state,
-/// `service_lsrcmd5` is the unexpanded-stage binding,
+/// `service_lsrcmd5` is the local service identity (the unexpanded-stage binding on the coded shape),
 /// `service_xsrcmd5` names the final expanded identity the
 /// service produced, and `service_error` carries a failed
 /// run's error text; all four are null when the listing
-/// carries no `<serviceinfo>`.
+/// carries no `<serviceinfo>`, and `service_code` is also
+/// null on the codeless identity-only shape, where only
+/// `service_lsrcmd5` stands.
 fn list_files_payload(
     project: &str,
     package: &str,
@@ -7410,7 +7412,11 @@ fn list_files_payload(
         "link_lsrcmd5": listing.link_lsrcmd5,
         "link_xsrcmd5": listing.link_xsrcmd5,
         "link_error": listing.link_error,
-        "service_code": listing.serviceinfo.as_ref().map(|service| service.code.to_string()),
+        "service_code": listing
+            .serviceinfo
+            .as_ref()
+            .and_then(|service| service.code)
+            .map(|code| code.to_string()),
         "service_lsrcmd5": listing.serviceinfo.as_ref().and_then(|service| service.lsrcmd5.clone()),
         "service_xsrcmd5": listing.serviceinfo.as_ref().and_then(|service| service.xsrcmd5.clone()),
         "service_error": listing.serviceinfo.as_ref().and_then(|service| service.error.clone()),
@@ -16115,7 +16121,7 @@ mod tests {
             link_lsrcmd5: None,
             link_xsrcmd5: None,
             serviceinfo: Some(crate::obs::ServiceState {
-                code: crate::obs::ServiceCode::Succeeded,
+                code: Some(crate::obs::ServiceCode::Succeeded),
                 xsrcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
                 lsrcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
                 error: None,
@@ -16132,6 +16138,25 @@ mod tests {
             payload["service_xsrcmd5"],
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         );
+        assert_eq!(payload["service_error"], Value::Null);
+        // The codeless identity-only shape: `service_code`
+        // null, the lsrcmd5 identity carried.
+        let codeless = DirectoryListing {
+            serviceinfo: Some(crate::obs::ServiceState {
+                code: None,
+                xsrcmd5: None,
+                lsrcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+                error: None,
+            }),
+            ..listing.clone()
+        };
+        let payload = list_files_payload("home:alice", "foo", None, false, false, &codeless);
+        assert_eq!(payload["service_code"], Value::Null);
+        assert_eq!(
+            payload["service_lsrcmd5"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(payload["service_xsrcmd5"], Value::Null);
         assert_eq!(payload["service_error"], Value::Null);
         let plain = DirectoryListing {
             serviceinfo: None,

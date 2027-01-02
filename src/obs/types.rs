@@ -459,7 +459,9 @@ pub struct DirectoryListing {
     /// listing named.
     pub link_xsrcmd5: Option<String>,
     /// The service run state from `<serviceinfo>`, when the listing
-    /// carries one (a run is in progress, failed, or finished).
+    /// carries one (a run is in progress, failed, or finished, or
+    /// only the local service identity is recorded, with no run
+    /// code).
     /// Its `xsrcmd5`, when present, names the final service
     /// output: on a plain listing it is the identity a caller
     /// capturing an expanded identity compares against the
@@ -555,8 +557,12 @@ impl std::fmt::Display for ServiceCode {
 /// listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceState {
-    /// The run's code.
-    pub code: ServiceCode,
+    /// The run's code, when the server recorded one. `None` is
+    /// the identity-only shape: the listing carries the local
+    /// service md5 (`lsrcmd5`) with no expanded service result,
+    /// so no run state stands behind it — not running, not
+    /// failed, and not a success to claim either.
+    pub code: Option<ServiceCode>,
     /// The final expanded source md5 the service expansion
     /// produced, when the listing carries it: on an expanded
     /// listing it evidences the same final stage as the
@@ -564,11 +570,14 @@ pub struct ServiceState {
     /// parse — a listing carrying anything else is malformed,
     /// never a state.
     pub xsrcmd5: Option<String>,
-    /// The unexpanded source md5 the expansion was computed
-    /// from, when the listing carries it: the same unexpanded
-    /// stage `link_lsrcmd5` evidences. Exactly 32 hex digits,
-    /// validated at parse — a listing carrying anything else is
-    /// malformed, never a state.
+    /// The local service md5, when the listing carries it.
+    /// With a run code it is the unexpanded source md5 the
+    /// expansion was computed from: the same unexpanded stage
+    /// `link_lsrcmd5` evidences. Without a code it is only the
+    /// local service identity the server recorded, not
+    /// revision evidence. Exactly 32 hex digits, validated at
+    /// parse — a listing carrying anything else is malformed,
+    /// never a state.
     pub lsrcmd5: Option<String>,
     /// The `<error>` text, on failure. Multi-line; terminal control
     /// characters are stripped at parse, the rest verbatim from the

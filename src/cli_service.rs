@@ -205,7 +205,7 @@ fn service_json(service: &ServiceDef) -> Value {
 
 fn service_state_json(state: &ServiceState) -> Value {
     json!({
-        "code": state.code.to_string(),
+        "code": state.code.map(|code| code.to_string()),
         "xsrcmd5": state.xsrcmd5,
         "lsrcmd5": state.lsrcmd5,
         "error": state.error,
@@ -284,12 +284,17 @@ fn render_comment(name: &str, comment: &str) -> String {
 /// the error when the run failed, terminal control characters
 /// stripped. The two checksums stay JSON-only: they are
 /// verification values, not a state a human reads. `None` means
-/// the listing carries no service state at all.
+/// the listing carries no service state at all; a state with
+/// no code is the identity-only shape and reads as no run
+/// recorded, never a guessed code.
 fn render_service_state(state: &Option<ServiceState>) -> String {
     match state {
         None => "no service state".to_string(),
         Some(state) => {
-            let mut lines = vec![format!("code: {}", state.code)];
+            let mut lines = vec![match state.code {
+                Some(code) => format!("code: {code}"),
+                None => "no service run recorded".to_string(),
+            }];
             if let Some(error) = &state.error {
                 // Terminal control characters are stripped at the
                 // render too: this is the terminal boundary, and a
@@ -526,7 +531,7 @@ mod tests {
     #[test]
     fn state_text_renders_code_and_error_md5s_stay_json_only() {
         let state = ServiceState {
-            code: ServiceCode::Failed,
+            code: Some(ServiceCode::Failed),
             xsrcmd5: Some("abcd1234".to_string()),
             lsrcmd5: None,
             error: Some("download failed\nsecond line".to_string()),
@@ -544,6 +549,26 @@ mod tests {
     }
 
     #[test]
+    fn state_text_renders_codeless_identity_as_no_run_recorded() {
+        // The identity-only shape carries no run code: the
+        // text says no run was recorded and the JSON code is
+        // null, while the lsrcmd5 identity still rides the JSON.
+        let state = ServiceState {
+            code: None,
+            xsrcmd5: None,
+            lsrcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+            error: None,
+        };
+        assert_eq!(
+            render_service_state(&Some(state.clone())),
+            "no service run recorded"
+        );
+        let payload = service_state_json(&state);
+        assert_eq!(payload["code"], Value::Null);
+        assert_eq!(payload["lsrcmd5"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    }
+
+    #[test]
     fn state_renders_error_with_stripped_terminal_controls_marked() {
         // The error is server text, and the render is the terminal
         // boundary: escape sequences, carriage returns, bells, and
@@ -551,7 +576,7 @@ mod tests {
         // characters were removed, while the error's own newlines
         // survive.
         let state = ServiceState {
-            code: ServiceCode::Failed,
+            code: Some(ServiceCode::Failed),
             xsrcmd5: None,
             lsrcmd5: None,
             error: Some("bad\u{1b}[2Jline\rwith\u{7}bell\nand\u{202e}bidi".to_string()),
@@ -740,7 +765,7 @@ mod tests {
         assert_eq!(rows[3], "tar_scm      -      -");
 
         let state = ServiceState {
-            code: ServiceCode::Failed,
+            code: Some(ServiceCode::Failed),
             xsrcmd5: Some("abcd1234".to_string()),
             lsrcmd5: Some("efgh5678".to_string()),
             error: Some("download failed".to_string()),

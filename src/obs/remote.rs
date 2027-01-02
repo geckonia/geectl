@@ -1045,21 +1045,36 @@ fn find_serviceinfo<'a>(
     }
     Ok(found.map(|(element, inner)| ServiceinfoTag { element, inner }))
 }
-/// Read the `code` of a `<serviceinfo>` open tag as a `ServiceCode`.
-/// An absent or unknown code is malformed, not a state to guess at:
-/// the commit path must not refresh the base mid-run on a code it
-/// does not know, and the listing read must not present one either.
-/// One code reader for both `<serviceinfo>` readers, so the
-/// running/failed/succeeded set lives once.
+/// Read the `code` of a `<serviceinfo>` open tag as a
+/// `ServiceCode`. An unknown code is malformed, not a state to
+/// guess at: the commit path must not refresh the base mid-run
+/// on a code it does not know, and the listing read must not
+/// present one either. An absent code reads as `None` only in
+/// the identity-only shape the server emits when the local
+/// service md5 is known but no expanded service result exists:
+/// a valid `lsrcmd5` and no `xsrcmd5`. A codeless element
+/// carrying anything else — no identity, or an expanded
+/// identity with no run behind it — is malformed. One code
+/// reader for both `<serviceinfo>` readers, so the
+/// running/failed/succeeded set and the codeless shape live
+/// once.
 fn serviceinfo_code(
     element: &str,
     malformed: &impl Fn() -> GeectlError,
-) -> Result<ServiceCode, GeectlError> {
+) -> Result<Option<ServiceCode>, GeectlError> {
     match tag_attr(element, "code").as_deref() {
-        Some("running") => Ok(ServiceCode::Running),
-        Some("failed") => Ok(ServiceCode::Failed),
-        Some("succeeded") => Ok(ServiceCode::Succeeded),
-        _ => Err(malformed()),
+        Some("running") => Ok(Some(ServiceCode::Running)),
+        Some("failed") => Ok(Some(ServiceCode::Failed)),
+        Some("succeeded") => Ok(Some(ServiceCode::Succeeded)),
+        Some(_) => Err(malformed()),
+        None => {
+            let lsrcmd5 = tag_attr(element, "lsrcmd5").map(|value| xml_unescape(&value));
+            if lsrcmd5.as_deref().is_some_and(is_md5) && tag_attr(element, "xsrcmd5").is_none() {
+                Ok(None)
+            } else {
+                Err(malformed())
+            }
+        }
     }
 }
 
@@ -1128,9 +1143,22 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
     // `<serviceinfo>`: the caller polls the directory until it
     // settles before refreshing the base. The code reads through the
     // shared serviceinfo reader, so an unknown code is malformed
-    // here exactly as in the listing read.
+    // here exactly as in the listing read, and the codeless
+    // identity-only shape is not a running service. A codeless
+    // element carrying an error text is malformed in both readers:
+    // the error belongs to a failed run, and no run stands here.
     let service_running = match find_serviceinfo(inner, &malformed)? {
-        Some(tag) => serviceinfo_code(tag.element, &malformed)? == ServiceCode::Running,
+        Some(tag) => {
+            let code = serviceinfo_code(tag.element, &malformed)?;
+            if code.is_none()
+                && tag
+                    .inner
+                    .is_some_and(|inner_si| element_text(inner_si, "error").is_some())
+            {
+                return Err(malformed());
+            }
+            code == Some(ServiceCode::Running)
+        }
         None => false,
     };
     Ok(CommitFilelistResponse {
@@ -1171,7 +1199,9 @@ pub(crate) fn is_lowercase_md5(value: &str) -> bool {
 /// malformed listing, not a skippable entry. An `<entry>` whose `md5`
 /// is not exactly 32 hex digits is a malformed listing too, as is a
 /// `<serviceinfo>` whose `xsrcmd5`/`lsrcmd5` is not exactly 32 hex
-/// digits, as is a `<linkinfo>` whose `lsrcmd5` or `xsrcmd5` is
+/// digits or whose `code` is unknown (an absent code reads only
+/// as the identity-only `lsrcmd5` shape), as is a `<linkinfo>`
+/// whose `lsrcmd5` or `xsrcmd5` is
 /// not exactly 32 hex digits, as is a second `<linkinfo>` or
 /// `<serviceinfo>` identity element. Other children (`<devel
 /// .../>` and the like) are ignored: this parser reads files and the
@@ -1292,8 +1322,11 @@ pub(crate) fn parse_directory_named(
     // listing carries at most one `<serviceinfo>`). An
     // unknown `code`, or an `xsrcmd5`/`lsrcmd5` that is not exactly
     // 32 hex digits, is a malformed listing, not a state to guess at.
-    // The element and its code read through the shared serviceinfo
-    // reader, the same one the commit-filelist answer uses.
+    // An absent code is the identity-only shape (see
+    // `serviceinfo_code`): it carries the `lsrcmd5` identity and
+    // no run state. The element and its code read through the
+    // shared serviceinfo reader, the same one the
+    // commit-filelist answer uses.
     let serviceinfo = match find_serviceinfo(inner, &malformed)? {
         Some(tag) => {
             let element = tag.element;
@@ -1334,6 +1367,12 @@ pub(crate) fn parse_directory_named(
                     error
                 }
             };
+            if code.is_none() && error.is_some() {
+                // An error text belongs to a failed run: a
+                // codeless identity-only element carrying one
+                // is malformed, not a failure without a code.
+                return Err(malformed());
+            }
             Some(ServiceState {
                 code,
                 xsrcmd5,
@@ -1374,7 +1413,9 @@ pub(crate) fn parse_directory_named(
 /// against the expanded one.
 ///
 /// The stage model the evidence names: the unexpanded stage is
-/// evidenced by `link_lsrcmd5` and the service `lsrcmd5`; the
+/// evidenced by `link_lsrcmd5` and the coded service
+/// `lsrcmd5` (the codeless identity-only `lsrcmd5` is the
+/// local service identity, not revision evidence); the
 /// link stage by `link_xsrcmd5`; the final expanded stage by
 /// the service `xsrcmd5` and the listing `srcmd5` — and, with
 /// no service stage after it, by `link_xsrcmd5` too. A
@@ -1479,6 +1520,20 @@ pub(crate) fn check_expanded_listing(
     Ok(())
 }
 
+/// The service `lsrcmd5` as unexpanded-revision evidence:
+/// only the coded shape evidences the revision the expansion
+/// was computed from. The codeless identity-only shape
+/// carries the local service identity alone, which names no
+/// revision a pin could bind to and contradicts no link
+/// binding.
+fn service_lsrcmd5_evidence(listing: &DirectoryListing) -> Option<&str> {
+    listing
+        .serviceinfo
+        .as_ref()
+        .filter(|service| service.code.is_some())
+        .and_then(|service| service.lsrcmd5.as_deref())
+}
+
 /// Refuse an expanded listing whose same-stage identity
 /// evidence contradicts itself: the unexpanded stage
 /// (`link_lsrcmd5` against the service `lsrcmd5`) and the final
@@ -1507,7 +1562,7 @@ fn check_expanded_stage_identities(
         (
             "unexpanded",
             listing.link_lsrcmd5.as_deref(),
-            service.and_then(|service| service.lsrcmd5.as_deref()),
+            service_lsrcmd5_evidence(listing),
         ),
         (
             "final expanded",
@@ -1515,8 +1570,10 @@ fn check_expanded_stage_identities(
             listing.srcmd5.as_deref(),
         ),
     ];
-    if service.is_none() {
-        // No service stage after the link stage: the link
+    if service.is_none_or(|service| service.code.is_none()) {
+        // No service stage after the link stage — no
+        // serviceinfo at all, or the codeless identity-only
+        // shape with no expanded service result: the link
         // expansion produced the final tree, so its identity is
         // final-stage evidence.
         pairs.push((
@@ -1580,7 +1637,7 @@ fn check_expanded_pin(
     let local = listing
         .link_lsrcmd5
         .as_deref()
-        .or_else(|| service.and_then(|service| service.lsrcmd5.as_deref()));
+        .or_else(|| service_lsrcmd5_evidence(listing));
     let expanded_stage = listing.link_present
         || listing.link_xsrcmd5.is_some()
         || service.is_some_and(|service| service.xsrcmd5.is_some());
@@ -1597,7 +1654,7 @@ fn check_expanded_pin(
     let evidenced: Vec<&str> = [
         listing.link_lsrcmd5.as_deref(),
         listing.link_xsrcmd5.as_deref(),
-        service.and_then(|service| service.lsrcmd5.as_deref()),
+        service_lsrcmd5_evidence(listing),
         service.and_then(|service| service.xsrcmd5.as_deref()),
         expanded,
     ]
@@ -22183,6 +22240,89 @@ mod tests {
     }
 
     #[test]
+    fn directory_listing_reads_a_codeless_serviceinfo() {
+        // The server records a service identity without a run
+        // code when only the local service md5 is known and no
+        // expanded service result exists: the listing carries
+        // `<serviceinfo lsrcmd5="..."/>` and no `code`. That is
+        // a readable listing, not a malformed one — the entries
+        // and the lsrcmd5 identity both read. The commit-filelist
+        // answer is the same directory document, so the same
+        // shape there is not a running service.
+        let listing = parse_directory(
+            "<directory name=\"container-support-utils\" \
+             rev=\"62e57968faea6f2d612126f44294e4f3\" \
+             srcmd5=\"62e57968faea6f2d612126f44294e4f3\">\
+             <serviceinfo \
+             lsrcmd5=\"70ef1f0ff74c1c11f89c2eb3ea3d3148\"/>\
+             <entry name=\"_service\" \
+             md5=\"e1c6ca4e82c1a5c45a9a136acfa3d429\" \
+             size=\"469\" mtime=\"1589979397\"/>\
+             <entry name=\"container-support-utils.spec\" \
+             md5=\"68434c3deeb5ae716c9bc3695d913f3a\" \
+             size=\"1601\" mtime=\"1589961405\"/></directory>",
+        )
+        .unwrap();
+        let names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["_service", "container-support-utils.spec"]);
+        let state = listing.serviceinfo.unwrap();
+        assert_eq!(state.code, None);
+        assert_eq!(
+            state.lsrcmd5.as_deref(),
+            Some("70ef1f0ff74c1c11f89c2eb3ea3d3148")
+        );
+        assert_eq!(state.xsrcmd5, None);
+        assert_eq!(state.error, None);
+        let answer = parse_commitfilelist_response(
+            "<directory><serviceinfo \
+             lsrcmd5=\"70ef1f0ff74c1c11f89c2eb3ea3d3148\"/></directory>",
+        )
+        .unwrap();
+        assert!(!answer.service_running);
+        // The sibling directory readers judge the same body:
+        // the revision triple and the package names read past
+        // the serviceinfo, and a linkinfo beside it still
+        // reads as the link target.
+        let body = "<directory name=\"foo\" rev=\"7\" \
+            srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\">\
+            <serviceinfo \
+            lsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/>\
+            <linkinfo project=\"devel:foo\" package=\"foo\"/>\
+            <entry name=\"foo.spec\"/></directory>";
+        assert_eq!(
+            parse_directory_rev(body).unwrap().2.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(parse_package_names(body).unwrap(), ["foo.spec"]);
+        let link = parse_linkinfo(body).unwrap().unwrap();
+        assert_eq!(link.project.as_deref(), Some("devel:foo"));
+        // The codeless shape is the identity alone: a bare
+        // element, an expanded identity with no run behind it,
+        // a non-md5 identity, and an error text with no failed
+        // run are each malformed in both readers, never a state
+        // to guess at.
+        for body in [
+            "<directory><serviceinfo/></directory>",
+            "<directory><serviceinfo \
+             xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
+            "<directory><serviceinfo lsrcmd5=\"aaa\"/></directory>",
+            "<directory><serviceinfo \
+             lsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \
+             xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>",
+            "<directory><serviceinfo \
+             lsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\">\
+             <error>boom</error></serviceinfo></directory>",
+        ] {
+            assert!(parse_directory(body).is_err(), "{body}");
+            assert!(parse_commitfilelist_response(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
     fn directory_listing_rejects_non_hex_serviceinfo_md5() {
         // The md5s are checksums, not free text: a non-hex value is
         // a malformed listing, never a state to carry — it would
@@ -22285,7 +22425,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             listing.serviceinfo.unwrap().code,
-            crate::obs::ServiceCode::Running
+            Some(crate::obs::ServiceCode::Running)
         );
         // A second real one, nested or beside, is malformed.
         assert!(parse_directory(
@@ -24229,6 +24369,41 @@ mod tests {
         // to. No same-stage evidence contradicts.
         let body = format!(
             "<directory name=\"foo\" rev=\"7\" srcmd5=\"{c}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{b}\" lsrcmd5=\"{a}\" /><serviceinfo code=\"succeeded\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+        );
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            &body,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        client
+            .list_files_expanded("home:alice", "foo", None)
+            .unwrap();
+        // The codeless identity-only shape on an expanded
+        // read: no service expansion stands, so the listing
+        // srcmd5 is the unexpanded revision itself and binds
+        // an unexpanded pin; the local service identity binds
+        // no pin and contradicts no link binding.
+        let body = format!(
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"{a}\"><serviceinfo lsrcmd5=\"{b}\" /><entry name=\"foo.spec\" /></directory>"
+        );
+        for (pin, binds) in [
+            (ExpandedPin::Unexpanded(a), true),
+            (ExpandedPin::Expanded(a), true),
+            (ExpandedPin::Revision(b), false),
+        ] {
+            let http = FakeHttp::new().with_get(
+                &format!(
+                    "https://api.opensuse.org/source/home:alice/foo?expand=1&rev={}",
+                    pin.digest()
+                ),
+                &body,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let result = client.list_files_expanded_pinned("home:alice", "foo", pin);
+            assert_eq!(result.is_ok(), binds, "{pin:?}");
+        }
+        let body = format!(
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"{c}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{c}\" lsrcmd5=\"{a}\" /><serviceinfo lsrcmd5=\"{b}\" /><entry name=\"foo.spec\" /></directory>"
         );
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/home:alice/foo?expand=1",
