@@ -637,14 +637,14 @@ pub(crate) enum BranchPostOutcome<T> {
     Landed(T),
 }
 
-/// What a branch source resolution found: the scmsync-managed
-/// resolved source `(project, package, url)` when it is one,
-/// and every source the branch link may legitimately name,
-/// for verifying a landed target's linkinfo.
 /// A devel package's scmsync source and the lookup failure
 /// that left it unverified, when the read failed.
 type DevelScmsyncLookup = (Option<(String, String, String)>, Option<GeectlError>);
 
+/// What a branch source resolution found: the scmsync-managed
+/// resolved source `(project, package, url)` when it is one,
+/// and every source the branch link may legitimately name,
+/// for verifying a landed target's linkinfo.
 struct BranchSourceResolution {
     scmsync_source: Option<(String, String, String)>,
     expected_sources: Vec<(String, String)>,
@@ -1206,7 +1206,7 @@ impl<'a> ObsClient<'a> {
                 if devel_project == project && devel_package == package {
                     (None, None)
                 } else {
-                    self.devel_scmsync_source(devel_project, devel_package, &mut expected_sources)?
+                    self.devel_scmsync_source(devel_project, devel_package, &mut expected_sources)
                 };
             return Ok(BranchSourceResolution {
                 scmsync_source,
@@ -1249,13 +1249,13 @@ impl<'a> ObsClient<'a> {
             // The guard refuses Factory either way; capture
             // a lookup failure for its advice instead of
             // masking it as a confirmed non-SCM devel.
-            self.devel_scmsync_source(&source_project, &source_package, &mut expected_sources)?
+            self.devel_scmsync_source(&source_project, &source_package, &mut expected_sources)
         } else {
             // The devel package is the branch source: its
             // meta and obsinfo reads propagate, like the
             // named source's.
             let (source, lookup_error) =
-                self.devel_scmsync_source(&source_project, &source_package, &mut expected_sources)?;
+                self.devel_scmsync_source(&source_project, &source_package, &mut expected_sources);
             if let Some(err) = lookup_error {
                 return Err(err);
             }
@@ -1287,24 +1287,24 @@ impl<'a> ObsClient<'a> {
         devel_project: &str,
         devel_package: &str,
         expected_sources: &mut Vec<(String, String)>,
-    ) -> Result<DevelScmsyncLookup, GeectlError> {
+    ) -> DevelScmsyncLookup {
         let devel_meta = match self.package_meta(devel_project, devel_package) {
             Ok(meta) => meta,
-            Err(err) if err.status() == Some(404) => return Ok((None, None)),
-            Err(err) => return Ok((None, Some(err))),
+            Err(err) if err.status() == Some(404) => return (None, None),
+            Err(err) => return (None, Some(err)),
         };
         let resolved = (devel_meta.project.clone(), devel_meta.name.clone());
         if !expected_sources.contains(&resolved) {
             expected_sources.push(resolved);
         }
         match self.package_scmsync(devel_meta.scmsync, devel_project, devel_package) {
-            Ok(scmsync) => Ok((
+            Ok(scmsync) => (
                 scmsync
                     .filter(|url| !url.trim().is_empty())
                     .map(|url| (devel_project.to_string(), devel_package.to_string(), url)),
                 None,
-            )),
-            Err(err) => Ok((None, Some(err))),
+            ),
+            Err(err) => (None, Some(err)),
         }
     }
 
