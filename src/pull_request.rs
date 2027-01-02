@@ -6335,7 +6335,8 @@ fn missing_gitea_arm() -> GeectlError {
 /// target, and the fork is read under its actual name; only when
 /// the owner holds no fork of the target is the filing refused with
 /// the fork-first remedy. A head owner equal to the target owner
-/// names the target itself and never resolves a same-owner fork. The head check mirrors the checkout path's refusal of
+/// names the target itself and never resolves a same-owner fork. The head check
+/// mirrors the checkout path's refusal of
 /// an unpushed head: a head branch the fork does not carry is
 /// refused naming it, so a typo'd or unpushed head fails before
 /// the POST create. The base check mirrors the checkout path's: a
@@ -12640,7 +12641,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
 
     #[test]
     fn request_review_gitea_asks_users_and_teams() {
-        // The team resolves against the org team list; the user is asked as named — the server records the request for any user, collaborator or not.
+        // The team resolves against the org team list; the user is asked as
+        // named — the server records the request for any user, collaborator or
+        // not.
         let http = FakeHttp::new()
             .with_get(
                 "https://src.opensuse.org/api/v1/orgs/openSUSE/teams?page=1&limit=50",

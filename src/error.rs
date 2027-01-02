@@ -235,7 +235,8 @@ pub enum ErrorKind {
     TooManyRepositories,
     /// A write into a maintained product was refused: the target
     /// project is a released product (`*:Update`) or a maintenance
-    /// project (`openSUSE:Maintenance`, or an incident project `openSUSE:Maintenance:<id>`). The context names the
+    /// project (`openSUSE:Maintenance`, or an incident project
+    /// `openSUSE:Maintenance:<id>`). The context names the
     /// refused target and the operation.
     MaintainedProductWrite,
     /// Filing into a scmsync-fed target was refused: the target

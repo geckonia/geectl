@@ -5784,7 +5784,8 @@ impl<'a> SrFiling<'a> {
     /// The check runs on the live path only: dry-run reads nothing,
     /// so a dry-run plan prints "would file" for a filing the live
     /// check would refuse. The expected head resolves lazily, only
-    /// after the source is found git-backed (meta `<scmsync>` or `_scmsync.obsinfo` fallback): an explicit reader
+    /// after the source is found git-backed (meta `<scmsync>` or
+    /// `_scmsync.obsinfo` fallback): an explicit reader
     /// wired in ([`SrFiling::with_scm_head`]) is used as-is, otherwise
     /// the resolver wired in ([`SrFiling::with_scm_head_resolver`])
     /// resolves it. A
@@ -5830,7 +5831,8 @@ impl<'a> SrFiling<'a> {
         // never an OBS-native filing. A resolver that resolves to no
         // head is not an error: the check is off and the skip is
         // recorded on the debug channel.
-        // The early return above is the guard: fail here in debug if a future wiring mode forgets both readers.
+        // The early return above is the guard: fail here in debug if a future
+        // wiring mode forgets both readers.
         debug_assert!(
             self.scm_head.is_some() || self.scm_head_resolver.is_some(),
             "no SCM head reader wired in"

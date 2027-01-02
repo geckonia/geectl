@@ -59,7 +59,8 @@
 //!   totals (HTTP requests, retries, and errors; package-cache hits
 //!   and misses) readable as one snapshot, printed as one summary
 //!   line on the debug channel when a command finishes.
-//! - [`obs`]: the OBS operations (one module per cluster, `src/obs/`) a tool uses to move a package update
+//! - [`obs`]: the OBS operations (one module per cluster, `src/obs/`) a tool
+//!   uses to move a package update
 //!   through the distribution — devel-project lookup, devel version,
 //!   open-submit-request check, submit-request filing, superseding,
 //!   branch cleanup, branch-project and branch-package creation,

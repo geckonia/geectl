@@ -3390,7 +3390,8 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `devel_project_target_refusal_names_each_guarded_operation`: the guard
+    /// Helper run only as a subprocess by
+    /// `devel_project_target_refusal_names_each_guarded_operation`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -3808,7 +3809,8 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `devel_project_target_no_devel_mapping_allowed`: the guard
+    /// Helper run only as a subprocess by
+    /// `devel_project_target_no_devel_mapping_allowed`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -3896,7 +3898,8 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `devel_project_target_implausible_target_skips_the_guard`: the guard
+    /// Helper run only as a subprocess by
+    /// `devel_project_target_implausible_target_skips_the_guard`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.

@@ -48,7 +48,8 @@
 //! the runner container's bridge IP: the nested container shares
 //! the podman machine's network with the runner.
 
-// Integration tests drive the binary and the process environment directly, outside the library env seam.
+// Integration tests drive the binary and the process environment directly,
+// outside the library env seam.
 #![allow(clippy::disallowed_methods)]
 use geectl::auth::{Credentials, EnvObsAuth};
 use geectl::debug::Debug;

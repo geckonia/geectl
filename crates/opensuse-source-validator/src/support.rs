@@ -304,7 +304,9 @@ pub fn is_terminal_safe(c: char) -> bool {
     !is_sanitize_stripped(c)
 }
 
-/// A stripped character: C0 controls except tab/newline, DEL, C1 controls, bidi/directional marks, zero-width characters, and the Unicode Tags block — the same classes the script's `_sanitize.sanitize` strips.
+/// A stripped character: C0 controls except tab/newline, DEL, C1 controls,
+/// bidi/directional marks, zero-width characters, and the Unicode Tags block —
+/// the same classes the script's `_sanitize.sanitize` strips.
 fn is_sanitize_stripped(c: char) -> bool {
     matches!(c,
         '\u{00}'..='\u{08}' | '\u{0b}'..='\u{1f}'
@@ -316,7 +318,9 @@ fn is_sanitize_stripped(c: char) -> bool {
         | '\u{e0000}'..='\u{e007f}')
 }
 
-/// Untrusted input printed raw: eat escape sequences whole (a half-stripped one could still execute) and leave a failed sequence's bytes behind (visible text must survive).
+/// Untrusted input printed raw: eat escape sequences whole (a half-stripped one
+/// could still execute) and leave a failed sequence's bytes behind (visible
+/// text must survive).
 pub fn strip_terminal_controls(text: &str) -> String {
     strip_terminal_impl(text, false)
 }
@@ -326,7 +330,11 @@ pub fn strip_terminal_controls(text: &str) -> String {
 /// reader of the text output can tell that something was there.
 pub const STRIP_MARKER: char = '\u{2026}';
 
-/// Like [`strip_terminal_controls`], but one [`STRIP_MARKER`] per run of removed characters (a whole escape sequence is one run), so a reader can tell something was there; the parse keeps the silent form, so payloads and JSON output never carry the marker and values that round-trip to the server are filed unstripped.
+/// Like [`strip_terminal_controls`], but one [`STRIP_MARKER`] per run of
+/// removed characters (a whole escape sequence is one run), so a reader can
+/// tell something was there; the parse keeps the silent form, so payloads and
+/// JSON output never carry the marker and values that round-trip to the server
+/// are filed unstripped.
 pub fn strip_terminal_controls_marked(text: &str) -> String {
     strip_terminal_impl(text, true)
 }
@@ -382,7 +390,8 @@ pub fn escape_display_name(name: &str) -> String {
     out
 }
 
-/// Accumulates stripper output, collapsing each run of removed content to one [`STRIP_MARKER`] when `marked`.
+/// Accumulates stripper output, collapsing each run of removed content to one
+/// [`STRIP_MARKER`] when `marked`.
 struct StripSink {
     out: String,
     marked: bool,
@@ -439,7 +448,9 @@ fn strip_terminal_impl(text: &str, marked: bool) -> String {
                 // A lone trailing ESC.
                 None => sink.drop(),
             },
-            // C1 single-byte forms of CSI and OSC; the C1 OSC has no ESC-ST terminator, so an ESC inside it is payload and the sequence runs to the end of the text.
+            // C1 single-byte forms of CSI and OSC; the C1 OSC has no ESC-ST
+            // terminator, so an ESC inside it is payload and the sequence runs
+            // to the end of the text.
             '\u{9b}' => strip_csi(&mut chars, &mut sink),
             '\u{9d}' => strip_osc(&mut chars, &mut sink, false),
             c if is_sanitize_stripped(c) => sink.drop(),
@@ -449,7 +460,8 @@ fn strip_terminal_impl(text: &str, marked: bool) -> String {
     sink.finish()
 }
 
-/// Buffer until the final byte, so a non-sequence gives its bytes back and the terminating character survives for the outer loop.
+/// Buffer until the final byte, so a non-sequence gives its bytes back and the
+/// terminating character survives for the outer loop.
 fn strip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, sink: &mut StripSink) {
     // The introducer is removed, whatever follows — one marker for the run.
     sink.drop();
@@ -477,7 +489,9 @@ fn strip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, sink: &mut St
     rescue(sink, &kept);
 }
 
-/// End at the line/text end so one crafted line cannot hide the lines after it; a stray ESC breaks the sequence atomically (payload survives). `esc_st` is false for the C1 OSC, which has no ESC-ST terminator.
+/// End at the line/text end so one crafted line cannot hide the lines after it;
+/// a stray ESC breaks the sequence atomically (payload survives). `esc_st` is
+/// false for the C1 OSC, which has no ESC-ST terminator.
 fn strip_osc(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     sink: &mut StripSink,
@@ -506,7 +520,9 @@ fn strip_osc(
                         return;
                     }
                     Some(_) => {
-                        // Not an ST: the payload survives, and the two-character rule eats the ESC and the character after it.
+                        // Not an ST: the payload survives, and the
+                        // two-character rule eats the ESC and the character
+                        // after it.
                         rescue(sink, &kept);
                         chars.next();
                         sink.drop();

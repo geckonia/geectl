@@ -1356,7 +1356,8 @@ pub struct TeamCreateOptions {
     pub description: Option<String>,
     /// The access level the team grants; read when unset.
     pub permission: Option<GiteaAccess>,
-    /// The repo units the team can access; all of them when unset — a create with no units is refused by the server for a non-admin team.
+    /// The repo units the team can access; all of them when unset — a create
+    /// with no units is refused by the server for a non-admin team.
     pub units: Option<Vec<String>>,
     /// Whether the team can access every repository of the org.
     pub includes_all_repositories: bool,
@@ -5510,7 +5511,8 @@ impl<'a> GiteaClient<'a> {
     /// verified against the body that was posted, like
     /// `repo_create` verifies the created repo. DryRun-guarded like
     /// `fork_repo`: the guard runs before the POST, and the result
-    /// is `None` in dry-run. An empty or blank body is refused client-side before the guard: a comment with no text says nothing.
+    /// is `None` in dry-run. An empty or blank body is refused client-side
+    /// before the guard: a comment with no text says nothing.
     pub fn pr_comment_add(
         &self,
         owner: &str,
@@ -5678,7 +5680,12 @@ impl<'a> GiteaClient<'a> {
     /// logins as themselves, team names with the `@` prefix the
     /// review flags accept. Both lists empty is refused
     /// client-side instead of sending a POST that asks nobody.
-    /// Team reviewers resolve against the organization first, like labels: a team the org does not carry is refused before the POST, since the server would answer 422 on a typo. The ask is verified by re-reading the pending set, like `collaborator_add` re-reads the permission: a reviewer with no pending request after the POST fails here instead of reporting an ask that did not land.
+    /// Team reviewers resolve against the organization first, like labels: a
+    /// team the org does not carry is refused before the POST, since the server
+    /// would answer 422 on a typo. The ask is verified by re-reading the
+    /// pending set, like `collaborator_add` re-reads the permission: a reviewer
+    /// with no pending request after the POST fails here instead of reporting
+    /// an ask that did not land.
     /// DryRun-guarded like `fork_repo`: the guard runs before
     /// the resolve read and the POST, and the result is `None` in dry-run.
     ///
@@ -5820,7 +5827,9 @@ impl<'a> GiteaClient<'a> {
         Ok(resolved)
     }
 
-    /// Resolve reviewer names, like [`resolve_label_names`]: users are asked as named (only deduped, never pre-checked) and teams must be teams of the repo's organization.
+    /// Resolve reviewer names, like [`resolve_label_names`]: users are asked as
+    /// named (only deduped, never pre-checked) and teams must be teams of the
+    /// repo's organization.
     fn resolve_reviewer_names(
         &self,
         owner: &str,
@@ -5836,7 +5845,8 @@ impl<'a> GiteaClient<'a> {
         }
         let mut resolved_teams = Vec::with_capacity(team_reviewers.len());
         if !team_reviewers.is_empty() {
-            // A user-owned repo has no org team list: the list read 404s, so read it as empty and refuse the first team by name.
+            // A user-owned repo has no org team list: the list read 404s, so
+            // read it as empty and refuse the first team by name.
             let known = match self.team_list(owner) {
                 Ok(known) => known,
                 Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
@@ -6079,8 +6089,10 @@ impl<'a> GiteaClient<'a> {
         if !dry_run.allow(&plan) {
             return Ok(None);
         }
-        // Refuse first: a 405/422 from the POST would map to a remedy-less InvalidInput, so the read names the PR and the remedy.
-        // Draft outranks unmergeable (same bare 405 either way); a closed PR is refused even with mergeability uncomputed.
+        // Refuse first: a 405/422 from the POST would map to a remedy-less
+        // InvalidInput, so the read names the PR and the remedy.
+        // Draft outranks unmergeable (same bare 405 either way); a closed PR is
+        // refused even with mergeability uncomputed.
         // An uncomputed mergeability (`None`) on an open PR still lets the server decide.
         // A `mergeable: false` read re-reads boundedly: the flag
         // is recomputed asynchronously and can read false
@@ -6944,9 +6956,12 @@ impl<'a> GiteaClient<'a> {
     /// into one typed list, fetching each page through
     /// `fetch_page`. A page shorter than the page size ends the
     /// list; a page of exactly the page size fetches the next one.
-    /// Past `MAX_LIST_PAGES` full pages the call reads one more page to prove the list is longer: an
-    /// empty page 11 means exactly at the bound and is returned, a non-empty one fails as `SearchTooBroad`
-    /// with the per-call-site `remedy` in the remediation field. The kind is the bound, not the input —
+    /// Past `MAX_LIST_PAGES` full pages the call reads one more page to prove
+    /// the list is longer: an
+    /// empty page 11 means exactly at the bound and is returned, a non-empty
+    /// one fails as `SearchTooBroad`
+    /// with the per-call-site `remedy` in the remediation field. The kind is
+    /// the bound, not the input —
     /// the list is just long — so a list with no narrower filter must not promise one.
     /// The remedy is per call site because not every list can be
     /// narrowed: the token owner's own repos can (list one user or
@@ -7201,7 +7216,9 @@ impl<'a> GiteaClient<'a> {
     /// [`refuse_maintained_product_target`]) — and the result is
     /// `None`. The plan names what is known without a read; the
     /// rest is the server default.
-    /// The fork clone URL is server data: require it to name the verified fork, since the scmsync URL is built from it; when built verbatim, also reject `?`/`#` and pin the URL to this client's Gitea host.
+    /// The fork clone URL is server data: require it to name the verified fork,
+    /// since the scmsync URL is built from it; when built verbatim, also reject
+    /// `?`/`#` and pin the URL to this client's Gitea host.
     fn validate_fork_clone_url(
         &self,
         fork: &GiteaRepository,
@@ -7217,7 +7234,8 @@ impl<'a> GiteaClient<'a> {
             ));
         }
         let parsed = parse_scmsync_url(&fork.clone_url)?;
-        // The wire must name the verified fork: a same-host clone URL naming another owner/repo would wire the OBS package to the wrong repo.
+        // The wire must name the verified fork: a same-host clone URL naming
+        // another owner/repo would wire the OBS package to the wrong repo.
         if !parsed.owner.eq_ignore_ascii_case(&fork.owner.login)
             || !parsed.repo.eq_ignore_ascii_case(&fork.name)
         {
@@ -7466,7 +7484,10 @@ impl<'a> GiteaClient<'a> {
         // from the server, untrusted here — a fragment carrying
         // `#` would truncate the scmsync URL the OBS side clones.
         validate_git_branch_name(&source_branch)?;
-        // The test project, computed before the fork: the explicit target, or the server default when the acting OBS username is known; a computed default that is not a valid OBS name is refused here, naming the override.
+        // The test project, computed before the fork: the explicit target, or
+        // the server default when the acting OBS username is known; a computed
+        // default that is not a valid OBS name is refused here, naming the
+        // override.
         let target_project = match &options.target_project {
             Some(target) => Some(target.clone()),
             None => obs
@@ -7495,7 +7516,10 @@ impl<'a> GiteaClient<'a> {
             }
         };
         // The OBS fork's scmsync is the full URL: the server stores
-        // Built through the one builder (`convert_scmsync_url`), never a raw `format!`: the builder re-parses the URL and validates the branch, and the shared check requires the clone URL to name the verified fork.
+        // Built through the one builder (`convert_scmsync_url`), never a raw
+        // `format!`: the builder re-parses the URL and validates the branch,
+        // and the shared check requires the clone URL to name the verified
+        // fork.
         self.validate_fork_clone_url(&fork, false)?;
         let fork_scmsync = convert_scmsync_url(&fork.clone_url, Some(&self.base), &source_branch)?;
         let created_target_project = match &target_project {
@@ -7781,7 +7805,10 @@ impl<'a> GiteaClient<'a> {
             return Ok(None);
         }
         let resolved = self.pool_resolve(package, release)?;
-        // The maintenance branch project, computed before the fork: the explicit target, or the default when the acting OBS username is known; a computed default that is not a valid OBS name fails the same way.
+        // The maintenance branch project, computed before the fork: the
+        // explicit target, or the default when the acting OBS username is
+        // known; a computed default that is not a valid OBS name fails the same
+        // way.
         let target_project = match &options.target_project {
             Some(target) => target.clone(),
             None => {
@@ -8689,7 +8716,9 @@ pub(crate) fn convert_scmsync_url(
     }
 }
 
-/// The computed default branch target project for a user: `home:{user}:branches:{middle}` — one behaviour for both leaves, refusing a computed default that is not a valid OBS name, naming the override.
+/// The computed default branch target project for a user:
+/// `home:{user}:branches:{middle}` — one behaviour for both leaves, refusing a
+/// computed default that is not a valid OBS name, naming the override.
 fn default_branch_target_project(
     user: &str,
     middle: &str,
@@ -9413,7 +9442,8 @@ pub fn parse_scmsync_url(scmsync: &str) -> Result<ScmsyncUrl, GeectlError> {
     })
 }
 
-/// Which branch a parsed scmsync URL tracks: the fragment's branch-or-SHA duality, decided once here instead of by hand at each consumer.
+/// Which branch a parsed scmsync URL tracks: the fragment's branch-or-SHA
+/// duality, decided once here instead of by hand at each consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScmsyncRef {
     /// The fragment names a branch: follow it.
@@ -13354,7 +13384,8 @@ mod tests {
 
     #[test]
     fn read_paged_past_the_bound_fails_search_too_broad() {
-        // A list past the bound is too broad a read, not a bad input: the caller did not supply a bad value, the list is just long.
+        // A list past the bound is too broad a read, not a bad input: the
+        // caller did not supply a bad value, the list is just long.
         let err = GiteaClient::read_paged("repos", "list one user instead", |_page| {
             Ok(vec![0u8; LIST_PAGE_SIZE as usize])
         })
@@ -14724,7 +14755,9 @@ mod tests {
 
     #[test]
     fn pr_review_request_asks_a_user_who_is_not_a_collaborator() {
-        // The server records the request for any user, collaborator or not: no collaborator read runs, so a 404 there cannot fail it. The one read is the pending-set verification after the POST.
+        // The server records the request for any user, collaborator or not: no
+        // collaborator read runs, so a 404 there cannot fail it. The one read
+        // is the pending-set verification after the POST.
         let http = FakeHttp::new()
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
@@ -14786,7 +14819,8 @@ mod tests {
 
     #[test]
     fn pr_review_request_team_on_a_user_owned_repo_is_refused() {
-        // A user-owned repo has no org team list: the list read 404s, and the team is refused by name instead of the raw NotFound propagating.
+        // A user-owned repo has no org team list: the list read 404s, and the
+        // team is refused by name instead of the raw NotFound propagating.
         let http = FakeHttp::new().with_get_error(
             "https://src.opensuse.org/api/v1/orgs/openSUSE/teams?page=1&limit=50",
             ErrorKind::NotFound,
@@ -16098,7 +16132,10 @@ mod tests {
 
     #[test]
     fn pr_merge_refuses_a_closed_pr() {
-        // A closed-but-unmerged PR is refused naming it and the reopen remedy, and the POST never runs: with no mergeability computed it would otherwise fall through to the POST and take the server 405 as a bare InvalidInput.
+        // A closed-but-unmerged PR is refused naming it and the reopen remedy,
+        // and the POST never runs: with no mergeability computed it would
+        // otherwise fall through to the POST and take the server 405 as a bare
+        // InvalidInput.
         let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "closed", "draft": false, "merged": false, "mergeable": null, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
         let http = FakeHttp::new()
             .with_get(
@@ -16123,7 +16160,10 @@ mod tests {
 
     #[test]
     fn pr_merge_refuses_a_draft_pr() {
-        // A draft PR is refused naming it and the ready remedy, and the POST never runs: Gitea answers a draft merge with a bare 405. The draft arm runs before the mergeable arm: a draft with mergeable false is refused as a draft, not as unmergeable.
+        // A draft PR is refused naming it and the ready remedy, and the POST
+        // never runs: Gitea answers a draft merge with a bare 405. The draft
+        // arm runs before the mergeable arm: a draft with mergeable false is
+        // refused as a draft, not as unmergeable.
         let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "open", "draft": true, "merged": false, "mergeable": false, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
         let http = FakeHttp::new()
             .with_get(
@@ -16153,7 +16193,8 @@ mod tests {
 
     #[test]
     fn pr_merge_proceeds_when_mergeability_is_uncomputed() {
-        // A mergeability the server has not computed (`None`) still lets the server decide: the POST runs.
+        // A mergeability the server has not computed (`None`) still lets the
+        // server decide: the POST runs.
         let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "open", "draft": false, "merged": false, "mergeable": null, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": null}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
         let http = FakeHttp::new()
             .with_get(
@@ -19529,7 +19570,9 @@ mod tests {
 
     #[test]
     fn branch_refuses_a_fork_clone_url_naming_another_repo() {
-        // The fork's clone URL is server data: a URL naming another owner/repo would wire the OBS package to the wrong repo, so the shared check refuses it before the OBS side is touched.
+        // The fork's clone URL is server data: a URL naming another owner/repo
+        // would wire the OBS package to the wrong repo, so the shared check
+        // refuses it before the OBS side is touched.
         let fork_body = repo_json_branch(
             "fbui",
             "descent3",
@@ -24633,7 +24676,8 @@ mod tests {
 
     #[test]
     fn branch_refuses_a_fork_clone_url_with_userinfo() {
-        // The fork's clone URL carries a credential: the one builder refuses it instead of wiring it into the scmsync URL.
+        // The fork's clone URL carries a credential: the one builder refuses it
+        // instead of wiring it into the scmsync URL.
         let fork_body = repo_json("fbui", "gsl", Some(("adamm", "gsl"))).replace(
             "https://src.opensuse.org/fbui/gsl.git",
             "https://user:pass@src.opensuse.org/fbui/gsl.git",
@@ -24676,7 +24720,8 @@ mod tests {
 
     #[test]
     fn branch_refuses_an_invalid_computed_target_project() {
-        // The OBS username cannot name a project: the computed default is refused naming the override, not left to the server.
+        // The OBS username cannot name a project: the computed default is
+        // refused naming the override, not left to the server.
         let fork_body = repo_json("fbui", "gsl", Some(("adamm", "gsl")));
         let gitea_http = fork_fixture(
             FakeHttp::new().with_get(
@@ -24724,7 +24769,8 @@ mod tests {
 
     #[test]
     fn maintenance_branch_refuses_an_invalid_computed_target_project() {
-        // The OBS username cannot name a project: the computed default is refused naming the override — before the fork, so no fork is created.
+        // The OBS username cannot name a project: the computed default is
+        // refused naming the override — before the fork, so no fork is created.
         let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
         let gitea_http = maintenance_branch_gitea_fixture_with_clone_url(
             FakeHttp::new(),

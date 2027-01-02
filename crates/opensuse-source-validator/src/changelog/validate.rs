@@ -6,7 +6,8 @@
 //! files-referenced-in-spec and version-tag the source validator service;
 //! entry-needs-detail, license-matches-spec, changes-file-format, bug-references,
 //! upstream-releases, entry-author-matches-submitter, spec-change-coverage,
-//! entry-claims-match-diff and future-entry-date the review-team rules. entry-needs-detail is a heuristic,
+//! entry-claims-match-diff and future-entry-date the review-team rules.
+//! entry-needs-detail is a heuristic,
 //! the rest are exact. upstream-releases is a port of the skill's
 //! `changes-range.py`, simplified where the script prints an undated release as
 //! `None`: here it prints `release`. Where a rule is already owned by the packaging
@@ -1489,7 +1490,9 @@ pub fn validate_prepared(
         });
     }
 
-    // entry-needs-detail, license-matches-spec, bug-references, entry-author-matches-submitter: the newest entry of each `.changes` file —
+    // entry-needs-detail, license-matches-spec, bug-references,
+    // entry-author-matches-submitter: the newest entry of each `.changes` file
+    // —
     // the entry this submission adds.
     for (changes_name, file) in &parsed.changes {
         let Some(entry) = newest_entry(file) else {
@@ -1744,7 +1747,9 @@ struct SubmissionScope {
 /// with no parsable entries, so its empty-file/first-line findings
 /// survive. A file the submission deletes counts as touched too:
 /// the report names the deletion (spec-has-changes-file) instead of passing silently.
-/// Spec-file findings (spec-has-changes-file/spec-has-changelog/changes-file-belongs-to-package/files-referenced-in-spec/version-tag) cannot be
+/// Spec-file findings
+/// (spec-has-changes-file/spec-has-changelog/changes-file-belongs-to-package/files-referenced-in-spec/version-tag)
+/// cannot be
 /// span-checked; they belong to the submission when it touches a
 /// `.changes` file, or when there is no target (or an empty one)
 /// and the whole local package is the submission.
@@ -1806,7 +1811,8 @@ fn scope_parsed(
                 .any(|name| !local.files.contains_key(*name))
         });
     report.findings.retain(|finding| {
-        // submission-carries-entry and patches-mentioned-in-changelog are submission-level findings, computed from
+        // submission-carries-entry and patches-mentioned-in-changelog are
+        // submission-level findings, computed from
         // the local/target comparison itself: submission-carries-entry fires only when
         // no `.changes` file differs, patches-mentioned-in-changelog when a patch changes
         // without a changelog mention. Neither belongs to one
@@ -2625,7 +2631,9 @@ fn unnested_detail_lines(entry: &Entry) -> Vec<(usize, String)> {
     lines
 }
 
-/// submission-carries-entry, patches-mentioned-in-changelog, entry-sequence-target, changes-file-format-old-entries, and the entry count — the
+/// submission-carries-entry, patches-mentioned-in-changelog,
+/// entry-sequence-target, changes-file-format-old-entries, and the entry count
+/// — the
 /// rules that compare the local snapshot against the target.
 #[allow(clippy::too_many_arguments)]
 fn check_target_rules(
@@ -4537,7 +4545,8 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
                 ),
             });
         }
-        // Incomplete CVE ids: the bare-CVE arm below strips these first, so a partial id is not also a bare mention.
+        // Incomplete CVE ids: the bare-CVE arm below strips these first, so a
+        // partial id is not also a bare mention.
         let partials = partial_cve_ids(&text);
         for partial in &partials {
             report.findings.push(Finding {
@@ -9326,7 +9335,8 @@ mod tests {
             ("new.patch", "diff"),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        // submission-carries-entry: no .changes differs. patches-mentioned-in-changelog: old.patch dropped and
+        // submission-carries-entry: no .changes differs.
+        // patches-mentioned-in-changelog: old.patch dropped and
         // new.patch added, neither named.
         assert!(
             report
@@ -15165,7 +15175,8 @@ mod tests {
         // changes-file-belongs-to-package is a spec-file finding by rule even though its file is
         // a `.changes` name: the spec drops nothing here, but the
         // orphaned `foo-doc.changes` is reported when the submission
-        // touches `foo.changes`, like spec-has-changes-file/spec-has-changelog/files-referenced-in-spec/version-tag.
+        // touches `foo.changes`, like
+        // spec-has-changes-file/spec-has-changelog/files-referenced-in-spec/version-tag.
         let sep = "-".repeat(67);
         let new_entry = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"

@@ -1120,7 +1120,9 @@ pub(crate) fn filter_history(
 
 /// The text of the first `<tag>...</tag>` element in `block`, or
 /// None when there is none. The text is XML-unescaped. A
-/// self-closing `<tag/>` carries no text and reads as None. A whitespace-only value reads as absent, like a blank attribute: one blank rule per field kind, on the unescaped value — NBSP is character data here, not whitespace.
+/// self-closing `<tag/>` carries no text and reads as None. A whitespace-only
+/// value reads as absent, like a blank attribute: one blank rule per field
+/// kind, on the unescaped value — NBSP is character data here, not whitespace.
 pub(crate) fn element_text(block: &str, tag: &str) -> Option<String> {
     // The first element through the shared walk: hidden in a
     // comment it is not found, a close tag inside a comment or
@@ -1147,7 +1149,8 @@ pub(crate) fn element_text(block: &str, tag: &str) -> Option<String> {
 /// element names the duplicate in the error, and `subject` names
 /// the response being parsed, so a repositories read does not blame
 /// the project meta response. Unlike [`element_text`], an
-/// unterminated `<tag>` is an error, not an absent value. A whitespace-only value reads as absent, like [`element_text`].
+/// unterminated `<tag>` is an error, not an absent value. A whitespace-only
+/// value reads as absent, like [`element_text`].
 pub(crate) fn single_element_text(
     block: &str,
     tag: &str,
@@ -1925,7 +1928,8 @@ mod tests {
 
     #[test]
     fn element_text_reads_a_whitespace_only_value_as_absent() {
-        // A value of only XML whitespace carries nothing: it reads as absent, like a blank attribute.
+        // A value of only XML whitespace carries nothing: it reads as absent,
+        // like a blank attribute.
         assert_eq!(element_text("<title> </title>", "title"), None);
         assert_eq!(element_text("<title>  \t </title>", "title"), None);
         // Entity-encoded whitespace is whitespace once read.

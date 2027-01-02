@@ -388,7 +388,8 @@ fn url_host(url: &str) -> Option<&str> {
 ///
 /// * API form: `http(s)://<api-host>/build/<project>/<repository>/<arch>/<package>/_log`
 ///   — the host must be the configured API host (`api_base`).
-/// * Web-UI form: `http(s)://build.opensuse.org/package/live_build_log/<project>/<package>/<repository>/<arch>`
+/// * Web-UI form:
+///   `http(s)://build.opensuse.org/package/live_build_log/<project>/<package>/<repository>/<arch>`
 ///   — only for the public instance: the configured API host must
 ///   be `api.opensuse.org`, since no other web host maps to a known
 ///   API host.
@@ -633,7 +634,9 @@ pub(crate) fn parse_job_status(body: &str) -> Result<Option<JobStatus>, GeectlEr
     }
     let number = |name: &str| -> Result<Option<u64>, GeectlError> {
         match xml_element_text(inner, name) {
-            // A blank typed child is malformed, not absent: a present-but-blank value is a broken server response, like `<time>` in `parse_history`.
+            // A blank typed child is malformed, not absent: a present-but-blank
+            // value is a broken server response, like `<time>` in
+            // `parse_history`.
             None if has_blank_element(inner, name) => Err(malformed()),
             None => Ok(None),
             Some(value) => value.parse::<u64>().map(Some).map_err(|_| {
@@ -652,7 +655,8 @@ pub(crate) fn parse_job_status(body: &str) -> Result<Option<JobStatus>, GeectlEr
     let jobid = match xml_element_text(inner, "jobid") {
         Some(value) if is_md5(&value) => Some(value),
         Some(_) => return Err(malformed()),
-        // A blank `<jobid>` is malformed like a non-hex one, not absent: the field is typed (a checksum).
+        // A blank `<jobid>` is malformed like a non-hex one, not absent: the
+        // field is typed (a checksum).
         None if has_blank_element(inner, "jobid") => return Err(malformed()),
         None => None,
     };
@@ -953,7 +957,8 @@ pub(crate) fn parse_buildinfo(body: &str) -> Result<BuildInfo, GeectlError> {
     // terminal through the info render and through the failure a
     // local build raises — strip at the parse, so every consumer
     // sees clean text. Newlines survive: the error is multi-line.
-    // A blank paired `<error>` is a failure without text, not no error: the element is present, so the build is blocked.
+    // A blank paired `<error>` is a failure without text, not no error: the
+    // element is present, so the build is blocked.
     let error = match xml_element_text(inner, "error") {
         Some(text) => Some(crate::debug::strip_terminal_controls(&text)),
         None if has_blank_element(inner, "error") => Some(String::new()),
@@ -1491,7 +1496,9 @@ pub(crate) fn parse_fileinfo(body: &str) -> Result<FileInfo, GeectlError> {
     let inner = doc.inner.unwrap_or_default();
     let number_text = |name: &str| -> Result<Option<u64>, GeectlError> {
         match xml_element_text(inner, name) {
-            // A blank typed child is malformed, not absent: a present-but-blank value is a broken server response, like `<time>` in `parse_history`.
+            // A blank typed child is malformed, not absent: a present-but-blank
+            // value is a broken server response, like `<time>` in
+            // `parse_history`.
             None if has_blank_element(inner, name) => Err(malformed()),
             None => Ok(None),
             Some(value) => value.parse::<u64>().map(Some).map_err(|_| {
@@ -1973,7 +1980,9 @@ fn download_element(download: &RepositoryDownload) -> String {
 /// `--arch` and `--path`. A repository with no path builds against
 /// nothing, so it is not addable through this operation.
 pub(crate) fn validate_repository(repository: &Repository) -> Result<(), GeectlError> {
-    // The add path requires architectures and paths, where the write path stays lenient: the name, architecture, path, and settings checks are the shared entry validation.
+    // The add path requires architectures and paths, where the write path stays
+    // lenient: the name, architecture, path, and settings checks are the shared
+    // entry validation.
     if repository.arch.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -2341,7 +2350,10 @@ fn xml_attr_non_blank(element: &str, name: &str) -> Option<String> {
 /// The text between `<name>` and `</name>` in `body` (first
 /// occurrence), trimmed and XML-unescaped. The opening tag may carry
 /// attributes (`<name lang="en">`); a `<namex>` prefix name is
-/// skipped, not read as `<name>`. None when the element is absent, unterminated, or blank. A self-closing `<name/>` carries no text, so it reads as None. Blank is the element-content rule, checked on the unescaped value, and the trim keeps the same four characters.
+/// skipped, not read as `<name>`. None when the element is absent,
+/// unterminated, or blank. A self-closing `<name/>` carries no text, so it
+/// reads as None. Blank is the element-content rule, checked on the unescaped
+/// value, and the trim keeps the same four characters.
 fn xml_element_text(body: &str, name: &str) -> Option<String> {
     // The first occurrence, read through the shared element scan:
     // a `<namex>` prefix name is skipped, an element hidden in a
@@ -2386,13 +2398,19 @@ pub(crate) fn xml_split_element<'a>(element: &'a str, name: &str) -> (&'a str, &
     (tag, inner)
 }
 
-/// True when `block` carries a paired `<name>` element whose text is blank: present-but-blank, not absent. Shared by the history guard and the typed build readers, so a blank typed value is malformed in one place. An element the scan cannot close reads as blank too: `xml_elements` fails on an unterminated element, and a truncated typed value is malformed, never absent — the same fail-closed rule history already applies.
+/// True when `block` carries a paired `<name>` element whose text is blank:
+/// present-but-blank, not absent. Shared by the history guard and the typed
+/// build readers, so a blank typed value is malformed in one place. An element
+/// the scan cannot close reads as blank too: `xml_elements` fails on an
+/// unterminated element, and a truncated typed value is malformed, never absent
+/// — the same fail-closed rule history already applies.
 pub(crate) fn has_blank_element(block: &str, name: &str) -> bool {
     xml_elements(block, name)
         .map(|elements| {
             elements.iter().any(|element| {
                 let (tag, inner) = xml_split_element(element, name);
-                // The blank check runs on the unescaped value, like `single_element_text`: `&#32;` is blank, not a value.
+                // The blank check runs on the unescaped value, like
+                // `single_element_text`: `&#32;` is blank, not a value.
                 !tag.trim_end().ends_with('/') && xml_content_blank(&xml_unescape(inner))
             })
         })
@@ -2616,7 +2634,8 @@ impl<'a> ObsClient<'a> {
     /// additionally requires a status for the package in every named
     /// repository — both are the first-build wait's guards against
     /// settling on a reused project's stale matrix or before every
-    /// copied repository has scheduled its build. The poll reads the matrix every two seconds (less when
+    /// copied repository has scheduled its build. The poll reads the matrix
+    /// every two seconds (less when
     /// the deadline is nearer, so a sleep never overshoots it); it
     /// deliberately does not send `oldstate`, even though
     /// the server holds an unchanged `oldstate` reply for up to five
@@ -3319,7 +3338,8 @@ impl<'a> ObsClient<'a> {
     /// `truncated` set, instead of failing on the transport's body
     /// limit. An explicit `--start` keeps the caller's window, and
     /// `--full` reads the whole log — both with `truncated` unset,
-    /// and the full read still subject to the transport cap; passing both is refused before any HTTP. A log
+    /// and the full read still subject to the transport cap; passing both is
+    /// refused before any HTTP. A log
     /// that is not valid UTF-8 still reads: invalid bytes transcode
     /// as Windows-1252.
     pub fn build_log(
@@ -5391,7 +5411,9 @@ pub struct PreExistingCell {
     pub code: String,
     /// The judged cell's label (`repository/arch[:flavor]`).
     pub label: String,
-    /// The judged cell's detail, controls stripped and whitespace collapsed but not truncated — the same normalization as `origin_detail`, so the comparison restores exactly from the payload.
+    /// The judged cell's detail, controls stripped and whitespace collapsed but
+    /// not truncated — the same normalization as `origin_detail`, so the
+    /// comparison restores exactly from the payload.
     pub detail: String,
     /// The origin cell's code at the same key. None when
     /// there is no origin cell to compare against: a red is
@@ -7047,7 +7069,8 @@ mod tests {
     #[test]
     fn xml_element_text_reads_a_blank_value_as_absent() {
         assert_eq!(xml_element_text("<name>  </name>", "name"), None);
-        // An entity naming whitespace reads as absent too: the blank check runs on the unescaped value.
+        // An entity naming whitespace reads as absent too: the blank check runs
+        // on the unescaped value.
         assert_eq!(xml_element_text("<name>&#32;</name>", "name"), None);
         assert_eq!(
             xml_element_text("<name>\u{a0}</name>", "name").as_deref(),
@@ -7061,7 +7084,8 @@ mod tests {
             xml_element_text("<name> hello </name>", "name").as_deref(),
             Some("hello")
         );
-        // An entity naming whitespace at the edges is trimmed after unescaping: `&#32;hello&#32;` reads as `hello`, not ` hello `.
+        // An entity naming whitespace at the edges is trimmed after unescaping:
+        // `&#32;hello&#32;` reads as `hello`, not ` hello `.
         assert_eq!(
             xml_element_text("<name>&#32;hello&#32;</name>", "name").as_deref(),
             Some("hello")
@@ -11923,7 +11947,8 @@ mod tests {
 
     #[test]
     fn parse_job_status_rejects_a_blank_typed_child() {
-        // A blank typed child is malformed, not absent: the field is typed, so a present-but-blank value is a broken server response.
+        // A blank typed child is malformed, not absent: the field is typed, so
+        // a present-but-blank value is a broken server response.
         assert!(
             parse_job_status("<jobstatus code=\"building\"><starttime> </starttime></jobstatus>")
                 .is_err()
@@ -11935,7 +11960,8 @@ mod tests {
 
     #[test]
     fn parse_job_status_rejects_an_unterminated_typed_child() {
-        // An unterminated typed child is malformed, not absent: a truncated value is a broken server response, like a blank one.
+        // An unterminated typed child is malformed, not absent: a truncated
+        // value is a broken server response, like a blank one.
         assert!(
             parse_job_status("<jobstatus code=\"building\"><starttime>12</jobstatus>").is_err()
         );
@@ -12549,7 +12575,8 @@ mod tests {
 
     #[test]
     fn build_log_transcodes_non_utf8_bytes() {
-        // A log carrying a Latin-1 changelog line reads instead of failing: the read transcodes the bad byte to the character it is.
+        // A log carrying a Latin-1 changelog line reads instead of failing: the
+        // read transcodes the bad byte to the character it is.
         let http = FakeHttp::new().with_get_bytes(
             "https://api.opensuse.org/build/testproject/standard/x86_64/foo/_log?nostream=1&start=-4194305",
             b"Tom\xe1s Chv\xe1tal\nok\n",
@@ -13124,7 +13151,8 @@ mod tests {
 
     #[test]
     fn parse_buildinfo_reads_a_blank_error_as_failure_without_text() {
-        // A blank paired `<error>` is a failure without text, not no error: the element is present, so the build is blocked.
+        // A blank paired `<error>` is a failure without text, not no error: the
+        // element is present, so the build is blocked.
         let parsed = parse_buildinfo(
             "<buildinfo project=\"p\" repository=\"r\" package=\"foo\" arch=\"x86_64\"><error></error></buildinfo>",
         )
@@ -13136,7 +13164,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.error, None);
-        // An unterminated `<error>` reads as failure without text too: a truncated error element is present, so the build is blocked, not clear.
+        // An unterminated `<error>` reads as failure without text too: a
+        // truncated error element is present, so the build is blocked, not
+        // clear.
         let parsed = parse_buildinfo(
             "<buildinfo project=\"p\" repository=\"r\" package=\"foo\" arch=\"x86_64\"><error>unresolvable</buildinfo>",
         )
@@ -14161,7 +14191,8 @@ mod tests {
 
     #[test]
     fn parse_fileinfo_rejects_a_blank_typed_child() {
-        // A blank `<size>` is malformed, not absent: the field is typed, so a present-but-blank value is a broken server response.
+        // A blank `<size>` is malformed, not absent: the field is typed, so a
+        // present-but-blank value is a broken server response.
         assert!(
             parse_fileinfo("<fileinfo filename=\"foo-1.0-1.x86_64.rpm\"><size> </size></fileinfo>")
                 .is_err()

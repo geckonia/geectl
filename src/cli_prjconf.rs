@@ -17,7 +17,8 @@
 //! avoid losing to an inherited `Support` / `Preinstall` /
 //! `Required`; a `%if` branch false in a repository and
 //! architecture evaluation (cleanup removes it only when it is false
-//! in every evaluation, with `--include-path-dependent`); and parse errors (`FromScratch:` not first,
+//! in every evaluation, with `--include-path-dependent`); and parse errors
+//! (`FromScratch:` not first,
 //! unclosed `%if`, stray `%endif`).
 //!
 //! A `Prefer` split across lines takes effect: list directives

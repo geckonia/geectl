@@ -3277,7 +3277,8 @@ impl<'a> ObsClient<'a> {
         // non-empty of the two shapes is reported.
         let source_doc = XmlDoc::parse(&source_meta)?;
         if let Some(scmsync) = source_doc.child("scmsync") {
-            // A duplicated <scmsync> is a malformed server response: first-wins would silently pick one URL.
+            // A duplicated <scmsync> is a malformed server response: first-wins
+            // would silently pick one URL.
             if source_doc
                 .child_names()
                 .iter()
@@ -3290,7 +3291,9 @@ impl<'a> ObsClient<'a> {
                     "unexpected OBS package meta response: duplicate <scmsync> in <package>",
                 ));
             }
-            // A duplicate <scmsync> is a malformed server response, not an absent URL: the read error propagates instead of degrading the refusal to an empty URL.
+            // A duplicate <scmsync> is a malformed server response, not an
+            // absent URL: the read error propagates instead of degrading the
+            // refusal to an empty URL.
             let url = match find_attr(&scmsync, "url").filter(|url| !url.trim().is_empty()) {
                 Some(url) => url,
                 None => single_element_text(
@@ -8262,7 +8265,8 @@ mod tests {
         assert!(http.delete_calls().is_empty());
     }
 
-    /// Helper run only as a subprocess by `branch_package_guard_refuses_devel_project_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `branch_package_guard_refuses_devel_project_target`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -9991,7 +9995,9 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `copy_package_to_instance_guard_reads_the_devel_mapping_from_the_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `copy_package_to_instance_guard_reads_the_devel_mapping_from_the_target`:
+    /// the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -10057,7 +10063,9 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `copy_package_to_instance_guard_ignores_the_source_devel_mapping`: the guard
+    /// Helper run only as a subprocess by
+    /// `copy_package_to_instance_guard_ignores_the_source_devel_mapping`: the
+    /// guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -10551,7 +10559,8 @@ mod tests {
         assert!(http.put_calls().is_empty());
     }
 
-    /// Helper run only as a subprocess by `link_package_guard_refuses_devel_project_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `link_package_guard_refuses_devel_project_target`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -10827,7 +10836,8 @@ mod tests {
 
     #[test]
     fn link_package_reports_a_duplicate_scmsync() {
-        // A duplicated <scmsync> is a malformed server response: the read error propagates instead of degrading the refusal to an empty URL.
+        // A duplicated <scmsync> is a malformed server response: the read error
+        // propagates instead of degrading the refusal to an empty URL.
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><scmsync>https://example.com#main</scmsync><scmsync>https://example.com#other</scmsync></package>";
         let http = FakeHttp::new()
             .with_maintenance_search_empty("test:target")
@@ -11736,7 +11746,8 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `repair_link_guard_refuses_devel_project_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `repair_link_guard_refuses_devel_project_target`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -12674,7 +12685,8 @@ mod tests {
         assert!(http.put_calls().is_empty());
     }
 
-    /// Helper run only as a subprocess by `set_link_rev_guard_refuses_devel_project_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `set_link_rev_guard_refuses_devel_project_target`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -13297,7 +13309,8 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `link_to_branch_guard_refuses_devel_project_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `link_to_branch_guard_refuses_devel_project_target`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -14016,7 +14029,8 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `set_devel_project_guard_refuses_devel_project_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `set_devel_project_guard_refuses_devel_project_target`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.

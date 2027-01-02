@@ -4395,7 +4395,8 @@ fn url_basename(value: &str) -> &str {
 /// `%{...}` and bare `%name` alike — `%%` is a literal `%`, and only
 /// the basename is matched (values are usually bare filenames,
 /// sometimes a URL). The bare/`%%` normalization is the same one the
-/// expanded matcher uses with nothing pinned, so the two agree on the same entry/file pair and differ
+/// expanded matcher uses with nothing pinned, so the two agree on the same
+/// entry/file pair and differ
 /// only in the pinning: the expanded matcher expands `%{name}`/
 /// `%{version}` to the spec's values, this one wildcards them.
 pub fn source_value_matches(value: &str, file: &str) -> bool {

@@ -3860,7 +3860,8 @@ mod tests {
 
     #[test]
     fn fetch_target_reads_a_baserev_pinned_plain_link_at_the_baserev() {
-        // A plain link carrying both pins reads at the baserev: the target at the rev carries md5s the merged listing never names.
+        // A plain link carrying both pins reads at the baserev: the target at
+        // the rev carries md5s the merged listing never names.
         const BASEREV_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" rev=\"cccccccccccccccccccccccccccccccc\" baserev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/>";
         const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
         const TARGET_AT_BASEREV: &str = "<directory name=\"foo\" rev=\"4\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";

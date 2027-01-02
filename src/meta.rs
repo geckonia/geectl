@@ -900,7 +900,9 @@ mod tests {
         assert!(rendered.contains("<person userid=\"alice\" role=\"maintainer\"/>"));
     }
 
-    /// Helper run only as a subprocess by `obs_package_arm_refuses_a_devel_project_target_when_the_guard_is_on`: the guard
+    /// Helper run only as a subprocess by
+    /// `obs_package_arm_refuses_a_devel_project_target_when_the_guard_is_on`:
+    /// the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -961,7 +963,8 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `obs_package_arm_force_bypasses_the_devel_project_guard`: the guard
+    /// Helper run only as a subprocess by
+    /// `obs_package_arm_force_bypasses_the_devel_project_guard`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -1010,7 +1013,9 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `set_whole_meta_package_arm_refuses_a_devel_project_target_when_the_guard_is_on`: the guard
+    /// Helper run only as a subprocess by
+    /// `set_whole_meta_package_arm_refuses_a_devel_project_target_when_the_guard_is_on`:
+    /// the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.

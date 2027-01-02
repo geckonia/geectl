@@ -1934,7 +1934,8 @@ pub fn run_remote(
             let fields = project_meta_fields(&flags)?;
             validate_person_roles(&flags.add_person, &format!("project {project:?}"))?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            // The merge starts from the current meta, even in dry-run: merging from empty meta plans the wrong write.
+            // The merge starts from the current meta, even in dry-run: merging
+            // from empty meta plans the wrong write.
             let needs_current = flags.has_fields() || flags.has_person_changes();
             let (snapshot, current) = if needs_current {
                 client.read_project_meta(&project)?
@@ -2050,7 +2051,8 @@ pub fn run_remote(
                 &format!("package {project:?}/{package:?}"),
             )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            // The merge starts from the current meta, even in dry-run: merging from empty meta plans the wrong write.
+            // The merge starts from the current meta, even in dry-run: merging
+            // from empty meta plans the wrong write.
             let needs_current = flags.has_fields() || flags.has_person_changes();
             let (snapshot, current) = if needs_current {
                 client.read_package_meta(&project, &package)?
@@ -2657,7 +2659,9 @@ pub fn run_remote(
             } else {
                 None
             };
-            // In dry-run the library reports no change for both skip and would-change, so `changed` is derived from the recorded plan; live keeps the library's answer.
+            // In dry-run the library reports no change for both skip and
+            // would-change, so `changed` is derived from the recorded plan;
+            // live keeps the library's answer.
             let changed = if dry_run.enabled() {
                 dry_run_would_change(&plan)
             } else {
@@ -2709,7 +2713,9 @@ pub fn run_remote(
             } else {
                 None
             };
-            // In dry-run the library reports no change for both skip and would-change, so `changed` is derived from the recorded plan; live keeps the library's answer.
+            // In dry-run the library reports no change for both skip and
+            // would-change, so `changed` is derived from the recorded plan;
+            // live keeps the library's answer.
             let changed = if dry_run.enabled() {
                 dry_run_would_change(&plan)
             } else {
@@ -4268,7 +4274,8 @@ pub(crate) fn read_project_meta_file(path: &PathBuf) -> Result<ProjectMeta, Geec
         })?;
         meta
     };
-    // Kind, maintenance, devel, URL, and scmsync are not validated at read: the file is the desired state and the write judges only what changes.
+    // Kind, maintenance, devel, URL, and scmsync are not validated at read: the
+    // file is the desired state and the write judges only what changes.
     Ok(meta)
 }
 
@@ -4594,7 +4601,8 @@ fn json_download(value: &Value) -> Result<RepositoryDownload, GeectlError> {
     json_reject_blank_fields(obj, &["arch", "repotype"], what)?;
     let arch = json_optional_attr_string(obj, "arch", what)?;
     let repotype = json_optional_attr_string(obj, "repotype", what)?;
-    // A repotype outside the server's enumeration parses: the write judges only changed groups, so a held value round-trips instead of failing at parse.
+    // A repotype outside the server's enumeration parses: the write judges only
+    // changed groups, so a held value round-trips instead of failing at parse.
     Ok(RepositoryDownload {
         arch,
         url: json_required_attr_string(obj, "url", what)?,
@@ -4714,7 +4722,9 @@ fn project_meta_from_json(text: &str) -> Result<ProjectMeta, GeectlError> {
         ],
         what,
     )?;
-    // URL and scmsync are not validated here: only a value the write would change is judged, so a legacy held value round-trips through a byte-identical file.
+    // URL and scmsync are not validated here: only a value the write would
+    // change is judged, so a legacy held value round-trips through a
+    // byte-identical file.
     let url = json_optional_string(obj, "url", what)?;
     let scmsync = json_optional_string(obj, "scmsync", what)?;
     let devel = json_optional_attr_string(obj, "devel", what)?;
@@ -4748,7 +4758,10 @@ fn json_build_flag(value: &Value) -> Result<BuildFlag, GeectlError> {
             )));
         }
     };
-    // The XML side rejects a blank repository/arch on a flag for the same reason, and without this a scoped flag would read as a global one. A non-blank scope is judged by the write, which validates only changed flags.
+    // The XML side rejects a blank repository/arch on a flag for the same
+    // reason, and without this a scoped flag would read as a global one. A
+    // non-blank scope is judged by the write, which validates only changed
+    // flags.
     json_reject_blank_fields(obj, &["repository", "arch"], what)?;
     let repository = json_optional_attr_string(obj, "repository", what)?;
     let arch = json_optional_attr_string(obj, "arch", what)?;
@@ -4800,7 +4813,9 @@ fn package_meta_from_json(text: &str) -> Result<PackageMeta, GeectlError> {
             "package devel",
         )?),
     };
-    // URL, scmsync, and devel are not validated here: only a value the write would change is judged, so a legacy held value round-trips through a byte-identical file.
+    // URL, scmsync, and devel are not validated here: only a value the write
+    // would change is judged, so a legacy held value round-trips through a
+    // byte-identical file.
     let url = json_optional_string(obj, "url", what)?;
     let scmsync = json_optional_string(obj, "scmsync", what)?;
     Ok(PackageMeta {
@@ -4895,7 +4910,8 @@ fn merge_project_meta(
     current: &ProjectMeta,
     flags: &ProjectMetaFlags,
 ) -> Result<ProjectMeta, GeectlError> {
-    // Only the flag values are validated, and only when they would change the field: a flag naming the held value is a no-op.
+    // Only the flag values are validated, and only when they would change the
+    // field: a flag naming the held value is a no-op.
     if let Some(url) = &flags.url
         && current.url.as_deref() != Some(url.as_str())
     {
@@ -4947,7 +4963,8 @@ fn merge_package_meta(
     current: &PackageMeta,
     flags: &PackageMetaFlags,
 ) -> Result<PackageMeta, GeectlError> {
-    // Only the flag values are validated, like the project merge, and only when they would change the field.
+    // Only the flag values are validated, like the project merge, and only when
+    // they would change the field.
     if let Some(url) = &flags.url
         && current.url.as_deref() != Some(url.as_str())
     {
@@ -4997,7 +5014,9 @@ fn merge_package_meta(
         }
         (None, None) => {}
     }
-    // The write validates the whole devel pair when it differs, so the merge must too: judging the flagged halves independently lets a kept half the write would refuse slip through.
+    // The write validates the whole devel pair when it differs, so the merge
+    // must too: judging the flagged halves independently lets a kept half the
+    // write would refuse slip through.
     if merged.devel != current.devel
         && let Some((project, package)) = &merged.devel
     {
@@ -9504,7 +9523,8 @@ fn package_scmsync_payload(
     // body's `trackingbranch:` line, which the fallback path's
     // composed URL never carries. With neither, the package tracks
     // the repo's default branch, which this read does not resolve.
-    // The duality is `ScmsyncRef`: the obsinfo fallback applies only to a pin, never to an unnamed URL.
+    // The duality is `ScmsyncRef`: the obsinfo fallback applies only to a pin,
+    // never to an unnamed URL.
     let branch = match scmsync_ref(&parsed) {
         ScmsyncRef::Branch(fragment) => Some(fragment),
         ScmsyncRef::ShaPin { tracking } => tracking.or_else(|| tracking_branch.map(str::to_string)),
@@ -12684,7 +12704,8 @@ mod tests {
 
     #[test]
     fn read_project_meta_file_carries_an_invalid_devel() {
-        // Same rule as maintenance, for devel: a retained value is never the read's to judge, in either format.
+        // Same rule as maintenance, for devel: a retained value is never the
+        // read's to judge, in either format.
         for text in [
             r#"{"name": "home:alice", "devel": "foo/bar"}"#,
             "<project name=\"home:alice\"><title>Alice</title><devel project=\"foo/bar\"/></project>",
@@ -13143,7 +13164,10 @@ mod tests {
 
     #[test]
     fn project_meta_from_json_defers_an_unknown_download_repotype_to_the_write() {
-        // A repotype outside the server's enumeration parses: the write judges only changed groups, so a held value round-trips instead of failing at parse. The write refusal is pinned by `set_project_meta_rejects_an_unknown_download_repotype`.
+        // A repotype outside the server's enumeration parses: the write judges
+        // only changed groups, so a held value round-trips instead of failing
+        // at parse. The write refusal is pinned by
+        // `set_project_meta_rejects_an_unknown_download_repotype`.
         let meta = project_meta_from_json(
             r#"{"name": "home:alice", "repositories": [{"name": "standard", "downloads": [{"arch": "x86_64", "url": "https://example.org/repo", "repotype": "banana"}]}]}"#,
         )
@@ -13201,7 +13225,8 @@ mod tests {
 
     #[test]
     fn project_meta_from_json_reads_nbsp_attribute_fields_as_absent() {
-        // Attribute-mapped fields use the attribute blank rule (Unicode whitespace), like `xml_attr_non_blank` on the XML side.
+        // Attribute-mapped fields use the attribute blank rule (Unicode
+        // whitespace), like `xml_attr_non_blank` on the XML side.
         let meta = project_meta_from_json(
             r#"{"name": "home:alice", "kind": "\u00a0",
             "repositories": [{"name": "standard", "arch": ["x86_64"], "rebuild": "\u00a0",
@@ -13216,7 +13241,8 @@ mod tests {
         let download = &repository.downloads[0];
         assert!(download.master.as_ref().unwrap().sslfingerprint.is_none());
         assert!(repository.release_targets[0].trigger.is_none());
-        // The download arch and repotype are required, so an NBSP value fails the blank pre-check like any other blank.
+        // The download arch and repotype are required, so an NBSP value fails
+        // the blank pre-check like any other blank.
         for (field, value) in [("arch", "\u{a0}"), ("repotype", "\u{a0}")] {
             let other = if field == "arch" { "repotype" } else { "arch" };
             let other_value = if field == "arch" { "rpmmd" } else { "x86_64" };
@@ -13233,7 +13259,8 @@ mod tests {
 
     #[test]
     fn project_meta_from_json_defers_an_invalid_url_scmsync_or_devel_to_the_write() {
-        // Only a value the write would change is judged: a legacy held value parses, so a byte-identical file round-trips.
+        // Only a value the write would change is judged: a legacy held value
+        // parses, so a byte-identical file round-trips.
         let meta = project_meta_from_json(
             r#"{"name": "home:alice", "url": "example.com/no-scheme", "scmsync": "not a scmsync url", "devel": "bad project"}"#,
         )
@@ -13316,14 +13343,16 @@ mod tests {
 
     #[test]
     fn project_meta_from_json_reads_nbsp_as_character_data() {
-        // NBSP is character data, not blank: the XML side reads it as a value, so the JSON side must too.
+        // NBSP is character data, not blank: the XML side reads it as a value,
+        // so the JSON side must too.
         let meta = project_meta_from_json(r#"{"name": "home:alice", "title": "\u00a0"}"#).unwrap();
         assert_eq!(meta.title.as_deref(), Some("\u{a0}"));
     }
 
     #[test]
     fn package_meta_from_json_defers_an_invalid_devel_pair_to_the_write() {
-        // Only a pair the write would change is judged: a legacy held pair parses, so a byte-identical file round-trips.
+        // Only a pair the write would change is judged: a legacy held pair
+        // parses, so a byte-identical file round-trips.
         let meta = package_meta_from_json(
             r#"{"name": "foo", "project": "home:alice", "devel": {"project": "devel:foo", "package": "bad package"}}"#,
         )
@@ -13354,7 +13383,8 @@ mod tests {
 
     #[test]
     fn merge_project_meta_keeps_a_retained_invalid_devel_flag() {
-        // A flag naming the value the server already holds is a no-op: the merge must not fail it as typed.
+        // A flag naming the value the server already holds is a no-op: the
+        // merge must not fail it as typed.
         let mut current = sample_project_meta();
         current.devel = Some("legacy/project".to_string());
         let flags = ProjectMetaFlags {
@@ -13408,7 +13438,8 @@ mod tests {
 
     #[test]
     fn merge_package_meta_keeps_a_retained_invalid_devel_flag() {
-        // A flag naming the value the server already holds is a no-op: the merge must not fail it as typed.
+        // A flag naming the value the server already holds is a no-op: the
+        // merge must not fail it as typed.
         let current = PackageMeta {
             name: "vim".to_string(),
             project: "P".to_string(),
@@ -13442,7 +13473,9 @@ mod tests {
 
     #[test]
     fn merge_package_meta_rejects_a_kept_invalid_devel_half_when_the_pair_changes() {
-        // The write validates the whole devel pair when it differs: current (A, "bad package") + --devel-project C must fail the merge, not the live write.
+        // The write validates the whole devel pair when it differs: current (A,
+        // "bad package") + --devel-project C must fail the merge, not the live
+        // write.
         let current = PackageMeta {
             name: "vim".to_string(),
             project: "P".to_string(),
@@ -13491,7 +13524,10 @@ mod tests {
 
     #[test]
     fn project_meta_from_json_defers_a_repository_flag_outside_its_enumeration_to_the_write() {
-        // A flag outside the server's enumeration parses: the write judges only changed groups, so a byte-identical file carrying one round-trips instead of failing at parse. The write refusal is pinned by the shared validation's own tests.
+        // A flag outside the server's enumeration parses: the write judges only
+        // changed groups, so a byte-identical file carrying one round-trips
+        // instead of failing at parse. The write refusal is pinned by the
+        // shared validation's own tests.
         for (json, field, value) in [
             (
                 r#"{"name": "home:alice", "repositories": [{"name": "standard", "rebuild": "banana"}]}"#,
@@ -13524,7 +13560,10 @@ mod tests {
 
     #[test]
     fn project_meta_from_json_defers_an_invalid_repository_to_the_write() {
-        // A retained-invalid repository parses: the write judges only changed groups, so a byte-identical file carrying one round-trips instead of failing at parse. The write refusal is pinned by the shared validation's own tests.
+        // A retained-invalid repository parses: the write judges only changed
+        // groups, so a byte-identical file carrying one round-trips instead of
+        // failing at parse. The write refusal is pinned by the shared
+        // validation's own tests.
         for json in [
             r#"{"name": "home:alice", "repositories": [{"name": "bad name", "arch": ["x86_64"]}]}"#,
             r#"{"name": "home:alice", "repositories": [{"name": "standard", "arch": ["bad arch"]}]}"#,
@@ -13719,7 +13758,9 @@ mod tests {
 
     #[test]
     fn read_package_meta_file_rejects_a_blank_json_build_flag_scope() {
-        // A blank scope is a misspelling of absent, refused with the attribute rule like a blank XML attribute: without this a scoped flag would read as a global one.
+        // A blank scope is a misspelling of absent, refused with the attribute
+        // rule like a blank XML attribute: without this a scoped flag would
+        // read as a global one.
         for scope in [
             r#"{"enabled": false, "repository": "", "arch": null}"#,
             r#"{"enabled": false, "repository": null, "arch": " "}"#,
@@ -13739,7 +13780,9 @@ mod tests {
 
     #[test]
     fn read_package_meta_file_defers_an_invalid_json_build_flag_scope_to_the_write() {
-        // A non-blank scope that names no repository or architecture parses: the write validates only changed flags. The write refusal is pinned by `set_package_meta_refuses_an_invalid_changed_build_flag`.
+        // A non-blank scope that names no repository or architecture parses:
+        // the write validates only changed flags. The write refusal is pinned
+        // by `set_package_meta_refuses_an_invalid_changed_build_flag`.
         for (scope, repository, arch) in [
             (
                 r#"{"enabled": false, "repository": "foo bar", "arch": null}"#,

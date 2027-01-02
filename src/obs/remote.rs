@@ -792,7 +792,9 @@ pub(crate) struct LinkRef {
 }
 
 impl LinkRef {
-    /// The pin every target read uses: a plain link's baserev when it carries one, else its rev; a branch link reads at its rev and merges three ways against the baserev.
+    /// The pin every target read uses: a plain link's baserev when it carries
+    /// one, else its rev; a branch link reads at its rev and merges three ways
+    /// against the baserev.
     pub(crate) fn target_rev(&self) -> (Option<&RevisionSpec>, &'static str) {
         if self.branch {
             (self.rev.as_ref(), "rev")
@@ -1316,7 +1318,18 @@ pub(crate) fn parse_directory_named(
                 None => None,
                 Some(inner_si) => {
                     let error = element_text(inner_si, "error");
-                    // An <error> element that never closes is a malformed listing, not a failure without text: element_text returns None for a self-closing <error/>, an unclosed one, and a blank paired one, so tell them apart. A self-closing tag (with or without a space before the slash) and a blank paired tag carry no text and are fine; a paired tag that never closes is not. The first <error> wins, as in element_text, so a second <error> behind a first no-text one is malformed: the server writes at most one, and an unclosed or text-carrying second one must not be silently dropped. The walk bounds each error element, so one hidden in a comment is not an error element at all.
+                    // An <error> element that never closes is a malformed
+                    // listing, not a failure without text: element_text returns
+                    // None for a self-closing <error/>, an unclosed one, and a
+                    // blank paired one, so tell them apart. A self-closing tag
+                    // (with or without a space before the slash) and a blank
+                    // paired tag carry no text and are fine; a paired tag that
+                    // never closes is not. The first <error> wins, as in
+                    // element_text, so a second <error> behind a first no-text
+                    // one is malformed: the server writes at most one, and an
+                    // unclosed or text-carrying second one must not be silently
+                    // dropped. The walk bounds each error element, so one
+                    // hidden in a comment is not an error element at all.
                     if xml_has_duplicate_descendant(inner_si, "error") == Some(true) {
                         return Err(malformed());
                     }
@@ -1685,7 +1698,8 @@ pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError
         } else {
             &inner[tag_end..close_start]
         };
-        // A blank `<time>` is malformed, not absent: the field is typed (a unix timestamp), so a present-but-blank value is a broken server response.
+        // A blank `<time>` is malformed, not absent: the field is typed (a unix
+        // timestamp), so a present-but-blank value is a broken server response.
         let time = match single_element_text(block, "time", "revision", "OBS history response")? {
             Some(value) => Some(value.trim().parse::<u64>().map_err(|_| malformed())?),
             None if has_blank_element(block, "time") => return Err(malformed()),
@@ -1698,7 +1712,8 @@ pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError
         {
             Some(value) if is_md5(&value) => Some(value),
             Some(_) => return Err(malformed()),
-            // A blank `<srcmd5>` is malformed like a non-hex one, not absent: the field is typed (a checksum).
+            // A blank `<srcmd5>` is malformed like a non-hex one, not absent:
+            // the field is typed (a checksum).
             None if has_blank_element(block, "srcmd5") => return Err(malformed()),
             None => None,
         };
@@ -6522,7 +6537,8 @@ impl<'a> ObsClient<'a> {
         rev: u64,
     ) -> Result<RevisionPatch, GeectlError> {
         validate_project_package(project, package)?;
-        // The one revision guard, not a local copy of it: the wording changes in one place instead of once per leaf.
+        // The one revision guard, not a local copy of it: the wording changes
+        // in one place instead of once per leaf.
         assert_obs_revision(Some(&RevisionSpec::Rev(rev)))?;
         if rev == 1 {
             // Revision 1 has no previous revision, so its patch is
@@ -16326,7 +16342,8 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `aggregate_package_guard_refuses_devel_project_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `aggregate_package_guard_refuses_devel_project_target`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -20940,7 +20957,8 @@ mod tests {
         assert!(deleted[0].1);
     }
 
-    /// Helper run only as a subprocess by `delete_link_guard_refuses_devel_project_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `delete_link_guard_refuses_devel_project_target`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -21062,7 +21080,8 @@ mod tests {
         assert!(http.delete_calls().is_empty());
     }
 
-    /// Helper run only as a subprocess by `delete_package_guard_refuses_devel_project_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `delete_package_guard_refuses_devel_project_target`: the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -21115,7 +21134,9 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `delete_package_force_without_bypass_refuses_devel_project_target`: the guard
+    /// Helper run only as a subprocess by
+    /// `delete_package_force_without_bypass_refuses_devel_project_target`: the
+    /// guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -22250,7 +22271,9 @@ mod tests {
 
     #[test]
     fn directory_listing_reads_a_blank_paired_serviceinfo_error_as_failure_without_text() {
-        // A blank paired `<error>` carries no text but the failure stands: the element is present, so the read stays on element_text and the error stays None.
+        // A blank paired `<error>` carries no text but the failure stands: the
+        // element is present, so the read stays on element_text and the error
+        // stays None.
         let listing = parse_directory(
             "<directory><serviceinfo code=\"failed\"><error></error></serviceinfo></directory>",
         )
@@ -22310,7 +22333,8 @@ mod tests {
 
     #[test]
     fn directory_listing_rejects_a_text_carrying_second_serviceinfo_error() {
-        // A text-carrying `<error>` behind a first no-text one must not be silently dropped: the server writes at most one.
+        // A text-carrying `<error>` behind a first no-text one must not be
+        // silently dropped: the server writes at most one.
         assert!(parse_directory(
             "<directory><serviceinfo code=\"failed\"><error/><error>boom</error></serviceinfo></directory>"
         )
@@ -22369,7 +22393,8 @@ mod tests {
 
     #[test]
     fn cat_bytes_reads_raw_bytes() {
-        // A legacy-encoded `.changes` file: `cat` transcodes it, `cat_bytes` returns the bytes as-is.
+        // A legacy-encoded `.changes` file: `cat` transcodes it, `cat_bytes`
+        // returns the bytes as-is.
         let http = FakeHttp::new().with_get_bytes(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
             b"Fix the th\xe9\n",
@@ -22392,7 +22417,8 @@ mod tests {
 
     #[test]
     fn cat_transcodes_a_legacy_changes_file() {
-        // A `.changes` file in a legacy encoding reads as the characters it holds, like the disk read.
+        // A `.changes` file in a legacy encoding reads as the characters it
+        // holds, like the disk read.
         let http = FakeHttp::new().with_get_bytes(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
             b"Fix the th\xe9\n",
@@ -24685,7 +24711,8 @@ mod tests {
 
     #[test]
     fn history_rejects_a_blank_time_or_srcmd5() {
-        // A present-but-blank typed field is malformed, not absent: the blank-to-absent rule covers free text, not a timestamp or a checksum.
+        // A present-but-blank typed field is malformed, not absent: the
+        // blank-to-absent rule covers free text, not a timestamp or a checksum.
         assert!(parse_history(
             "<revisionlist><revision rev=\"1\" vrev=\"1\"><time> </time></revision></revisionlist>"
         )
@@ -30290,7 +30317,8 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.expand_link("home:alice", "foo", None).unwrap_err();
-        // One kind for depth-exceeded, like the forward-check arm: the chain comes from the server's packages, not the caller's input.
+        // One kind for depth-exceeded, like the forward-check arm: the chain
+        // comes from the server's packages, not the caller's input.
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
             err.context.contains("deeper than 5 levels"),

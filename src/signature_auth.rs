@@ -6,7 +6,9 @@
 //! The client signs the string `(created): <unix time>` with the
 //! SSH key, in the SSHSIG format (`ssh-keygen -Y sign`, namespace
 //! = the realm), and retries with
-//! `Authorization: Signature keyId="<login>",algorithm="ssh",headers="(created)",created=<unix time>,signature="<base64 SSHSIG>"`.
+//! `Authorization: Signature
+//! keyId="<login>",algorithm="ssh",headers="(created)",created=<unix
+//! time>,signature="<base64 SSHSIG>"`.
 //! The public key must be registered server-side on an
 //! instance that challenges Signature auth; no password
 //! crosses the wire. This is the preferred OBS credential,

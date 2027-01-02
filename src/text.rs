@@ -63,7 +63,15 @@ pub(crate) fn decode_package_text_checked(
     }
 }
 
-/// Decode bytes mixing valid UTF-8 with Windows-1252 runs, as a build log does: valid UTF-8 passes through, each invalid run decodes as Windows-1252, and bytes Windows-1252 leaves undefined substitute U+FFFD (read-only display text, never written back). A BOM'd UTF-16 input decodes whole, and a UTF-32 BOM falls back to lossy (never misread as UTF-16). BOM-less UTF-16 is deliberately out of scope: this decodes windows as well as whole logs, and a window can start at an odd offset, which flips the NUL parity a BOM-less detector reads as the LE/BE signal — a NUL-pattern guard would misdecode half the windows, so only the BOM is trusted.
+/// Decode bytes mixing valid UTF-8 with Windows-1252 runs, as a build log does:
+/// valid UTF-8 passes through, each invalid run decodes as Windows-1252, and
+/// bytes Windows-1252 leaves undefined substitute U+FFFD (read-only display
+/// text, never written back). A BOM'd UTF-16 input decodes whole, and a UTF-32
+/// BOM falls back to lossy (never misread as UTF-16). BOM-less UTF-16 is
+/// deliberately out of scope: this decodes windows as well as whole logs, and a
+/// window can start at an odd offset, which flips the NUL parity a BOM-less
+/// detector reads as the LE/BE signal — a NUL-pattern guard would misdecode
+/// half the windows, so only the BOM is trusted.
 pub(crate) fn decode_mixed_utf8(bytes: &[u8]) -> String {
     if bytes.starts_with(b"\xFF\xFE\x00\x00") || bytes.starts_with(b"\x00\x00\xFE\xFF") {
         return String::from_utf8_lossy(bytes).into_owned();
@@ -98,7 +106,8 @@ pub(crate) fn decode_mixed_utf8(bytes: &[u8]) -> String {
                 };
                 let (decoded, _, _) =
                     encoding_rs::WINDOWS_1252.decode(&rest[valid_up_to..valid_up_to + len]);
-                // encoding_rs maps the five bytes Windows-1252 leaves undefined to C1 controls; the log keeps the U+FFFD reading instead.
+                // encoding_rs maps the five bytes Windows-1252 leaves undefined
+                // to C1 controls; the log keeps the U+FFFD reading instead.
                 for c in decoded.chars() {
                     out.push(match c {
                         '\u{0081}' | '\u{008d}' | '\u{008f}' | '\u{0090}' | '\u{009d}' => {

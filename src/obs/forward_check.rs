@@ -338,11 +338,16 @@ impl<'a> ObsClient<'a> {
         checker.decide()
     }
 
-    /// Does the source tree of `project`/`package` at revision `rev` still carry the package's current files?
-    /// A revision equal to the current srcmd5 does; any other revision is read at that revision and compared
-    /// by expanded files, link-expansion-aware, so a decline against an unchanged tree still applies even
-    /// when the revision number moved. No revision reads nothing and is not carried; an absent package
-    /// is not carried. An unparsable revision, or a revision the source listing cannot be read at, fails
+    /// Does the source tree of `project`/`package` at revision `rev` still
+    /// carry the package's current files?
+    /// A revision equal to the current srcmd5 does; any other revision is read
+    /// at that revision and compared
+    /// by expanded files, link-expansion-aware, so a decline against an
+    /// unchanged tree still applies even
+    /// when the revision number moved. No revision reads nothing and is not
+    /// carried; an absent package
+    /// is not carried. An unparsable revision, or a revision the source listing
+    /// cannot be read at, fails
     /// closed instead of guessing.
     pub fn source_revision_carries_current(
         &self,
@@ -1414,7 +1419,8 @@ impl<'a> Checker<'a> {
             }
             Err(err) => return Err(err),
         };
-        // Any error from the merge is the server's data, never the caller's input, so it reads as ServerError at this boundary.
+        // Any error from the merge is the server's data, never the caller's
+        // input, so it reads as ServerError at this boundary.
         let files: BTreeMap<String, LinkFile> = listing
             .entries
             .iter()
@@ -1445,7 +1451,8 @@ impl<'a> Checker<'a> {
         // The listing's srcmd5 is the revision it shows, the same value the log read returned.
         Ok(Some(ExpandedTree {
             srcmd5: listing.srcmd5,
-            // Scmsync internals are server bookkeeping, not package content, so they never count toward a match.
+            // Scmsync internals are server bookkeeping, not package content, so
+            // they never count toward a match.
             files: files
                 .into_iter()
                 .filter(|(name, _)| !ObsClient::is_scmsync_internal_file(name))

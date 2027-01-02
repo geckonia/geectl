@@ -91,7 +91,8 @@ fn validate_positive_id(id: &str, label: &str) -> Result<u64, GeectlError> {
     Ok(number)
 }
 
-/// Validate a comment's body before any read or post: an empty or blank body says nothing — the shared body check for the OBS and Gitea comment paths.
+/// Validate a comment's body before any read or post: an empty or blank body
+/// says nothing — the shared body check for the OBS and Gitea comment paths.
 pub(crate) fn validate_comment_body(body: &str) -> Result<(), GeectlError> {
     if body.trim().is_empty() {
         return Err(GeectlError::new(
@@ -104,7 +105,8 @@ pub(crate) fn validate_comment_body(body: &str) -> Result<(), GeectlError> {
 
 /// Validate a comment's body and parent before any read or post:
 /// the parent is a comment id, so the same positive-number shape
-/// as a request id applies. The body check is [`validate_comment_body`]. Returns the parsed parent, for the re-read match to compare against.
+/// as a request id applies. The body check is [`validate_comment_body`].
+/// Returns the parsed parent, for the re-read match to compare against.
 pub(crate) fn validate_comment_body_and_parent(
     body: &str,
     parent_id: Option<&str>,
@@ -6538,7 +6540,9 @@ impl<'a> ObsClient<'a> {
                             target: maintenance_project,
                             release_project: target_project,
                             new_id: filed.map(|filed| filed.id),
-                            // The incident path runs no validator check: an incident hop carries empty vecs, never a report from a filing that never ran.
+                            // The incident path runs no validator check: an
+                            // incident hop carries empty vecs, never a report
+                            // from a filing that never ran.
                             validator_findings: Vec::new(),
                             validator_skipped: Vec::new(),
                         })

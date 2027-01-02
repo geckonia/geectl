@@ -185,7 +185,10 @@ fn message_bullets_prefixed(text: &str, first_prefix: &str, cont_prefix: &str) -
     lines
 }
 
-/// The version a bullet documents, if it documents one: `- Update to`, `- Version`, or `- <name> <version>:` — gated so prose cannot read as a baseline. Normalised the way the validator's claim reader normalises it, so the same bullet reads as the same version on both sides.
+/// The version a bullet documents, if it documents one: `- Update to`, `-
+/// Version`, or `- <name> <version>:` — gated so prose cannot read as a
+/// baseline. Normalised the way the validator's claim reader normalises it, so
+/// the same bullet reads as the same version on both sides.
 fn update_bullet_version(text: &str) -> Option<String> {
     // A tab after the marker or between the words heads the
     // same bullet a space does, at every joint.
@@ -213,7 +216,8 @@ fn update_bullet_version(text: &str) -> Option<String> {
         }
         return Some(version);
     }
-    // `- Version X` (trailing colon tolerated), nothing after it: `- Version 2.0 branch is EOL` is prose, not a record.
+    // `- Version X` (trailing colon tolerated), nothing after it: `- Version
+    // 2.0 branch is EOL` is prose, not a record.
     if body
         .get(.."version".len())
         .is_some_and(|head| head.eq_ignore_ascii_case("version"))
@@ -232,9 +236,12 @@ fn update_bullet_version(text: &str) -> Option<String> {
         }
         return None;
     }
-    // `- <name> X:` — the name is one token, or a run whose last word starts uppercase; lowercase runs and bare versions are prose.
-    // Prose shaped exactly like a header (`- Release Notes 2.0:`) still reads as a version: the shapes are identical.
-    // The single-token case is the same: a lone generic header word (`- Release 2.0:`, `- Changes 2.4:`) is prose, not a record —
+    // `- <name> X:` — the name is one token, or a run whose last word starts
+    // uppercase; lowercase runs and bare versions are prose.
+    // Prose shaped exactly like a header (`- Release Notes 2.0:`) still reads
+    // as a version: the shapes are identical.
+    // The single-token case is the same: a lone generic header word (`- Release
+    // 2.0:`, `- Changes 2.4:`) is prose, not a record —
     // only those words are excluded, any other single token still reads as a package name.
     let without_colon = body.trim_end().strip_suffix(':')?.trim_end();
     let token = without_colon.split_whitespace().last()?;
@@ -262,7 +269,8 @@ fn update_bullet_version(text: &str) -> Option<String> {
     None
 }
 
-/// Whether the local version is new relative to the baseline: the target spec when given, else the version the local `.changes` already documents.
+/// Whether the local version is new relative to the baseline: the target spec
+/// when given, else the version the local `.changes` already documents.
 pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>) -> bool {
     let local_spec = local.first_spec();
     let Some(new_version) = local_spec.as_ref().and_then(|spec| spec.version.clone()) else {
@@ -278,8 +286,10 @@ pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>)
             }
         }
         None => {
-            // No target: the baseline is the version the local `.changes` already documents, preferring the file matching the spec —
-            // in a multibuild tree the alphabetically-first changes file may belong to another subpackage.
+            // No target: the baseline is the version the local `.changes`
+            // already documents, preferring the file matching the spec —
+            // in a multibuild tree the alphabetically-first changes file may
+            // belong to another subpackage.
             let mut names = local.changes_names();
             if let Some(preferred) = local.first_spec_changes_name()
                 && let Some(pos) = names.iter().position(|name| *name == preferred.as_str())

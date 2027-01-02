@@ -11,7 +11,8 @@
 //! without credentials before any request, with MissingCredentials
 //! (exit 51).
 
-// Integration tests drive the binary and the process environment directly, outside the library env seam.
+// Integration tests drive the binary and the process environment directly,
+// outside the library env seam.
 #![allow(clippy::disallowed_methods)]
 use serde_json::json;
 use std::fs;
@@ -1583,7 +1584,11 @@ fn request_file_live_version_downgrade_refuses() {
             "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
-        // The target package meta is served explicitly: the listing routes below match any URL under the package path, so without this the target devel check would read a directory body for its _meta and fail the filing as a server error. The recorded devel matches the source, so the check proceeds.
+        // The target package meta is served explicitly: the listing routes
+        // below match any URL under the package path, so without this the
+        // target devel check would read a directory body for its _meta and fail
+        // the filing as a server error. The recorded devel matches the source,
+        // so the check proceeds.
         (
             "/source/devel:languages:python/gsl/_meta".to_string(),
             "<package name=\"gsl\" project=\"devel:languages:python\"><devel project=\"science\" package=\"gsl\"/></package>".to_string(),
@@ -1594,7 +1599,9 @@ fn request_file_live_version_downgrade_refuses() {
         // routes come last so they never shadow the file reads
         // above (route matching is first-needle-wins). Entry
         // md5s are 32-hex: parse_directory rejects shorter ones.
-        // Neither listing carries a .changes file, so the refusal also carries a submission-carries-entry finding; the assertion below checks only the downgrade part.
+        // Neither listing carries a .changes file, so the refusal also carries
+        // a submission-carries-entry finding; the assertion below checks only
+        // the downgrade part.
         (
             "/source/science/gsl".to_string(),
             "<directory><entry name=\"gsl.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeefdeadbeefdeadbeefdeadbeef\"/></directory>".to_string(),

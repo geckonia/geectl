@@ -1167,7 +1167,9 @@ impl ObsClient<'_> {
                 format!("invalid service name: {service:?}"),
             ));
         }
-        // The `_service` check runs before the dry-run guard, so a missing file, a mistyped name, or an unreadable file fails the plan, like live.
+        // The `_service` check runs before the dry-run guard, so a missing
+        // file, a mistyped name, or an unreadable file fails the plan, like
+        // live.
         // Whether the trigger took the scmsync re-sync path (no
         // `_service` file, git-backed package): the outcome read
         // differs there, so the trigger carries it.

@@ -1,6 +1,8 @@
-//! Mixed-encoding text: valid UTF-8 with legacy-encoded runs, transcoded to the characters they are.
+//! Mixed-encoding text: valid UTF-8 with legacy-encoded runs, transcoded to the
+//! characters they are.
 
-/// Guess the legacy encoding of bytes that are not valid UTF-8, or `None` when the input is valid UTF-8.
+/// Guess the legacy encoding of bytes that are not valid UTF-8, or `None` when
+/// the input is valid UTF-8.
 pub(crate) fn guess_legacy_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     if std::str::from_utf8(bytes).is_ok() {
         return None;
@@ -17,10 +19,15 @@ pub fn decode_with(bytes: &[u8], encoding: &'static encoding_rs::Encoding) -> (S
     (decoded.into_owned(), had_errors)
 }
 
-/// Decode bytes mixing valid UTF-8 with legacy-encoded bytes, reporting U+FFFD substitutions. Valid UTF-8 passes through; a line the guess decodes cleanly transcodes whole (multi-byte characters span bytes slicing would destroy), unless a single-byte guess meets valid multi-byte UTF-8 — then valid spans stay verbatim and each invalid run decodes with the guess.
+/// Decode bytes mixing valid UTF-8 with legacy-encoded bytes, reporting U+FFFD
+/// substitutions. Valid UTF-8 passes through; a line the guess decodes cleanly
+/// transcodes whole (multi-byte characters span bytes slicing would destroy),
+/// unless a single-byte guess meets valid multi-byte UTF-8 — then valid spans
+/// stay verbatim and each invalid run decodes with the guess.
 #[doc(hidden)]
 pub fn decode_mixed(bytes: &[u8], guessed: &'static encoding_rs::Encoding) -> (String, bool) {
-    // Fully valid UTF-8 is never re-decoded: its bytes can decode cleanly as half-width katakana in Shift_JIS.
+    // Fully valid UTF-8 is never re-decoded: its bytes can decode cleanly as
+    // half-width katakana in Shift_JIS.
     if let Ok(text) = std::str::from_utf8(bytes) {
         return (text.to_string(), false);
     }
@@ -56,13 +63,16 @@ pub fn decode_mixed(bytes: &[u8], guessed: &'static encoding_rs::Encoding) -> (S
     (out, had_replacement)
 }
 
-/// Whether the guessed encoding can report a decode error at all (a single-byte encoding maps every byte, so a clean decode vouches for nothing there).
+/// Whether the guessed encoding can report a decode error at all (a single-byte
+/// encoding maps every byte, so a clean decode vouches for nothing there).
 #[doc(hidden)]
 pub fn guessed_can_error(encoding: &'static encoding_rs::Encoding) -> bool {
     encoding.decode(b"\x82").2
 }
 
-/// Whether `bytes` hold a valid multi-byte UTF-8 sequence anywhere (a byte >= 0x80 inside valid UTF-8 belongs to a multi-byte character; ASCII-only and invalid bytes do not count).
+/// Whether `bytes` hold a valid multi-byte UTF-8 sequence anywhere (a byte >=
+/// 0x80 inside valid UTF-8 belongs to a multi-byte character; ASCII-only and
+/// invalid bytes do not count).
 pub(crate) fn contains_valid_multibyte_utf8(bytes: &[u8]) -> bool {
     let mut rest = bytes;
     while let Err(err) = std::str::from_utf8(rest) {
@@ -78,7 +88,10 @@ pub(crate) fn contains_valid_multibyte_utf8(bytes: &[u8]) -> bool {
     rest.iter().any(|&byte| byte >= 0x80)
 }
 
-/// Detect UTF-16 without a BOM from the NUL pattern: ASCII-heavy UTF-16LE carries a NUL at every odd byte, UTF-16BE at every even byte, and a text file never holds NULs otherwise, so a file at least a quarter NULs, with the NULs almost all on one parity, is UTF-16.
+/// Detect UTF-16 without a BOM from the NUL pattern: ASCII-heavy UTF-16LE
+/// carries a NUL at every odd byte, UTF-16BE at every even byte, and a text
+/// file never holds NULs otherwise, so a file at least a quarter NULs, with the
+/// NULs almost all on one parity, is UTF-16.
 fn detect_utf16_without_bom(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     if bytes.len() < 4 {
         return None;
@@ -106,18 +119,21 @@ fn detect_utf16_without_bom(bytes: &[u8]) -> Option<&'static encoding_rs::Encodi
     }
 }
 
-/// What the BOM/UTF-16 preamble of a text input says; the policy is shared with `.changes` normalization.
+/// What the BOM/UTF-16 preamble of a text input says; the policy is shared with
+/// `.changes` normalization.
 #[doc(hidden)]
 pub enum TextPreamble<'a> {
     /// A UTF-32 BOM: no UTF-32 decoder here, so the bytes are never misread as UTF-16.
     Utf32(&'a [u8]),
-    /// A UTF-16 input (BOM, NUL pattern, or chardetng guess): decode whole, never split on `\n` bytes.
+    /// A UTF-16 input (BOM, NUL pattern, or chardetng guess): decode whole,
+    /// never split on `\n` bytes.
     Utf16(&'static encoding_rs::Encoding, &'a [u8]),
     /// Anything else, with a UTF-8 BOM stripped, plus the whole-input legacy guess.
     Plain(&'a [u8], Option<&'static encoding_rs::Encoding>),
 }
 
-/// Split the BOM/UTF-16 preamble off `bytes`: a UTF-8 BOM is stripped, a UTF-32 BOM is guarded, and UTF-16 is detected whole before any per-line decode.
+/// Split the BOM/UTF-16 preamble off `bytes`: a UTF-8 BOM is stripped, a UTF-32
+/// BOM is guarded, and UTF-16 is detected whole before any per-line decode.
 #[doc(hidden)]
 pub fn split_text_preamble(bytes: &[u8]) -> TextPreamble<'_> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
@@ -177,7 +193,12 @@ impl std::fmt::Display for TextDecodeError {
     }
 }
 
-/// Decode bytes that are valid UTF-8 or legacy-encoded text: the shared entry point for reading a server text file that may not be UTF-8 (a `.changes` file). UTF-16 decodes whole; anything else decodes per line, so a valid UTF-8 line is never rewritten by the legacy guess. Bytes no encoding decodes substitute U+FFFD: this is the display read, and [`decode_legacy_text_checked`] is the fail-closed form.
+/// Decode bytes that are valid UTF-8 or legacy-encoded text: the shared entry
+/// point for reading a server text file that may not be UTF-8 (a `.changes`
+/// file). UTF-16 decodes whole; anything else decodes per line, so a valid
+/// UTF-8 line is never rewritten by the legacy guess. Bytes no encoding decodes
+/// substitute U+FFFD: this is the display read, and
+/// [`decode_legacy_text_checked`] is the fail-closed form.
 #[doc(hidden)]
 pub fn decode_legacy_text(bytes: &[u8]) -> String {
     decode_legacy_text_inner(bytes).0

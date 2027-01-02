@@ -2237,7 +2237,8 @@ mod tests {
                 to: Some(RevisionSpec::Md5(hash2.to_string()))
             }
         );
-        // A SHA is not a range bound — and the refusal keeps the one SHA wording, not the generic range error.
+        // A SHA is not a range bound — and the refusal keeps the one SHA
+        // wording, not the generic range error.
         let err = RevisionRange::parse("0123456789abcdef0123456789abcdef01234567")
             .expect_err("a SHA is not a range bound");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);

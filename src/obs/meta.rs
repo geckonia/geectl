@@ -807,7 +807,9 @@ fn refuse_unmodeled_repositories(body: &str) -> Result<(), GeectlError> {
     Ok(())
 }
 
-/// Validate build flags through the one flag validator, shared by the package write path and the flag path: names must be valid OBS names, and a named repository must be one of the project's.
+/// Validate build flags through the one flag validator, shared by the package
+/// write path and the flag path: names must be valid OBS names, and a named
+/// repository must be one of the project's.
 fn validate_build_flags(
     flags: &[BuildFlag],
     project: &str,
@@ -859,7 +861,10 @@ fn validate_build_flags(
     Ok(())
 }
 
-/// Validate a meta URL: it needs a scheme, by the shared URL check — the one URL validator for meta fields — and it must not carry credentials: a credentialed URL would be stored on the server verbatim and echoed back in the set-meta result, so the write refuses it instead of redacting the echo.
+/// Validate a meta URL: it needs a scheme, by the shared URL check — the one
+/// URL validator for meta fields — and it must not carry credentials: a
+/// credentialed URL would be stored on the server verbatim and echoed back in
+/// the set-meta result, so the write refuses it instead of redacting the echo.
 pub(crate) fn validate_meta_url(url: &str) -> Result<(), GeectlError> {
     if !has_url_scheme(url) {
         return Err(GeectlError::new(
@@ -882,7 +887,9 @@ pub(crate) fn validate_meta_url(url: &str) -> Result<(), GeectlError> {
     Ok(())
 }
 
-/// Validate a meta scmsync URL: it must name a repo URL (scheme, host, path), not the owner/repo shape `parse_scmsync_url` demands — the server stores single-segment paths too.
+/// Validate a meta scmsync URL: it must name a repo URL (scheme, host, path),
+/// not the owner/repo shape `parse_scmsync_url` demands — the server stores
+/// single-segment paths too.
 pub(crate) fn validate_meta_scmsync(scmsync: &str) -> Result<(), GeectlError> {
     // Refused before the normaliser: `normalize_repo_url` strips
     // userinfo for comparison, so a credentialed scmsync would
@@ -934,7 +941,9 @@ pub(crate) fn validate_meta_devel_package(package: &str) -> Result<(), GeectlErr
     }
 }
 
-/// The unmodeled content inside a `<build>` block: unknown child elements, comments, and processing instructions — scanned over the whole inner text, since the child walk never descends into a flag.
+/// The unmodeled content inside a `<build>` block: unknown child elements,
+/// comments, and processing instructions — scanned over the whole inner text,
+/// since the child walk never descends into a flag.
 fn unmodeled_build_content(inner: &str) -> Result<Vec<String>, GeectlError> {
     let mut unmodeled = Vec::new();
     if text_has_unquoted(inner, "<!--") {
@@ -963,7 +972,9 @@ fn unmodeled_build_content(inner: &str) -> Result<Vec<String>, GeectlError> {
     Ok(unmodeled)
 }
 
-/// Refuse to rewrite a package's build flags while its `<build>` block carries settings this writer does not model: rendering the flags would silently delete them.
+/// Refuse to rewrite a package's build flags while its `<build>` block carries
+/// settings this writer does not model: rendering the flags would silently
+/// delete them.
 fn refuse_unmodeled_build_content(body: &str) -> Result<(), GeectlError> {
     let body = skip_xml_prolog(body).map_err(|_| {
         GeectlError::new(
@@ -2125,7 +2136,9 @@ impl<'a> ObsClient<'a> {
             set_roles(&mut doc, &meta.persons, &meta.groups)?;
         }
         if current.build != meta.build {
-            // Validation runs here, on the flags the write actually changes, and the unmodeled-content gate runs here too: a write that leaves the flags alone validates nothing.
+            // Validation runs here, on the flags the write actually changes,
+            // and the unmodeled-content gate runs here too: a write that leaves
+            // the flags alone validates nothing.
             let changed: Vec<BuildFlag> = meta
                 .build
                 .iter()
@@ -2288,7 +2301,8 @@ impl<'a> ObsClient<'a> {
             return Ok(false);
         }
         let (_, project_meta) = self.read_project_meta(project)?;
-        // The flag the operation adds is validated through the shared helper — shape and membership — before the package meta is read.
+        // The flag the operation adds is validated through the shared helper —
+        // shape and membership — before the package meta is read.
         validate_build_flags(
             &[BuildFlag {
                 enabled: enable,
@@ -5752,7 +5766,8 @@ mod tests {
 
     #[test]
     fn set_project_meta_accepts_a_single_segment_scmsync() {
-        // The server stores a scmsync URL whose path names one segment: the meta validation must not demand the owner/repo shape.
+        // The server stores a scmsync URL whose path names one segment: the
+        // meta validation must not demand the owner/repo shape.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
@@ -5964,7 +5979,8 @@ mod tests {
 
     #[test]
     fn set_package_meta_refuses_a_comment_inside_a_build_flag() {
-        // The child walk never descends into a flag, so a comment inside one is missed unless the gate scans the whole block.
+        // The child walk never descends into a flag, so a comment inside one is
+        // missed unless the gate scans the whole block.
         let with_build = PACKAGE_META.replace(
             "</package>",
             "<build><disable repository=\"openSUSE_Tumbleweed\"><!-- keep this note --></disable></build></package>",
@@ -7079,7 +7095,9 @@ mod tests {
         assert!(http.get_calls().is_empty());
     }
 
-    /// Helper run only as a subprocess by `update_package_meta_from_spec_refuses_a_devel_project_target_when_the_guard_is_on`: the guard
+    /// Helper run only as a subprocess by
+    /// `update_package_meta_from_spec_refuses_a_devel_project_target_when_the_guard_is_on`:
+    /// the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
@@ -7127,7 +7145,9 @@ mod tests {
         );
     }
 
-    /// Helper run only as a subprocess by `update_package_meta_from_spec_force_bypasses_the_devel_project_guard`: the guard
+    /// Helper run only as a subprocess by
+    /// `update_package_meta_from_spec_force_bypasses_the_devel_project_guard`:
+    /// the guard
     /// reads its opt-in from the process environment, which cannot
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.

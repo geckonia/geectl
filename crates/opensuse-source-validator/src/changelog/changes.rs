@@ -870,7 +870,8 @@ mod tests {
 
     #[test]
     fn normalize_mixed_shift_jis_and_utf8_preserves_the_utf8_line() {
-        // The UTF-8 line stays verbatim though its bytes decode as half-width katakana in Shift_JIS.
+        // The UTF-8 line stays verbatim though its bytes decode as half-width
+        // katakana in Shift_JIS.
         let mut input = b"-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - ".to_vec();
         input.extend_from_slice(b"\x8eR\x93c\x91\xbe\x98Y <yamada@example.com>\n\n- \x83e\x83X\x83g\x82\xcc\x8fC\x90\xb3\n- Update the th\xc3\xa9\n");
         let normalized = normalize_changes_content(&input);
@@ -941,7 +942,9 @@ mod tests {
         // Clean input reports nothing, even with a genuine U+FFFD already in the text.
         let clean = normalize_changes_content_checked("a \u{FFFD} b\n".as_bytes());
         assert!(!clean.had_undecodable_bytes);
-        // A lone byte disables the multi-byte probers, so the per-line flag cannot fire on single-byte guesses — the write path warns about the guess instead.
+        // A lone byte disables the multi-byte probers, so the per-line flag
+        // cannot fire on single-byte guesses — the write path warns about the
+        // guess instead.
     }
 
     #[test]
@@ -961,7 +964,8 @@ mod tests {
 
     #[test]
     fn normalize_mixed_utf8_with_a_lone_corrupt_byte_still_transcodes() {
-        // The corrupt byte hides in the same windows-1252 guess, so no refusal can tell it apart — the file still transcodes.
+        // The corrupt byte hides in the same windows-1252 guess, so no refusal
+        // can tell it apart — the file still transcodes.
         let mut input = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Tom\u{e1}s Chv\u{e1}tal <tomas.chvatal@gmail.com>\n\n- Update to 2.0\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Andr".as_bytes().to_vec();
         input.extend_from_slice(b"\xe9 Martin <andre@example.com>\n\n- Fix the th\xe9\n");
         input.extend_from_slice(b"\x82\n");
@@ -973,7 +977,9 @@ mod tests {
 
     #[test]
     fn normalize_shift_jis_with_a_trailing_corrupt_byte_still_transcodes() {
-        // The lone byte disables the multi-byte probers, so the Japanese body rewrites as mojibake — and the only refusal rule would also catch legitimate mixed files.
+        // The lone byte disables the multi-byte probers, so the Japanese body
+        // rewrites as mojibake — and the only refusal rule would also catch
+        // legitimate mixed files.
         let mut input = b"-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - ".to_vec();
         input.extend_from_slice(b"\x8eR\x93c\x91\xbe\x98Y <yamada@example.com>\n\n- \x83e\x83X\x83g\x82\xcc\x8fC\x90\xb3\n");
         input.push(0x82);
@@ -985,7 +991,8 @@ mod tests {
 
     #[test]
     fn normalize_still_transcodes_a_pure_latin1_file() {
-        // A pure Latin-1 file still transcodes on the guess, with the flag set for the write-path warning.
+        // A pure Latin-1 file still transcodes on the guess, with the flag set
+        // for the write-path warning.
         let mut bytes = b"-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Andr".to_vec();
         bytes.extend_from_slice(b"\xe9 Martin <andre@example.com>\n\n- Fix the th\xe9\n");
         let report = normalize_changes_content_checked(&bytes);

@@ -1012,7 +1012,10 @@ pub trait HttpClient: Sync {
         let _ = headers;
         self.get_with(url, &Credentials::None)
     }
-    /// GET a URL and return the response body transcoded to UTF-8 instead of failing the call: the transcoding counterpart of [`HttpClient::get_with`], for bodies that are not machine-read (a build log), where one bad byte must not fail the whole read.
+    /// GET a URL and return the response body transcoded to UTF-8 instead of
+    /// failing the call: the transcoding counterpart of
+    /// [`HttpClient::get_with`], for bodies that are not machine-read (a build
+    /// log), where one bad byte must not fail the whole read.
     fn get_transcoded(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError> {
         Ok(decode_mixed_utf8(&self.get_bytes(url, credentials)?))
     }
@@ -4538,7 +4541,10 @@ fn read_ranged_body(
     )
 }
 
-/// Read a response body with a cap, transcoding it to UTF-8 (see [`decode_mixed_utf8`]): the transcoding read for a body that is not machine-read, where one bad byte must not fail the whole read. The cap is the same as `read_body_bytes_capped`, so an over-cap body still fails.
+/// Read a response body with a cap, transcoding it to UTF-8 (see
+/// [`decode_mixed_utf8`]): the transcoding read for a body that is not
+/// machine-read, where one bad byte must not fail the whole read. The cap is
+/// the same as `read_body_bytes_capped`, so an over-cap body still fails.
 fn read_response_body_transcoded(reader: impl Read) -> Result<String, GeectlError> {
     let bytes = read_body_bytes_capped(reader)?;
     Ok(decode_mixed_utf8(&bytes))
@@ -4554,7 +4560,9 @@ enum StatusAction {
 /// Map a non-2xx status to an error and a retry decision. Only
 /// transient failures retry; anything the caller can fix is
 /// returned immediately, so a retry never repeats a caller error.
-/// `summary` is the server's own diagnosis from the error body (see [`status_summary`]): when present it is appended to the code, so the error names the cause instead of only the URL and status.
+/// `summary` is the server's own diagnosis from the error body (see
+/// [`status_summary`]): when present it is appended to the code, so the error
+/// names the cause instead of only the URL and status.
 fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusAction {
     // The server's diagnosis, when the error body carried one.
     let suffix = summary.map(|s| format!(": {s}")).unwrap_or_default();
@@ -4568,7 +4576,8 @@ fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusActi
             format!("{safe_url} returned {code}{suffix}"),
         )),
         // 403 is a permission denial, not bad credentials (an absent or invalid token answers 401):
-        // the remediation names the permission ask, never the credentials. The specific ask stays with
+        // the remediation names the permission ask, never the credentials. The
+        // specific ask stays with
         // the call sites that know it (`write_permission_denied`).
         403 => StatusAction::Return(
             GeectlError::new(
@@ -4688,7 +4697,9 @@ fn status_summary(body: &str) -> Option<String> {
         .and_then(|raw| clean_summary(&raw))
 }
 
-/// The `<summary>` text of an OBS `<status>` error body, if the body parses as one: the root must be a `<status>` element with a `code` attribute and a direct `<summary>` child, and the text is XML-unescaped.
+/// The `<summary>` text of an OBS `<status>` error body, if the body parses as
+/// one: the root must be a `<status>` element with a `code` attribute and a
+/// direct `<summary>` child, and the text is XML-unescaped.
 fn obs_status_summary(body: &str) -> Option<String> {
     let doc = XmlDoc::parse(body).ok()?;
     if doc.root_name() != "status" {
@@ -4710,13 +4721,19 @@ fn obs_status_summary(body: &str) -> Option<String> {
     Some(xml_unescape(inner))
 }
 
-/// The `message` field of a Gitea JSON error body, if the body parses as a JSON object carrying one as a string. Any other shape — not JSON, not an object, no string `message` — is not a diagnosis.
+/// The `message` field of a Gitea JSON error body, if the body parses as a JSON
+/// object carrying one as a string. Any other shape — not JSON, not an object,
+/// no string `message` — is not a diagnosis.
 fn json_error_message(body: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     value.get("message")?.as_str().map(str::to_string)
 }
 
-/// Clean a server diagnosis for the error message: strip terminal controls, redact credential shapes (the diagnosis is echoed into the error and the debug retry line, so a credential the server names must not ride along), collapse to one line, cap it. Redaction runs before the cap, so a secret cannot straddle the cap boundary. An empty result is no diagnosis.
+/// Clean a server diagnosis for the error message: strip terminal controls,
+/// redact credential shapes (the diagnosis is echoed into the error and the
+/// debug retry line, so a credential the server names must not ride along),
+/// collapse to one line, cap it. Redaction runs before the cap, so a secret
+/// cannot straddle the cap boundary. An empty result is no diagnosis.
 fn clean_summary(raw: &str) -> Option<String> {
     let summary = crate::debug::redact_text_leaf(&strip_terminal_controls(raw));
     let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -4732,7 +4749,12 @@ fn clean_summary(raw: &str) -> Option<String> {
 /// retry decision. A 403 whose body carries the search result-limit
 /// code is a result-limit refusal, not an auth failure: the caller
 /// narrows the search instead of checking credentials. Any other
-/// status maps as [`status_action`] maps it, with the body's diagnosis appended when the body carries one (see [`status_summary`]) — so the error names the cause the server gave, not just the URL and status. A 403 without the marker still maps as an auth failure, summary or not: the marker is the only body-driven mapping change, and the limit refusal keeps its code-only message.
+/// status maps as [`status_action`] maps it, with the body's diagnosis appended
+/// when the body carries one (see [`status_summary`]) — so the error names the
+/// cause the server gave, not just the URL and status. A 403 without the marker
+/// still maps as an auth failure, summary or not: the marker is the only
+/// body-driven mapping change, and the limit refusal keeps its code-only
+/// message.
 fn status_action_with_body(code: u16, safe_url: &str, body: &str) -> StatusAction {
     if code == 403 && body.contains(SEARCH_RESULT_LIMIT_CODE) {
         return StatusAction::Return(
@@ -5010,7 +5032,8 @@ impl HttpClient for UreqClient {
     }
 
     fn get_transcoded(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError> {
-        // The endpoint selection for this read: public or authenticated, reported once per call, not per attempt.
+        // The endpoint selection for this read: public or authenticated,
+        // reported once per call, not per attempt.
         self.debug_endpoint(url, credentials);
         self.get_with_body(
             url,
@@ -8203,7 +8226,8 @@ pub(crate) mod tests {
 
     #[test]
     fn get_transcoded_returns_real_chars_for_non_utf8_body() {
-        // A build log carrying non-UTF-8 bytes reads instead of failing: the bad bytes transcode to the characters they are.
+        // A build log carrying non-UTF-8 bytes reads instead of failing: the
+        // bad bytes transcode to the characters they are.
         let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
             .to_vec();
         response.extend_from_slice(b"Tom\xe1s Chv\xe1tal\n");
@@ -8214,7 +8238,8 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(body, "Tom\u{e1}s Chv\u{e1}tal\n");
         let request = server.request().expect("a request arrived");
-        // The transcoded read asks for XML like the strict read: the log endpoint answers the same either way.
+        // The transcoded read asks for XML like the strict read: the log
+        // endpoint answers the same either way.
         let headers = match request.split_once("\r\n\r\n") {
             Some((headers, _)) => headers,
             None => &request,
@@ -8228,7 +8253,8 @@ pub(crate) mod tests {
 
     #[test]
     fn get_transcoded_passes_valid_utf8_through_unchanged() {
-        // Well-formed input is a no-op: the transcoding never rewrites bytes that are already valid UTF-8.
+        // Well-formed input is a no-op: the transcoding never rewrites bytes
+        // that are already valid UTF-8.
         let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
             .to_vec();
         response.extend_from_slice("Tomáš Chvátal\n".as_bytes());
@@ -8242,7 +8268,8 @@ pub(crate) mod tests {
 
     #[test]
     fn get_transcoded_decodes_windows_1252_punctuation() {
-        // Bytes in the 0x80-0x9F range are Windows-1252 punctuation, not Latin-1 controls: a curly quote stays a curly quote.
+        // Bytes in the 0x80-0x9F range are Windows-1252 punctuation, not
+        // Latin-1 controls: a curly quote stays a curly quote.
         let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
             .to_vec();
         response.extend_from_slice(b"\x93quote\x94");
@@ -8377,7 +8404,8 @@ pub(crate) mod tests {
 
     #[test]
     fn non_2xx_error_without_a_summary_keeps_the_code_only_message() {
-        // A body that is not an OBS <status> document, and an empty summary, leave the message exactly as before.
+        // A body that is not an OBS <status> document, and an empty summary,
+        // leave the message exactly as before.
         match status_action_with_body(404, "u", "plain text, no status element") {
             StatusAction::Return(err) => {
                 assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -8397,7 +8425,8 @@ pub(crate) mod tests {
 
     #[test]
     fn result_limit_403_keeps_the_code_only_message() {
-        // The search-limit marker still wins over the summary: the limit refusal names the limit, not the body's summary.
+        // The search-limit marker still wins over the summary: the limit
+        // refusal names the limit, not the body's summary.
         match status_action_with_body(403, "u", SEARCH_RESULT_LIMIT_BODY) {
             StatusAction::Return(err) => {
                 assert_eq!(err.kind(), ErrorKind::ResultLimitExceeded);
@@ -8471,7 +8500,8 @@ pub(crate) mod tests {
 
     #[test]
     fn status_summary_reads_a_gitea_json_message() {
-        // A Gitea JSON error body carries the diagnosis in `message`, not in an OBS <status> document.
+        // A Gitea JSON error body carries the diagnosis in `message`, not in an
+        // OBS <status> document.
         assert_eq!(
             status_summary(r#"{"message": "Validation failed", "documentation_url": "https://example.invalid"}"#)
                 .as_deref(),
@@ -8498,7 +8528,8 @@ pub(crate) mod tests {
 
     #[test]
     fn status_403_carries_the_permission_remediation() {
-        // A 403 is a permission denial, not bad credentials: the remediation names the permission ask.
+        // A 403 is a permission denial, not bad credentials: the remediation
+        // names the permission ask.
         match status_action(403, "u", None) {
             StatusAction::Return(err) => {
                 assert_eq!(err.kind(), ErrorKind::AuthFailed);

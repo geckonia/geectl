@@ -17,7 +17,8 @@
 //! The checkout record lives in the repository's own git config
 //! (`geectl.*`): the API URL, the project, the package, the backend
 //! kind, and the base revision and source md5. The record is the
-//! checkout: a directory without it is not a working copy. The record types and the read path live in `checkout_record`.
+//! checkout: a directory without it is not a working copy. The record types and
+//! the read path live in `checkout_record`.
 //!
 //! Git runs through the `git` binary, argv-only, never through a
 //! shell. The binary is the reference rebase implementation; a
@@ -7811,7 +7812,8 @@ fn link_diff_section(
         ));
     };
     let (link_project, link_package, target_pin) = link_target_coords(wc)?;
-    // A failure here is the target's, not the checkout's, so it degrades to a note at the call site.
+    // A failure here is the target's, not the checkout's, so it degrades to a
+    // note at the call site.
     // The pin is `None` only for a target with no revision yet,
     // which contributes an empty tree.
     let (mut listing, pin) = match target_pin {
@@ -7911,7 +7913,8 @@ fn parse_link_bytes(bytes: &[u8], wc: &WorkingCopy) -> Result<LinkRef, GeectlErr
     })
 }
 
-/// The staged link's target coordinates at the shared target_rev pin; a local read only, so a failure here is a working-copy failure.
+/// The staged link's target coordinates at the shared target_rev pin; a local
+/// read only, so a failure here is a working-copy failure.
 fn link_target_coords(
     wc: &WorkingCopy,
 ) -> Result<(String, String, Option<RevisionSpec>), GeectlError> {
@@ -16787,7 +16790,8 @@ mod tests {
 
     #[test]
     fn checkout_unrevisioned_expands_a_link_against_the_targets_latest() {
-        // An unrevisioned checkout expands against the target's latest, keeping the link's own base.
+        // An unrevisioned checkout expands against the target's latest, keeping
+        // the link's own base.
         let foo_latest = format!(
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
             <entry md5=\"06fdfe4ae579612460946a90ebe748b2\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
@@ -17065,12 +17069,15 @@ mod tests {
     #[test]
     fn checkout_fails_as_a_server_error_when_the_link_target_listing_carries_an_unparsable_srcmd5()
     {
-        // The target listing's srcmd5 is server-supplied: an unparsable one fails the checkout as ServerError, not InvalidInput.
+        // The target listing's srcmd5 is server-supplied: an unparsable one
+        // fails the checkout as ServerError, not InvalidInput.
         let bad_bar = "<directory name=\"bar\" rev=\"7\" srcmd5=\"not-a-revision\" vrev=\"7\">\
             <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
             </directory>";
-        // A checkout walks the link chain, so the target listing is read; an unrevisioned one expands against the target's latest.
-        // The listing names the link target: without the linkinfo the checkout walks no chain at all.
+        // A checkout walks the link chain, so the target listing is read; an
+        // unrevisioned one expands against the target's latest.
+        // The listing names the link target: without the linkinfo the checkout
+        // walks no chain at all.
         let foo_rev1 = "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
             <entry md5=\"06fdfe4ae579612460946a90ebe748b2\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
             <entry md5=\"80783c104f8d73dba07eca77249120a2\" mtime=\"1282047302\" name=\"notes.txt\" size=\"11\" />\
@@ -17098,7 +17105,9 @@ mod tests {
             &DryRun::new(false),
         )
         .expect_err("a target listing with an unparsable srcmd5 must fail the checkout");
-        // The listing parse rejects a non-md5 srcmd5 as a malformed listing before the revision parse runs, so the failure is a ServerError, never InvalidInput.
+        // The listing parse rejects a non-md5 srcmd5 as a malformed listing
+        // before the revision parse runs, so the failure is a ServerError,
+        // never InvalidInput.
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
             err.to_string()
@@ -17109,7 +17118,9 @@ mod tests {
 
     #[test]
     fn link_diff_degrades_a_malformed_target_srcmd5_to_a_server_error_note() {
-        // The diff re-reads the target listing; a srcmd5 that no longer parses is a malformed listing, so the section degrades to a note carrying a ServerError, never InvalidInput — and the plain halves still stand.
+        // The diff re-reads the target listing; a srcmd5 that no longer parses
+        // is a malformed listing, so the section degrades to a note carrying a
+        // ServerError, never InvalidInput — and the plain halves still stand.
         let bad_bar = "<directory name=\"bar\" rev=\"7\" srcmd5=\"not-a-revision\" vrev=\"7\">\
             <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
             </directory>";
@@ -17117,7 +17128,8 @@ mod tests {
             .with_get_sequence("https://api.opensuse.org/source/home:alice/bar", &[bad_bar]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (_dir, wc) = link_diff_checkout(&http);
-        // Checkout pins the `_link` baserev, which takes the pinned arm; a baserev-less `_link` takes the arm that re-reads the listing.
+        // Checkout pins the `_link` baserev, which takes the pinned arm; a
+        // baserev-less `_link` takes the arm that re-reads the listing.
         write_file(
             &wc.root,
             "_link",
@@ -18392,7 +18404,8 @@ mod tests {
 
     #[test]
     fn checkout_with_an_md5_revision_records_the_numeric_revision_as_the_base() {
-        // The base records the numeric revision, not the md5: later updates compare the recorded rev textually.
+        // The base records the numeric revision, not the md5: later updates
+        // compare the recorded rev textually.
         let listing = format!(
             "<directory name=\"foo\" rev=\"{SRCMD5_1}\" srcmd5=\"{SRCMD5_1}\">\
             <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
@@ -30257,7 +30270,8 @@ mod tests {
 
     #[test]
     fn checkout_reads_the_package_meta_from_the_authenticated_endpoint() {
-        // The public route omits `<scmsync>`, so the meta must come from the authenticated endpoint.
+        // The public route omits `<scmsync>`, so the meta must come from the
+        // authenticated endpoint.
         let dir = TempDirGuard::new("git-checkout-auth-meta");
         let origin = git_origin(&dir.path);
         let http = FakeHttp::new().with_get(
@@ -30269,7 +30283,8 @@ mod tests {
         );
         let wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.backend, Backend::Git);
-        // The meta came from the authenticated endpoint, with credentials — never from the public route.
+        // The meta came from the authenticated endpoint, with credentials —
+        // never from the public route.
         assert!(http.get_calls().contains(&(
             "https://api.opensuse.org/source/home:alice/foo/_meta".to_string(),
             true
@@ -30325,7 +30340,9 @@ mod tests {
 
     #[test]
     fn checkout_reads_the_meta_on_the_authenticated_route() {
-        // Checkout reads the meta and the obsinfo fallback on the authenticated route, in live and dry-run mode alike: the checkout still detects an OBS-native package.
+        // Checkout reads the meta and the obsinfo fallback on the authenticated
+        // route, in live and dry-run mode alike: the checkout still detects an
+        // OBS-native package.
         for dry_run in [false, true] {
             let dir = TempDirGuard::new("checkout-no-credentials");
             let http = checkout_http_meta_route();
@@ -35827,7 +35844,9 @@ mod tests {
             .unwrap();
         assert!(fs2::FileExt::try_lock_exclusive(&second).is_err());
         drop(first);
-        // The release is not instantaneously observable — a forked subprocess may inherit the lock fd, so poll briefly for the release; a lock that never releases still fails the test.
+        // The release is not instantaneously observable — a forked subprocess
+        // may inherit the lock fd, so poll briefly for the release; a lock that
+        // never releases still fails the test.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match fs2::FileExt::try_lock_exclusive(&second) {

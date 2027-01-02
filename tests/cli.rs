@@ -5,7 +5,8 @@
 //! `--help` and `--version` exit 0, the version payload is valid JSON on
 //! stdout, and errors go to stderr with a structured shape.
 
-// Integration tests drive the binary and the process environment directly, outside the library env seam.
+// Integration tests drive the binary and the process environment directly,
+// outside the library env seam.
 #![allow(clippy::disallowed_methods)]
 use geectl::changelog::changes::{parse_changes, parse_header};
 use std::process::Command;
@@ -12425,8 +12426,11 @@ fn serve_gitea_merge_forward() -> (
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_in_thread = std::sync::Arc::clone(&seen);
     let pr_json = r#"{"number":7,"title":"Update systemd to 257","body":"Update systemd to 257","state":"closed","draft":false,"merged":true,"user":{"login":"scarabeus_iv"},"labels":[],"head":{"label":"scarabeus_iv:systemd-257","ref":"systemd-257","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"scarabeus_iv/systemd"}},"base":{"label":"factory","ref":"factory","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo":{"full_name":"pool/systemd"}}}"#;
-    // The pre-merge read: the same PR open and mergeable, for the merge pre-check (and the forward preflight) before the merge POST lands.
-    // The replaces below rewrite every occurrence, so each target must occur exactly once in the closed JSON — a second occurrence would silently corrupt the fixture.
+    // The pre-merge read: the same PR open and mergeable, for the merge
+    // pre-check (and the forward preflight) before the merge POST lands.
+    // The replaces below rewrite every occurrence, so each target must occur
+    // exactly once in the closed JSON — a second occurrence would silently
+    // corrupt the fixture.
     assert_eq!(pr_json.matches("\"state\":\"closed\"").count(), 1);
     assert_eq!(pr_json.matches("\"merged\":true").count(), 1);
     let pr_open_json = pr_json
@@ -13173,7 +13177,8 @@ fn pull_request_merge_gitea_live_forwards_after_merge() {
             "obs requests: {obs_seen:?}"
         );
     }
-    // The merge pre-check refuses an already-merged PR, so the text run needs fresh servers with the PR open again.
+    // The merge pre-check refuses an already-merged PR, so the text run needs
+    // fresh servers with the PR open again.
     let (gitea_addr, _gitea_seen) = serve_gitea_merge_forward();
     let (obs_addr, _obs_seen) = serve_obs_gitea_merge_forward(gitea_addr);
     let out = geectl_isolated(&dir)
@@ -13447,7 +13452,8 @@ fn pull_request_merge_gitea_live_cleanup_deletes_the_branch_home() {
             "obs requests: {obs_seen:?}"
         );
     }
-    // The merge pre-check refuses an already-merged PR, so the text run needs fresh servers with the PR open again.
+    // The merge pre-check refuses an already-merged PR, so the text run needs
+    // fresh servers with the PR open again.
     let (gitea_addr, _gitea_seen) = serve_gitea_merge_forward();
     let (obs_addr, _obs_seen) =
         serve_obs_gitea_merge_cleanup(gitea_addr, GITEA_MERGE_CLEANUP_MARKER, 200);
@@ -13504,7 +13510,8 @@ fn pull_request_merge_gitea_live_cleanup_skips_on_marker_mismatch() {
             "a delete ran on a mismatched marker: {obs_seen:?}"
         );
     }
-    // The merge pre-check refuses an already-merged PR, so the text run needs fresh servers with the PR open again.
+    // The merge pre-check refuses an already-merged PR, so the text run needs
+    // fresh servers with the PR open again.
     let (gitea_addr, _gitea_seen) = serve_gitea_merge_forward();
     let (obs_addr, _obs_seen) = serve_obs_gitea_merge_cleanup(
         gitea_addr,
@@ -13616,7 +13623,8 @@ fn pull_request_merge_gitea_live_cleanup_failure_does_not_fail_the_merge() {
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0]["package"]["outcome"], "failed");
     assert_eq!(outcomes[0]["project"]["outcome"], "skipped");
-    // The merge pre-check refuses an already-merged PR, so the text run needs fresh servers with the PR open again.
+    // The merge pre-check refuses an already-merged PR, so the text run needs
+    // fresh servers with the PR open again.
     let (gitea_addr, _gitea_seen) = serve_gitea_merge_forward();
     let (obs_addr, _obs_seen) =
         serve_obs_gitea_merge_cleanup(gitea_addr, GITEA_MERGE_CLEANUP_MARKER, 500);
@@ -13938,7 +13946,8 @@ fn pull_request_merge_gitea_live_no_package_forwards_nothing() {
             "a forward was filed with no package synced: {obs_seen:?}"
         );
     }
-    // The merge pre-check refuses an already-merged PR, so the text run needs fresh servers with the PR open again.
+    // The merge pre-check refuses an already-merged PR, so the text run needs
+    // fresh servers with the PR open again.
     let (gitea_addr, _gitea_seen) = serve_gitea_merge_forward();
     let (obs_addr, _obs_seen) = serve_obs_gitea_merge_forward_outcomes(gitea_addr, false, false);
     let out = geectl_isolated(&dir)

@@ -81,7 +81,8 @@
 //! and commit, then read the committed content back from the server; the
 //! git-backed path has no live test — the ephemeral instance serves no
 //! scmsync package.
-// Integration tests drive the binary and the process environment directly, outside the library env seam.
+// Integration tests drive the binary and the process environment directly,
+// outside the library env seam.
 #![allow(clippy::disallowed_methods)]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8238,7 +8239,8 @@ fn live_trigger_service_dry_run_sends_nothing() {
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    // No `_service` file yet: the unnamed form fails closed instead of planning a trigger that cannot run.
+    // No `_service` file yet: the unnamed form fails closed instead of planning
+    // a trigger that cannot run.
     let dry_run = DryRun::new(true);
     assert_eq!(
         authed
