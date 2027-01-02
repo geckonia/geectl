@@ -491,9 +491,11 @@ converted `.changes` changelog and `SOURCE_DATE_EPOCH`, the
 multibuild flavor as variant, and any `--define`, `--with`,
 `--without`, `--checks`/`--no-checks`, and `--jobs`. The typed
 verdict rides in the build record (`record.engine`,
-`record.buildcrab_verdict`). Buildcrab claims Factory and Leap
-16.0; an unclaimed target surfaces the engine's refusal, and a
-missing or skewed binary refuses before the build.
+`record.buildcrab_verdict`). The engine's claimed entries record
+dual-run parity per tuple and never gate execution: a target
+with no claimed entry still builds, semantics the engine does
+not model refuse by name in the verdict, and a missing or
+skewed binary refuses before the build.
 `--engine` accepts only `buildcrab`. `--no-init`,
 `--preinstall-image`, and `--privileged` refuse by name, as does
 `local-build chroot`: the contract has no shell mode.

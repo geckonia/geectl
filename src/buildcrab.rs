@@ -17,8 +17,12 @@
 //! Either copy is probed with `info` and
 //! refused when the reported engine version or contract range
 //! does not match the expected version for its delivery kind.
-//! For an unclaimed target, the caller receives the engine's
-//! refusal verdict; the claim scope is tracked in #1466.
+//! Claimed entries in the info output are the engine's
+//! dual-run parity record, never an execution gate: a target
+//! with no claimed entry still runs, and only semantics the
+//! engine does not model refuse, by name in the verdict. A
+//! claimed entry is added only with dual-run parity evidence
+//! for that tuple; the scope is tracked in #1466.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -100,9 +104,8 @@ impl BuildEngine {
 /// (`openSUSE:Factory`, `openSUSE:Leap:<release>`; see
 /// [`derive_distro`]): a project that proves no distro leaves
 /// it empty and the validator refuses naming the flag and
-/// config keys, because the claimed-entry check matches the
-/// distro exactly and guessing one would claim support nobody
-/// proved.
+/// config keys, because the request names the distro exactly
+/// and guessing one would build against the wrong target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildcrabOptions {
     /// The caller-supplied buildcrab binary, built from
@@ -145,9 +148,9 @@ impl BuildcrabPin {
 /// The canonical distro/release grammar the contract carries:
 /// ASCII alphanumeric segments joined by single separators
 /// (`.`, `-`, `_`, `+`, and `:` in the distro only), starting and
-/// ending alphanumeric. Exact string match is the claimed-entry
-/// rule, so a non-canonical spelling is refused here instead of
-/// reaching the engine as a different, unclaimed target.
+/// ending alphanumeric. The engine matches the distro by exact
+/// string, so a non-canonical spelling is refused here instead
+/// of reaching the engine as a different target.
 fn validate_canonical(field: &str, value: &str, colon: bool) -> Result<(), GeectlError> {
     let valid = !value.is_empty()
         && value.len() <= 128
@@ -785,7 +788,9 @@ impl ContractRange {
 
 /// One claimed entry from the info output: a format/distro/release
 /// the backend's dual-run corpus proved, for the named arches and
-/// execution mode. An empty claimed list means real builds refuse.
+/// execution mode. The list is a parity record, not a gate: an
+/// empty list, or a target absent from it, still builds, and
+/// only unmodelled semantics refuse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimedEntry {
     pub format: String,
@@ -795,6 +800,12 @@ pub struct ClaimedEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arches: Vec<String>,
     pub mode: String,
+    /// Intentional divergences from stock for this entry,
+    /// named in full; empty when there are none. Part of the
+    /// parity record: carried whole, never dropped, and a
+    /// malformed list refuses the info document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waived_differences: Vec<String>,
 }
 
 /// One backend from the info output.
@@ -1076,12 +1087,36 @@ pub fn parse_info(text: &str) -> Result<BuildcrabInfo, String> {
                     ));
                 }
             }
+            // Waived differences are descriptive text in
+            // published info output, so they are bounded and
+            // credential-free, mirroring the engine contract:
+            // bounded count and length, trimmed non-blank,
+            // duplicate-free, and no URL/userinfo/query/
+            // fragment or label:secret shape.
+            let mut waived_seen = BTreeSet::new();
+            if claimed.waived_differences.len() > 16
+                || claimed.waived_differences.iter().any(|waived| {
+                    waived.len() > 128
+                        || waived.trim() != waived
+                        || waived.is_empty()
+                        || waived.chars().any(|c| {
+                            c.is_control() || matches!(c, '@' | '?' | '#' | ':' | '/' | '\\')
+                        })
+                        || !waived_seen.insert(waived.as_str())
+                })
+            {
+                return Err(format!(
+                    "claimed entry waived differences are blank, repeated, unbounded, or credential-shaped for backend {:?}",
+                    backend.id
+                ));
+            }
             let key = (
                 claimed.format.as_str(),
                 claimed.distro.as_str(),
                 claimed.release.as_deref(),
                 claimed.arches.clone(),
                 claimed.mode.as_str(),
+                claimed.waived_differences.clone(),
             );
             if !claimed_entries.insert(key) {
                 return Err(format!(
@@ -1097,9 +1132,10 @@ pub fn parse_info(text: &str) -> Result<BuildcrabInfo, String> {
 /// Check the info output against the pin: the exact pinned
 /// version, a contract range covering the version geectl speaks,
 /// and the `rpm` and `deb` backends declared. Claimed entries
-/// are not checked here: the engine's verdict is the
-/// authoritative refusal for an unclaimed target, and a
-/// caller-side pre-check could only drift from it.
+/// are not checked here: they record proven parity and never
+/// gate execution, so a caller-side check could only invent a
+/// refusal the engine does not make. Unmodelled semantics
+/// refuse in the engine's verdict, by name.
 pub fn check_info_against_pin(info: &BuildcrabInfo) -> Result<(), String> {
     check_info_against_expected(info, BUILDCRAB_PINNED_VERSION)
 }
@@ -2161,11 +2197,16 @@ mod tests {
                     "format": "rpm",
                     "distro": "openSUSE:Factory",
                     "arches": ["x86_64"],
-                    "mode": "engine-root"
+                    "mode": "engine-root",
+                    "waived_differences": ["scheduler incarnation"]
                 }]
             }]
         });
-        parse_info(&base.to_string()).unwrap();
+        let parsed = parse_info(&base.to_string()).unwrap();
+        assert_eq!(
+            parsed.backends[0].claimed[0].waived_differences,
+            ["scheduler incarnation"]
+        );
         let mut cases: Vec<serde_json::Value> = Vec::new();
         // Duplicate capability.
         let mut v = base.clone();
@@ -2196,6 +2237,21 @@ mod tests {
         for mode in ["provider-owns-root", "warp-drive"] {
             let mut v = base.clone();
             v["backends"][0]["claimed"][0]["mode"] = serde_json::json!(mode);
+            cases.push(v);
+        }
+        // Waived differences are bounded, trimmed, unique,
+        // and credential-free.
+        for waived in [
+            serde_json::json!([""]),
+            serde_json::json!([" padded"]),
+            serde_json::json!(["same", "same"]),
+            serde_json::json!(["label:secret"]),
+            serde_json::json!(["https://example.invalid/x"]),
+            serde_json::json!(vec!["x".repeat(129)]),
+            serde_json::json!((0..17).map(|i| format!("w{i}")).collect::<Vec<_>>()),
+        ] {
+            let mut v = base.clone();
+            v["backends"][0]["claimed"][0]["waived_differences"] = waived;
             cases.push(v);
         }
         // Claimed entries never repeat.

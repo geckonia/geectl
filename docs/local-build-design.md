@@ -95,9 +95,11 @@ release, `openSUSE:Leap:<release>` is Leap at that release. Any
 other project proves nothing about its target, so the caller names
 it with `--buildcrab-distro` / `--buildcrab-distro-release` or the
 config keys; geectl refuses rather than guessing a wrong package.
-Buildcrab claims Factory (x86_64, aarch64, ppc64le, s390x, riscv64,
-i586) and Leap 16.0 (x86_64); an unclaimed target surfaces the
-engine's refusal verdict as the build failure.
+The engine's claimed entries are a dual-run parity record per
+tuple, never an execution gate: a target with no claimed entry
+still builds, and only semantics the engine does not model
+refuse, by name in the verdict. A claimed entry is added only
+with dual-run parity evidence for that tuple.
 
 The request is the typed JSON contract (`buildcrab run
 <request.json> <verdict.json>`): backend `rpm`, the spec as recipe,
