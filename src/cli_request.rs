@@ -94,7 +94,7 @@ use crate::pull_request::{
     OpenPrReader, OpenSubmission, OpenSubmissions, PullRequestClient, PullRequestEndpoint,
 };
 use crate::table::render_table;
-use crate::validators::{Finding, ValidatorRegistry};
+use crate::validators::{Finding, ValidationOverrides, ValidatorRegistry};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use std::sync::{
@@ -1136,6 +1136,7 @@ pub fn run_request(
     live: bool,
     instance: Option<&str>,
     reviewer_group: Vec<String>,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     // The exit code is the forward-check outcome's; every other
     // leaf exits 0. The forward-check arm assigns it from inside
@@ -1527,6 +1528,7 @@ pub fn run_request(
             no_forward,
             forward_message.as_deref(),
             &allow_missing_factory_dep,
+            allow_history_rewrite,
             live,
             instance,
         ),
@@ -1750,10 +1752,24 @@ pub fn run_request(
         RequestCommand::File {
             file,
             explicit_target_form,
-        } => file_request(debug, live, instance, &file, None, &explicit_target_form),
-        RequestCommand::Refile { file, supersede } => {
-            file_request(debug, live, instance, &file, Some(&supersede), "geectl")
-        }
+        } => file_request(
+            debug,
+            live,
+            instance,
+            &file,
+            None,
+            &explicit_target_form,
+            allow_history_rewrite,
+        ),
+        RequestCommand::Refile { file, supersede } => file_request(
+            debug,
+            live,
+            instance,
+            &file,
+            Some(&supersede),
+            "geectl",
+            allow_history_rewrite,
+        ),
         RequestCommand::FileSetBugowner {
             target_project,
             target_package,
@@ -1818,6 +1834,7 @@ pub fn run_request(
             &allow_missing_factory_dep,
             force,
             entries.get(),
+            allow_history_rewrite,
         ),
         RequestCommand::FileMaintenanceIncident { incident } => {
             file_maintenance_incident(debug, live, instance, &incident, None)
@@ -2375,6 +2392,7 @@ fn file_request(
     file: &FileArgs,
     supersede: Option<&str>,
     explicit_target_form: &str,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(
@@ -2502,7 +2520,8 @@ fn file_request(
             }
             // The source-vs-base validator registry: the built-ins
             // run on every filing, live and dry-run alike.
-            let validators = filing_validators(file.force, file.entries.get());
+            let validators =
+                filing_validators(file.force, file.entries.get(), allow_history_rewrite);
             let filing = SrFiling::new(client, &dry_run, validators)
                 .with_debug(debug.clone())
                 .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
@@ -3096,11 +3115,20 @@ fn file_request_text(
 }
 
 /// The filing validator registry: one construction site for
-/// file/refile and file-multi-action, so force and entries
-/// cannot be wired on one path and dropped on the other.
-fn filing_validators(force: bool, entries: usize) -> ValidatorRegistry {
+/// file/refile and file-multi-action, so the recorded
+/// overrides and entries cannot be wired on one path and
+/// dropped on the other.
+fn filing_validators(
+    force: bool,
+    entries: usize,
+    allow_history_rewrite: bool,
+) -> ValidatorRegistry {
     ValidatorRegistry::new()
-        .with_force(force)
+        .with_overrides(ValidationOverrides {
+            force,
+            history_rewrite_allowed: allow_history_rewrite,
+            ..ValidationOverrides::default()
+        })
         .with_entries(entries)
 }
 
@@ -3121,6 +3149,7 @@ fn file_multi_action(
     allow_missing_factory_dep: &[String],
     force: bool,
     entries: usize,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(debug, instance, |client| {
@@ -3131,6 +3160,7 @@ fn file_multi_action(
             actions.push(parse_create_request_action(index + 1, text, description)?);
         }
         let mut payload = CreateRequestPayload::new(description, actions)?;
+        refuse_history_rewrite_without_submit(payload.has_submit(), allow_history_rewrite)?;
         if let Some(hours) = accept_in_hours {
             payload = payload.with_accept_at_in_hours(hours)?;
         }
@@ -3145,12 +3175,16 @@ fn file_multi_action(
             }
         };
         let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
-        let filing = SrFiling::new(client, &dry_run, filing_validators(force, entries))
-            .with_debug(debug.clone())
-            .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
-            .with_gitea_client(gitea.as_ref().map(|gitea| gitea as &dyn OpenPrReader))
-            .with_gitea_client_error(gitea_error)
-            .with_allowed_missing_factory_deps(allow_missing_factory_dep);
+        let filing = SrFiling::new(
+            client,
+            &dry_run,
+            filing_validators(force, entries, allow_history_rewrite),
+        )
+        .with_debug(debug.clone())
+        .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
+        .with_gitea_client(gitea.as_ref().map(|gitea| gitea as &dyn OpenPrReader))
+        .with_gitea_client_error(gitea_error)
+        .with_allowed_missing_factory_deps(allow_missing_factory_dep);
         let outcome = filing.file_create_request(&payload)?;
         Ok(create_request_output(
             &dry_run,
@@ -4140,9 +4174,13 @@ fn accept(
     no_forward: bool,
     forward_message: Option<&str>,
     allow_missing_factory_dep: &[String],
+    allow_history_rewrite: bool,
     live: bool,
     instance: Option<&str>,
 ) -> Result<CommandOutput, GeectlError> {
+    // Refuse before the accept lands: with no forward nothing
+    // judges the recorded override.
+    refuse_history_rewrite_without_forward(no_forward, allow_history_rewrite)?;
     let CommandOutput {
         mut payload,
         mut text,
@@ -4175,10 +4213,13 @@ fn accept(
         return Ok(CommandOutput::new(payload, text));
     }
     if !live {
-        let forward_note = match forward_message {
+        let mut forward_note = match forward_message {
             Some(entry) => format!(" with changes entry: {entry}"),
             None => String::new(),
         };
+        if allow_history_rewrite {
+            forward_note.push_str(" with --allow-history-rewrite recorded for the forward");
+        }
         if let Value::Object(map) = &mut payload
             && let Some(Value::Array(plan)) = map.get_mut("plan")
         {
@@ -4199,6 +4240,7 @@ fn accept(
         id,
         forward_message,
         allow_missing_factory_dep,
+        allow_history_rewrite,
         live,
         instance,
     )
@@ -4373,6 +4415,51 @@ pub(crate) fn branch_cleanup_line(
     }
 }
 
+/// Refuse `--allow-history-rewrite` with `--no-forward` on
+/// `request accept`: with no forward there is no
+/// source-vs-base check, so the flag would record a decision
+/// nothing judges while the accept lands.
+fn refuse_history_rewrite_without_forward(
+    no_forward: bool,
+    allow_history_rewrite: bool,
+) -> Result<(), GeectlError> {
+    if no_forward && allow_history_rewrite {
+        return Err(GeectlError::new(
+            ErrorKind::UnsupportedFlagForBackend,
+            "--allow-history-rewrite does not apply with --no-forward: an accept without the forward runs no source-vs-base check — record it where the tree is judged, on the filing leaf or an accept with the forward",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse `--allow-history-rewrite` on a multi-action filing
+/// with no submit action: no source-vs-base check runs, so
+/// the flag would record a decision nothing judges.
+fn refuse_history_rewrite_without_submit(
+    has_submit: bool,
+    allow_history_rewrite: bool,
+) -> Result<(), GeectlError> {
+    if !has_submit && allow_history_rewrite {
+        return Err(GeectlError::new(
+            ErrorKind::UnsupportedFlagForBackend,
+            "--allow-history-rewrite does not apply to a multi-action filing with no submit action: nothing judges the tree — record it on a submit filing",
+        ));
+    }
+    Ok(())
+}
+
+/// The forward validator registry: the accept-coupled forward
+/// re-judges the submission against its link parent with the
+/// same recorded `--allow-history-rewrite` override the filing
+/// leaf carries, so a rewrite allowed into devel does not
+/// refuse again at the forward to Factory.
+fn forward_validators(allow_history_rewrite: bool) -> ValidatorRegistry {
+    ValidatorRegistry::new().with_overrides(ValidationOverrides {
+        history_rewrite_allowed: allow_history_rewrite,
+        ..ValidationOverrides::default()
+    })
+}
+
 /// Forward an accepted submit request: resolve each submit action's
 /// hop and file the forwards, or record the plan in dry-run. The
 /// accept-coupled forward, shared by `request accept` and
@@ -4384,6 +4471,7 @@ pub(crate) fn forward(
     id: &str,
     message: Option<&str>,
     allow_missing_factory_dep: &[String],
+    allow_history_rewrite: bool,
     live: bool,
     instance: Option<&str>,
 ) -> Result<CommandOutput, GeectlError> {
@@ -4391,8 +4479,10 @@ pub(crate) fn forward(
     with_client(debug, instance, |client| {
         // The source-vs-base validator registry: the built-ins run
         // on every forward, live and dry-run alike — a forward
-        // without one refuses live.
-        let validators = ValidatorRegistry::new();
+        // without one refuses live. The forward re-judges the
+        // submission against its link parent, so it carries the
+        // same recorded override the filing leaf did.
+        let validators = forward_validators(allow_history_rewrite);
         let result = client.forward_request(
             id,
             message,
@@ -7803,12 +7893,40 @@ mod tests {
 
     #[test]
     fn filing_validators_forward_force_and_entries() {
-        let registry = filing_validators(true, 2);
+        let registry = filing_validators(true, 2, true);
         assert!(registry.force());
+        assert!(registry.overrides().history_rewrite_allowed);
         assert_eq!(registry.entries(), Some(2));
-        let registry = filing_validators(false, 1);
+        let registry = filing_validators(false, 1, false);
         assert!(!registry.force());
+        assert!(!registry.overrides().history_rewrite_allowed);
         assert_eq!(registry.entries(), Some(1));
+    }
+
+    #[test]
+    fn forward_validators_carry_the_recorded_override() {
+        assert!(forward_validators(true).overrides().history_rewrite_allowed);
+        assert!(
+            !forward_validators(false)
+                .overrides()
+                .history_rewrite_allowed
+        );
+    }
+
+    #[test]
+    fn history_rewrite_flag_refuses_without_a_forward_or_submit() {
+        // The combinations that judge no tree refuse the
+        // recorded override; each flag alone proceeds.
+        assert!(refuse_history_rewrite_without_forward(false, true).is_ok());
+        assert!(refuse_history_rewrite_without_forward(true, false).is_ok());
+        let err = refuse_history_rewrite_without_forward(true, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.context.contains("--no-forward"), "{}", err.context);
+        assert!(refuse_history_rewrite_without_submit(true, true).is_ok());
+        assert!(refuse_history_rewrite_without_submit(false, false).is_ok());
+        let err = refuse_history_rewrite_without_submit(false, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.context.contains("no submit action"), "{}", err.context);
     }
 
     #[test]
@@ -10559,8 +10677,15 @@ mod tests {
         let _env = crate::obs::test_support::pin_effective_env_unset();
         let cli =
             TestCli::try_parse_from(["geectl", "search", "--limit", "0"]).expect("search parses");
-        let err = run_request(cli.command, &Debug::disabled(), true, None, Vec::new())
-            .expect_err("a zero limit must fail at the gate without credentials");
+        let err = run_request(
+            cli.command,
+            &Debug::disabled(),
+            true,
+            None,
+            Vec::new(),
+            false,
+        )
+        .expect_err("a zero limit must fail at the gate without credentials");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 

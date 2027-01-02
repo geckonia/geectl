@@ -36,9 +36,9 @@ pub mod changes {
         ARCHIVE_SUFFIXES, added_entry_spans, bullet_marker,
     };
     pub use opensuse_source_validator::changelog::changes::{
-        ChangesFile, Entry, Header, NormalizeReport, SEPARATOR_LEN, is_separator,
-        normalize_changes_content, normalize_changes_content_checked, parse_changes, parse_header,
-        separator_line, weekday_abbr,
+        ChangesFile, Entry, Header, NormalizeReport, SEPARATOR_LEN, canonical_changes_ending,
+        is_separator, normalize_changes_content, normalize_changes_content_checked, parse_changes,
+        parse_header, separator_line, weekday_abbr,
     };
 }
 /// The file-classification helpers live in
@@ -56,14 +56,15 @@ pub mod validate {
     pub(crate) use opensuse_source_validator::changelog::validate::proc_fd_listing_error;
     pub use opensuse_source_validator::changelog::validate::{
         ExpectedRefs, Finding, MAX_VALIDATOR_FILE_BYTES, PackageSnapshot, Rule, Skipped,
-        ValidateOptions, ValidationReport, parse_expected_bug_ref, system_now, validate,
-        validate_with_expected_refs,
+        ValidateOptions, ValidationOverrides, ValidationReport, parse_expected_bug_ref, system_now,
+        validate, validate_with_expected_refs, validate_with_expected_refs_and_overrides,
+        validate_with_overrides,
     };
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::changelog::validate::{
         PreparedValidation, archive_stem, entry_sequence_finding_refuses, is_archive_file,
         is_mechanical_bullet, is_missing_procfs, is_substantive_bullet, is_todo_marker,
-        mentions_signal_handling, validate_prepared,
+        mentions_signal_handling, validate_prepared_with_overrides,
     };
 }
 pub mod generate;

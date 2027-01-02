@@ -4445,7 +4445,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__changelog__subcmd__validate)
-            opts="-h --target-project --target-package --target-git-ref --target-dir --entries --git-ref --submission --expect-cve --expect-bug --format --debug --debug-body --live --instance --help"
+            opts="-h --target-project --target-package --target-git-ref --target-dir --entries --git-ref --submission --expect-cve --expect-bug --allow-history-rewrite --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10193,7 +10193,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__local__subcmd__build__subcmd__precommit)
-            opts="-h --project --timeout-secs --format --debug --debug-body --live --instance --help"
+            opts="-h --project --timeout-secs --allow-history-rewrite --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -12007,7 +12007,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__merge)
-            opts="-m -h --comment --forward-message --allow-missing-factory-dep --method --force --no-forward --scmsync-base --format --debug --debug-body --live --instance --help"
+            opts="-m -h --comment --forward-message --allow-missing-factory-dep --method --force --no-forward --scmsync-base --allow-history-rewrite --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -12271,7 +12271,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__submit)
-            opts="-h --target-project --target-package --description --changes-entry --cve --without-cleanup --allow-missing-factory-dep --source-rev --repo --head --base --title --body --draft --allow-parallel-open --expected-head-sha --format --debug --debug-body --live --instance --help"
+            opts="-h --target-project --target-package --description --changes-entry --cve --without-cleanup --allow-missing-factory-dep --source-rev --repo --head --base --title --body --draft --allow-parallel-open --expected-head-sha --allow-history-rewrite --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -12345,7 +12345,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__validate)
-            opts="-h --format --debug --debug-body --live --instance --help"
+            opts="-h --allow-history-rewrite --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -15615,7 +15615,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__accept)
-            opts="-m -h --comment --force --forward-message --no-forward --allow-missing-factory-dep --format --debug --debug-body --live --instance --help"
+            opts="-m -h --comment --force --forward-message --no-forward --allow-missing-factory-dep --allow-history-rewrite --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -15951,7 +15951,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__file)
-            opts="-h --source-project --source-package --target-project --target-package --description --changes-entry --cve --without-cleanup --source-rev --allow-missing-factory-dep --also-submit-json --force --entries --explicit-target-form --format --debug --debug-body --live --instance --help"
+            opts="-h --source-project --source-package --target-project --target-package --description --changes-entry --cve --without-cleanup --source-rev --allow-missing-factory-dep --also-submit-json --force --entries --explicit-target-form --allow-history-rewrite --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -16247,7 +16247,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__file__subcmd__multi__subcmd__action)
-            opts="-h --description --action-json --accept-in-hours --allow-missing-factory-dep --force --entries --format --debug --debug-body --live --instance --help"
+            opts="-h --description --action-json --accept-in-hours --allow-missing-factory-dep --force --entries --allow-history-rewrite --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -17093,7 +17093,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__refile)
-            opts="-h --source-project --source-package --target-project --target-package --description --changes-entry --cve --without-cleanup --source-rev --allow-missing-factory-dep --also-submit-json --force --entries --supersede --format --debug --debug-body --live --instance --help"
+            opts="-h --source-project --source-package --target-project --target-package --description --changes-entry --cve --without-cleanup --source-rev --allow-missing-factory-dep --also-submit-json --force --entries --supersede --allow-history-rewrite --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

@@ -497,6 +497,26 @@ pub fn normalize_changes_content(bytes: &[u8]) -> String {
     normalize_changes_content_checked(bytes).text
 }
 
+/// The canonical ending of normalized `.changes` text: the
+/// text with its ending preserved in the one form a prepend
+/// writes — a single blank line closing the last entry stays,
+/// excess blank lines collapse to it, a missing final newline
+/// is added, and a blank-only text reads as empty. History
+/// preservation compares against this form, so the ending a
+/// `generate --write` prepend produces is never itself a
+/// history rewrite, while dropping (or adding) the inherited
+/// closing blank line is.
+pub fn canonical_changes_ending(text: &str) -> String {
+    let trimmed = text.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        String::new()
+    } else if text.ends_with("\n\n") {
+        format!("{trimmed}\n\n")
+    } else {
+        format!("{trimmed}\n")
+    }
+}
+
 /// [`normalize_changes_content`], also reporting undecodable bytes.
 pub fn normalize_changes_content_checked(bytes: &[u8]) -> NormalizeReport {
     // The BOM/UTF-16 preamble is shared with the server-text decoder (see [`split_text_preamble`]).

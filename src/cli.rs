@@ -64,11 +64,15 @@ impl Format {
 // platform: without it clap prints argv[0], `geectl.exe` on Windows.
 /// Every flag this CLI defines, for the debug startup line's
 /// argv allowlist ([`crate::debug::mask_argv`]): collected
-/// once from the clap command tree, so a new flag is known
-/// to the masker the moment it is defined here.
+/// once from the augmented command tree ([`cli_command`]),
+/// not the derive tree alone, so the leaf flags added by
+/// tree surgery (`--reviewer-group`, `--expect-cve`,
+/// `--expect-bug`, `--allow-history-rewrite`) are known to
+/// the masker with their real arity — a boolean the masker
+/// does not know would redact the switch after it.
 pub fn known_flags() -> &'static crate::debug::KnownFlags {
     static FLAGS: std::sync::OnceLock<crate::debug::KnownFlags> = std::sync::OnceLock::new();
-    FLAGS.get_or_init(|| crate::debug::KnownFlags::collect(&Cli::command()))
+    FLAGS.get_or_init(|| crate::debug::KnownFlags::collect(&cli_command()))
 }
 
 #[derive(Debug, Parser)]
@@ -452,8 +456,14 @@ pub enum ConfigCommand {
 /// The clap `Command` for the shipped binary, shared with the `geectl-gen`
 /// generator: the derive tree plus leaf-scoped flags parsed apart from the
 /// variants, so the variants keep their exact shape: `--reviewer-group`
-/// on `request search`, and `--expect-cve` / `--expect-bug` on `changelog
-/// validate`. Each rides the parse layer instead: [`try_parse_cli`] reads
+/// on `request search`, `--expect-cve` / `--expect-bug` on
+/// `changelog validate`, and `--allow-history-rewrite` on every leaf
+/// that judges a submission against its target (`changelog validate`,
+/// `local-build precommit`, `request file` / `refile` /
+/// `file-multi-action` / `accept`, `pull-request submit` /
+/// `merge` / `validate`): one flag definition, one recorded
+/// override, whichever leaf carries it. Each rides the
+/// parse layer instead: [`try_parse_cli`] reads
 /// them back out of the matches for dispatch. The expect flags are leaf-scoped
 /// (not group globals) so the generator's leaf man page for `changelog
 /// validate` lists them: clap propagates globals only at parse/help time.
@@ -495,10 +505,83 @@ pub fn cli_command() -> clap::Command {
                         .action(ArgAction::Append)
                         .value_name("EXPECT_BUG"),
                 )
+                .arg(allow_history_rewrite_arg())
         });
         restore_subcommand_order(changelog, &changelog_order)
     });
+    // The same recorded override on the other leaves that judge
+    // a submission: the precommit gate, the SR filing leaves,
+    // the accept-coupled forward, and the pull-request submit,
+    // merge-forward, and tree-validate leaves.
+    let cmd = cmd.mut_subcommand("local-build", |local_build| {
+        let order = subcommand_names(&local_build);
+        let local_build = local_build.mut_subcommand("precommit", |precommit| {
+            precommit.arg(allow_history_rewrite_arg())
+        });
+        restore_subcommand_order(local_build, &order)
+    });
+    let cmd = cmd.mut_subcommand("request", |request| {
+        let order = subcommand_names(&request);
+        let mut request = request;
+        for leaf in ["file", "refile"] {
+            request = request.mut_subcommand(leaf, |leaf| leaf.arg(allow_history_rewrite_arg()));
+        }
+        // The conditional leaves name their scope in the help:
+        // a filing with no submit action and an accept with no
+        // forward judge no tree, so both refuse the flag.
+        request = request.mut_subcommand("file-multi-action", |leaf| {
+            leaf.arg(allow_history_rewrite_arg_scoped(
+                "Submit actions only: a filing with no submit action refuses this flag, since nothing then judges the tree. ",
+            ))
+        });
+        request = request.mut_subcommand("accept", |leaf| {
+            leaf.arg(allow_history_rewrite_arg_scoped(
+                "With the forward only: --no-forward refuses this flag, since no forward then judges the tree. ",
+            ))
+        });
+        restore_subcommand_order(request, &order)
+    });
+    let cmd = cmd.mut_subcommand("pull-request", |pull_request| {
+        let order = subcommand_names(&pull_request);
+        let mut pull_request = pull_request;
+        // Submit is OBS-only and merge is forward-only, for
+        // the same reason: the Gitea submit and the
+        // --no-forward merge judge no tree and refuse the flag.
+        pull_request = pull_request.mut_subcommand("submit", |leaf| {
+            leaf.arg(allow_history_rewrite_arg_scoped(
+                "OBS only: a Gitea submit refuses this flag, since filing a pull request judges no tree — record it on pull-request validate or merge. ",
+            ))
+        });
+        pull_request = pull_request.mut_subcommand("merge", |leaf| {
+            leaf.arg(allow_history_rewrite_arg_scoped(
+                "With the forward only: a Gitea merge with --no-forward refuses this flag, since no forward then judges the tree. ",
+            ))
+        });
+        pull_request =
+            pull_request.mut_subcommand("validate", |leaf| leaf.arg(allow_history_rewrite_arg()));
+        restore_subcommand_order(pull_request, &order)
+    });
     restore_subcommand_order(cmd, &top_order)
+}
+
+/// The one `--allow-history-rewrite` flag definition every
+/// submission-judging leaf carries: a recorded deliberate
+/// rewrite of changelog history, skipped with a reason by the
+/// history-preservation check instead of refusing.
+fn allow_history_rewrite_arg() -> Arg {
+    allow_history_rewrite_arg_scoped("")
+}
+
+/// The same flag with a leaf's scope named first in the help,
+/// for a leaf where one arm or combination judges no tree and
+/// refuses the flag instead of recording it.
+fn allow_history_rewrite_arg_scoped(scope: &str) -> Arg {
+    Arg::new("allow-history-rewrite")
+        .long("allow-history-rewrite")
+        .help(format!(
+            "{scope}Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte-identical up to the whole-file normalization, closing blank line included, and a difference is a changes-file-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail"
+        ))
+        .action(ArgAction::SetTrue)
 }
 
 /// The subcommand names of `cmd`, in declaration order.
@@ -521,7 +604,8 @@ fn restore_subcommand_order(mut cmd: clap::Command, order: &[String]) -> clap::C
 
 /// Flags parsed apart from the derive tree, returned alongside the
 /// parsed [`Cli`] for dispatch: `--reviewer-group` for `request search`
-/// and `--expect-cve` / `--expect-bug` for `changelog validate`. Each
+/// and `--expect-cve` / `--expect-bug` / `--allow-history-rewrite`
+/// for `changelog validate`. Each
 /// lives in the tree, not on the command variant, so the variant
 /// keeps its exact shape. Each list is empty unless its leaf carries
 /// the flag.
@@ -533,12 +617,16 @@ pub struct ParsedFlags {
     pub expect_cve: Vec<String>,
     /// Bug references the new entries must mention, for `changelog validate`.
     pub expect_bug: Vec<String>,
+    /// A deliberate changelog-history rewrite is allowed, from
+    /// whichever submission-judging leaf carried the flag.
+    pub allow_history_rewrite: bool,
 }
 
 /// Parse the CLI the way the shipped binary does: the shared
 /// command tree ([`cli_command`]) plus the separately-parsed leaf
 /// flags — the `--reviewer-group` filter for `request search` and
-/// `--expect-cve` / `--expect-bug` for `changelog validate`. The
+/// `--expect-cve` / `--expect-bug` / `--allow-history-rewrite` for
+/// `changelog validate`. The
 /// flags live in the tree, not on the command variants, so
 /// they are returned apart from the parsed [`Cli`] for dispatch;
 /// each is empty unless its leaf carries the flag.
@@ -579,12 +667,47 @@ where
             )
         })
         .unwrap_or_default();
+    // One recorded override, read from whichever leaf carried
+    // it: every submission-judging leaf defines the same flag.
+    let allow_history_rewrite = [
+        matches
+            .subcommand_matches("changelog")
+            .and_then(|changelog| changelog.subcommand_matches("validate")),
+        matches
+            .subcommand_matches("local-build")
+            .and_then(|local_build| local_build.subcommand_matches("precommit")),
+        matches
+            .subcommand_matches("request")
+            .and_then(|request| request.subcommand_matches("file")),
+        matches
+            .subcommand_matches("request")
+            .and_then(|request| request.subcommand_matches("refile")),
+        matches
+            .subcommand_matches("request")
+            .and_then(|request| request.subcommand_matches("file-multi-action")),
+        matches
+            .subcommand_matches("request")
+            .and_then(|request| request.subcommand_matches("accept")),
+        matches
+            .subcommand_matches("pull-request")
+            .and_then(|pull_request| pull_request.subcommand_matches("submit")),
+        matches
+            .subcommand_matches("pull-request")
+            .and_then(|pull_request| pull_request.subcommand_matches("merge")),
+        matches
+            .subcommand_matches("pull-request")
+            .and_then(|pull_request| pull_request.subcommand_matches("validate")),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|leaf| leaf.get_flag("allow-history-rewrite"));
     Ok((
         cli,
         ParsedFlags {
             reviewer_group,
             expect_cve,
             expect_bug,
+            allow_history_rewrite,
         },
     ))
 }

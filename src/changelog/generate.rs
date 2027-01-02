@@ -23,8 +23,8 @@
 
 use super::version::{VersionKey, is_version_token, normalize_version_token};
 use crate::changelog::changes::{
-    Header, SEPARATOR_LEN, bullet_marker, normalize_changes_content_checked, parse_changes,
-    separator_line, weekday_abbr,
+    Header, SEPARATOR_LEN, bullet_marker, canonical_changes_ending,
+    normalize_changes_content_checked, parse_changes, separator_line, weekday_abbr,
 };
 use crate::changelog::news::NewsSection;
 use crate::changelog::validate::{
@@ -262,6 +262,32 @@ fn update_bullet_version(text: &str) -> Option<String> {
     None
 }
 
+/// Whether a documented version covers the spec version: the
+/// same release by the one RPM ordering, or the documented
+/// base carrying a snapshot suffix in the spec (`2.0`
+/// documented, `2.0+git...` in the spec). The base must end
+/// at a component boundary, and a further numeric component
+/// (`2.0.1`, `2.01`) is a different release, not a suffix.
+fn documented_version_covers(documented: &str, spec_version: &str) -> bool {
+    if VersionKey::new(documented) == VersionKey::new(spec_version) {
+        return true;
+    }
+    let spec_version = normalize_version_token(spec_version);
+    let Some(suffix) = spec_version.strip_prefix(documented) else {
+        return false;
+    };
+    let mut chars = suffix.chars();
+    match chars.next() {
+        // `+` and `^` introduce snapshot metadata on the base,
+        // dated or named.
+        Some('+' | '^') => chars.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+        // Other separators cover only a named suffix component;
+        // a numeric one is the next release component.
+        Some('.' | '-' | '_' | '~') => chars.next().is_some_and(|c| c.is_ascii_alphabetic()),
+        _ => false,
+    }
+}
+
 /// Whether the local version is new relative to the baseline: the target spec when given, else the version the local `.changes` already documents.
 pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>) -> bool {
     let local_spec = local.first_spec();
@@ -298,8 +324,10 @@ pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>)
                             // `update_bullet_version` and the spec
                             // version by the key, so `v2.0` and
                             // `2.0` name the same release on both
-                            // sides.
-                            return VersionKey::new(&documented) != VersionKey::new(&new_version);
+                            // sides. A documented base also covers
+                            // its snapshot-suffixed spec version,
+                            // or every hotfix re-emits the header.
+                            return !documented_version_covers(&documented, &new_version);
                         }
                     }
                 }
@@ -375,6 +403,16 @@ fn message_kinds(messages: &[String]) -> Vec<MessageKind> {
             }
         })
         .collect()
+}
+
+/// Whether G4 lists `name` as a source file: `.spec` and
+/// `.changes` files are not sources, and neither is `_link` —
+/// a branch package carries it where the target does not, and
+/// listing it would document OBS linkage as a source change.
+/// The other OBS files (`_service`, `_constraints`,
+/// `_multibuild`) are genuine package content and stay listed.
+fn is_g4_source(name: &str) -> bool {
+    name != "_link" && !has_suffix_ci(name, ".spec") && !has_suffix_ci(name, ".changes")
 }
 
 /// Generate the skeleton entry for a local snapshot, optionally
@@ -483,13 +521,13 @@ pub fn generate(
         let old_sources: BTreeSet<&str> = target
             .files
             .keys()
-            .filter(|name| !has_suffix_ci(name, ".spec") && !has_suffix_ci(name, ".changes"))
+            .filter(|name| is_g4_source(name))
             .map(String::as_str)
             .collect();
         let new_sources: BTreeSet<&str> = local
             .files
             .keys()
-            .filter(|name| !has_suffix_ci(name, ".spec") && !has_suffix_ci(name, ".changes"))
+            .filter(|name| is_g4_source(name))
             .map(String::as_str)
             .collect();
         for file in new_sources.difference(&old_sources) {
@@ -805,21 +843,13 @@ pub fn prepend_entry(old_bytes: &[u8], entry: &str) -> Result<PrependedEntry, St
                 .to_string(),
         );
     }
-    let old_content = report.text;
-    // Preserve the old file's ending: one optional blank line
-    // closing the last entry stays, excess blank lines collapse
-    // to it, a missing final newline is added. A blank-only old
-    // file reads as empty.
-    let old_content = {
-        let trimmed = old_content.trim_end_matches('\n');
-        if trimmed.is_empty() {
-            String::new()
-        } else if old_content.ends_with("\n\n") {
-            format!("{trimmed}\n\n")
-        } else {
-            format!("{trimmed}\n")
-        }
-    };
+    // Preserve the old file's ending in its canonical form:
+    // one optional blank line closing the last entry stays,
+    // excess blank lines collapse to it, a missing final
+    // newline is added. A blank-only old file reads as empty.
+    // The history-preservation check compares against the same
+    // canonical form, so a prepend never rewrites history.
+    let old_content = canonical_changes_ending(&report.text);
     let source_encoding = report.source_encoding;
     let guessed_single_byte = report.guessed_single_byte;
     // A fresh file keeps the entry's closing blank line: it is
@@ -1000,6 +1030,69 @@ mod tests {
             "entry: {}",
             generated.entry
         );
+    }
+
+    #[test]
+    fn generate_ignores_the_link_file_as_a_source_in_both_directions() {
+        // A branch package carries `_link` where the target does
+        // not (and the reverse when the link is dropped): the
+        // link is OBS linkage, not a source file, so G4 never
+        // lists it. The other OBS files are genuine package
+        // content and stay listed in both directions.
+        let obs_files = [
+            ("_link", "<link/>"),
+            ("_service", "<services/>"),
+            ("_constraints", "<constraints/>"),
+            ("_multibuild", "<multibuild/>"),
+        ];
+        let mut local_files = vec![("foo.spec", SPEC_V2), ("foo-2.0.tar.gz", "binary")];
+        local_files.extend(obs_files);
+        let target = snapshot(&[("foo.spec", SPEC_V1), ("foo-1.0.tar.gz", "binary")]);
+        let local = snapshot(&local_files);
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &[],
+        )
+        .expect("generation runs");
+        assert!(
+            !generated.entry.contains("_link"),
+            "entry: {}",
+            generated.entry
+        );
+        for name in ["_service", "_constraints", "_multibuild"] {
+            assert!(
+                generated.entry.contains(&format!("  * Add {name}")),
+                "entry: {}",
+                generated.entry
+            );
+        }
+        let mut target_files = vec![("foo.spec", SPEC_V1), ("foo-1.0.tar.gz", "binary")];
+        target_files.extend(obs_files);
+        let target = snapshot(&target_files);
+        let local = snapshot(&[("foo.spec", SPEC_V2), ("foo-2.0.tar.gz", "binary")]);
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &[],
+        )
+        .expect("generation runs");
+        assert!(
+            !generated.entry.contains("_link"),
+            "entry: {}",
+            generated.entry
+        );
+        for name in ["_service", "_constraints", "_multibuild"] {
+            assert!(
+                generated.entry.contains(&format!("  * Drop {name}")),
+                "entry: {}",
+                generated.entry
+            );
+        }
     }
 
     #[test]
@@ -1546,6 +1639,84 @@ mod tests {
             ),
         ]);
         assert!(!version_is_new(&hotfix, None));
+    }
+
+    #[test]
+    fn version_is_new_documented_base_covers_a_snapshot_suffix() {
+        // The spec carries a snapshot suffix on the documented
+        // base version: the base is already documented, so a
+        // no-target generate stays a flat bullet instead of
+        // re-emitting the version header on every hotfix.
+        let spec_snapshot =
+            SPEC_V2.replace("Version:        2.0", "Version:        2.0+git20260101");
+        let local = snapshot(&[
+            ("foo.spec", &spec_snapshot),
+            ("foo.changes", &changes_at("2.0")),
+        ]);
+        assert!(!version_is_new(&local, None));
+        // A date-only snapshot suffix is the same shape.
+        let spec_dated = SPEC_V2.replace("Version:        2.0", "Version:        2.0+20260101");
+        let local_dated = snapshot(&[
+            ("foo.spec", &spec_dated),
+            ("foo.changes", &changes_at("2.0")),
+        ]);
+        assert!(!version_is_new(&local_dated, None));
+        // A prose `v` on the spec version names the same base.
+        let spec_v_snapshot =
+            SPEC_V2.replace("Version:        2.0", "Version:        v2.0+git20260101");
+        let local_v = snapshot(&[
+            ("foo.spec", &spec_v_snapshot),
+            ("foo.changes", &changes_at("2.0")),
+        ]);
+        assert!(!version_is_new(&local_v, None));
+        let generated = generate(
+            &local,
+            None,
+            "Jane Packager <jane@example.com>",
+            None,
+            &messages(&["fix bug126"]),
+        )
+        .expect("generation runs");
+        assert!(
+            generated.entry.contains("- fix bug126"),
+            "entry: {}",
+            generated.entry
+        );
+        assert!(
+            !generated.entry.contains("Update to"),
+            "entry: {}",
+            generated.entry
+        );
+        // A genuinely different documented version still heads
+        // the entry with the full spec version.
+        let local = snapshot(&[
+            ("foo.spec", &spec_snapshot),
+            ("foo.changes", &changes_at("1.0")),
+        ]);
+        assert!(version_is_new(&local, None));
+        let generated = generate(
+            &local,
+            None,
+            "Jane Packager <jane@example.com>",
+            None,
+            &messages(&["fix bug126"]),
+        )
+        .expect("generation runs");
+        assert!(
+            generated
+                .entry
+                .contains("- Update to version 2.0+git20260101:"),
+            "entry: {}",
+            generated.entry
+        );
+        // The documented base must end at a component boundary:
+        // a longer numeric component is a different release.
+        for version in ["2.01", "2.0.1"] {
+            let spec =
+                SPEC_V2.replace("Version:        2.0", &format!("Version:        {version}"));
+            let local = snapshot(&[("foo.spec", &spec), ("foo.changes", &changes_at("2.0"))]);
+            assert!(version_is_new(&local, None), "version {version}");
+        }
     }
 
     #[test]

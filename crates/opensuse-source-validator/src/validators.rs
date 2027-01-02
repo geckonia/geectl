@@ -94,9 +94,14 @@ use crate::changelog::spec::{
     SourceFileIndex, TARBALL_SUFFIXES, expand_source_value, has_unresolved_macro,
     obscpio_probe_matcher, parse_spec, source_value_matcher,
 };
+/// The caller's recorded overrides for one validator run,
+/// defined with the changelog validation it also governs and
+/// re-exported here: one mechanism, one type, whichever
+/// surface a consumer names it through.
+pub use crate::changelog::validate::ValidationOverrides;
 use crate::changelog::validate::{
     ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, Skipped, ValidateOptions,
-    ValidationReport, system_now, validate_prepared,
+    ValidationReport, system_now, validate_prepared_with_overrides,
 };
 use crate::document::{LineKind, parse_document};
 use crate::error::{Error, ErrorKind};
@@ -264,7 +269,7 @@ pub trait CommittedFiles {
 
 /// The changelog validation inputs a call site supplies beyond the
 /// file sets: the validate options (submitter identity, upstream
-/// release list, entry count, downgrade handling) and the expected
+/// release list, entry count) and the expected
 /// CVE/bug references the new entries must mention. A caller that
 /// knows them — the daemon, which files under a resolved identity
 /// and knows the CVEs a plan claims — passes them here so the
@@ -272,14 +277,17 @@ pub trait CommittedFiles {
 /// returns complete findings; a caller that does not (the
 /// precommit gate, the SR filing check) passes none and the
 /// lookup rules report themselves skipped, never passed silently.
-/// The downgrade handling composes with the base's presence
+/// No bypass rides these inputs: a recorded history-rewrite or
+/// downgrade decision is [`ValidationOverrides`] on the
+/// registry, the one mechanism every leaf shares. The
+/// downgrade judgement composes with the base's presence
 /// and the run purpose: with a base to compare against, a
 /// submission's upstream-releases OLDER finding defers to the
 /// version validator, which judges the full EVR on every
 /// target kind — an epoch bump covering a version drop passes
 /// there, and a downgrade refuses once, not twice. A
-/// caller-allowed downgrade (a recorded intentional
-/// downgrade) skips the OLDER finding the same way, and a
+/// caller-allowed downgrade (the recorded override) skips
+/// the OLDER finding the same way, and a
 /// local build allows the downgrade outright: it files
 /// nothing, so no validator refuses it there. Shared
 /// references only,
@@ -301,8 +309,6 @@ impl fmt::Debug for ChangelogInputs<'_> {
             .field("expected_author", &self.options.expected_author.is_some())
             .field("now", &self.options.now)
             .field("news_section", &self.options.news_section.is_some())
-            .field("downgrade_allowed", &self.options.downgrade_allowed)
-            .field("downgrade_deferred", &self.options.downgrade_deferred)
             .field("expected_cves", &self.expected.cves.map(|set| set.len()))
             .field("expected_bugs", &self.expected.bugs.map(|set| set.len()))
             .finish()
@@ -321,7 +327,8 @@ impl fmt::Debug for ChangelogInputs<'_> {
 /// build submits nothing, so the submission-delta rules — the
 /// ones that judge what the delta over the base carries, never
 /// the tree itself (`submission-carries-entry`,
-/// `patches-mentioned-in-changelog`, `version-downgrade`) — do
+/// `patches-mentioned-in-changelog`, `version-downgrade`, and
+/// the changes-file-format history-preservation check) — do
 /// not run for it and report skipped instead: building a
 /// checkout identical to the server, or a changed tree before
 /// its `.changes` entry is written, is not a submission. The
@@ -444,9 +451,11 @@ pub trait SourceValidator: Send + Sync {
         Vec::new()
     }
 
-    /// Validate under a named run purpose: the entry point the
-    /// registry calls, carrying its configured
-    /// [`ValidationPurpose`] beside the context. The default
+    /// Validate under a named run purpose, with default
+    /// overrides: a direct-call entry point, not the one the
+    /// registry calls — the registry calls
+    /// [`Self::validate_with_config`], whose default delegates
+    /// here. The default
     /// judges exactly as [`Self::validate`] does — a validator
     /// whose rules do not depend on the purpose, including one
     /// implemented outside this crate, needs no override and
@@ -464,11 +473,11 @@ pub trait SourceValidator: Send + Sync {
         self.validate(new_files, base_files, ctx)
     }
 
-    /// The skipped rules under a named run purpose: the
-    /// counterpart of [`Self::validate_with_purpose`] for
-    /// [`Self::skipped`], with the same default — a validator
-    /// whose skips do not depend on the purpose needs no
-    /// override.
+    /// The skipped rules under a named run purpose, with
+    /// default overrides: the counterpart of
+    /// [`Self::validate_with_purpose`] for [`Self::skipped`];
+    /// the registry calls [`Self::skipped_with_config`], whose
+    /// default delegates here.
     fn skipped_with_purpose(
         &self,
         new_files: &EffectivePackage,
@@ -477,6 +486,41 @@ pub trait SourceValidator: Send + Sync {
         _purpose: ValidationPurpose,
     ) -> Vec<String> {
         self.skipped(new_files, base_files, ctx)
+    }
+
+    /// Validate under a named run purpose and the caller's
+    /// recorded [`ValidationOverrides`]: the entry point the
+    /// registry calls, carrying its whole configuration beside
+    /// the context. The default judges exactly as
+    /// [`Self::validate_with_purpose`] does — a validator no
+    /// override names needs no override and keeps compiling
+    /// unchanged. [`ValidationOverrides::force`] is not a
+    /// validator's to apply: the registry downgrades error
+    /// findings to warnings after collecting them, so a
+    /// direct call here reports errors even under `force`.
+    fn validate_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+        _overrides: ValidationOverrides,
+    ) -> Vec<Finding> {
+        self.validate_with_purpose(new_files, base_files, ctx, purpose)
+    }
+
+    /// The skipped rules under a named run purpose and the
+    /// caller's recorded overrides: the counterpart of
+    /// [`Self::validate_with_config`].
+    fn skipped_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+        _overrides: ValidationOverrides,
+    ) -> Vec<String> {
+        self.skipped_with_purpose(new_files, base_files, ctx, purpose)
     }
 }
 
@@ -487,7 +531,7 @@ pub trait SourceValidator: Send + Sync {
 #[derive(Clone)]
 pub struct ValidatorRegistry {
     validators: Vec<&'static dyn SourceValidator>,
-    force: bool,
+    overrides: ValidationOverrides,
     entries: Option<usize>,
     purpose: ValidationPurpose,
 }
@@ -496,7 +540,7 @@ impl ValidatorRegistry {
     /// The registry with the built-in validators.
     pub fn new() -> Self {
         ValidatorRegistry {
-            force: false,
+            overrides: ValidationOverrides::default(),
             entries: None,
             purpose: ValidationPurpose::Submission,
             validators: vec![
@@ -518,16 +562,39 @@ impl ValidatorRegistry {
         }
     }
 
-    /// Bypass validator refusals: error findings downgrade to
-    /// warnings, still reported (`--force` on a filing leaf).
+    /// Bypass validator refusals in [`Self::run`]: error
+    /// findings downgrade to warnings, still reported
+    /// (`--force` on a filing leaf).
     pub fn with_force(mut self, force: bool) -> Self {
-        self.force = force;
+        self.overrides.force = force;
         self
     }
 
     /// Whether validator refusals are bypassed.
     pub fn force(&self) -> bool {
-        self.force
+        self.overrides.force
+    }
+
+    /// Record the caller's overrides for the run: the one
+    /// bypass mechanism every leaf shares, `force` included —
+    /// [`Self::run`] applies it by downgrading error findings
+    /// to warnings. The history-rewrite
+    /// and downgrade fields replace any recorded so far;
+    /// `force` merges — a force recorded with
+    /// [`Self::with_force`] survives a later `with_overrides`
+    /// whose struct leaves it false, and a struct carrying
+    /// `force: true` sets it. Clearing a recorded force is
+    /// [`Self::with_force`]`(false)` after this call, never a
+    /// silent drop through chaining order.
+    pub fn with_overrides(mut self, overrides: ValidationOverrides) -> Self {
+        let force = self.overrides.force || overrides.force;
+        self.overrides = ValidationOverrides { force, ..overrides };
+        self
+    }
+
+    /// The recorded overrides.
+    pub fn overrides(&self) -> ValidationOverrides {
+        self.overrides
     }
 
     /// Newest N `.changes` entries the changelog validator lints
@@ -565,6 +632,9 @@ impl ValidatorRegistry {
 
     /// Run every registered validator over the new and base file
     /// sets, in registration order, and collect the findings.
+    /// A recorded [`ValidationOverrides::force`] downgrades
+    /// every error finding to a warning here, still reported;
+    /// no other entry point applies it.
     pub fn run(
         &self,
         new_files: &EffectivePackage,
@@ -578,10 +648,16 @@ impl ValidatorRegistry {
         self.validators
             .iter()
             .flat_map(|validator| {
-                validator.validate_with_purpose(new_files, base_files, ctx, self.purpose)
+                validator.validate_with_config(
+                    new_files,
+                    base_files,
+                    ctx,
+                    self.purpose,
+                    self.overrides,
+                )
             })
             .map(|mut finding| {
-                if self.force {
+                if self.overrides.force {
                     finding.severity = Severity::Warning;
                 }
                 finding
@@ -606,7 +682,13 @@ impl ValidatorRegistry {
         self.validators
             .iter()
             .flat_map(|validator| {
-                validator.skipped_with_purpose(new_files, base_files, ctx, self.purpose)
+                validator.skipped_with_config(
+                    new_files,
+                    base_files,
+                    ctx,
+                    self.purpose,
+                    self.overrides,
+                )
             })
             .collect()
     }
@@ -953,7 +1035,24 @@ impl SourceValidator for ChangelogValidator {
         ctx: ValidationCtx<'_>,
         purpose: ValidationPurpose,
     ) -> Vec<Finding> {
-        Self::run_changelog(new_files, base_files, ctx, purpose)
+        self.validate_with_config(
+            new_files,
+            base_files,
+            ctx,
+            purpose,
+            ValidationOverrides::default(),
+        )
+    }
+
+    fn validate_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+        overrides: ValidationOverrides,
+    ) -> Vec<Finding> {
+        Self::run_changelog(new_files, base_files, ctx, purpose, overrides)
             .findings
             .into_iter()
             .filter(|finding| {
@@ -985,7 +1084,24 @@ impl SourceValidator for ChangelogValidator {
         ctx: ValidationCtx<'_>,
         purpose: ValidationPurpose,
     ) -> Vec<String> {
-        Self::run_changelog(new_files, base_files, ctx, purpose)
+        self.skipped_with_config(
+            new_files,
+            base_files,
+            ctx,
+            purpose,
+            ValidationOverrides::default(),
+        )
+    }
+
+    fn skipped_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+        overrides: ValidationOverrides,
+    ) -> Vec<String> {
+        Self::run_changelog(new_files, base_files, ctx, purpose, overrides)
             .skipped
             .into_iter()
             .map(|skipped| format!("skipped: {}: {}", skipped.rule.id(), skipped.reason))
@@ -997,8 +1113,8 @@ impl ChangelogValidator {
     /// The complete scoped changelog report for the file sets:
     /// the whole changelog validation, scoped to the submission,
     /// judged with the context's changelog inputs when the call
-    /// site supplies them — identity, release list, entry count,
-    /// downgrade handling and expected references all judged
+    /// site supplies them — identity, release list, entry count
+    /// and expected references all judged
     /// here, so the findings and the skipped rules are the whole
     /// verdict and no caller merges a second run into it. Unlike
     /// the registry findings, the report keeps
@@ -1038,7 +1154,34 @@ impl ChangelogValidator {
         ctx: ValidationCtx<'_>,
         purpose: ValidationPurpose,
     ) -> ValidationReport {
-        Self::run_changelog(new_files, base_files, ctx, purpose)
+        self.report_with_config(
+            new_files,
+            base_files,
+            ctx,
+            purpose,
+            ValidationOverrides::default(),
+        )
+    }
+
+    /// The complete scoped changelog report under a named run
+    /// purpose and the caller's recorded
+    /// [`ValidationOverrides`]: the report form of the one
+    /// bypass mechanism, for a caller running this validator
+    /// alone — a recorded history rewrite or downgrade reports
+    /// skipped with its reason, exactly as in a registry run
+    /// carrying the same overrides.
+    /// [`ValidationOverrides::force`] changes nothing in this
+    /// report: its findings carry no severity, and the
+    /// downgrade belongs to the registry run.
+    pub fn report_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+        overrides: ValidationOverrides,
+    ) -> ValidationReport {
+        Self::run_changelog(new_files, base_files, ctx, purpose, overrides)
     }
 
     /// The scoped changelog report for the file sets: the whole
@@ -1047,14 +1190,15 @@ impl ChangelogValidator {
     /// OLDER finding defers to the version validator on every
     /// target kind — the one place a downgrade refuses, judging
     /// the full EVR, so an epoch bump covering a version drop
-    /// is not refused here either. A call site's own downgrade
-    /// handling in its changelog inputs stands beside that: a
+    /// is not refused here either. The recorded overrides stand
+    /// beside that, and they are the only bypass: a
     /// caller-allowed downgrade skips the OLDER finding, so a
     /// caller that already judged the downgrade is never
-    /// refused it a second time here. A local build allows the
-    /// downgrade instead of deferring it: the version validator
-    /// does not run there, so deferring would record a refusal
-    /// nothing makes. `validate` reads its
+    /// refused it a second time here, and nothing in the
+    /// context's changelog inputs can allow one. A local build
+    /// allows the downgrade instead of deferring it: the
+    /// version validator does not run there, so deferring
+    /// would record a refusal nothing makes. `validate` reads its
     /// findings and `skipped` its skipped rules, so the validation
     /// runs once per call — pure in-memory work over the
     /// snapshots, no server reads.
@@ -1063,6 +1207,7 @@ impl ChangelogValidator {
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
         purpose: ValidationPurpose,
+        overrides: ValidationOverrides,
     ) -> ValidationReport {
         let local = PackageSnapshot::from_pairs(new_files.files());
         let target = base_files.map(|base| PackageSnapshot::from_pairs(base.files()));
@@ -1080,11 +1225,18 @@ impl ChangelogValidator {
         // to a refusal nothing makes. The allowance is checked
         // before the deferral, so it decides the reason.
         let downgrade_deferred = base_files.is_some();
-        let downgrade_allowed = purpose == ValidationPurpose::LocalBuild;
+        let downgrade_allowed =
+            purpose == ValidationPurpose::LocalBuild || overrides.downgrade_allowed;
+        // History preservation judges the delta over the base,
+        // like the downgrade: a local build files nothing, so a
+        // rewritten history is allowed there and reports skipped
+        // with a reason; a submission refuses it unless the
+        // caller recorded the rewrite as deliberate.
+        let history_rewrite_allowed =
+            purpose == ValidationPurpose::LocalBuild || overrides.history_rewrite_allowed;
         let default_expected = ExpectedRefs::default();
         let (options, expected) = match ctx.changelog {
             Some(inputs) => {
-                #[allow(deprecated)]
                 let options = ValidateOptions {
                     entries: ctx.changelog_entries.unwrap_or(inputs.options.entries),
                     news_section: inputs.options.news_section,
@@ -1096,10 +1248,12 @@ impl ChangelogValidator {
                     // future-date rule never skips in the gate or
                     // at filing.
                     now: inputs.options.now.or_else(|| Some(system_now())),
-                    downgrade_allowed: inputs.options.downgrade_allowed || downgrade_allowed,
-                    downgrade_deferred: inputs.options.downgrade_deferred || downgrade_deferred,
-                    tarball_present: inputs.options.tarball_present,
-                    news_lookup_failed: inputs.options.news_lookup_failed,
+                    // The deferral is computed here, from the
+                    // base's presence — never read from the
+                    // inputs, so no context value can skip the
+                    // OLDER finding beside the overrides.
+                    downgrade_deferred,
+                    ..ValidateOptions::default()
                 };
                 (options, inputs.expected)
             }
@@ -1107,18 +1261,27 @@ impl ChangelogValidator {
                 ValidateOptions {
                     entries: ctx.changelog_entries.unwrap_or(1),
                     now: Some(system_now()),
-                    downgrade_allowed,
                     downgrade_deferred,
                     ..ValidateOptions::default()
                 },
                 &default_expected,
             ),
         };
-        let mut report = validate_prepared(
+        // The effective overrides: the recorded decision, with
+        // a local-build purpose allowing the submission-delta
+        // rewrites outright. This struct is the only bypass
+        // the changelog validation reads.
+        let effective = ValidationOverrides {
+            force: overrides.force,
+            history_rewrite_allowed,
+            downgrade_allowed,
+        };
+        let mut report = validate_prepared_with_overrides(
             PreparedValidation::new(&local, target.as_ref()),
             &options,
             expected,
             true,
+            effective,
         );
         if purpose == ValidationPurpose::LocalBuild && base_files.is_some() {
             // A local build submits nothing, so the rules that
@@ -11976,14 +12139,17 @@ pub fn judge_evr_downgrade(
 /// downgrades and unjudgeable comparisons as error findings and
 /// its recorded skip — including a deciding tag ambiguous
 /// only through unreliable context, which proves no
-/// downgrade — through `skipped`. An intentional
-/// downgrade has no silent path here: it refuses, and a
-/// consumer with a recorded decision applies that policy over
-/// the judgement's exact EVR pairs (or the registry's force
-/// bypass), never by the guard looking away. Under a
-/// local-build purpose the guard does not run and reports
-/// skipped: building an older EVR locally files nothing, so
-/// no downgrade is being submitted.
+/// downgrade — through `skipped`. An intentional downgrade
+/// has no silent path here: it refuses unless the caller
+/// recorded it in [`ValidationOverrides::downgrade_allowed`],
+/// when each proven downgrade reports skipped with its
+/// reason instead. The allowance covers proven downgrades
+/// only: an unjudgeable comparison still refuses, because
+/// no recorded decision can allow a downgrade nobody could
+/// read — the registry's force bypass is the path past
+/// that. Under a local-build purpose the guard does not run
+/// and reports skipped: building an older EVR locally files
+/// nothing, so no downgrade is being submitted.
 pub struct VersionDowngradeValidator;
 
 impl SourceValidator for VersionDowngradeValidator {
@@ -12004,28 +12170,53 @@ impl SourceValidator for VersionDowngradeValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+    ) -> Vec<Finding> {
+        self.validate_with_config(
+            new_files,
+            base_files,
+            ctx,
+            purpose,
+            ValidationOverrides::default(),
+        )
+    }
+
+    fn validate_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         _ctx: ValidationCtx<'_>,
         purpose: ValidationPurpose,
+        overrides: ValidationOverrides,
     ) -> Vec<Finding> {
         if purpose == ValidationPurpose::LocalBuild {
             return Vec::new();
         }
         let judgement = judge_evr_downgrade(new_files, base_files);
-        let mut findings: Vec<Finding> = judgement
-            .downgrades
-            .iter()
-            .map(|downgrade| {
-                Finding::error(
-                    "version-downgrade",
-                    format!(
-                        "{}: filed EVR {} is older than {} in the target — a downgrade",
-                        downgrade.file,
-                        echo_spec_token(&downgrade.filed_evr),
-                        echo_spec_token(&downgrade.target_evr)
-                    ),
-                )
-            })
-            .collect();
+        // A recorded downgrade decision allows each proven
+        // downgrade, reported skipped with its reason through
+        // `skipped_with_config`; an unjudgeable comparison
+        // still refuses.
+        let mut findings: Vec<Finding> = if overrides.downgrade_allowed {
+            Vec::new()
+        } else {
+            judgement
+                .downgrades
+                .iter()
+                .map(|downgrade| {
+                    Finding::error(
+                        "version-downgrade",
+                        format!(
+                            "{}: filed EVR {} is older than {} in the target — a downgrade",
+                            downgrade.file,
+                            echo_spec_token(&downgrade.filed_evr),
+                            echo_spec_token(&downgrade.target_evr)
+                        ),
+                    )
+                })
+                .collect()
+        };
         findings.extend(
             judgement
                 .unjudgeable
@@ -12048,8 +12239,25 @@ impl SourceValidator for VersionDowngradeValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+    ) -> Vec<String> {
+        self.skipped_with_config(
+            new_files,
+            base_files,
+            ctx,
+            purpose,
+            ValidationOverrides::default(),
+        )
+    }
+
+    fn skipped_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         _ctx: ValidationCtx<'_>,
         purpose: ValidationPurpose,
+        overrides: ValidationOverrides,
     ) -> Vec<String> {
         if purpose == ValidationPurpose::LocalBuild {
             return vec![
@@ -12057,10 +12265,19 @@ impl SourceValidator for VersionDowngradeValidator {
                     .to_string(),
             ];
         }
-        judge_evr_downgrade(new_files, base_files)
-            .skipped
-            .into_iter()
-            .collect()
+        let judgement = judge_evr_downgrade(new_files, base_files);
+        let mut skipped: Vec<String> = judgement.skipped.into_iter().collect();
+        if overrides.downgrade_allowed {
+            skipped.extend(judgement.downgrades.iter().map(|downgrade| {
+                format!(
+                    "skipped: version-downgrade: {}: filed EVR {} is older than {} in the target, but a downgrade is allowed for this run",
+                    downgrade.file,
+                    echo_spec_token(&downgrade.filed_evr),
+                    echo_spec_token(&downgrade.target_evr)
+                )
+            }));
+        }
+        skipped
     }
 }
 
@@ -13753,6 +13970,175 @@ mod tests {
     }
 
     #[test]
+    fn registry_history_rewrite_refuses_by_default_and_skips_when_recorded() {
+        // The one recorded override every submission-judging
+        // leaf shares: without it a rewritten older entry
+        // refuses; with it the finding reports skipped with a
+        // reason, never passed silently.
+        let (new, base) = changelog_pair();
+        let rewritten = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
+            (
+                "foo.changes".to_string(),
+                new.files()
+                    .iter()
+                    .find(|(name, _)| name == "foo.changes")
+                    .unwrap()
+                    .1
+                    .replace("Initial package", "Initial packages"),
+            ),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let ctx = ValidationCtx::default();
+        let findings = ValidatorRegistry::new().run(&rewritten, Some(&base), ctx);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == "changes-file-format"
+                    && finding.severity == Severity::Error),
+            "default refuses the rewrite: {findings:?}"
+        );
+        let registry = ValidatorRegistry::new().with_overrides(ValidationOverrides {
+            history_rewrite_allowed: true,
+            ..ValidationOverrides::default()
+        });
+        let findings = registry.run(&rewritten, Some(&base), ctx);
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.rule == "changes-file-format"),
+            "recorded override does not refuse: {findings:?}"
+        );
+        let skipped = registry.skipped(&rewritten, Some(&base), ctx);
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line.contains("history rewrite is allowed")),
+            "skip carries its reason: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn registry_downgrade_refuses_by_default_and_skips_when_recorded() {
+        // The recorded downgrade override reaches the version
+        // guard itself, not only the changelog OLDER finding:
+        // without it a proven downgrade refuses; with it the
+        // guard reports skipped with a reason. An unjudgeable
+        // comparison refuses either way.
+        let new = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 1.0\nRelease: 1\n".to_string(),
+        )]);
+        let base = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nRelease: 1\n".to_string(),
+        )]);
+        let ctx = ValidationCtx::default();
+        let findings = ValidatorRegistry::new().run(&new, Some(&base), ctx);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == "version-downgrade"
+                    && finding.severity == Severity::Error),
+            "default refuses the downgrade: {findings:?}"
+        );
+        let registry = ValidatorRegistry::new().with_overrides(ValidationOverrides {
+            downgrade_allowed: true,
+            ..ValidationOverrides::default()
+        });
+        let findings = registry.run(&new, Some(&base), ctx);
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.rule == "version-downgrade"),
+            "recorded override does not refuse: {findings:?}"
+        );
+        let skipped = registry.skipped(&new, Some(&base), ctx);
+        assert!(
+            skipped.iter().any(|line| {
+                line.starts_with("skipped: version-downgrade:")
+                    && line.contains("a downgrade is allowed")
+            }),
+            "skip carries its reason: {skipped:?}"
+        );
+        let macro_version = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: %{version}\nRelease: 1\n".to_string(),
+        )]);
+        let findings = registry.run(&macro_version, Some(&macro_version), ctx);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == "version-downgrade"
+                    && finding.severity == Severity::Error),
+            "unjudgeable still refuses under the allowance: {findings:?}"
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn registry_ignores_bypass_field_in_the_changelog_inputs() {
+        // No second bypass beside the recorded overrides: the
+        // deprecated `ValidateOptions` field in the context
+        // changes nothing, and there is no history field to
+        // set, so a rewritten history still refuses through a
+        // default registry.
+        let (new, base) = changelog_pair();
+        let rewritten = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
+            (
+                "foo.changes".to_string(),
+                new.files()
+                    .iter()
+                    .find(|(name, _)| name == "foo.changes")
+                    .unwrap()
+                    .1
+                    .replace("Initial package", "Initial packages"),
+            ),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let options = ValidateOptions {
+            now: Some(FIXTURE_NOW),
+            downgrade_allowed: true,
+            downgrade_deferred: true,
+            ..ValidateOptions::default()
+        };
+        let expected = ExpectedRefs::default();
+        let ctx = changelog_ctx(&options, &expected);
+        let findings = ValidatorRegistry::new().run(&rewritten, Some(&base), ctx);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == "changes-file-format"
+                    && finding.severity == Severity::Error),
+            "context options bypass nothing: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn with_overrides_preserves_a_recorded_force() {
+        // Chaining order never silently drops force: a struct
+        // leaving it false merges with the recorded value, a
+        // struct carrying it sets it, and only an explicit
+        // with_force(false) after clears it.
+        let registry =
+            ValidatorRegistry::new()
+                .with_force(true)
+                .with_overrides(ValidationOverrides {
+                    history_rewrite_allowed: true,
+                    ..ValidationOverrides::default()
+                });
+        assert!(registry.force());
+        assert!(registry.overrides().history_rewrite_allowed);
+        let registry = ValidatorRegistry::new().with_overrides(ValidationOverrides {
+            force: true,
+            ..ValidationOverrides::default()
+        });
+        assert!(registry.force());
+        assert!(!registry.with_force(false).force());
+    }
+
+    #[test]
     fn changelog_validator_local_build_skips_the_submission_delta_rules() {
         // A local build submits nothing: an identical tree
         // needs no new entry, and a patch added without a
@@ -14158,10 +14544,11 @@ mod tests {
     }
 
     #[test]
-    fn changelog_inputs_carry_entries_and_downgrade_handling() {
+    fn changelog_inputs_carry_entries_and_overrides_allow_a_downgrade() {
         // entries=2 lints the second submitted entry here, and a
-        // caller-allowed downgrade skips the OLDER finding here —
-        // neither needs an unscoped fallback run.
+        // downgrade allowed in the recorded overrides skips the
+        // OLDER finding here — neither needs an unscoped
+        // fallback run, and no bypass rides the inputs.
         let sep = "-".repeat(67);
         let broken = "-".repeat(60);
         let changes = format!(
@@ -14209,13 +14596,17 @@ mod tests {
         let downgraded = EffectivePackage::new(files);
         let options = ValidateOptions {
             expected_author: Some("Jane Packager <jane@example.com>"),
-            downgrade_allowed: true,
             ..ValidateOptions::default()
         };
-        let report = ChangelogValidator.report(
+        let report = ChangelogValidator.report_with_config(
             &downgraded,
             Some(&base),
             changelog_ctx(&options, &ExpectedRefs::default()),
+            ValidationPurpose::Submission,
+            ValidationOverrides {
+                downgrade_allowed: true,
+                ..ValidationOverrides::default()
+            },
         );
         assert!(
             report
@@ -14226,10 +14617,9 @@ mod tests {
             report.findings
         );
         assert!(
-            report
-                .skipped
-                .iter()
-                .any(|skip| skip.rule == Rule::UpstreamReleases),
+            report.skipped.iter().any(|skip| {
+                skip.rule == Rule::UpstreamReleases && skip.reason.contains("allowed")
+            }),
             "the allowed downgrade records its skip: {:?}",
             report.skipped
         );

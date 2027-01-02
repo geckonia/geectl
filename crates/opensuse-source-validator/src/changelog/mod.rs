@@ -19,6 +19,7 @@ pub use crate::version;
 pub use upstream::{Release, UpstreamReleases, UpstreamSource};
 #[cfg(feature = "registry")]
 pub use validate::{
-    ExpectedRefs, Finding, PackageSnapshot, Rule, Skipped, ValidateOptions, ValidationReport,
-    system_now,
+    ExpectedRefs, Finding, PackageSnapshot, Rule, Skipped, ValidateOptions, ValidationOverrides,
+    ValidationReport, system_now, validate_with_expected_refs_and_overrides,
+    validate_with_overrides,
 };
