@@ -58,7 +58,7 @@ Open a second pull request for a base branch that already carries an open one by
 Pin the filing to this checked head commit: the pull request is created only while the head branch still carries it, and a head that moves while filing closes the pull request just filed. Gitea only
 .TP
 \fB\-\-allow\-history\-rewrite\fR
-Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte\-identical up to the whole\-file normalization, closing blank line included, and a difference is a changes\-file\-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail
+OBS only: a Gitea submit refuses this flag, since filing a pull request judges no tree — record it on pull\-request validate or merge. Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte\-identical up to the whole\-file normalization, closing blank line included, and a difference is a changes\-file\-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

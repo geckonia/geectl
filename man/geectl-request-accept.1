@@ -25,7 +25,7 @@ Do not forward the request after accepting it: by default an accepted request is
 Allow this new hard dependency to be missing from Factory on the forward: repeatable, one dep name per flag. The forward files the same new\-dep check as `request file`, so a false refusal there needs the same override
 .TP
 \fB\-\-allow\-history\-rewrite\fR
-Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte\-identical up to the whole\-file normalization, closing blank line included, and a difference is a changes\-file\-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail
+With the forward only: \-\-no\-forward refuses this flag, since no forward then judges the tree. Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte\-identical up to the whole\-file normalization, closing blank line included, and a difference is a changes\-file\-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

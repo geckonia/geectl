@@ -8800,6 +8800,16 @@ impl<'a> SrFiling<'a> {
     ) -> Result<CreateRequestOutcome, GeectlError> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
+        // A recorded history-rewrite override with no submit
+        // action refuses before anything files: no
+        // source-vs-base check runs, so nothing would judge
+        // the decision the override records.
+        if !payload.has_submit() && self.validators.overrides().history_rewrite_allowed {
+            return Err(GeectlError::new(
+                ErrorKind::UnsupportedFlagForBackend,
+                "--allow-history-rewrite does not apply to a multi-action filing with no submit action: nothing judges the tree — record it on a submit filing",
+            ));
+        }
         let mut warnings: Vec<OpenSubmission> = Vec::new();
         let mut warnings_skipped: Vec<String> = Vec::new();
         let mut findings: Vec<Finding> = Vec::new();
@@ -29329,6 +29339,28 @@ mod tests {
             action_types(&posts[0].1).unwrap(),
             ["add_role", "set_bugowner"]
         );
+    }
+
+    #[test]
+    fn file_create_request_refuses_a_history_override_without_a_submit() {
+        // No submit action judges the tree, so the recorded
+        // override refuses before any read or post.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry =
+            ValidatorRegistry::new().with_overrides(crate::validators::ValidationOverrides {
+                history_rewrite_allowed: true,
+                ..crate::validators::ValidationOverrides::default()
+            });
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .file_create_request(&multi_role_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.context.contains("no submit action"), "{}", err.context);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]

@@ -884,19 +884,30 @@ impl PackageSnapshot {
 /// `pull-request submit` / `validate`, and
 /// `opensuse-source-check` all set the same fields, and a
 /// bypass is never silent: the rule it names reports skipped
-/// with the reason, or (for `force`) its findings downgrade to
-/// warnings and stay reported. Every field defaults to false:
+/// with the reason, or (for `force`, in a registry run) its
+/// findings downgrade to warnings and stay reported. Every
+/// field defaults to false:
 /// a caller that records nothing gets every rule enforced.
 /// The overrides ride beside [`ValidateOptions`], never inside
 /// it, so the options literal a consumer constructs keeps its
 /// shape and no second bypass source hides in the context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ValidationOverrides {
-    /// Bypass validator refusals: error findings downgrade to
+    /// Bypass validator refusals in a registry run
+    /// (`ValidatorRegistry::run`): error findings downgrade to
     /// warnings, still reported (`--force` on a filing leaf).
+    /// The direct changelog APIs
+    /// ([`validate_with_overrides`] and kin) report findings
+    /// without severity, so there is nothing to downgrade
+    /// there and this field changes nothing in their report;
+    /// a caller that needs the downgrade runs the registry.
     pub force: bool,
     /// A deliberate changelog-history rewrite is allowed
-    /// (`--allow-history-rewrite`): the history-preservation
+    /// (`--allow-history-rewrite`): previous entries normally
+    /// survive byte-identical up to the whole-file
+    /// normalization and the canonical ending, closing blank
+    /// line included, and a difference is the
+    /// history-preservation finding. With this recorded, that
     /// finding reports skipped with a reason instead.
     pub history_rewrite_allowed: bool,
     /// A deliberate version downgrade is allowed: the
@@ -950,17 +961,6 @@ pub struct ValidateOptions<'a> {
     /// refusing OLDER unless the caller defers it; the registry
     /// defers whenever a base exists.
     pub downgrade_deferred: bool,
-    /// Ignored: a recorded history-rewrite decision rides
-    /// [`ValidationOverrides::history_rewrite_allowed`] and
-    /// reaches the run through [`validate_with_overrides`].
-    /// Kept so code constructing this struct with the field
-    /// keeps compiling; setting it bypasses nothing —
-    /// previous entries survive byte-identical up to the
-    /// whole-file normalization and the canonical ending,
-    /// closing blank line included, unless the caller records
-    /// the rewrite in the overrides.
-    #[deprecated = "ignored; record the decision in ValidationOverrides and pass validate_with_overrides"]
-    pub history_rewrite_allowed: bool,
     /// Ignored: the entry-needs-detail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
     #[deprecated = "ignored; the entry-needs-detail rule reads `news_section` only"]
@@ -982,7 +982,6 @@ impl Default for ValidateOptions<'_> {
             now: None,
             downgrade_allowed: false,
             downgrade_deferred: false,
-            history_rewrite_allowed: false,
             tarball_present: false,
             news_lookup_failed: false,
         }
@@ -1237,6 +1236,10 @@ pub fn validate(
 /// downgrade the overrides allow reports skipped with a
 /// reason instead of refusing, and with default overrides
 /// every rule enforces exactly as [`validate`] does.
+/// [`ValidationOverrides::force`] is not applied here: this
+/// report's findings carry no severity to downgrade, so a
+/// forced run still reports every finding — the downgrade
+/// is a registry-run behaviour.
 pub fn validate_with_overrides(
     local: &PackageSnapshot,
     target: Option<&PackageSnapshot>,
@@ -1276,7 +1279,8 @@ pub fn validate_with_expected_refs(
 /// expected CVE and bug references and honouring the caller's
 /// recorded [`ValidationOverrides`]: the expected-refs and
 /// overrides forms in one run, so neither decision rides a
-/// second mechanism.
+/// second mechanism. As in [`validate_with_overrides`],
+/// [`ValidationOverrides::force`] changes nothing here.
 pub fn validate_with_expected_refs_and_overrides(
     local: &PackageSnapshot,
     target: Option<&PackageSnapshot>,
@@ -1309,6 +1313,9 @@ pub fn validate_prepared(
     )
 }
 
+/// The prepared form of [`validate_with_overrides`]: the
+/// history and downgrade overrides apply,
+/// [`ValidationOverrides::force`] does not (see there).
 #[doc(hidden)]
 pub fn validate_prepared_with_overrides(
     prepared: PreparedValidation<'_>,
@@ -6801,8 +6808,10 @@ mod tests {
     #[test]
     #[allow(deprecated)]
     fn deprecated_option_fields_are_ignored() {
-        // The 0.2.2 fields keep compiling for existing struct
-        // literals; they change nothing — entry-needs-detail reads `news_section`
+        // The published nine fields keep compiling as a full
+        // struct literal, with no `..Default::default()`; the
+        // deprecated ones change nothing — entry-needs-detail
+        // reads `news_section`
         // alone, so the same input yields the same report whether
         // the fields are set or not.
         let local = snapshot(&[
@@ -6824,7 +6833,6 @@ mod tests {
                 now: None,
                 downgrade_allowed: false,
                 downgrade_deferred: false,
-                history_rewrite_allowed: false,
                 tarball_present: true,
                 news_lookup_failed: true,
             },
@@ -6845,11 +6853,13 @@ mod tests {
 
     #[test]
     #[allow(deprecated)]
-    fn deprecated_bypass_option_fields_bypass_nothing() {
+    fn deprecated_bypass_option_field_bypasses_nothing() {
         // The recorded-override mechanism is the only bypass:
-        // the deprecated `ValidateOptions` fields keep
-        // compiling but are ignored, so a history rewrite and
-        // a downgrade still refuse when only they are set.
+        // a history rewrite refuses with no override recorded
+        // (there is no options field for it), and the
+        // deprecated downgrade field keeps compiling but is
+        // ignored, so a downgrade still refuses when only it
+        // is set.
         let target = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -6868,7 +6878,6 @@ mod tests {
             &local,
             Some(&target),
             &ValidateOptions {
-                history_rewrite_allowed: true,
                 downgrade_allowed: true,
                 ..ValidateOptions::default()
             },
@@ -6879,7 +6888,7 @@ mod tests {
                 .iter()
                 .any(|f| f.rule == Rule::ChangesFileFormat
                     && f.message.contains("history is not preserved")),
-            "deprecated history field bypasses nothing: {:?}",
+            "history rewrite refuses without a recorded override: {:?}",
             report.findings
         );
         let local = snapshot(&[
@@ -9996,6 +10005,41 @@ mod tests {
                 .any(|s| s.rule == Rule::ChangesFileFormat
                     && s.reason.contains("history rewrite is allowed"))
         );
+    }
+
+    #[test]
+    fn force_changes_nothing_in_the_direct_report() {
+        // The direct report has no severity to downgrade:
+        // `force` leaves every finding standing, exactly as
+        // the default overrides report it. The downgrade to
+        // warnings is the registry run's behaviour.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &format!("{}\n", changes_file("- Update to 1.0", "- Initial package")),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Update to 2.0\n  * Fix a crash (boo#123456)"),
+            ),
+        ]);
+        let baseline = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(!baseline.findings.is_empty());
+        let forced = validate_with_overrides(
+            &local,
+            Some(&target),
+            &ValidateOptions::default(),
+            ValidationOverrides {
+                force: true,
+                ..ValidationOverrides::default()
+            },
+        );
+        assert_eq!(forced.findings, baseline.findings);
+        assert_eq!(forced.skipped, baseline.skipped);
     }
 
     #[test]

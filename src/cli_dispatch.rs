@@ -1956,6 +1956,34 @@ mod tests {
     }
 
     #[test]
+    fn augmented_leaf_flags_are_known_to_the_argv_masker() {
+        // The leaf flags added by tree surgery ride the
+        // augmented tree, so the masker knows their arity:
+        // the boolean override does not redact the switch
+        // after it, and the value flags keep their values.
+        let args: Vec<String> = [
+            "request",
+            "accept",
+            "123",
+            "--allow-history-rewrite",
+            "--live",
+            "--expect-cve",
+            "CVE-2026-12345",
+            "--expect-bug",
+            "boo#1234567",
+            "--reviewer-group",
+            "factory-reviewers",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        assert_eq!(
+            crate::debug::mask_argv(&args, crate::cli::known_flags()),
+            args
+        );
+    }
+
+    #[test]
     fn expect_flags_split_across_levels_are_rejected_at_parse() {
         // The flags are not in the derive tree outside the validate
         // leaf: a flag given at the root, or on another leaf,

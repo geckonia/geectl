@@ -64,11 +64,15 @@ impl Format {
 // platform: without it clap prints argv[0], `geectl.exe` on Windows.
 /// Every flag this CLI defines, for the debug startup line's
 /// argv allowlist ([`crate::debug::mask_argv`]): collected
-/// once from the clap command tree, so a new flag is known
-/// to the masker the moment it is defined here.
+/// once from the augmented command tree ([`cli_command`]),
+/// not the derive tree alone, so the leaf flags added by
+/// tree surgery (`--reviewer-group`, `--expect-cve`,
+/// `--expect-bug`, `--allow-history-rewrite`) are known to
+/// the masker with their real arity — a boolean the masker
+/// does not know would redact the switch after it.
 pub fn known_flags() -> &'static crate::debug::KnownFlags {
     static FLAGS: std::sync::OnceLock<crate::debug::KnownFlags> = std::sync::OnceLock::new();
-    FLAGS.get_or_init(|| crate::debug::KnownFlags::collect(&Cli::command()))
+    FLAGS.get_or_init(|| crate::debug::KnownFlags::collect(&cli_command()))
 }
 
 #[derive(Debug, Parser)]
@@ -519,18 +523,42 @@ pub fn cli_command() -> clap::Command {
     let cmd = cmd.mut_subcommand("request", |request| {
         let order = subcommand_names(&request);
         let mut request = request;
-        for leaf in ["file", "refile", "file-multi-action", "accept"] {
+        for leaf in ["file", "refile"] {
             request = request.mut_subcommand(leaf, |leaf| leaf.arg(allow_history_rewrite_arg()));
         }
+        // The conditional leaves name their scope in the help:
+        // a filing with no submit action and an accept with no
+        // forward judge no tree, so both refuse the flag.
+        request = request.mut_subcommand("file-multi-action", |leaf| {
+            leaf.arg(allow_history_rewrite_arg_scoped(
+                "Submit actions only: a filing with no submit action refuses this flag, since nothing then judges the tree. ",
+            ))
+        });
+        request = request.mut_subcommand("accept", |leaf| {
+            leaf.arg(allow_history_rewrite_arg_scoped(
+                "With the forward only: --no-forward refuses this flag, since no forward then judges the tree. ",
+            ))
+        });
         restore_subcommand_order(request, &order)
     });
     let cmd = cmd.mut_subcommand("pull-request", |pull_request| {
         let order = subcommand_names(&pull_request);
         let mut pull_request = pull_request;
-        for leaf in ["submit", "merge", "validate"] {
-            pull_request =
-                pull_request.mut_subcommand(leaf, |leaf| leaf.arg(allow_history_rewrite_arg()));
-        }
+        // Submit is OBS-only and merge is forward-only, for
+        // the same reason: the Gitea submit and the
+        // --no-forward merge judge no tree and refuse the flag.
+        pull_request = pull_request.mut_subcommand("submit", |leaf| {
+            leaf.arg(allow_history_rewrite_arg_scoped(
+                "OBS only: a Gitea submit refuses this flag, since filing a pull request judges no tree — record it on pull-request validate or merge. ",
+            ))
+        });
+        pull_request = pull_request.mut_subcommand("merge", |leaf| {
+            leaf.arg(allow_history_rewrite_arg_scoped(
+                "With the forward only: a Gitea merge with --no-forward refuses this flag, since no forward then judges the tree. ",
+            ))
+        });
+        pull_request =
+            pull_request.mut_subcommand("validate", |leaf| leaf.arg(allow_history_rewrite_arg()));
         restore_subcommand_order(pull_request, &order)
     });
     restore_subcommand_order(cmd, &top_order)
@@ -541,9 +569,18 @@ pub fn cli_command() -> clap::Command {
 /// rewrite of changelog history, skipped with a reason by the
 /// history-preservation check instead of refusing.
 fn allow_history_rewrite_arg() -> Arg {
+    allow_history_rewrite_arg_scoped("")
+}
+
+/// The same flag with a leaf's scope named first in the help,
+/// for a leaf where one arm or combination judges no tree and
+/// refuses the flag instead of recording it.
+fn allow_history_rewrite_arg_scoped(scope: &str) -> Arg {
     Arg::new("allow-history-rewrite")
         .long("allow-history-rewrite")
-        .help("Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte-identical up to the whole-file normalization, closing blank line included, and a difference is a changes-file-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail")
+        .help(format!(
+            "{scope}Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte-identical up to the whole-file normalization, closing blank line included, and a difference is a changes-file-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail"
+        ))
         .action(ArgAction::SetTrue)
 }
 

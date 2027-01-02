@@ -463,8 +463,6 @@ fn validated_build_request(
     Ok(req)
 }
 
-/// Run a `local-build` command, returning the JSON payload and its
-/// text rendering.
 /// The precommit gate's validator registry: the built-ins with
 /// the leaf's recorded `--allow-history-rewrite` override, the
 /// same recorded decision the filing leaves carry. Without the
@@ -476,6 +474,8 @@ fn precommit_validators(allow_history_rewrite: bool) -> ValidatorRegistry {
     })
 }
 
+/// Run a `local-build` command, returning the JSON payload and its
+/// text rendering.
 pub fn run_local_build(
     command: LocalBuildCommand,
     debug: &Debug,

@@ -494,7 +494,10 @@ pub trait SourceValidator: Send + Sync {
     /// the context. The default judges exactly as
     /// [`Self::validate_with_purpose`] does — a validator no
     /// override names needs no override and keeps compiling
-    /// unchanged.
+    /// unchanged. [`ValidationOverrides::force`] is not a
+    /// validator's to apply: the registry downgrades error
+    /// findings to warnings after collecting them, so a
+    /// direct call here reports errors even under `force`.
     fn validate_with_config(
         &self,
         new_files: &EffectivePackage,
@@ -559,8 +562,9 @@ impl ValidatorRegistry {
         }
     }
 
-    /// Bypass validator refusals: error findings downgrade to
-    /// warnings, still reported (`--force` on a filing leaf).
+    /// Bypass validator refusals in [`Self::run`]: error
+    /// findings downgrade to warnings, still reported
+    /// (`--force` on a filing leaf).
     pub fn with_force(mut self, force: bool) -> Self {
         self.overrides.force = force;
         self
@@ -572,7 +576,9 @@ impl ValidatorRegistry {
     }
 
     /// Record the caller's overrides for the run: the one
-    /// bypass mechanism every leaf shares. The history-rewrite
+    /// bypass mechanism every leaf shares, `force` included —
+    /// [`Self::run`] applies it by downgrading error findings
+    /// to warnings. The history-rewrite
     /// and downgrade fields replace any recorded so far;
     /// `force` merges — a force recorded with
     /// [`Self::with_force`] survives a later `with_overrides`
@@ -626,6 +632,9 @@ impl ValidatorRegistry {
 
     /// Run every registered validator over the new and base file
     /// sets, in registration order, and collect the findings.
+    /// A recorded [`ValidationOverrides::force`] downgrades
+    /// every error finding to a warning here, still reported;
+    /// no other entry point applies it.
     pub fn run(
         &self,
         new_files: &EffectivePackage,
@@ -1161,6 +1170,9 @@ impl ChangelogValidator {
     /// alone — a recorded history rewrite or downgrade reports
     /// skipped with its reason, exactly as in a registry run
     /// carrying the same overrides.
+    /// [`ValidationOverrides::force`] changes nothing in this
+    /// report: its findings carry no severity, and the
+    /// downgrade belongs to the registry run.
     pub fn report_with_config(
         &self,
         new_files: &EffectivePackage,
@@ -14065,11 +14077,12 @@ mod tests {
 
     #[test]
     #[allow(deprecated)]
-    fn registry_ignores_bypass_fields_in_the_changelog_inputs() {
+    fn registry_ignores_bypass_field_in_the_changelog_inputs() {
         // No second bypass beside the recorded overrides: the
-        // deprecated `ValidateOptions` fields in the context
-        // change nothing, so a rewritten history still refuses
-        // through a default registry.
+        // deprecated `ValidateOptions` field in the context
+        // changes nothing, and there is no history field to
+        // set, so a rewritten history still refuses through a
+        // default registry.
         let (new, base) = changelog_pair();
         let rewritten = EffectivePackage::new(vec![
             ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
@@ -14086,7 +14099,6 @@ mod tests {
         ]);
         let options = ValidateOptions {
             now: Some(FIXTURE_NOW),
-            history_rewrite_allowed: true,
             downgrade_allowed: true,
             downgrade_deferred: true,
             ..ValidateOptions::default()

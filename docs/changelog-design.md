@@ -129,7 +129,11 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   `merge` / `validate`, `opensuse-source-check --base` — one flag,
   one recorded override), or `history_rewrite_allowed` in the
   recorded `ValidationOverrides`, skips the finding with a reason
-  instead of refusing. A local build allows
+  instead of refusing. A leaf arm that judges no tree refuses the
+  flag rather than recording a decision nothing judges: a Gitea
+  `pull-request submit`, a `--no-forward` `request accept` or
+  Gitea `pull-request merge`, and a `request file-multi-action`
+  filing with no submit action. A local build allows
   it the same way, like a downgrade: it files nothing. The lint also checks shape and
   content, not just format: a version update's detail bullets nest as
   `* ` sub-bullets under the update line (a flat detail bullet after

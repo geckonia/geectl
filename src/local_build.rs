@@ -956,6 +956,21 @@ fn precommit_base(source_dir: &Path, project: Option<&str>) -> Result<PrecommitB
     Ok(PrecommitBase::Read { project, package })
 }
 
+/// The skipped line for a recorded history-rewrite override
+/// the precommit gate could not judge because it skipped the
+/// validators entirely: the decision is recorded in the
+/// record, never silently dropped. Empty when no override
+/// was recorded.
+fn unjudged_history_override(registry: &ValidatorRegistry, reason: &str) -> Vec<String> {
+    if registry.overrides().history_rewrite_allowed {
+        vec![format!(
+            "skipped: changes-file-format: --allow-history-rewrite recorded but not judged: {reason}, so the source-vs-base validators did not run"
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
 /// The outcome of one service binary run: its exit code and its
 /// captured output (capped, as in the engine run).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -12437,14 +12452,23 @@ impl<'a> LocalBuild<'a> {
                 self.debug.emit(
                     "decision: no checkout project and package for the source directory; skipping the source-vs-base validators",
                 );
-                return Ok((Vec::new(), Vec::new()));
+                return Ok((
+                    Vec::new(),
+                    unjudged_history_override(
+                        registry,
+                        "no checkout names a base to compare against",
+                    ),
+                ));
             }
             PrecommitBase::SkipNoSpec => {
                 self.debug.emit(&format!(
                     "decision: no .spec file in {}; skipping the source-vs-base validators",
                     source_dir.display()
                 ));
-                return Ok((Vec::new(), Vec::new()));
+                return Ok((
+                    Vec::new(),
+                    unjudged_history_override(registry, "no .spec file in the source directory"),
+                ));
             }
         };
         // The full package file set, not just the specs: the
@@ -32868,6 +32892,45 @@ exit 0
             let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
             let record = vertical.precommit(&src, None, 3600, false).unwrap();
             assert!(record.warnings.is_empty());
+        }
+
+        #[test]
+        fn precommit_records_an_unjudged_history_override_without_a_checkout() {
+            // The gate skips the validators entirely with no
+            // checkout, so a recorded override cannot be
+            // judged there: the record names it as skipped
+            // instead of dropping it silently.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let registry =
+                ValidatorRegistry::new().with_overrides(crate::validators::ValidationOverrides {
+                    history_rewrite_allowed: true,
+                    ..crate::validators::ValidationOverrides::default()
+                });
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
+            let record = vertical.precommit(&src, None, 3600, false).unwrap();
+            assert!(
+                record
+                    .skipped
+                    .iter()
+                    .any(|line| line.contains("--allow-history-rewrite recorded but not judged")),
+                "record names the unjudged override: {:?}",
+                record.skipped
+            );
         }
 
         #[test]

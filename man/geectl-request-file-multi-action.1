@@ -28,7 +28,7 @@ Bypass source\-vs\-base validator refusals on submit actions, as `file \-\-force
 Newest N `.changes` entries to lint on submit actions, and the number of new entries each submit may carry vs its target, as `file \-\-entries` does
 .TP
 \fB\-\-allow\-history\-rewrite\fR
-Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte\-identical up to the whole\-file normalization, closing blank line included, and a difference is a changes\-file\-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail
+Submit actions only: a filing with no submit action refuses this flag, since nothing then judges the tree. Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte\-identical up to the whole\-file normalization, closing blank line included, and a difference is a changes\-file\-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

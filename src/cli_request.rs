@@ -3160,6 +3160,7 @@ fn file_multi_action(
             actions.push(parse_create_request_action(index + 1, text, description)?);
         }
         let mut payload = CreateRequestPayload::new(description, actions)?;
+        refuse_history_rewrite_without_submit(payload.has_submit(), allow_history_rewrite)?;
         if let Some(hours) = accept_in_hours {
             payload = payload.with_accept_at_in_hours(hours)?;
         }
@@ -4177,6 +4178,9 @@ fn accept(
     live: bool,
     instance: Option<&str>,
 ) -> Result<CommandOutput, GeectlError> {
+    // Refuse before the accept lands: with no forward nothing
+    // judges the recorded override.
+    refuse_history_rewrite_without_forward(no_forward, allow_history_rewrite)?;
     let CommandOutput {
         mut payload,
         mut text,
@@ -4209,10 +4213,13 @@ fn accept(
         return Ok(CommandOutput::new(payload, text));
     }
     if !live {
-        let forward_note = match forward_message {
+        let mut forward_note = match forward_message {
             Some(entry) => format!(" with changes entry: {entry}"),
             None => String::new(),
         };
+        if allow_history_rewrite {
+            forward_note.push_str(" with --allow-history-rewrite recorded for the forward");
+        }
         if let Value::Object(map) = &mut payload
             && let Some(Value::Array(plan)) = map.get_mut("plan")
         {
@@ -4406,6 +4413,39 @@ pub(crate) fn branch_cleanup_line(
             format!("could not delete home package {project}/{package}: {reason}")
         }
     }
+}
+
+/// Refuse `--allow-history-rewrite` with `--no-forward` on
+/// `request accept`: with no forward there is no
+/// source-vs-base check, so the flag would record a decision
+/// nothing judges while the accept lands.
+fn refuse_history_rewrite_without_forward(
+    no_forward: bool,
+    allow_history_rewrite: bool,
+) -> Result<(), GeectlError> {
+    if no_forward && allow_history_rewrite {
+        return Err(GeectlError::new(
+            ErrorKind::UnsupportedFlagForBackend,
+            "--allow-history-rewrite does not apply with --no-forward: an accept without the forward runs no source-vs-base check — record it where the tree is judged, on the filing leaf or an accept with the forward",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse `--allow-history-rewrite` on a multi-action filing
+/// with no submit action: no source-vs-base check runs, so
+/// the flag would record a decision nothing judges.
+fn refuse_history_rewrite_without_submit(
+    has_submit: bool,
+    allow_history_rewrite: bool,
+) -> Result<(), GeectlError> {
+    if !has_submit && allow_history_rewrite {
+        return Err(GeectlError::new(
+            ErrorKind::UnsupportedFlagForBackend,
+            "--allow-history-rewrite does not apply to a multi-action filing with no submit action: nothing judges the tree — record it on a submit filing",
+        ));
+    }
+    Ok(())
 }
 
 /// The forward validator registry: the accept-coupled forward
@@ -7871,6 +7911,22 @@ mod tests {
                 .overrides()
                 .history_rewrite_allowed
         );
+    }
+
+    #[test]
+    fn history_rewrite_flag_refuses_without_a_forward_or_submit() {
+        // The combinations that judge no tree refuse the
+        // recorded override; each flag alone proceeds.
+        assert!(refuse_history_rewrite_without_forward(false, true).is_ok());
+        assert!(refuse_history_rewrite_without_forward(true, false).is_ok());
+        let err = refuse_history_rewrite_without_forward(true, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.context.contains("--no-forward"), "{}", err.context);
+        assert!(refuse_history_rewrite_without_submit(true, true).is_ok());
+        assert!(refuse_history_rewrite_without_submit(false, false).is_ok());
+        let err = refuse_history_rewrite_without_submit(false, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.context.contains("no submit action"), "{}", err.context);
     }
 
     #[test]

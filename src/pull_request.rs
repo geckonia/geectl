@@ -3647,7 +3647,10 @@ impl<'a> PullRequestClient<'a> {
     /// its link parent. `options.forward` is the `--no-forward`
     /// switch (Gitea only; the OBS arm refuses it off and always
     /// forwards): with it off there is no preflight and no
-    /// forward. A forward that
+    /// forward, and a wired registry carrying a recorded
+    /// history-rewrite override refuses before the merge —
+    /// nothing would judge the decision the override records.
+    /// A forward that
     /// fails after the merge landed is an error naming the landed
     /// merge: the merge stands, nothing is declined, and the
     /// forward stays retryable by a direct submit from the devel
@@ -3758,6 +3761,21 @@ impl<'a> PullRequestClient<'a> {
                     return Err(GeectlError::new(
                         ErrorKind::UnsupportedFlagForBackend,
                         "--force does not apply to a Gitea pull request: the merge API takes no force flag",
+                    ));
+                }
+                // A recorded history-rewrite override with no
+                // forward refuses before any read: no preflight
+                // and no forward judge the tree, so the merge
+                // would land on a decision nothing recorded.
+                if !options.forward
+                    && self
+                        .validators
+                        .as_ref()
+                        .is_some_and(|registry| registry.overrides().history_rewrite_allowed)
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::UnsupportedFlagForBackend,
+                        "--allow-history-rewrite does not apply with --no-forward: a Gitea merge without the forward runs no source-vs-base check — record it on pull-request validate, or merge with the forward where the tree is judged",
                     ));
                 }
                 // A non-bare base is refused before any forward
@@ -16273,6 +16291,35 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             MergeCleanupOutcome::NotRun { error } if error.contains("OBS credentials")
         ));
         assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn merge_with_forward_gitea_no_forward_refuses_a_history_override() {
+        // The override records a decision only a forward
+        // judges: with no forward the merge refuses before
+        // anything is read or posted, in dry-run too.
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let registry =
+            ValidatorRegistry::new().with_overrides(crate::validators::ValidationOverrides {
+                history_rewrite_allowed: true,
+                ..crate::validators::ValidationOverrides::default()
+            });
+        let options = MergeOptions {
+            comment: None,
+            forward: false,
+            ..merge_options()
+        };
+        for dry_run in [DryRun::new(false), DryRun::new(true)] {
+            let err = act_client(None, Some(&gitea))
+                .with_validators(registry.clone())
+                .merge_with_forward(&gitea_ref(), &options, &dry_run)
+                .expect_err("a no-forward merge must refuse the override");
+            assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+            assert!(err.to_string().contains("--allow-history-rewrite"), "{err}");
+        }
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]

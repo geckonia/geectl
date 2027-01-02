@@ -1441,6 +1441,24 @@ fn history_validators(allow_history_rewrite: bool) -> ValidatorRegistry {
 /// would record a decision nothing judges. The OBS arm
 /// records it at filing; on Gitea the leaves that judge the
 /// tree are `pull-request validate` and the merge forward.
+/// Refuse `--allow-history-rewrite` with `--no-forward` on a
+/// Gitea merge: with no forward there is no preflight and no
+/// source-vs-base check, so the flag would record a decision
+/// nothing judges while the merge lands. Record it on
+/// `pull-request validate`, or merge with the forward.
+fn refuse_history_rewrite_without_forward(
+    no_forward: bool,
+    allow_history_rewrite: bool,
+) -> Result<(), GeectlError> {
+    if no_forward && allow_history_rewrite {
+        return Err(GeectlError::new(
+            ErrorKind::UnsupportedFlagForBackend,
+            "--allow-history-rewrite does not apply with --no-forward: a Gitea merge without the forward runs no source-vs-base check — record it on pull-request validate, or merge with the forward where the tree is judged",
+        ));
+    }
+    Ok(())
+}
+
 fn refuse_history_rewrite_on_gitea_submit(allow_history_rewrite: bool) -> Result<(), GeectlError> {
     if allow_history_rewrite {
         return Err(GeectlError::new(
@@ -1820,10 +1838,13 @@ fn merge_obs(
             text.push_str(&format!("; {cleanup_text}"));
         }
         if !live {
-            let forward_note = match forward_message {
+            let mut forward_note = match forward_message {
                 Some(entry) => format!(" with changes entry: {entry}"),
                 None => String::new(),
             };
+            if allow_history_rewrite {
+                forward_note.push_str(" with --allow-history-rewrite recorded for the forward");
+            }
             if let Value::Object(map) = &mut payload
                 && let Some(Value::Array(plan)) = map.get_mut("plan")
             {
@@ -1903,6 +1924,7 @@ fn merge_gitea(
                 "--force does not apply to a Gitea pull request: the merge API takes no force flag",
             ));
         }
+        refuse_history_rewrite_without_forward(no_forward, allow_history_rewrite)?;
         let method = match method {
             Some(method) => Some(method.parse::<GiteaMergeMethod>()?),
             None => None,
@@ -1952,10 +1974,13 @@ fn merge_gitea(
             return Ok(CommandOutput::new(payload, text));
         }
         if !live {
-            let forward_note = match forward_message {
+            let mut forward_note = match forward_message {
                 Some(entry) => format!(" with changes entry: {entry}"),
                 None => String::new(),
             };
+            if allow_history_rewrite {
+                forward_note.push_str(" with --allow-history-rewrite recorded for the forward");
+            }
             if let Value::Object(map) = &mut payload
                 && let Some(Value::Array(plan)) = map.get_mut("plan")
             {
@@ -7769,6 +7794,22 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(
             err.context.contains("--allow-history-rewrite"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn history_rewrite_flag_refuses_on_a_no_forward_merge() {
+        // A --no-forward Gitea merge judges no tree, so the
+        // recorded override refuses there; each flag alone
+        // proceeds.
+        assert!(refuse_history_rewrite_without_forward(false, true).is_ok());
+        assert!(refuse_history_rewrite_without_forward(true, false).is_ok());
+        let err = refuse_history_rewrite_without_forward(true, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(
+            err.context.contains("--allow-history-rewrite") && err.context.contains("--no-forward"),
             "{}",
             err.context
         );
