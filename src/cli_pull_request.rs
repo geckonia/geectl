@@ -1,47 +1,22 @@
-//! `pull-request` — the unified pull-request command group: read OBS
-//! submit requests and Gitea pull requests as one surface.
+//! `pull-request` — OBS submit requests and Gitea pull requests as one surface,
+//! thin over `PullRequestClient`.
 //!
-//! Thin over `PullRequestClient` like the OBS groups are over
-//! `ObsClient`: the flags mirror the library parameters, the JSON
-//! payload carries the typed values, and the text renderer prints
-//! the same values in a human-readable form.
+//! Reads are always live; act leaves (`approve`, `request-changes`, `comment`,
+//! `edit`, `request-review`, `cancel-review-request`, `merge`, `decline`,
+//! `withdraw`, `reopen`, `submit`, `cleanup`) are dry-run by default, `--live`
+//! mutates. `submit` files from the current checkout: OBS request from an
+//! OBS-native checkout, Gitea PR from a git-backed one; the backend decides, no
+//! flag does. An arm needs its credentials (`obs:` OBS, `gitea:` Bearer token),
+//! failing closed naming them. Unscoped `search` runs both arms, OBS first,
+//! needing both credential sets; `--repo` needs `--backend gitea`.
 //!
-//! Reads are always live; the act leaves (`approve`,
-//! `request-changes`, `comment`, `edit`, `request-review`,
-//! `cancel-review-request`, `merge`, `decline`, `withdraw`,
-//! `reopen`, `submit`, `cleanup`) are
-//! dry-run by default and mutate only with the global `--live`.
-//! `submit` files from the working copy in the current directory:
-//! an OBS submit request from an OBS-native checkout, a Gitea pull
-//! request from a git-backed one — the checkout's backend decides,
-//! no flag does.
-//! A read or a live act on an arm needs that arm's
-//! credentials — OBS credentials for `obs:` handles, the
-//! Gitea Bearer token for `gitea:` handles — and fails closed
-//! naming them when they are missing. `search` with no `--backend`
-//! runs both arms, OBS first then Gitea, so it needs both sets of
-//! credentials; scope with `--backend` when only one is configured. `--repo` needs
-//! `--backend gitea`.
-//!
-//! Credentials resolve once per call: a half-configured,
-//! conflicting, or malformed set fails fast with a configuration
-//! error before any work, and a dry-run act resolves its arm's
-//! credentials like a live act and fails closed without them; only
-//! the documented optional arms (search arms, merge forward
-//! preflight) degrade, naming the gap in the plan.
-//!
-//! Coordinate header (design rule 1): every text rendering opens
-//! with one header line echoing the query coordinates — the
-//! reference for `show`, the filters for `search`. Tables stay as
-//! designed.
-//!
-//! Documented omissions (not gaps): `show` text carries no title
-//! or description when the PR has none (empty reads as absent),
-//! and no source or target line when the endpoint is empty (a
-//! delete request has no source); the JSON payload remains the
-//! complete record in every case. The search table carries no
-//! title (long free text) and no review detail — those are a
-//! `show` call away.
+//! Credentials resolve once per call: half-configured, conflicting or malformed
+//! fails fast before any work; a dry-run act resolves and fails closed like
+//! live. Only documented optional arms (search arms, merge forward preflight)
+//! degrade, naming the gap in the plan. Coordinate header echoes the reference
+//! (`show`) or filters (`search`). Omissions: `show` text drops empty
+//! title/description and empty endpoints; the search table carries no title or
+//! review detail, a `show` call away. JSON is complete.
 
 use crate::auth::{Credentials, EnvGiteaAuth, SecretValue, dispatch_for_call};
 use crate::cli_request::{

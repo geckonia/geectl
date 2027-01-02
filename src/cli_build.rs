@@ -1,51 +1,26 @@
-//! `build` commands: the CLI surface for the build-status library
-//! batch (`ObsClient` methods in `src/obs/build.rs`).
+//! `build` commands: the CLI surface for the build-status library batch
+//! (`ObsClient` in `src/obs/build.rs`). One thin subcommand per operation under
+//! the `build` noun; required coordinates are positionals (project, package,
+//! repository, arch), optional fields flags mirroring library parameters. Every
+//! command returns the `CommandOutput` design: JSON payload plus human
+//! rendering of the same data. `check-sonames` is the exception: it reads local
+//! RPM files, not the OBS API.
 //!
-//! One thin subcommand per library operation, under the `build`
-//! noun. Required coordinates are positionals, in the order project,
-//! package, repository, arch; optional query fields are flags
-//! mirroring the library parameters. Every command returns
-//! the `CommandOutput` the #52 design requires: the JSON
-//! payload and a human rendering of the same data.
+//! Shape notes: `download-binary` writes raw bytes to `--output` (payload names
+//! the file; `--all` writes every listed file into the directory, naming each).
+//! `check-constraints` parses its inline document into the typed model before
+//! any request. `buildconfig` and `build-log` return raw text verbatim.
 //!
-//! `check-sonames` is the exception: it reads local RPM files,
-//! not the OBS API — the soname audit needs built RPMs, and a
-//! local read is what the skill's script did.
-//!
-//! Two shape notes. `download-binary` returns raw bytes, which cannot
-//! ride the JSON payload: it writes them to the `--output` path and
-//! the payload names the written file; with `--all` it writes every
-//! listed file into the `--output` directory and the payload names
-//! each one. `check-constraints` takes the
-//! constraints document inline (`--constraints`) and parses it into
-//! the typed constraints model before any request. `buildconfig`
-//! returns raw text: the payload carries it as
-//! one string and the text renders it verbatim, like `build-log`.
-//!
-//! Coordinate header (design rule 1):
-//! every command's text starts with one header line echoing the query
-//! coordinates — the required positionals, in the order project,
-//! package, repository, arch (`project: p package: k repository: r
-//! arch: a`), plus `package:` when the query is package-scoped. Tables stay as the design's
-//! worked examples pin them; the header is the only addition. The
-//! exceptions are `build-log` and `buildconfig`: their text *is* the
-//! content, verbatim (design rule 4), so no header is prepended to
-//! the content itself — the coordinates live in the JSON payload, and
-//! the synthetic `no log` line (build-log only) does carry the header.
-//!
-//! Documented omissions (not gaps — see the renderers):
-//! job-history text carries 11 of 16 fields (worker and verification
-//! detail is payload-only); `fileinfo` resolved sections drop
-//! epoch/arch/project/repository per package; a results cell with
-//! statuses shows no row for the cell-level code/state (the
-//! per-package rows carry the codes, the cell detail rides a note
-//! line).
-//!
-//! Mutations (`rebuild-package`, `restart-build`, `abort-build`,
-//! `wipe-binaries`)
-//! follow the CLI-wide rule: dry-run by default, the global `--live`
-//! performs them, and the text opens with the coordinate header, then
-//! `dry_run:`, then the result line and the plan.
+//! Coordinate header: text starts with one line echoing the coordinates
+//! (project, package, repository, arch, plus `package:` when package-scoped).
+//! Exceptions are the content commands `build-log`/`buildconfig`: no header on
+//! the content, coordinates in JSON; the synthetic `no log` line carries the
+//! header. Documented omissions: job-history text carries 11 of 16 fields;
+//! `fileinfo` resolved sections drop epoch/arch/project/repository per package;
+//! a results cell shows no cell-level code/state row (per-package rows carry
+//! codes, cell detail rides a note). Mutations (`rebuild-package`,
+//! `restart-build`, `abort-build`, `wipe-binaries`) are dry-run by default,
+//! `--live` performs them; text opens header, `dry_run:`, result, plan.
 
 use crate::auth::{EnvObsAuth, alias_for_url, dispatch_for_call, same_api_url};
 use crate::config;

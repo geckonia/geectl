@@ -1,47 +1,21 @@
-//! Person lookups (`geectl person search`, `geectl person memberships`).
+//! Person lookups (`geectl person search`, `geectl person memberships`): one
+//! operation over OBS person-match and Gitea user search, always live (`--live`
+//! ignored, like other reads), thin over `PersonClient`.
 //!
-//! The unified person search: one operation over the OBS
-//! person-match and the Gitea user search. A read, always live:
-//! `--live` is ignored, like the other reads. Thin over
-//! `PersonClient` like the OBS groups are over `ObsClient`: the
-//! flags mirror the library parameters, the JSON payload carries
-//! the typed values, and the text renderer prints the same values
-//! in a human-readable form.
+//! Credentials resolve per command: OBS arm and Gitea arm each for the
+//! configured URL via its instance alias (shared `cli_arms` resolution); a
+//! plain-token single-instance setup behaves as before. Both clients build
+//! before the search, so a both-arms search fails closed on the first missing
+//! credential, as `pull-request search`; a scoped search never touches the
+//! other arm.
 //!
-//! Credentials resolve per command, like the pull-request group:
-//! the OBS arm resolves its credentials for the configured URL
-//! from its instance alias, and the Gitea arm resolves its token
-//! for the configured URL the same way
-//! (the shared `cli_arms` resolution, the same per-URL shape
-//! as the OBS arm) — a single-instance plain-token setup
-//! behaves exactly as before. Both clients build before the
-//! search runs, so a both-arms search fails closed on the first
-//! missing credential — the same construction order as
-//! `pull-request search` — while a scoped search never touches
-//! the other arm.
-//!
-//! Coordinate header (design rule 1):
-//! the text opens with one header line echoing the query
-//! coordinates (`query: …`, plus `backend: …` when scoped).
-//! Tables stay as designed; the header is the only addition.
-//!
-//! One result list, not two: the JSON payload carries a single
-//! `results` array, each entry naming its `source` (`obs` or
-//! `gitea`) and its `kind` (`project` or `user`), and the text
-//! renders one table with SOURCE/KIND/NAME/DETAIL columns. A
-//! scoped search returns only its arm's entries; with no
-//! `--backend` both arms run, OBS first then Gitea.
-//!
-//! Documented omissions (not gaps): the unified table carries no
-//! avatar URL (a URL, not an identifier) and no project
-//! description (long free text — titles stay). The JSON payload
-//! remains the complete record in every case.
-//!
-//! The memberships list (`geectl person memberships`) runs over
-//! both backends: OBS projects and packages with the login's roles
-//! from each item's meta, read after the search, and Gitea
-//! repositories the login owns or reaches through an org team (see
-//! `crate::membership`).
+//! Coordinate header echoes the query (plus `backend:` when scoped). One result
+//! list: a single `results` array naming each entry's `source` (`obs`/`gitea`)
+//! and `kind` (`project`/`user`), one SOURCE/KIND/NAME/DETAIL table; unscoped
+//! runs OBS first, then Gitea. Omissions: no avatar URL, no project description
+//! (titles stay); JSON is complete. Memberships runs over both backends: OBS
+//! projects/packages with the login's roles from each meta, and Gitea
+//! repositories owned or reached via an org team (`crate::membership`).
 
 use crate::debug::{Debug, strip_terminal_controls_marked};
 use crate::error::{ErrorKind, GeectlError};

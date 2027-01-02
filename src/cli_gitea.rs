@@ -1,44 +1,21 @@
-//! `gitea` — the Gitea command group: repository and branch reads
-//! plus the repo mutations.
+//! `gitea` — repository and branch reads plus repo mutations, thin over
+//! `GiteaClient`: flags mirror library parameters, JSON carries typed values,
+//! text renders the same values.
 //!
-//! Thin over `GiteaClient` like the OBS groups are over `ObsClient`:
-//! the flags mirror the library parameters, the JSON payload carries
-//! the typed values, and the text renderer prints the same values in
-//! a human-readable form.
+//! Every run needs a token: construction fails closed without a Bearer token
+//! (`GEECTL_GITEA_TOKEN`/`GEECTL_GITEA_TOKEN_FILE`), dry-run as live;
+//! half-configured/malformed fails in dry-run too. Per-instance credentials:
+//! the host stays configured, `--instance` selects the alias token. The
+//! `branch` composite (fork + OBS `cmd=fork`, copying source repositories into
+//! the test project) is `branch create`; the Gitea half stays `repo-fork`.
 //!
-//! Every run needs a token: the client construction fails closed
-//! without a Bearer <redacted> (`GEECTL_GITEA_TOKEN` or
-//! `GEECTL_GITEA_TOKEN_FILE`), in dry-run as in live runs. A
-//! half-configured or malformed token fails in dry-run too — the
-//! resolution is the same in both modes.
-//! Per-instance Gitea credentials (one token per configured Gitea
-//! instance, on the alias model): the host stays configured and
-//! `--instance` selects the alias token.
-//!
-//! The `branch` composite (Gitea fork + OBS `cmd=fork`, library
-//! `GiteaClient::branch`) is exposed as `branch create`: the
-//! `branch` group's composite leaf, which also copies the source
-//! project's repositories into the test project. The Gitea half
-//! stays `repo-fork` here.
-//!
-//! Coordinate header (design rule 1):
-//! every text rendering opens with one header line echoing the query
-//! coordinates (`owner: … repo: …`, `repo: owner/name`), except the
-//! content commands `branch-head`, whose text IS the bare SHA, and
-//! `raw-file`, whose text IS the file content.
-//! Tables stay as designed.
-//!
-//! Documented omissions (not gaps): `repo-list` and `repo-search`
-//! text carry no clone URLs (identifiers stay; the URLs are in the
-//! JSON payload), no fork parent (the parent is in the JSON
-//! payload), and no description (long free text, in the JSON
-//! payload); `branch-list` text carries the full head SHA (the
-//! sync-verification primitive) but no commit message (long free
-//! text); `repo-get` text carries no description or website (long
-//! free text) and `repo-create` text carries no description (long
-//! free text); `repo-get` text carries the push permission when the
-//! server sent permissions, while admin and pull stay JSON-only.
-//! The JSON payload remains the complete record in every case.
+//! Coordinate header: text opens echoing the coordinates (`owner: … repo: …`),
+//! except content commands `branch-head` (bare SHA) and `raw-file` (file
+//! content). Documented omissions: `repo-list`/`repo-search` text has no clone
+//! URLs, fork parent or description; `branch-list` carries the full head SHA,
+//! no commit message; `repo-get`/`repo-create` no description (or website);
+//! `repo-get` carries push permission when sent, admin/pull JSON-only. JSON is
+//! the complete record.
 
 use crate::cli_pull_request::payload_json;
 use crate::config::DEFAULT_GITEA_URL;

@@ -1,56 +1,29 @@
-//! Pre-submit checks: the install-conflict file-list diff over built
-//! packages, and the `Source:`/`Patch:` cross-check against
-//! committed files.
+//! Pre-submit checks: the install-conflict file-list diff over built packages,
+//! and the `Source:`/`Patch:` cross-check against committed files.
 //!
-//! `check install-conflicts` downloads the built RPMs of two
-//! packages in one project, repository and architecture, and joins
-//! their sorted file lists the way Factory installcheck does.
+//! `check install-conflicts` downloads two packages' built RPMs (one project,
+//! repository, architecture) and joins their sorted file lists as Factory
+//! installcheck does — a pre-check before submission, not instead of the
+//! server-side check. Verdict follows `changelog validate`: clean exits 0 with
+//! `verdict: "pass"`; a conflict fails `ValidationFailed` (exit 24) with
+//! installcheck's rendering. Known gaps: directory/file overlaps unreported;
+//! `/bin`, `/sbin`, `/lib`, `/lib64` not merged into `/usr`;
+//! Conflicts/Obsoletes and `-32bit` pairs not suppressed. A package against
+//! itself is rejected.
 //!
-//! The check is a pre-check only: Factory installcheck already does
-//! this server-side when the packages land, so this leaf answers
-//! the question before the submission, not instead of it.
-//!
-//! The verdict follows `changelog validate`: clean exits 0 with
-//! `verdict: "pass"`; a conflict fails the run with
-//! `ValidationFailed` (exit 24) and the conflict list in
-//! installcheck's own rendering. Known gaps against installcheck:
-//! directory/file overlaps are not reported; `/bin`, `/sbin`,
-//! `/lib`, `/lib64` are not merged into `/usr` on usrmerged
-//! systems; and pairs where one package Conflicts with or
-//! Obsoletes the other and `-32bit` pairs are not suppressed.
-//! Comparing a package with itself is rejected: the same package
-//! on both sides always conflicts by design.
-//!
-//! `check source-files` cross-checks a package's spec `Source:` and
-//! `Patch:` entries against the files actually committed, in both
-//! directions: every entry must resolve to a committed file, and every
-//! committed source file must be referenced by an entry. A committed
-//! file name the shared invalid-name judgement refuses (shell
-//! metacharacters, whitespace, a leading `-`) fails the run too,
-//! naming the file, whether or not an entry references it — the same
-//! refusal the validator registry makes. `Source:`
-//! values are usually bare filenames, sometimes URLs — only the
-//! basename is matched — and `%{name}`/`%{version}` pin to the spec's
-//! own tags, so a Source: naming one version while another is
-//! committed fails instead of passing on the glob. Other macros stay
-//! wildcards, as in changelog validation's files-referenced-in-spec rule, which this leaf
-//! mirrors for the committed package. Which files need no entry is the
-//! shared exemption set in `crate::changelog::files`: the package
-//! itself (`.spec`, `.changes`), OBS state (`_`-prefixed files),
-//! hidden files, and the build-side files no spec ever names. Links
-//! are expanded, so a linked package is checked against the files the
-//! build sees. Service and backend outputs (`.obscpio` archives — the
-//! `obs_scm` intermediate and the backend's `build.specials` dotfile
-//! pack — and the `.obsinfo` metadata `obs_scm` writes beside the
-//! archive) and spec templates (`.spec.in`, consumed by check-in-time
-//! generation) are exempt too: the archives are regenerated on every
-//! run, no spec can name the metadata file, and a spec cannot
-//! meaningfully name the template it was generated from. A `Source:`
-//! naming the tarball the buildtime
-//! `tar`/`recompress` services generate from a committed `.obscpio`
-//! resolves against that archive: the tarball is generated during
-//! the build and never committed, so the entry's stem is matched
-//! against the archive's stem instead of a committed file.
+//! `check source-files` cross-checks spec `Source:`/`Patch:` entries against
+//! committed files both ways: every entry resolves to a committed file, every
+//! committed source file is referenced. An invalid committed name (shell
+//! metacharacters, whitespace, leading `-`) fails naming the file, referenced
+//! or not, as in the validator registry. Only the basename of URL sources
+//! matches; `%{name}`/`%{version}` pin to the spec's tags, other macros stay
+//! wildcards, mirroring files-referenced-in-spec. Exemptions are the shared set
+//! in `crate::changelog::files`: the package itself, OBS state (`_`-prefixed),
+//! hidden and build-side files, service/backend outputs (`.obscpio`,
+//! `.obsinfo`), and `.spec.in` templates. Links expand, so a linked package
+//! checks against build-visible files. A `Source:` naming a tarball the
+//! buildtime `tar`/`recompress` services generate from a committed `.obscpio`
+//! resolves by stem against that archive.
 
 use crate::auth::EnvObsAuth;
 use crate::changelog::files::needs_no_source_line;

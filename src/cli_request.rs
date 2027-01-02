@@ -1,68 +1,34 @@
-//! `request` command group: read and act on OBS submit requests, and
-//! file new ones. Thin over the library (`ObsClient` request
-//! operations, `SrFiling`); every leaf returns a `CommandOutput`
-//! (payload, text, and the exit code the outcome asks for), so
-//! JSON and `--format text` agree on every
-//! id, name and state. No XML in any user-facing surface — typed
-//! values only.
+//! `request` command group: read and act on OBS submit requests, and file new
+//! ones. Thin over the library (`ObsClient` request operations, `SrFiling`);
+//! every leaf returns a `CommandOutput`, so JSON and text agree on every id,
+//! name and state. No XML user-facing, typed values only. Every operation lives
+//! under the `request` noun, one flag name per concept (`--comment`,
+//! `--description`), subcommands are library names in kebab-case; deviations
+//! are swap rows in the rollout's swaps table.
 //!
-//! The command surface covers the full request inventory, but not
-//! its inconsistencies: every request operation lives under the
-//! `request` noun, one flag name per concept everywhere (`--comment`
-//! for state-change and review messages, `--description` for a
-//! filing's description), and subcommand names are the library
-//! operation names in kebab-case. Deliberate deviations from the
-//! inventory are tracked as swap rows in the rollout's swaps table.
+//! Mutations are dry-run by default; `--live` performs them. A dry run prints
+//! its plan on stderr and returns `dry_run: true`, the recorded `plan`, no id.
+//! Dry-run `try-change-state` reports `changed` as the would-change answer:
+//! true only when the request exists in another state, `false` in the target
+//! state, `not_found` when missing.
 //!
-//! Mutations are dry-run by default, like the library: the global
-//! `--live` performs them. A dry-run mutation prints its plan on stderr (the
-//! library's `[dry-run]` narration) and returns a payload with
-//! `dry_run: true`, the recorded `plan`, and no id. In a dry run
-//! `try-change-state` reports `changed` as the would-change answer:
-//! true only when the request exists and is in another state — a
-//! request already in the target state reports `false`, and a
-//! request that does not exist is `not_found`.
+//! Credentials resolve once per call (`auth::dispatch_for_call`), strictly:
+//! missing fails `MissingCredentials` (exit 51) before any work, dry-run as
+//! live; half-configured/conflicting/malformed fails `ConfigError` in both
+//! modes. `--instance` makes the flagged instance's credentials strict.
 //!
-//! Credentials resolve once per call (see
-//! `auth::dispatch_for_call`), strictly: a missing credential fails
-//! closed with `MissingCredentials` (exit 51) before any work, in
-//! dry-run as in live, while a half-configured, conflicting, or
-//! malformed set fails fast with a `ConfigError` in both modes.
-//! The operations that need credentials fail closed without them.
-//! With `--instance`, the flagged instance's credentials are strict.
-//!
-//! Text output echoes the query coordinates in one header line per
-//! command: the request id for the single-request reads and the
-//! one-line actions (`show` opens with `id:`, `log` and
-//! `list-comments` with `id:` in the non-empty case — the id is
-//! echoed in the `no …` line when empty), and the filters actually
-//! given plus the result count for `search`. `diff` is a content
-//! command and is exempt from the header (design rule 1, rule 4):
-//! its text is the diff verbatim, and the coordinates live in the
-//! JSON payload. An empty diff — a request with no submit action,
-//! for which the server returns an empty body — renders
-//! `no diff for request <id>` instead of empty output (design
-//! rule 5). Tables stay narrow by design — the search table shows
-//! id, state, creator and actions only, and the actions column is a
-//! compact summary (`submit foo`): target names and `source_rev` are
-//! omitted there, and stay in the JSON payload and in
-//! `request show <id>`. In `show`, the accepted revision renders but
-//! the acceptinfo hashes and origin project/package do not — they stay
-//! in the JSON payload. `show` also reports the request's staleness:
-//! whether each judged action's pinned source still matches
-//! its source's current files, with the refile command
-//! (`geectl request refile ...` or
-//! `geectl request refile-maintenance-incident ...`) when a source
-//! moved on and one command reproduces the whole request. The
-//! staleness `current_srcmd5` stays in the JSON payload, like the
-//! acceptinfo hashes. `--with-history` enriches the JSON payload
-//! only; the table never renders history. Action texts are one-line
-//! summaries naming the id and the outcome; the full result is the
-//! JSON payload. The `file` / `refile` filing texts carry the CVE
-//! ids (identifiers) but not the description or the `.changes` entry
-//! (long free text); the other filing texts carry no CVE ids.
-//! These omissions are decided, not gaps: do not expand the tables
-//! to echo the full payload.
+//! Text echoes coordinates in one header line: the id for single-request
+//! reads/actions (in the `no …` line when empty), filters plus result count for
+//! `search`. `diff` is a content command, exempt: diff verbatim, coordinates in
+//! JSON; an empty diff renders `no diff for request <id>`. Tables stay narrow:
+//! search shows id, state, creator, compact actions summary; target names and
+//! `source_rev` stay in JSON and `show`. `show` renders the accepted revision
+//! and staleness (pinned source against current files, with the refile command
+//! when one command reproduces the request), not acceptinfo hashes, origin, or
+//! `current_srcmd5`. `--with-history` enriches JSON only. Action texts are
+//! one-line id/outcome summaries. `file`/`refile` texts carry CVE ids, not
+//! description or `.changes` entry; other filing texts carry no CVE ids. These
+//! omissions are decided: do not expand tables to echo the payload.
 
 use crate::auth::{OBS_USERNAME_VAR, obs_alias_vars, snapshot_env};
 use crate::cli_gitea::gitea_client;

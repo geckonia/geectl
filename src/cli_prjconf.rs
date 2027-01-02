@@ -1,44 +1,28 @@
-//! `prjconf` — the project-config command group: read, set, validate and
-//! clean a project's prjconf (`_config`).
+//! `prjconf` — read, set, validate and clean a project's prjconf (`_config`),
+//! the scheduler file deciding what a build installs, prefers, replaces and
+//! ignores: plain text with RPM macros and `%if` conditionals, inherited along
+//! the repository path. The group sanity-checks it against the effective config
+//! per repository and cleans only lines proven dead in every repository and
+//! architecture.
 //!
-//! A project's prjconf is the file the scheduler reads to decide what
-//! a build installs, prefers, replaces and ignores. It is plain text
-//! with RPM macro expansion and `%if` conditionals, inherited along
-//! the repository path. This group reads the config, sanity-checks it
-//! against the effective config the server builds per repository, and
-//! cleans it up — removing only the lines proven dead in every
-//! repository and architecture.
+//! Checks: a `Prefer`/`Substitute`/`Support` target resolving to no package or
+//! binary on the path; a `!X` removal of a never-added token; a `!*` clear of
+//! an empty list; a `Substitute` a later line overrides; a duplicate token; an
+//! unknown keyword; a `Prefer: -X` avoid losing to inherited
+//! `Support`/`Preinstall`/`Required`; a `%if` branch false in an evaluation
+//! (cleanup removes it only when false in every evaluation, with
+//! `--include-path-dependent`); parse errors (`FromScratch:` not first,
+//! unclosed `%if`, stray `%endif`). A multi-line `Prefer` accumulates into one
+//! list; what the parser makes dead is flagged instead (server-source pins in
+//! `src/obs/prjconf.rs`).
 //!
-//! The checks: a `Prefer` / `Substitute` / `Support` target that
-//! resolves to no package in any repository on the path and no binary
-//! built by one; a `!X` removal of a token that was never added; a
-//! `!*` clear of an empty list; a `Substitute` line a later line
-//! overrides; a duplicate token; an unknown keyword; a `Prefer: -X`
-//! avoid losing to an inherited `Support` / `Preinstall` /
-//! `Required`; a `%if` branch false in a repository and
-//! architecture evaluation (cleanup removes it only when it is false
-//! in every evaluation, with `--include-path-dependent`); and parse errors
-//! (`FromScratch:` not first,
-//! unclosed `%if`, stray `%endif`).
-//!
-//! A `Prefer` split across lines takes effect: list directives
-//! accumulate, so a multi-line `Prefer` is one list. What the parser
-//! makes dead is flagged instead (see the module docs in
-//! `src/obs/prjconf.rs` for the server-source pins).
-//!
-//! `validate` exits 24 when error findings exist, with the findings
-//! in the error context (the changelog `validate` semantics).
-//! Warnings alone do not fail the run. `clean` is a mutation:
-//! dry-run by default, `--live` applies the write. A parse error in
-//! the own config, or an inherited unclosed `%if`, refuses a
-//! cleanup. A prjconf is inherited, so by default `clean` removes
-//! only lines proven dead independent of the repository path and
-//! architecture; `--include-path-dependent` also removes lines
-//! proven dead in every evaluation of this project.
-//!
-//! Coordinate header (design rule 1): every text rendering opens
-//! with one header line echoing the query coordinates (`project: …`);
-//! findings follow as `repository/project:line: kind: message` lines.
+//! `validate` exits 24 on error findings, in the error context; warnings alone
+//! pass. `clean` is dry-run by default, `--live` writes; a parse error in the
+//! own config or an inherited unclosed `%if` refuses cleanup. By default only
+//! path/architecture-independent dead lines go; `--include-path-dependent` also
+//! removes lines dead in every evaluation of this project. Coordinate header
+//! echoes `project:`; findings follow as `repository/project:line: kind:
+//! message`.
 
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};

@@ -1,43 +1,21 @@
-//! `meta` — the unified meta-write command group: set the meta of
-//! an OBS project, an OBS package, or a Gitea repository as one
-//! operation.
+//! `meta` — set the meta of an OBS project, OBS package, or Gitea repository as
+//! one operation, thin over `MetaClient`: flags mirror library parameters, JSON
+//! carries typed values, text renders them.
 //!
-//! Thin over `MetaClient` like the OBS groups are over `ObsClient`:
-//! the flags mirror the library parameters, the JSON payload carries
-//! the typed values, and the text renderer prints the same values in
-//! a human-readable form.
+//! The target selects the backend (`--project`/`--package` OBS, `--repo`
+//! Gitea); fields are the same on either arm (`--description`, `--url` — the
+//! website on Gitea). Only given fields change; `--clear description`/`--clear
+//! url` clears instead. No flag names a field the other backend cannot set: OBS
+//! title, scmsync, devel and persons stay on `remote
+//! set-project-meta`/`set-package-meta`, except `--from-file` writing a whole
+//! OBS meta from typed JSON (Gitea has no whole-file meta, so no Gitea arm).
 //!
-//! One operation for both backends: the target selects the backend
-//! — `--project` (with `--package` for a package) writes OBS meta,
-//! `--repo` writes Gitea repo settings — and the fields are the
-//! same on either arm: `--description` and `--url` (the repository
-//! website on the Gitea arm). Only the given fields change; the
-//! rest of the meta is kept as it is. `--clear description` /
-//! `--clear url` clears a field instead of setting it, and no flag
-//! names a field the other backend cannot set:
-//! the OBS title, scmsync, devel project, and persons stay on
-//! `remote set-project-meta` / `remote set-package-meta` — except
-//! `--from-file`, which writes a whole OBS meta from the typed
-//! JSON `remote project-meta` / `remote package-meta` emits
-//! (Gitea has no whole-file meta concept, so the flag has no
-//! Gitea arm).
-//!
-//! The write is dry-run by default and mutates only with the
-//! global `--live`. Credentials resolve once per call: a missing
-//! credential fails closed naming it, in dry-run as in live runs.
-//! A half-set or malformed credential fails fast in dry-run too.
-//! The Gitea token resolves per URL — the matching alias's
-//! variables from the config file's `[instances]` table, else the
-//! plain variables — so the leaf works with the credential
-//! resolution on main; it assumes no login scheme beyond that.
-//!
-//! Coordinate header (design rule 1): every text rendering opens
-//! with one header line echoing the query coordinates (`project:
-//! …`, `project: … package: …`, `owner: … repo: …`).
-//!
-//! Documented omissions (not gaps): the text carries the fields
-//! as `name: value` entries, like the `remote` set-meta leaves;
-//! the JSON payload remains the complete record in every case.
+//! Dry-run by default, `--live` mutates. Credentials resolve once per call,
+//! failing closed naming the missing one, dry-run as live; half-set/malformed
+//! fails fast dry too. The Gitea token resolves per URL (matching `[instances]`
+//! alias, else plain variables). Coordinate header echoes the target; text
+//! carries fields as `name: value` like the `remote` set-meta leaves; JSON is
+//! the complete record.
 
 use crate::cli_remote::{read_package_meta_file, read_project_meta_file};
 use crate::debug::Debug;

@@ -1,42 +1,23 @@
-//! `local-build` — the podman build vertical's command group: build
-//! a package in the container, run its `_service` services, the
-//! precommit gate, `spec-cleaner`, wipe a build root, prune the
-//! cache, manage the daily periodic cleanup, enter the preserved
-//! build root to run repro commands, and read the log of the last
-//! local build.
+//! `local-build` — the podman build vertical's commands: build in the
+//! container, run `_service` services, precommit gate, `spec-cleaner`, wipe a
+//! root, prune the cache, periodic cleanup, enter the preserved root, read the
+//! last build's log. Thin like `service`/`build`: flags mirror library
+//! parameters, JSON carries the typed record, text renders it. Service, wipe
+//! and log leaves make no server calls and resolve no credentials, so a
+//! half-set credential env never breaks a local run; the build leaf resolves
+//! endpoint credentials live and dry-run, touching nothing dry.
 //!
-//! Thin like `service` and `build`: the flags mirror the library
-//! parameters, the JSON payload carries the typed record, and the
-//! text renderer prints the same values in a human-readable form.
-//! The service leaves, the wipe leaf, and the log leaf make no
-//! server calls, so no credentials resolve there: a half-set
-//! credential env never breaks a local run. The build leaf fetches buildinfo/buildconfig
-//! on a live run, so it resolves the endpoint's credentials; its
-//! dry run resolves them too, and touches nothing.
+//! Mutations gate on global `--live`; without it, plan only. A failing service
+//! or `pre_checkin.sh` exits non-zero. `prune` also deletes with its own
+//! `--apply` (either flag; plan is default), because the scheduled task runs
+//! exactly `prune --apply`. Two unnamed mutations still pass the dry-run guard
+//! (`DryRun::allow`): first live `build` records the schedule would-install,
+//! `prune --apply` the would-delete.
 //!
-//! Mutations are gated on the global `--live`: without it, each
-//! command prints the plan only (the library dry run) and touches
-//! nothing. With it, the run executes in the container. A failing
-//! service or a failing `pre_checkin.sh` fails the command with a
-//! non-zero exit. One leaf takes its confirmation from its own
-//! `--apply` flag as well as the global `--live`: `prune` deletes
-//! with either — the plan is the default — because the scheduled
-//! task runs exactly `prune --apply` and the leaf's confirmation
-//! is the flag itself.
-//!
-//! Two mutations no flag names still go through the dry-run guard
-//! (`DryRun::allow`): the first live `build` records the
-//! would-install of the periodic schedule, and `prune --apply`
-//! records the would-delete — a dry run prints the plan entry
-//! instead of mutating.
-//!
-//! Coordinate header (design rule 1): every text rendering opens
-//! with one header line echoing the query coordinates (`directory:
-//! …`, plus `mode: …` and `service: …` when the query carries
-//! them). The log leaf is a content command (design rule 4): its
-//! text is the log verbatim, so no header is prepended; the
-//! coordinates, log path, verdict, exit code, and truncation flag
-//! ride in the JSON payload only (a DOCUMENTED omission).
+//! Coordinate header: text opens echoing coordinates (`directory:`, plus
+//! `mode:`/`service:` when carried). The log leaf is a content command: log
+//! verbatim, no header; coordinates, log path, verdict, exit code and
+//! truncation ride in JSON only.
 
 use crate::auth::EnvObsAuth;
 use crate::buildcrab::{BuildEngine, BuildcrabOptions};
