@@ -1,122 +1,43 @@
 //! The HTTP client trait, with bounded timeouts.
 //!
-//! Every request geectl makes carries a bounded connect timeout, a
-//! bounded read timeout, and a bounded total (global) deadline,
-//! unconditional on library version. There is no unbounded request
-//! anywhere. The timeout values are documented defaults, overridable
-//! by explicit config, never by accident.
+//! Every request carries bounded connect/read timeouts and a total
+//! deadline; there is no unbounded request. The body
+//! is capped (`MAX_BODY_BYTES`, over it `ServerError`), and non-2xx becomes
+//! [`crate::error::GeectlError`] here.
 //!
-//! The response body is capped (`MAX_BODY_BYTES`): a server that
-//! answers with an unbounded body cannot grow geectl to OOM. A body
-//! over the cap fails with `ServerError`.
+//! Retry policy (one documented constant): only idempotent methods retry (GET,
+//! HEAD, PUT); POST, PATCH, DELETE and `post_json` never do — no idempotency
+//! key proves a mutation applied once. Only transient failures retry
+//! (transport, 408, 5xx). A 429 retries only with `Retry-After` within
+//! [`MAX_RETRY_AFTER`], else `RateLimited`; a 5xx `Retry-After` is likewise a
+//! floor. Pre-response timeouts retry for downloads and PUT, body-read timeouts
+//! only for downloads; an in-memory GET timeout returns at once. 408 is a
+//! response status and retries on any retry-enabled path. Other 4xx, auth/TLS
+//! failures and pre-send refusals return immediately.
 //!
-//! Retry policy (a single documented constant, not per-call-site
-//! improvisation): only idempotent methods are retried (GET, HEAD, PUT).
-//! POST, PATCH, and DELETE are never retried: no idempotency-key
-//! mechanism exists, so a retried mutation cannot prove it applied
-//! once. A retried delete cannot tell "the
-//! first attempt never ran" from "the first attempt deleted it and the
-//! response was lost", so the second attempt 404s and a successful
-//! delete reads as a failure. `post_json` never retries — a retried
-//! mutation can create a duplicate.
-//! Within a retryable method, only transient failures are retried
-//! (transport errors, and the retryable HTTP response statuses
-//! 408 and 5xx). A 429 is the server telling us to slow down:
-//! it retries only when the server names the wait in a
-//! `Retry-After` delta-seconds header within
-//! [`MAX_RETRY_AFTER`], and the wait honoured is at least that
-//! long; a 429 without a usable `Retry-After` returns at once
-//! as `RateLimited`, because blind backoff retries against a
-//! throttling server only deepen the throttle. A `Retry-After`
-//! on a 5xx (503 in practice) is likewise a floor on the wait,
-//! and one past [`MAX_RETRY_AFTER`] returns the error instead
-//! of retrying sooner than the server asked. A timeout before a response arrives — the client
-//! giving up before the server answered — retries for a download
-//! (`get_to_file`) and for PUT: a timed-out PUT repeats safely
-//! because PUT is idempotent. A timeout while reading the response
-//! body retries only for a download: a stalled transfer restarts
-//! from scratch, while a PUT's response-body read failure is
-//! terminal. On a GET read into memory a request timeout returns at
-//! once — the attempt already consumed the timeout budget, and
-//! retrying it multiplies the documented total into a multi-minute
-//! stall. An HTTP 408 response is not a request timeout: the server
-//! answered, so it retries as a response status on any retry-enabled
-//! path.
-//! Client errors (other 4xx), auth failures, TLS
-//! failures, and deterministic pre-send refusals (a bad URI,
-//! an invalid proxy URL) are returned immediately.
-
+//! Proxy environment via `crate::env` (first valid URI wins, SOCKS included);
+//! `NO_PROXY` lists direct hosts verbatim. Loopback uses the proxy unless
+//! listed. Auth comes only from [`AuthProvider`]; proxy userinfo goes as
+//! `Proxy-Authorization: Basic`.
 //!
-//! Proxy: the client honours the proxy environment, read
-//! through `crate::env` like every other variable, so a test
-//! pin reaches the client exactly as a process value does.
-//! `ALL_PROXY`, `all_proxy`, `HTTPS_PROXY`, `https_proxy`,
-//! `HTTP_PROXY`, `http_proxy` are tried in that order; the first
-//! set variable with a valid URI wins, and one proxy serves all
-//! requests. A malformed URI is skipped in favour of the next
-//! variable; no proxy only when every set variable is malformed.
-//! `NO_PROXY` / `no_proxy` lists hosts that connect directly: exact hosts,
-//! `*.suffix` / `.suffix` matches, `*` for all, trailing-`*` / trailing-dot forms.
-//! Entries are matched verbatim: surrounding spaces are not
-//! trimmed, so `NO_PROXY=localhost, 127.0.0.1` leaves the second
-//! entry unmatched. Loopback targets go through the proxy too
-//! unless `NO_PROXY` lists them — a cleartext loopback request
-//! with credentials exposes its `Authorization` header (or
-//! its session `Cookie` header) to the proxy. Credentials otherwise never travel to the proxy: auth
-//! still comes only from the [`AuthProvider`] seam. A proxy URL
-//! carrying userinfo is a different matter: ureq sends it to the
-//! proxy as `Proxy-Authorization: Basic` on CONNECT. SOCKS proxies
-//! (`socks5://`, `socks4://`) are honoured too.
+//! Session cookies (`crate::session_cookie`): a 2xx to a Basic/Signature
+//! request can store a cookie replacing `Authorization` for that origin/login;
+//! a cookie 401 drops it and retries once with the credential.
+//! Token/unauthenticated requests never use cookies.
 //!
-//! Session cookies: a 2xx response to a Basic- or
-//! Signature-authenticated request can carry a session cookie,
-//! and the next request to the same origin for the same login
-//! sends that cookie instead of the `Authorization` header,
-//! sparing the server a credential verification per request
-//! (see `crate::session_cookie`). A non-2xx response proves no
-//! authenticated session and stores nothing. A 401 on a
-//! cookie-authenticated request drops the cookie and retries
-//! the request once with the credential — including a
-//! non-retryable mutation, which a 401 refused before it ran.
-//! Unauthenticated and token-authenticated requests never send
-//! or store a session cookie.
+//! Signature auth (`crate::signature_auth`): a 401 Signature challenge is
+//! signed and retried once; the realm is remembered for proactive
+//! signing, a second 401 fails closed. The first request goes unsigned; an
+//! answer without a signable challenge, anonymous success included, is refused.
+//! An unsigned mutation answered success or ambiguously (408, 5xx) carries
+//! may-have-applied; a definitive refusal carries none.
 //!
-//! Signature auth: a username + SSH key credential (see
-//! `crate::signature_auth`) answers the server's 401
-//! `WWW-Authenticate: Signature` challenge by signing it and
-//! retrying once, on every method — the 401 refused the
-//! request before it ran, so the retry cannot duplicate a
-//! mutation. The challenge realm is remembered per origin and
-//! login, so later requests sign proactively instead of paying
-//! a 401 first; a 401 on a proactively signed request is
-//! answered once from the fresh challenge, and a second 401
-//! fails closed.
-//! The first request to an origin in a process goes unsigned
-//! to draw the challenge: a server that answers it without a
-//! signable challenge — including a success served
-//! anonymously — is refused, never silently served as the
-//! anonymous view. An unsigned mutation answered with a
-//! success, or with an ambiguous failure (408, 5xx), may have
-//! applied anonymously, so its refusal carries the
-//! may-have-applied signal; a definitive refusal (a 401
-//! without a challenge, a 403, a redirect) proves nothing
-//! applied and carries none.
-//!
-//! Auth breaker: a credential rejected with 401 is not
-//! presented again — the first 401 trips a per-credential,
-//! per-origin circuit breaker, persisted across processes
-//! for one hour, and later requests carrying that credential
-//! are refused locally (see `crate::auth_breaker`). A changed
-//! credential probes at once; a 403, a proxy 407, a
-//! session-cookie 401, and the unsigned first attempt of a
-//! Signature credential never trip it. A designated recovery
-//! request ([`HttpClient::get_with_recovery`]) runs past the
-//! in-process bound on consecutive 401s after a proven
-//! success, never past a trip.
-//!
-//! Non-2xx statuses are converted to a [`crate::error::GeectlError`] at
-//! this layer, before any caller sees the body, so callers never have to
-//! remember to check the status.
+//! Auth breaker (`crate::auth_breaker`): a 401 trips a per-credential,
+//! per-origin breaker persisted one hour; later requests refuse locally.
+//! 403, proxy 407, cookie 401 and the
+//! unsigned Signature attempt never trip it; [`HttpClient::get_with_recovery`]
+//! passes the in-process consecutive-401 bound after proven success, never a
+//! trip.
 
 use crate::auth::{
     AuthProvider, Credentials, validate_basic, validate_bearer_token, validate_signature_username,
@@ -932,49 +853,25 @@ fn download_io_error(phase: DownloadIoPhase, path: &Path, e: &std::io::Error) ->
     GeectlError::new(kind, message)
 }
 
-/// The HTTP client interface. Implementations are synchronous and return
-/// the response body as a string on a 2xx status, or a [`GeectlError`].
-/// `get` uses the client's configured credentials (from its
-/// [`AuthProvider`], or none); `get_with`, `get_bytes`, `post`,
-/// `post_text`, and `delete` take explicit credentials, for callers
-/// that resolve them
-/// per request (e.g. the OBS operations, which pass their resolved
-/// credentials to every call, public route or authenticated route).
-/// `get` and `get_with` ask for `application/xml`: the API answers
-/// XML, and a path the WebUI also serves (the owner search proved it)
-/// would otherwise come back as an HTML page. `get_with_headers`
-/// carries extra request headers instead — for JSON APIs, an
-/// identifying `User-Agent` and `Accept: application/json`. It never
-/// sends credentials: the JSON APIs it reads are public, so no
-/// credentials travel to them.
-/// `get_bytes` sends no `Accept` header: a binary download is not an XML document, and
-/// asking for XML could invite an XML error document in place of the
-/// file.
-/// `post` sends the body as `application/xml`, `post_text` as
-/// `text/plain` (the request `changestate` comment, which the server
-/// reads as the raw body); both, and `delete`, are never retried.
-/// `put` sends the body as `application/xml` (a project or package
-/// `_meta` document) and IS retried: PUT is idempotent — re-PUTting
-/// the same `_meta` returns the same 200 — so a transient failure
-/// retries like GET. `put_file` sends the body as
-/// `application/octet-stream` (a source file) and IS retried like
-/// `put`: re-PUTting the same file stores the same bytes.
-/// `post_json` sends the body as `application/json` and resolves
-/// credentials from the client's auth seam instead;
-/// `post_json_with` is the same POST with explicit credentials, for
-/// callers that hold their own credentials (the Gitea client, whose
-/// Bearer must be the single source for every call it makes —
-/// a `post_json` here would silently fork as whoever the HTTP
-/// client's seam resolves, not as the Gitea client's token).
-/// The mutation methods (`post`, `post_text`, `post_json`,
-/// `post_json_with`, `put`, `put_json_with`, `put_file`, `delete`,
-/// `patch_json_with`) all ask for
-/// `application/xml` (`Accept` header): a path that exists in both
-/// the API and WebUI route sets serves the WebUI HTML page unless
-/// the request asks for XML.
-/// Shared across threads by the parallel dep download: the
-/// production client is thread-safe, and the test fake guards
-/// its state with a mutex for the same reason.
+/// The HTTP client interface: synchronous, returning the body as a string on
+/// 2xx, else [`GeectlError`]. `get` uses the client's configured credentials
+/// ([`AuthProvider`] or none); `get_with`, `get_bytes`, `post`, `post_text` and
+/// `delete` take explicit credentials for per-request resolution.
+/// `get`/`get_with` ask `application/xml`: a dual-routed WebUI path would
+/// otherwise return HTML. `get_with_headers` carries extra headers for public
+/// JSON APIs (`User-Agent`, `Accept: application/json`) and never sends
+/// credentials. `get_bytes` sends no `Accept`: a binary download asking XML
+/// could invite an XML error document instead of the file.
+///
+/// `post` sends `application/xml`, `post_text` `text/plain` (the changestate
+/// comment, read as raw body); both and `delete` never retry. `put`
+/// (`application/xml` `_meta`) and `put_file` (`application/octet-stream`
+/// source file) retry like GET: re-PUTting stores the same. `post_json`
+/// resolves credentials from the client's seam; `post_json_with` takes explicit
+/// ones, so the Gitea client's Bearer token stays the single source for its
+/// calls. All mutation methods ask `application/xml` against dual-routed HTML.
+/// Shared across threads by the parallel dep download: the production client is
+/// thread-safe, the test fake mutex-guards its state.
 pub trait HttpClient: Sync {
     fn get(&self, url: &str) -> Result<String, GeectlError>;
     fn get_with(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError>;
@@ -2992,44 +2889,25 @@ impl UreqClient {
         }
     }
 
-    /// One GET, retried: the retry loop shared by `get_with` (text)
-    /// and `get_bytes` (raw bytes). Only the body reader differs:
-    /// text goes through the UTF-8 check, bytes do not. `accept` is
-    /// the `Accept` header to send, if any: text reads ask for
-    /// `application/xml` (a dual-routed path would otherwise serve the
-    /// WebUI HTML page), a binary download sends none — the bytes are
-    /// a file, not an XML document. `extra_headers` are sent as
-    /// given, after `Accept`: a JSON fetch identifies itself there
-    /// (`User-Agent`) and asks for JSON (`Accept`), overriding the
-    /// XML default by passing `None` for `accept`. `read_body` is
-    /// `FnMut`: the body is read once per attempt — a mid-stream
-    /// failure retries it on the next attempt, within the same
-    /// budget — so a closure that consumes its captures does not
-    /// fit. The second argument is the attempt index (0-based): a
-    /// closure that owns a file uses it to tell a retried attempt,
-    /// which must clean up after the failed one, from the final
-    /// attempt, which must leave the partial file for the caller.
-    /// A redirect is refused, like POST: automatic redirects are
-    /// disabled, so a 3xx is an error, not a body.
+    /// One GET, retried: the loop shared by `get_with` (text, UTF-8 checked)
+    /// and `get_bytes` (raw). `accept` is the `Accept` header if any: text asks
+    /// `application/xml` against dual-routed HTML, binary sends none.
+    /// `extra_headers` go as given after `Accept`; a JSON fetch identifies
+    /// itself and asks JSON there, overriding the XML default with `None` for
+    /// `accept`. `read_body` is `FnMut`, read once per attempt within the same
+    /// budget; its second argument is the 0-based attempt index, so a
+    /// file-owning closure cleans up after a failed attempt but leaves the
+    /// final partial file for the caller. Redirects are refused: 3xx is an
+    /// error, not a body.
     ///
-    /// `emit_debug_attempts` selects the debug channel's per-attempt
-    /// lines: text reads emit them, binary downloads do not. The debug
-    /// change instrumented text reads only, so a byte download stays
-    /// silent even though it shares this loop.
-    ///
-    /// `retry_timeouts` selects whether a timed-out attempt retries:
-    /// a download retries it, an in-memory read does not — the
-    /// attempt already consumed the timeout budget, and retrying
-    /// it multiplies the documented total into a multi-minute
-    /// stall.
-    // Eleven parameters: the loop is shared by every GET shape, and
-    // the timeout-retry and recovery flags are deliberate per-caller
-    // policy knobs, not parameters to bundle away. The agent is a parameter so
-    // the capped read can run on its recording agent; every other
-    // caller passes the client's own. The last two are the ranged
-    // read's: `empty_on_status` and `error_body_cap` (see
-    // [`Self::execute_with_retries`]); other callers pass `None`
-    // and `MAX_BODY_BYTES`.
+    /// `emit_debug_attempts`: text reads emit per-attempt debug lines, binary
+    /// downloads stay silent. `retry_timeouts`: a download retries a timed-out
+    /// attempt, an in-memory read does not — the attempt already consumed the
+    /// budget.
+    // Eleven parameters: every GET shape shares this loop, and the flags are
+    // per-caller policy. The agent parameter lets the capped read run on its
+    // recording agent; the last two are the ranged read's (`empty_on_status`,
+    // `error_body_cap`, see [`Self::execute_with_retries`]).
     #[allow(clippy::too_many_arguments)]
     fn get_with_body_on<T>(
         &self,
@@ -4193,41 +4071,27 @@ fn chunked_transfer(headers: &ureq::http::header::HeaderMap) -> Result<bool, Gee
     Ok(chunked)
 }
 
-/// Whether the response framing accounts for the body length,
-/// and the framing is unambiguous: exactly one framing mode,
-/// with only supported transfer codings. A single
-/// `Content-Length` matching the range length — for a `200` any
-/// single length counts, since the capped read bounds the body
-/// itself — or chunked framing with the recorded coding proving
-/// identity (an explicit identity declaration when no recording
-/// exists). Two framing claims conflict: chunked framing
-/// takes precedence over `Content-Length` in ureq, so a response
-/// carrying both cannot prove its length either way and is
-/// refused — and the conflict is the presence of any
-/// `Content-Length` field, not a parseable one: repeated
-/// identical lengths or an unparsable field make
-/// `single_content_length` return `None`, so presence is checked
-/// separately from parsing. A length that survived proves the
-/// response was not decoded: when ureq decodes a coded response
-/// it strips `Content-Encoding` and `Content-Length` before this
-/// code sees it, so a coded length-delimited response arrives
-/// with neither a length nor chunked framing and is refused here.
-/// A coded chunked response is indistinguishable from an
-/// unencoded one once decoded — decoding strips the encoding but
-/// leaves the chunked framing — so chunked framing proves
-/// identity from the origin's `Content-Encoding` as recorded on
-/// the wire (`original`, captured by the recording transport
-/// before ureq strips it): no coding declared proves identity,
-/// any other coding refuses. Without a recording, the explicit
-/// `Content-Encoding: identity` declaration is the only proof —
-/// a chunked response with no encoding field is refused, because
-/// its coding cannot be proved. A decoded byte count cannot stand
-/// in for that proof: on a `206` it does not establish that
-/// `Content-Range` describes the returned representation.
-/// Chunked framing is trusted only on HTTP/1.1, where ureq
-/// dechunks it: an HTTP/1.0 response carrying the header is read
-/// close-delimited instead, so its chunk framing would arrive as
-/// the file.
+/// Whether the response framing accounts for the body length unambiguously:
+/// exactly one framing mode, only supported transfer codings. A single
+/// `Content-Length` matching the range length (for `200` any single length: the
+/// capped read bounds the body), or chunked framing with the recorded coding
+/// proving identity (explicit identity declaration without a recording). Both
+/// claims conflict and refuse: ureq prefers chunked over `Content-Length`, so
+/// neither proves length — and the conflict is any `Content-Length` field
+/// present, parseable or not, since repeated/unparsable fields make
+/// `single_content_length` return `None`; presence is checked separately.
+///
+/// A surviving length proves no decoding happened: ureq strips
+/// `Content-Encoding` and `Content-Length` when decoding, so a coded
+/// length-delimited response arrives with neither and refuses. A coded chunked
+/// response is indistinguishable from identity once decoded (encoding stripped,
+/// chunking left), so chunked identity is proved from the origin's
+/// `Content-Encoding` recorded on the wire (`original`): none declared proves
+/// identity, any coding refuses. Without a recording only explicit
+/// `Content-Encoding: identity` proves it; no field refuses. A decoded byte
+/// count cannot substitute: on `206` it does not establish `Content-Range`
+/// describes the returned representation. Chunked is trusted only on HTTP/1.1,
+/// where ureq dechunks; HTTP/1.0 chunked would arrive as the file.
 fn framing_proves_identity(
     headers: &ureq::http::header::HeaderMap,
     range_len: Option<u64>,
@@ -4276,75 +4140,38 @@ fn framing_proves_identity(
     }
 }
 
-/// Read a ranged response body as a whole file, with a
-/// `max_bytes` byte cap. A `206` is a partial response, so the
-/// `Content-Range` must prove the range is the whole file: it
-/// starts at 0, ends at the complete length, and the received
-/// bytes match it. A complete length over the cap is a confirmed
-/// oversize representation — [`ErrorKind::ContentTooLarge`] —
-/// even when the returned slice fits the cap: returning it as
-/// success would present a partial file as whole. A `206`
-/// without a usable `Content-Range`, or a body that does not
-/// match it, is a server error. Only `200` takes the bounded
-/// fallback for a server that ignored the range: the body is
-/// the whole file, read capped at `max_bytes`. Any other 2xx
-/// (a `204` with no body, a `202` that accepted but did not
-/// serve) cannot count as a successful file read. The range
-/// check and the bytes it checks stay on one representation:
-/// the request asks for identity encoding (see
-/// `get_bytes_with_headers`), and a `206` must prove it arrived
-/// that way before the range metadata is used: every
-/// `Content-Encoding` field must say identity, and the framing
-/// must account for the body — a single `Content-Length` equal
-/// to the range length, or chunked framing with the recorded
-/// coding proving identity (an explicit identity declaration
-/// when no recording exists). A `Content-Length` is not required
-/// on its own — a chunked response carries none — but a response
-/// with neither a matching length nor chunked framing proving
-/// identity cannot prove it arrived as identity, so it is
-/// refused; a declared length is never consulted for the size
-/// verdicts, so a framing claim cannot bless or condemn the
-/// body. The encoding header alone cannot prove identity: when
-/// ureq decodes a coded response it strips `Content-Encoding`
-/// and `Content-Length` before this code sees it, so a coded
-/// length-delimited response arrives with neither — the framing
-/// proof refuses it there. A chunked coded response is
-/// indistinguishable from chunked identity once decoded —
-/// decoding strips the encoding but leaves the chunked framing —
-/// so chunked framing proves identity from the origin's coding
-/// as recorded on the wire: a coded chunked response refuses,
-/// and an unencoded one reads; without a recording, only an
-/// explicit identity declaration proves it — a chunked response
-/// with no encoding field is refused, because its coding cannot
-/// be proved (see `framing_proves_identity`). A decoded byte
-/// count cannot stand in for that proof: on a `206` it does not
-/// establish that `Content-Range` describes the returned
-/// representation. `original` is the origin's
-/// `Content-Encoding` as recorded on the wire (see
-/// `build_recording_agent`); `None` means no recording exists,
-/// and the guard falls back to the headers it sees.
-/// The `200` fallback upholds the same identity-only rule: a
-/// coded response is refused rather than returned as the file.
-/// The charset a response would be transcoded from, when
-/// `Body::into_reader()` would transcode it: a `text/*`
-/// `Content-Type` with a non-UTF-8 charset. With ureq's
-/// `charset` feature enabled — which a downstream crate can
-/// enable by feature unification — the reader transcodes such a
-/// body to UTF-8, so valid framing and a matching byte count do
-/// not prove the bytes are unchanged. The capped read refuses
-/// these responses instead of returning transcoded bytes as the
-/// file. The trigger mirrors ureq 3.6.1's own parsing exactly
-/// (`split_content_type` + `charset_decoder` in `body/mod.rs`):
-/// case-insensitive mime type starting `text/`, the last
-/// case-insensitive `charset=` parameter (a quoted value is the
-/// same label as the unquoted token), resolved with
-/// `Encoding::for_label` — which defaults an unknown label to
-/// UTF-8. A non-canonical UTF-8 alias (`unicode-1-1-utf-8`)
-/// therefore passes through unchanged in ureq and is not refused
-/// here. The check is conservative: any
-/// charset resolving to a non-UTF-8 encoding refuses, since the
-/// capped path cannot know whether the feature is enabled in the
-/// final build.
+/// Read a ranged response body as a whole file under a `max_bytes` cap. A `206`
+/// must prove via `Content-Range` that the range is the whole file (starts 0,
+/// ends at the complete length, bytes match). A complete length over the cap is
+/// [`ErrorKind::ContentTooLarge`] even if the slice fits: a partial file must
+/// not present as whole. Unusable `Content-Range` or mismatched body is a
+/// server error. Only `200` takes the bounded fallback for a range-ignoring
+/// server; other 2xx (204, 202) cannot count as a file read.
+///
+/// Range check and bytes stay on one representation: identity encoding is
+/// requested, and a `206` must prove it arrived so — every `Content-Encoding`
+/// field identity, framing accounting for the body (single matching
+/// `Content-Length`, or chunked with recorded coding proving identity, explicit
+/// declaration without a recording; see `framing_proves_identity`). Neither
+/// proof refuses. A declared length never decides size verdicts. The encoding
+/// header alone cannot prove identity: ureq decoding strips it (and
+/// `Content-Length`), so coded length-delimited arrives with neither and
+/// refuses; coded chunked is indistinguishable from identity once decoded, so
+/// the wire-recorded origin coding (`original`, see `build_recording_agent`;
+/// `None` falls back to seen headers) decides. A decoded byte count cannot
+/// substitute on `206`. The `200` fallback refuses coded responses too.
+///
+/// The charset a response would be transcoded from: `text/*` with a non-UTF-8
+/// charset. With ureq's `charset` feature (enableable downstream by feature
+/// unification) `Body::into_reader()` transcodes to UTF-8, so framing and byte
+/// count do not prove bytes unchanged; the capped read refuses instead of
+/// returning transcoded bytes. The trigger mirrors ureq 3.6.1 parsing
+/// (`split_content_type` + `charset_decoder`): case-insensitive `text/` mime,
+/// last case-insensitive `charset=` (quoted equals unquoted),
+/// `Encoding::for_label` defaulting unknown labels to UTF-8 — so a
+/// non-canonical UTF-8 alias passes unchanged and is not refused. Conservative:
+/// any non-UTF-8 resolution refuses, since the capped path cannot know if the
+/// feature is enabled.
 fn transcoding_charset(headers: &ureq::http::header::HeaderMap) -> Option<String> {
     let content_type = headers
         .get("content-type")
