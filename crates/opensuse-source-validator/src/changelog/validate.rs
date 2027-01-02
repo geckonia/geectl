@@ -26,7 +26,7 @@ use super::files::needs_no_source_line;
 use super::version::{VersionKey, is_version_token, normalize_version_token, same_version};
 use crate::changelog::changes::{
     ARCHIVE_SUFFIXES, Entry, ParsedChanges, SEPARATOR_LEN, added_parsed_spans, bullet_marker,
-    canonical_changes_ending, normalize_changes_content, parse_borrowed,
+    canonical_changes_ending, is_separator, normalize_changes_content, parse_borrowed,
     trim_trailing_ascii_whitespace,
 };
 use crate::changelog::spec::{SpecInfo, parse_spec, source_value_matches};
@@ -2638,7 +2638,46 @@ fn unnested_detail_lines(entry: &Entry) -> Vec<(usize, String)> {
     lines
 }
 
-/// submission-carries-entry, patches-mentioned-in-changelog, entry-sequence-target, changes-file-format-old-entries, and the entry count — the
+/// Whether `local` preserves the changelog history in `target`:
+/// the target text survives as the exact suffix of the local
+/// text — verbatim, or in the canonical-ending form a prepend
+/// writes — and only added entries sit above it. The prefix
+/// above the suffix must be empty (an unchanged file, whatever
+/// its ending or inherited preamble) or start with a separator
+/// line and meet the suffix at a line boundary: junk or a blank
+/// line added before the first separator, or text glued onto
+/// the history's first line, is a preamble the submission added,
+/// not an entry. Every candidate form is judged — verbatim,
+/// canonical-ending, and both after the whole-file normalization
+/// (snapshots loaded from disk or pairs already carry normalized
+/// text; an API-built snapshot may not) — and any one with a
+/// valid prefix preserves the history: a blank-only target reads
+/// as empty in canonical form even when its verbatim text also
+/// strips, and a difference normalization alone explains (a BOM,
+/// CRLF) is no rewrite.
+fn history_preserved(local: &str, target: &str) -> bool {
+    fn added_entries_only(prefix: &str, suffix: &str) -> bool {
+        prefix.is_empty()
+            || (prefix.lines().next().is_some_and(is_separator)
+                && (prefix.ends_with('\n') || suffix.is_empty() || suffix.starts_with('\n')))
+    }
+    fn preserved_against(local: &str, target: &str) -> bool {
+        let canonical = canonical_changes_ending(target);
+        [target, canonical.as_str()].iter().any(|suffix| {
+            local
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| added_entries_only(prefix, suffix))
+        })
+    }
+    if preserved_against(local, target) {
+        return true;
+    }
+    let local_normalized = normalize_changes_content(local.as_bytes());
+    let target_normalized = normalize_changes_content(target.as_bytes());
+    preserved_against(&local_normalized, &target_normalized)
+}
+
+/// submission-carries-entry, patches-mentioned-in-changelog, entry-sequence-target, changes-file-format history preservation, and the entry count — the
 /// rules that compare the local snapshot against the target.
 #[allow(clippy::too_many_arguments)]
 fn check_target_rules(
@@ -2911,23 +2950,11 @@ fn check_target_rules(
         let (Some(local_text), Some(target_text)) = (local.files.get(name), target_text) else {
             continue;
         };
-        // An unchanged file preserves its history trivially,
-        // whatever its ending; a changed file must carry the
-        // target text as its exact suffix in canonical-ending
-        // form, so only the entries the submission adds sit
-        // above the history it inherited. Snapshots loaded from
-        // disk or pairs already carry normalized text; an
-        // API-built snapshot may not, so a suffix miss rechecks
-        // after the whole-file normalization both sides — a
-        // difference normalization alone explains is no rewrite.
-        let preserved = local_text == target_text
-            || local_text.ends_with(&canonical_changes_ending(target_text))
-            || {
-                let local_normalized = normalize_changes_content(local_text.as_bytes());
-                let target_normalized = normalize_changes_content(target_text.as_bytes());
-                local_normalized == target_normalized
-                    || local_normalized.ends_with(&canonical_changes_ending(&target_normalized))
-            };
+        // History preservation: the target text survives as
+        // the exact suffix of the local text, verbatim or in
+        // canonical-ending form, with only added entries above
+        // it — see `history_preserved`.
+        let preserved = history_preserved(local_text, target_text);
         if preserved {
             continue;
         }
@@ -9926,6 +9953,110 @@ mod tests {
                 format!("{newest}{history}"),
             ),
         ] {
+            let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_text)]);
+            let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_text)]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat
+                        && f.message.contains("history is not preserved")),
+                "findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn target_rules_added_preamble_and_verbatim_ending() {
+        // Only the entries a submission adds sit above the
+        // inherited history: junk or a blank line added before
+        // the first separator rewrites it, even though the
+        // target text survives as the exact suffix. An inherited
+        // preamble kept as-is (up to normalization) does not,
+        // and neither does keeping the target ending verbatim
+        // when a prepend would canonicalize it — the ending
+        // check judges that form on its own.
+        let sep = "-".repeat(67);
+        let newest = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"
+        );
+        let history = changes_file("- Update to 1.0", "- Initial package");
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &history)]);
+        for local_text in [
+            format!("junk\n{newest}{history}"),
+            format!("\n{newest}{history}"),
+            format!("junk\n{history}"),
+        ] {
+            let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_text)]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat
+                        && f.message.contains("history is not preserved")),
+                "findings: {:?}",
+                report.findings
+            );
+        }
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &format!("preamble  \n{history}")),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &format!("preamble\n{history}")),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved")),
+            "findings: {:?}",
+            report.findings
+        );
+        // A blank-only or empty target carries no history to
+        // rewrite: the canonical form reads it as empty, so a
+        // standard entry above it preserves history even when
+        // the verbatim blank text also strips as a suffix, and
+        // an entry missing its final newline over an empty
+        // target is the file-ending check's finding alone. A
+        // BOM before the added entry is a normalization-only
+        // difference. Text glued onto the history's first line
+        // is an added preamble and fires.
+        for (target_text, local_text, preserved) in [
+            ("\n\n".to_string(), newest.clone(), true),
+            (
+                String::new(),
+                newest.trim_end_matches('\n').to_string(),
+                true,
+            ),
+            (history.clone(), format!("\u{feff}{newest}{history}"), true),
+            (history.clone(), format!("junk{history}"), false),
+        ] {
+            let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_text)]);
+            let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_text)]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert_eq!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat
+                        && f.message.contains("history is not preserved")),
+                preserved,
+                "target {target_text:?} findings: {:?}",
+                report.findings
+            );
+        }
+        for target_text in [
+            format!("{history}\n\n"),
+            history.trim_end_matches('\n').to_string(),
+        ] {
+            let local_text = format!("{newest}{target_text}");
             let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_text)]);
             let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_text)]);
             let report = validate(&local, Some(&target), &ValidateOptions::default());
