@@ -956,9 +956,9 @@ enum PrecommitBase {
     SkipNoSpec,
 }
 
-/// The precommit gate's base decision for `source_dir`: the one
-/// place that decides whether the gate reads the base, shared by
-/// the gate (`run_source_validators`). The client is materialized
+/// The precommit leaf's base decision for `source_dir`: the one
+/// place that decides whether the leaf reads the base, shared by
+/// the leaf (`run_source_validators`). The client is materialized
 /// at the read, never predicted before it. The gate re-reads the
 /// snapshot for its view, so the decision costs one extra local
 /// directory read — never a server round trip.
@@ -1121,9 +1121,12 @@ pub struct PrecommitRecord {
     #[serde(default)]
     pub services_skipped: Vec<String>,
     /// The source-vs-base validator warnings of this run: one
-    /// rendered line per warning finding. Empty when the check
-    /// had nothing to report, or when no checkout named a base
-    /// to compare against. An error finding refuses the gate
+    /// rendered line per warning finding. Only the standalone
+    /// `precommit` leaf runs the validators, so the build
+    /// flow's gate leaves this empty and names them in
+    /// `skipped` instead. Empty also when the check had
+    /// nothing to report, or when no checkout named a base to
+    /// compare against. An error finding refuses the leaf
     /// instead of landing here.
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -1278,12 +1281,12 @@ pub struct LocalBuild<'a> {
     repo_oss_fallback_url: String,
     podman: PathBuf,
     debug: Debug,
-    /// The source-vs-base validator registry the precommit gate
-    /// runs: `None` (the default) skips the check entirely — no
-    /// reads, no findings — so a gate without a registry proceeds
-    /// exactly as before. The CLI wires the built-in registry; a
-    /// validator is added by registering it there, never by
-    /// touching the gate.
+    /// The source-vs-base validator registry the standalone
+    /// `precommit` leaf runs: `None` (the default) skips the
+    /// check entirely — no reads, no findings. The build
+    /// flow's gate never runs it. The CLI wires the built-in
+    /// registry; a validator is added by registering it
+    /// there, never by touching the gate.
     validators: Option<&'a ValidatorRegistry>,
     /// Pause between warm retries (fixed). Tests set it to
     /// milliseconds so a retry test does not sleep real seconds.
@@ -1451,9 +1454,12 @@ impl<'a> LocalBuild<'a> {
         self
     }
 
-    /// Wire the source-vs-base validator registry the precommit
-    /// gate runs. `None` (the default) skips the check: a gate
-    /// without a registry proceeds exactly as before — see
+    /// Wire the source-vs-base validator registry the
+    /// standalone `precommit` leaf runs. The build flow's gate
+    /// never runs it: a build submits nothing, so the gate
+    /// records the submission validators skipped instead of
+    /// refusing a pristine checkout pre-engine. `None` (the
+    /// default) skips the check in the leaf too — see
     /// [`LocalBuild::precommit_with_deadline`].
     pub fn with_validators(mut self, validators: Option<&'a ValidatorRegistry>) -> Self {
         self.validators = validators;
@@ -11453,9 +11459,12 @@ impl<'a> LocalBuild<'a> {
     /// runs the full precommit selection - `trylocal`, `localonly`,
     /// `disabled`, and `manual` - before the script; the build
     /// flow's gate does not (see `precommit_with_deadline`): it is
-    /// script-only, so a script that needs a `manual` or
-    /// `disabled` service's output runs that service by hand
-    /// before building. Both steps
+    /// script-only and runs no submission validators, so a
+    /// script that needs a `manual` or `disabled` service's
+    /// output runs that service by hand before building, and a
+    /// pristine checkout the submission validators refuse
+    /// still builds. This leaf runs the validators: it judges
+    /// a tree about to be committed or submitted. Both steps
     /// share one timeout budget. A failing service fails the whole
     /// run with [`ErrorKind::ServiceFailed`]; a failing
     /// `pre_checkin.sh` with [`ErrorKind::PrecheckinFailed`]. The script runs twice:
@@ -11498,16 +11507,19 @@ impl<'a> LocalBuild<'a> {
     /// `trylocal`, `localonly`, `disabled`, and `manual` - before
     /// the script, while the build flow's gate (`run` is `Some`)
     /// is script-only and never runs a `manual` or `disabled`
-    /// service. The validator purpose follows the same split:
-    /// the leaf judges a submission, the build gate judges a
-    /// tree being built, so the submission-delta rules
-    /// (`submission-carries-entry`,
-    /// `patches-mentioned-in-changelog`, `version-downgrade`)
-    /// report skipped in the build gate instead of refusing a
-    /// checkout identical to the server or a changed tree whose
-    /// `.changes` entry is not written yet. The build
-    /// reproduces the server build, and the server never runs
-    /// either mode, so auto-running them in the
+    /// service. The submission validators follow the same
+    /// split: the leaf judges a submission and runs them, the
+    /// build gate submits nothing and does not — it records
+    /// them skipped instead of refusing a pristine checkout
+    /// the server already accepted (an unparsable keyring, a
+    /// keyring with no signature, a tarball differing from
+    /// its `Source:` URL), a checkout identical to the
+    /// server, or a changed tree whose `.changes` entry is
+    /// not written yet. The engine judges whether the tree
+    /// builds; the leaf and the filing check judge whether it
+    /// may be submitted. The build reproduces the server
+    /// build, and the server never runs either mode, so
+    /// auto-running them in the
     /// build flow would make local builds diverge from server
     /// builds; the script in the build flow therefore sees only
     /// the run-mode outputs. A script that needs a `manual` or
@@ -11584,23 +11596,31 @@ impl<'a> LocalBuild<'a> {
         let source_dir = require_source_dir(source_dir)?;
         refuse_obscpio_and_tarball(&source_dir)?;
         // The standalone leaf judges a tree about to be
-        // committed or submitted; the build flow's gate judges
-        // a tree about to be built, which submits nothing, so
-        // the submission-delta rules do not run there.
-        let purpose = if run.is_some() {
-            ValidationPurpose::LocalBuild
+        // committed or submitted, so it runs the submission
+        // validators. The build flow's gate submits nothing:
+        // running them there refuses pristine checkouts the
+        // server already accepted before the engine ever sees
+        // the tree, so the gate records them skipped and the
+        // engine judges the build.
+        let (warnings, skipped) = if run.is_some() {
+            self.debug
+                .emit("decision: build gate submits nothing; skipping the submission validators");
+            (
+                Vec::new(),
+                vec![
+                    "skipped: source-validators: a local build is not a submission — the submission validators run in the standalone precommit leaf and at filing, not before the engine"
+                        .to_string(),
+                ],
+            )
         } else {
-            ValidationPurpose::Submission
-        };
-        let (warnings, skipped) = match self.validators {
-            Some(registry) => {
-                self.run_source_validators(&source_dir, project, registry, purpose)?
-            }
-            None => {
-                self.debug.emit(
-                    "decision: no source-vs-base validator registry wired; skipping the check",
-                );
-                (Vec::new(), Vec::new())
+            match self.validators {
+                Some(registry) => self.run_source_validators(&source_dir, project, registry)?,
+                None => {
+                    self.debug.emit(
+                        "decision: no source-vs-base validator registry wired; skipping the check",
+                    );
+                    (Vec::new(), Vec::new())
+                }
             }
         };
         let pre_checkin = self.run_precheckin(&source_dir, deadline, dry_run)?;
@@ -11625,18 +11645,17 @@ impl<'a> LocalBuild<'a> {
     /// refuse, the base-relative rules are skipped and reported —
     /// exactly like the filing check, which runs the registry
     /// with no base when the target package does not exist. An
-    /// error finding refuses the gate; a warning finding is
+    /// error finding refuses the leaf; a warning finding is
     /// returned for the record. A base read that fails for any
     /// reason other than a missing package propagates: a failed
-    /// read must not silently skip the check. `purpose` is the
-    /// caller's judgement context: a submission from the
-    /// standalone leaf, a local build from the build flow.
+    /// read must not silently skip the check. This is the
+    /// submission judgement only: the standalone leaf calls
+    /// it, the build flow's gate never does.
     fn run_source_validators(
         &self,
         source_dir: &Path,
         project: Option<&str>,
         registry: &ValidatorRegistry,
-        purpose: ValidationPurpose,
     ) -> Result<(Vec<String>, Vec<String>), GeectlError> {
         // The base decision is the shared one (`precommit_base`):
         // the gate reads the base only for a recognized checkout
@@ -11730,10 +11749,11 @@ impl<'a> LocalBuild<'a> {
             }),
             ..ValidationCtx::default()
         };
-        // The purpose is registry configuration, not a context
-        // field: the caller's registry keeps its own purpose,
-        // this run clones it with the gate's.
-        let registry = registry.clone().with_purpose(purpose);
+        // The leaf judges a submission whatever purpose the
+        // wired registry carries: this run clones it with the
+        // submission purpose, so no wiring can soften the
+        // gate into a local-build judgement.
+        let registry = registry.clone().with_purpose(ValidationPurpose::Submission);
         let (errors, warnings) =
             partition_findings(registry.run(&new_view, base_view.as_ref(), ctx));
         if !errors.is_empty() {
@@ -30249,10 +30269,105 @@ exit 0
                 record
                     .skipped
                     .iter()
-                    .any(|line| line.contains("submission-carries-entry")),
-                "build gate names the skipped submission rule: {:?}",
+                    .any(|line| line.contains("source-validators")),
+                "build gate names the skipped submission validators: {:?}",
                 record.skipped
             );
+        }
+
+        #[test]
+        fn build_gate_builds_pristine_trees_the_submission_gate_refuses() {
+            // A pristine OBS checkout can carry submission
+            // findings the server already accepted: an
+            // unparsable keyring, a keyring with no signature,
+            // a committed tarball differing from its Source:
+            // URL. The build flow submits nothing, so its gate
+            // must not refuse the tree pre-engine for them;
+            // the standalone precommit leaf still refuses each
+            // one by name.
+            let _proxy = crate::http::tests::pin_proxy_env_unset();
+            let server = crate::http::tests::LoopbackServer::serve("different-bytes");
+            let parsable_keyring: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEay+T/BYJKwYBBAHaRw8BAQdArbqowzxxrqzTQ3qn6qRSH/FV5s1KfSyd1Ove\niqWVgxi0IlRlc3QgU2lnbmVyIDx0ZXN0QGV4YW1wbGUuaW52YWxpZD6IrwQTFgoA\nVxYhBAMw8XtJolzgyqyQ5QV/D9uJChQjBQJrL5P8GxSAAAAAAAQADm1hbnUyLDIu\nNSsxLjEyLDAsMwIbIwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRAFfw/b\niQoUIxL2AQDTfgQJFAFEdW/cUbPV/IF6hMrMHIp1oZwPL6yOLAdbrQEAkVX69dK4\nby9uc0zojKE8/vY5wgmW55CQxrWsrEXM7AM=\n=3e4j\n-----END PGP PUBLIC KEY BLOCK-----\n";
+            let keyring_spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\nSource1: foo.keyring\n%changelog\n".to_string();
+            type Shape<'a> = (&'a str, String, Option<(&'a str, &'a [u8])>);
+            let shapes: [Shape<'_>; 3] = [
+                (
+                    "keyring-unparsable",
+                    keyring_spec.clone(),
+                    Some(("foo.keyring", b"\x99\x01\x02binary".as_slice())),
+                ),
+                (
+                    "keyring-without-signature",
+                    keyring_spec,
+                    Some(("foo.keyring", parsable_keyring)),
+                ),
+                (
+                    "source-url-mismatch",
+                    format!(
+                        "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: {}/foo-1.0.tar.gz\n%changelog\n",
+                        server.url()
+                    ),
+                    None,
+                ),
+            ];
+            for (rule, spec, extra) in shapes {
+                let dir = TempDir::new();
+                let src = dir.path().join("source");
+                fs::create_dir_all(&src).unwrap();
+                fs::write(src.join("foo.spec"), &spec).unwrap();
+                fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+                fs::write(src.join("foo-1.0.tar.gz"), "committed-bytes").unwrap();
+                if let Some((name, bytes)) = extra {
+                    fs::write(src.join(name), bytes).unwrap();
+                }
+                make_working_copy(&src, "home:alice", "foo", "git");
+                let extra_entry = extra
+                    .map(|(name, _)| {
+                        format!(
+                            "<entry name=\"{name}\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"10\" mtime=\"1700000000\"/>"
+                        )
+                    })
+                    .unwrap_or_default();
+                let http = FakeHttp::new()
+                    .with_get(
+                        "https://api.opensuse.org/source/home:alice/foo",
+                        &format!(
+                            "<directory name=\"home:alice/foo\" rev=\"5\" vrev=\"5\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"15\" mtime=\"1700000000\"/>{extra_entry}</directory>"
+                        ),
+                    )
+                    .with_get("https://api.opensuse.org/source/home:alice/foo/foo.spec", &spec)
+                    .with_get(
+                        "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                        CHANGES_BASE,
+                    );
+                let client = client_with(&http);
+                let registry = ValidatorRegistry::new();
+                let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"))
+                    .with_validators(Some(&registry));
+                let err = vertical
+                    .precommit(&src, Some("home:alice"), 3600, false)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains(rule),
+                    "standalone precommit refuses {rule}: {err}"
+                );
+                let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+                let service_req = service_req(src.clone(), ServiceRunMode::Run);
+                let run = vertical
+                    .service_run_with_deadline(&service_req, deadline)
+                    .unwrap();
+                let record = vertical
+                    .precommit_with_deadline(&src, None, 3600, deadline, false, Some(&run))
+                    .unwrap_or_else(|err| panic!("build gate builds past {rule}: {err}"));
+                assert!(
+                    record
+                        .skipped
+                        .iter()
+                        .any(|line| line.contains("source-validators")),
+                    "build gate names the skipped submission validators: {:?}",
+                    record.skipped
+                );
+            }
         }
 
         #[test]
@@ -30370,12 +30485,7 @@ exit 0
             let registry = ValidatorRegistry::new();
             let vertical = vertical(&client, dir.path(), podman);
             let (_warnings, skipped) = vertical
-                .run_source_validators(
-                    &src,
-                    Some("home:alice"),
-                    &registry,
-                    ValidationPurpose::Submission,
-                )
+                .run_source_validators(&src, Some("home:alice"), &registry)
                 .unwrap();
             assert!(
                 skipped
@@ -30405,12 +30515,7 @@ exit 0
             let registry = ValidatorRegistry::new();
             let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
             let err = vertical
-                .run_source_validators(
-                    &src,
-                    Some("home:alice"),
-                    &registry,
-                    ValidationPurpose::Submission,
-                )
+                .run_source_validators(&src, Some("home:alice"), &registry)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
@@ -30568,12 +30673,7 @@ exit 0
                 .with_podman(PathBuf::from("/nonexistent/podman"))
                 .with_validators(Some(&registry));
             let err = vertical
-                .run_source_validators(
-                    &src,
-                    Some("home:alice"),
-                    &registry,
-                    ValidationPurpose::Submission,
-                )
+                .run_source_validators(&src, Some("home:alice"), &registry)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
@@ -30685,12 +30785,7 @@ exit 0
             let registry = ValidatorRegistry::new();
             let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
             vertical
-                .run_source_validators(
-                    &src,
-                    Some("home:alice"),
-                    &registry,
-                    ValidationPurpose::Submission,
-                )
+                .run_source_validators(&src, Some("home:alice"), &registry)
                 .unwrap();
             assert!(
                 server
@@ -30750,12 +30845,7 @@ exit 0
             registry.register(&ERROR_VALIDATOR);
             let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
             let err = vertical
-                .run_source_validators(
-                    &src,
-                    Some("home:alice"),
-                    &registry,
-                    ValidationPurpose::Submission,
-                )
+                .run_source_validators(&src, Some("home:alice"), &registry)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
@@ -30800,12 +30890,7 @@ exit 0
             let registry = ValidatorRegistry::new();
             let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
             let (warnings, _skipped) = vertical
-                .run_source_validators(
-                    &src,
-                    Some("home:alice"),
-                    &registry,
-                    ValidationPurpose::Submission,
-                )
+                .run_source_validators(&src, Some("home:alice"), &registry)
                 .unwrap();
             assert!(warnings.is_empty());
         }
@@ -30856,12 +30941,7 @@ exit 0
             let mut registry = ValidatorRegistry::new();
             registry.register(&ERROR_VALIDATOR);
             let err = vertical
-                .run_source_validators(
-                    &src,
-                    Some("home:alice"),
-                    &registry,
-                    ValidationPurpose::Submission,
-                )
+                .run_source_validators(&src, Some("home:alice"), &registry)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
@@ -30916,12 +30996,7 @@ exit 0
             let mut registry = ValidatorRegistry::new();
             registry.register(&HOSTILE_VALIDATOR);
             let err = vertical
-                .run_source_validators(
-                    &src,
-                    Some("home:alice"),
-                    &registry,
-                    ValidationPurpose::Submission,
-                )
+                .run_source_validators(&src, Some("home:alice"), &registry)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
@@ -31007,12 +31082,7 @@ exit 0
             let mut registry = ValidatorRegistry::new();
             registry.register(&HOSTILE_VALIDATOR);
             let (warnings, skipped) = vertical
-                .run_source_validators(
-                    &src,
-                    Some("home:alice"),
-                    &registry,
-                    ValidationPurpose::Submission,
-                )
+                .run_source_validators(&src, Some("home:alice"), &registry)
                 .unwrap();
             assert!(
                 warnings
@@ -31106,12 +31176,7 @@ exit 0
             registry.register(&RECORDER);
             let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
             vertical
-                .run_source_validators(
-                    &src,
-                    Some("home:alice"),
-                    &registry,
-                    ValidationPurpose::Submission,
-                )
+                .run_source_validators(&src, Some("home:alice"), &registry)
                 .unwrap();
             let seen = SEEN.lock().unwrap();
             for (side, name, content) in [

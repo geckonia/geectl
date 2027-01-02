@@ -171,10 +171,12 @@ pub enum LocalBuildCommand {
     /// runs manual or disabled services - the server build runs
     /// neither, so a local build must not either. Use the
     /// standalone `precommit` leaf to prepare a tree that needs
-    /// them. The gate's validators judge the tree being built,
-    /// not a submission: a checkout identical to the server
-    /// builds, and no `.changes` entry is required before
-    /// building.
+    /// them. The gate runs no submission validators: a build
+    /// submits nothing, so a pristine checkout the server
+    /// already accepted builds even when the standalone
+    /// `precommit` leaf would refuse it, and no `.changes`
+    /// entry is required before building. The leaf and the
+    /// filing check enforce the submission validators.
     Build {
         /// The source directory (spec + sources).
         directory: PathBuf,
@@ -538,13 +540,15 @@ pub fn run_local_build(
     // a half-configured, conflicting, or malformed set fails fast
     // here, in dry-run too, and a missing credential fails closed
     // before any backend is contacted. A live build uses them for
-    // its own reads (it fetches buildinfo/buildconfig then). The
-    // precommit gate reads the base in either mode, but only for
-    // a recognized checkout whose source carries a spec — and
-    // only once the services have run, since a service can
-    // generate the first spec: the gate's client is resolved
-    // here, before the precommit runs, so a standalone precommit
-    // with no checkout or no spec still resolves credentials.
+    // its own reads (it fetches buildinfo/buildconfig then; its
+    // gate runs no submission validators and reads no base).
+    // The standalone precommit leaf reads the base in either
+    // mode, but only for a recognized checkout whose source
+    // carries a spec — and only once the services have run,
+    // since a service can generate the first spec: the leaf's
+    // client is resolved here, before the precommit runs, so a
+    // standalone precommit with no checkout or no spec still
+    // resolves credentials.
     // The service leaves make no server calls, so they never
     // build a client. With `--instance` the credentials resolve
     // strictly from the alias's own variables.
@@ -659,7 +663,8 @@ pub fn run_local_build(
         None
     };
     // The source-vs-base validator registry: the built-ins run
-    // on every local-build precommit gate.
+    // in the standalone precommit leaf; the build flow's gate
+    // records them skipped and builds.
     let validators = ValidatorRegistry::new();
     let vertical = LocalBuild::from_config(client.as_ref(), &effective.config)?
         .with_debug(debug.clone())
@@ -783,6 +788,9 @@ pub fn run_local_build(
             // leaf, which runs the full precommit selection first.
             // A script that needs a manual or disabled service's
             // output runs that service by hand before building.
+            // The gate also runs no submission validators: it
+            // records them skipped, so a pristine checkout
+            // builds; the standalone leaf enforces them.
             // The request is built and validated first: a bad
             // coordinate (project, repo, arch, timeout) fails
             // before any service runs or script executes — the
