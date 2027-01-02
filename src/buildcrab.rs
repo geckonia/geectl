@@ -823,10 +823,10 @@ pub fn parse_info(text: &str) -> Result<BuildcrabInfo, String> {
 
 /// Check the info output against the pin: the exact pinned
 /// version, a contract range covering the version geectl speaks,
-/// and the `rpm` backend declared. Claimed entries are not
-/// checked here: the engine's verdict is the authoritative
-/// refusal for an unclaimed target, and a caller-side pre-check
-/// could only drift from it.
+/// and the `rpm` and `deb` backends declared. Claimed entries
+/// are not checked here: the engine's verdict is the
+/// authoritative refusal for an unclaimed target, and a
+/// caller-side pre-check could only drift from it.
 pub fn check_info_against_pin(info: &BuildcrabInfo) -> Result<(), String> {
     check_info_against_expected(info, BUILDCRAB_PINNED_VERSION)
 }
