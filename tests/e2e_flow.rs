@@ -1,83 +1,37 @@
-//! End-to-end flow tests: a submit request travelling home → devel →
-//! Factory, and a maintenance update filed on either forge.
+//! End-to-end flows: a submit request home → devel → Factory, and a maintenance
+//! update on either forge. Layer 3 (`docs/architecture.md`): real temporary
+//! instances, asserting on **server state**, scratch projects only, nothing builds.
 //!
-//! These are layer 3 of the testing design (see
-//! `docs/architecture.md`): live tests against real (temporary)
-//! instances, asserting on **server state** — whatever geectl files
-//! must reflect what the server actually holds. The flows file real
-//! requests against the live test instance: scratch/test projects
-//! only, never real devel or Factory projects, never production
-//! packages. The live instance has no build worker; nothing here
-//! builds a package.
+//! They run in the required `live` CI job, each test skipping on its arm's
+//! missing variable (`GEECTL_LIVE_URL`, `GEECTL_GITEA_URL`,
+//! `SCMSYNC_GITEA_URL`); with the `*_REQUIRED`/`*_EXPECTED` markers set, a
+//! missing URL panics instead — the workflow wires all three, so absence means
+//! broken wiring. Both instances are plain HTTP localhost, the single
+//! sanctioned https-only exception: loopback-only, ephemeral, ephemeral
+//! credentials.
 //!
-//! These tests run in the `live` CI job, which gates PRs: it is a
-//! required status check. They are skipped unless the arm's
-//! environment variable is set, so `cargo test` stays green without
-//! an instance. Each test skips independently on its arm's missing
-//! variable: OBS legs skip without `GEECTL_LIVE_URL`, Gitea legs
-//! skip without `GEECTL_GITEA_URL`, bridge tests skip without
-//! `SCMSYNC_GITEA_URL`. When `GEECTL_LIVE_REQUIRED` /
-//! `GEECTL_GITEA_EXPECTED` / `GEECTL_SCMSYNC_EXPECTED` is set, a
-//! missing URL panics instead (the `live` workflow sets all three
-//! markers and wires all three URLs, so an absence there means the
-//! wiring broke).
+//! Flow 1 OBS: branch home → devel with cleanup (branch and project gone after
+//! accept), change_devel, devel → Factory with the cleanup refusal (devel
+//! survives accept, the SR 1401757 regression). Flow 1 Gitea: a PR against the
+//! devel branch, merged; no Gitea devel record exists, so the leg asserts
+//! targeting, and the durable record is OBS meta asserted on the OBS arm. Flow
+//! 2 OBS: `maintenance submit --backend obs` — update, new package, two
+//! packages at once, accepted into an incident. Flow 2 Gitea: a PR against a
+//! maintained branch; multi-package is an OBS-incident shape with no Gitea leg,
+//! and a "new package" is a head branch adding a file, carried by the
+//! maintained-branch test.
 //!
-//! The OBS instance is plain HTTP on localhost; the Gitea instance
-//! likewise. That is the single sanctioned exception to geectl's
-//! https-only URL rule, and it is safe because both instances are
-//! loopback-only (the harness rejects any non-loopback URL
-//! outright), ephemeral (created fresh per run, destroyed after),
-//! and carry only ephemeral credentials.
-//!
-//! Flow 1 (OBS arm): branch home → devel with cleanup (the branch
-//! package and its project are gone after accept), change_devel
-//! setting the record, devel → Factory with the cleanup refusal
-//! (the devel package survives the accept — the SR 1401757
-//! regression). Flow 1 (Gitea arm): a pull request against the
-//! devel branch, merged. Gitea has no devel concept: there is no
-//! Gitea-side devel record to set, so the Gitea leg asserts
-//! targeting (the PR's base branch is the devel branch), never a
-//! persistent record. The durable "devel set" record is OBS package
-//! meta only, asserted on the OBS arm.
-//!
-//! Flow 2 (OBS arm): `maintenance submit --backend obs` — a
-//! maintenance update, a new package, and two packages at once,
-//! each accepted into an incident project. Flow 2 (Gitea arm):
-//! `maintenance submit --backend gitea` — a pull request against a
-//! maintained branch, merged. "Multiple packages at once" is an
-//! OBS-incident shape (one request, N actions) and has no Gitea
-//! shape: one Gitea maintenance update is one PR, so there is no
-//! Gitea multi-package leg. On Gitea a "new package" is a head
-//! branch adding a new file; the maintained-branch test carries
-//! that shape rather than adding a second test.
-//!
-//! Bridge (both flows): each Gitea merge leg has a bridge companion
-//! that wires the same repo as the scmsync source of an OBS package
-//! tracking the merged branch, and asserts the package's
-//! `_scmsync.obsinfo` shows the merged HEAD after the merge. The
-//! OBS backend fetches the repo over the shared compose network, so
-//! the bridge URL names the Gitea container
-//! (`SCMSYNC_GITEA_URL`), never the loopback URL the host uses.
-//! That is the end-to-end proof across both forges: a Gitea merge
-//! lands on the OBS side. The bridge is provisioned by the `live`
-//! job (Gitea joins the OBS stack's network); without it the
-//! bridge tests skip, and the Gitea legs still run on their own.
-//!
-//! The Factory legs need a project literally named
-//! `openSUSE:Factory` on the dev instance, which no live test has
-//! ever created: `ensure_factory_project` probes that first. If the
-//! server refuses the name, those legs skip explicitly with the
-//! named reason instead of faking the Factory assertions against a
-//! scratch project — with a scratch target the exact-match rule
-//! never runs, so the assertions would prove nothing.
-//!
-//! The harness helpers are copied from `tests/live_obs.rs` and
-//! `tests/gitea.rs`, following their precedent of duplication over
-//! sharing: the two live files already duplicate the whole
-//! URL-validation harness.
-
-// Integration tests drive the binary and the process environment directly,
-// outside the library env seam.
+//! Each Gitea merge leg has a bridge companion wiring the repo as an OBS
+//! package's scmsync source and asserting `_scmsync.obsinfo` shows the merged
+//! HEAD, fetched over the compose network by container name
+//! (`SCMSYNC_GITEA_URL`), never loopback. Without the bridge provisioning those
+//! tests skip and Gitea legs still run. Factory legs need a project literally
+//! named `openSUSE:Factory`: `ensure_factory_project` probes first, and a
+//! refused name skips explicitly rather than faking assertions against a
+//! scratch project. Harness helpers are copied from
+//! `tests/live_obs.rs`/`tests/gitea.rs`, duplication over sharing as there.
+// Integration tests drive the binary and process environment directly, outside
+// the library env seam.
 #![allow(clippy::disallowed_methods)]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};

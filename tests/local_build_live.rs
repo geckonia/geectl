@@ -1,31 +1,16 @@
-//! Live smoketest for the container service runs: every service
-//! of the acceptance list runs for real in the podman build
-//! vertical's container, with real side effects.
+//! Live smoketest for container service runs: every acceptance-list service
+//! runs for real in the podman container, with real side effects. The chroot
+//! tests build real packages against openSUSE:Leap:16.0 and enter the preserved
+//! root with `build_chroot`. Not in the per-PR gate: only with
+//! `GEECTL_LOCAL_BUILD_LIVE=1`, skipped otherwise.
 //!
-//! The chroot tests at the end build real packages against
-//! openSUSE:Leap:16.0 and enter the preserved build root with
-//! `build_chroot` — the real-engine coverage the stub tests
-//! cannot give.
-//!
-//! These tests are NOT part of the per-PR gate. They run only when
-//! `GEECTL_LOCAL_BUILD_LIVE=1` is set. They are skipped otherwise,
-//! so `cargo test` stays green without a container runtime.
-//!
-//! `.github/workflows/local-build-live.yml` runs the chroot tests
-//! and the three service tests that need no host file server
-//! (`live_set_version_recompress`, `live_source_validator`,
-//! `live_format_spec_file_and_spec_cleaner`) on pushes to main,
-//! weekly, and on demand, and its guard step names all eight
-//! tests so a rename fails instead of vanishing. The three
-//! file-server service tests
-//! (`live_mode_filter_with_download_url`,
-//! `live_tar_scm_obs_scm_and_servicedata_advances`,
-//! `live_precommit_runs_script_in_the_container`) run on the
-//! manual `geectl-gate` runner: inside the runner container (the
-//! `geectl-gate` image plus `podman`, `openssh`, and `git`, with
-//! `CONTAINER_HOST` pointing at the podman machine and the
-//! worktree mounted at its host path), where the nested service
-//! container reaches the test's file server at the bridge IP:
+//! `.github/workflows/local-build-live.yml` runs the chroot tests and the three
+//! no-file-server service tests on main pushes, weekly and on demand, its guard
+//! naming all eight tests so a rename fails instead of vanishing. The three
+//! file-server tests run on the manual `geectl-gate` runner (image plus
+//! `podman`, `openssh`, `git`; `CONTAINER_HOST` at the podman machine, worktree
+//! at its host path), where the nested container reaches the test file server
+//! at the bridge IP:
 //!
 //! ```text
 //! GEECTL_LOCAL_BUILD_LIVE=1 GEECTL_LOCAL_BUILD_LIVE_REQUIRED=true \
@@ -35,21 +20,12 @@
 //!   live_precommit_runs_script_in_the_container
 //! ```
 //!
-//! Fixture directories live under `target/live-fixtures`: the
-//! target directory is a host volume in the runner, so the nested
-//! service container (started by the host podman) mounts the same
-//! host paths the test process sees. A fixture directory anywhere
-//! else would not exist for the nested container.
-//!
-//! The `file://` URLs in the scm fixtures point at `/work/...`:
-//! the nested container sees the source directory as `/work`, so
-//! only container paths resolve there. The `download_url` fixtures
-//! use a tiny HTTP server started by the test itself, reached at
-//! the runner container's bridge IP: the nested container shares
-//! the podman machine's network with the runner.
-
-// Integration tests drive the binary and the process environment directly,
-// outside the library env seam.
+//! Fixtures live under `target/live-fixtures`, a host volume, so the nested
+//! container mounts the same host paths the test sees. Scm `file://` URLs point
+//! at `/work/...`, the container's source path; `download_url` fixtures use the
+//! test's HTTP server at the bridge IP, sharing the podman machine network.
+// Integration tests drive the binary and process environment directly, outside
+// the library env seam.
 #![allow(clippy::disallowed_methods)]
 use geectl::auth::{Credentials, EnvObsAuth};
 use geectl::debug::Debug;

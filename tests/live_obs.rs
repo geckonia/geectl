@@ -1,88 +1,29 @@
-//! Live tests for the OBS operations against a live OBS instance.
+//! Live tests for OBS operations: layer 3 (`docs/architecture.md`), real
+//! temporary instance, asserting on **server state**. They run in the required
+//! `live` CI job against the `tests/live/` provisioning, skipped unless
+//! `GEECTL_LIVE_URL` is set; with `GEECTL_LIVE_REQUIRED` set, a missing/empty
+//! URL panics (the workflow wires it, absence means broken wiring).
 //!
-//! These are layer 3 of the testing design (see `docs/architecture.md`):
-//! live tests against a real (temporary) OBS instance, asserting
-//! on **server state** — whatever geectl reads must reflect what the
-//! server actually holds. That is what catches drift as the server changes
-//! underneath us, which the per-PR fixture tests cannot do.
+//! Plain HTTP localhost is the single sanctioned https-only exception:
+//! loopback-only (`validate_live_base` rejects non-loopback), ephemeral
+//! instance, ephemeral development-default credentials, public-route checks
+//! unauthenticated. The harness uses `ObsClient` over `UreqClient` with the
+//! instance base — the client accepts an `http://` loopback base for exactly
+//! this; the URL builder's https-only rule is untouched.
 //!
-//! These tests run in the `live` CI job, which gates PRs: it is a
-//! required status check. They run against the instance the
-//! provisioning in `tests/live/` spins up. They are skipped unless
-//! the `GEECTL_LIVE_URL` environment variable is set to the
-//! instance's base URL (e.g. `http://127.0.0.1:3000`), so `cargo
-//! test` stays green without an instance. When
-//! `GEECTL_LIVE_REQUIRED` is set, a missing or empty URL panics
-//! instead (the live workflow sets that marker and wires the URL,
-//! so its absence means the wiring broke).
-//!
-//! The instance is plain HTTP on localhost. That is the single sanctioned
-//! exception to geectl's https-only URL rule, and it is safe because:
-//! - the instance is loopback-only (the harness rejects any
-//!   non-loopback URL outright — see `validate_live_base`),
-//! - the instance is ephemeral (created fresh per run, destroyed after),
-//! - the credentials are the ephemeral OBS development defaults
-//!   (Admin / opensuse), never a real credential, and
-//! - the public-route existence checks use no auth at all; the
-//!   authenticated reads send only those ephemeral defaults to the same
-//!   loopback-only instance.
-//!
-//! The harness talks to the instance through geectl's own `ObsClient`
-//! (over `UreqClient`), with the instance's base URL — the client
-//! accepts an `http://` loopback base for exactly this case, and the
-//! URL builder's https-only rule is untouched (the OBS operations build
-//! their URLs with the encoders from `url.rs`, as `docs/architecture.md`
-//! records).
-//!
-//! The upload test (`live_upload_file_reads_back_on_server`)
-//! uploads a spec file into a fresh branch package and reads it back,
-//! asserting the bytes and the revision number.
-//!
-//! The remote-read tests (`live_cat_reads_back_uploaded_file`,
-//! `live_download_reads_back_uploaded_file`,
-//! `live_list_files_and_packages_read_back`,
-//! `live_package_log_newest_first_and_range`,
-//! `live_revision_patch_diffs_revisions`,
-//! `live_revision_patch_rev1_missing_package_errors`,
-//! `live_meta_reads_back`,
-//! `live_search_finds_package_and_project`,
-//! `live_owners_call_succeeds`, `live_owners_for_package_call_succeeds`,
-//! `live_project_owners_call_succeeds`,
-//! `live_whois_reads_admin`,
-//! `live_link_target_reads_linkinfo`, and
-//! `live_project_diff_classifies`,
-//! `live_diff_packages_diffs_two_packages`, and
-//! `live_list_projects_lists_top_level_projects`) exercise the read operations
-//! the same way: create through geectl's own write operations, then
-//! read back through the new operations and assert on server state.
-//! The log and link-target tests poll for up to a minute: the history
-//! and the linkinfo are written by the backend, so they must not
-//! assert the instant the upload returns.
-//!
-//! The SR tests file real submit requests against the instance: they
-//! create a source branch and a target project first, through geectl's
-//! own `ObsClient::create_project` / `create_package` with the
-//! bootstrap admin credentials, then assert on the server state the
-//! filing leaves behind — read back through the library's own
-//! `ObsClient::show_request`, and changed through its
-//! `accept_request` / `decline_request` / `revoke_request`,
-//! `add_review`, comment, and search operations. Accepting is a
-//! maintainer action, and the library exposes it for automation all
-//! the same: the own-requests boundary (an agent accepts its own
-//! requests unless explicitly authorised) is documented on
-//! `ObsClient::change_state` in `src/obs.rs`, and the server stays
-//! the authority on who may move a request.
-
-//
-//! The working-copy tests (`live_working_copy_checkout_edit_commit_update`,
-//! `live_working_copy_checkout_by_md5_records_the_numeric_revision`,
-//! `live_working_copy_pull_pulls_a_linked_package`) exercise the git
-//! working-copy layer the same way: checkout through the library, edit
-//! and commit, then read the committed content back from the server; the
-//! git-backed path has no live test — the ephemeral instance serves no
-//! scmsync package.
-// Integration tests drive the binary and the process environment directly,
-// outside the library env seam.
+//! Coverage: the upload test reads back bytes and revision; remote-read tests
+//! create through write operations and read back through the new operations,
+//! log/link-target polling up to a minute for backend-written history/linkinfo.
+//! SR tests file real requests (source branch and target created via
+//! `create_project`/`create_package`), asserting server state via
+//! `show_request` and moving requests through accept/decline/revoke, review,
+//! comment and search. Accepting is a maintainer action the library exposes for
+//! automation; the own-requests boundary is documented on
+//! `ObsClient::change_state`, the server stays the authority. Working-copy
+//! tests checkout, edit, commit and read back; the git-backed path has no live
+//! test (no scmsync package on the ephemeral instance).
+// Integration tests drive the binary and process environment directly, outside
+// the library env seam.
 #![allow(clippy::disallowed_methods)]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,37 +1,32 @@
 //! XML editing and scanning for the small documents geectl rewrites in place
 //! (package/project `_meta`, `_link`) and OBS response parsing. Tokenizing is
 //! `quick-xml`'s; policy here is raw-span preservation (unknown elements
-//! survive verbatim, attribute order and quoting included), the blank-attribute
-//! rule, the modeled-child stray-text gate, and fail-closed refusal of
-//! malformed input.
+//! verbatim, attribute order/quoting included), the blank-attribute rule, the
+//! modeled-child stray-text gate, and fail-closed refusal of malformed input.
 //!
-//! The reader keeps OBS leniency: bare `&` is text, an unmatched close tag is
-//! an event policy judges, end names match by the stack here. A bare `<` in
-//! text is text too: scanned as a tag, refused by the name check, scanning
-//! resumes past it as character data. The shared walk classifies every `<`
-//! once; consumers judge the class in their own terms. A terminated `<!...>`
-//! that is neither comment, CDATA nor DOCTYPE is opaque markup: searches skip
-//! it without dropping what follows, the stray-text gate rejects only a modeled
-//! tag hidden inside, declaration/DOCTYPE are stricter. Inside a raw span,
-//! markup and bare-`<` fragments are preserved character data; a direct root
-//! child is judged strictly. A close tag's name is its first token, junk to `>`
-//! ignored; a last unquoted slash token makes an empty element however
-//! spaced/repeated. A name abutting a non-ASCII character is a longer invalid
-//! name, never the ASCII prefix. The descendant search fails on a malformed tag
-//! naming the searched element, matching child search, gate and parser;
-//! malformed content naming another element is skipped. A `<!...>` span with
-//! unclosed bracket/quote is still markup when its `>` precedes its own `<`; a
-//! nested terminating construct makes it markup whole or truncated there; a
-//! never-terminating construct is a bare fragment everywhere.
+//! The reader keeps OBS leniency: bare `&` is text, unmatched close tags are
+//! events policy judges, end names match by the stack here, a bare `<` in text
+//! resumes as character data past the refused tag name. The shared walk
+//! classifies every `<` once; consumers judge in their own terms. A terminated
+//! `<!...>` neither comment, CDATA nor DOCTYPE is opaque markup: searches skip
+//! it without dropping what follows, the gate rejects only a modeled tag hidden
+//! inside, declaration/DOCTYPE are stricter. Inside a raw span, markup and
+//! bare-`<` fragments are preserved data; a direct root child is strict. A
+//! close tag's name is its first token, junk to `>` ignored; a last unquoted
+//! slash makes an empty element however spaced. A name abutting non-ASCII is a
+//! longer invalid name, never the ASCII prefix. Descendant search fails on a
+//! malformed tag naming the searched element; malformed content naming another
+//! element is skipped. A `<!...>` span with unclosed bracket/quote is markup
+//! when its `>` precedes its own `<`; a nested terminating construct makes it
+//! markup whole or truncated there; never-terminating is a bare fragment
+//! everywhere.
 //!
-//! Attribute recovery is bounded to plausible OBS malformations: duplicates,
-//! non-XML separators, whitespace around `=`, unquoted/missing values, bare
-//! names, nameless `=name`, orphan values, stray punctuation/quoted tokens,
-//! dangling quoted tokens, abutting assignments, unclosed/crossing quotes.
-//! Beyond those, any uncovered attribute-region token lists as unrecovered for
-//! the gate; a root carrying one refuses to parse, and root edits refuse rather
-//! than duplicate, promote or delete around it. Fail closed, never a silently
-//! wrong edit.
+//! Attribute recovery is bounded to plausible OBS malformations (duplicates,
+//! separators, `=` spacing, unquoted/missing values, bare/nameless/orphan
+//! tokens, stray/dangling tokens, abutting assignments, unclosed/crossing
+//! quotes). Beyond those, uncovered tokens list as unrecovered for the gate; a
+//! root carrying one refuses to parse, root edits refuse around it. Fail
+//! closed, never a silently wrong edit.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};

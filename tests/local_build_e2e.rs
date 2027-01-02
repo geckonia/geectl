@@ -1,47 +1,25 @@
-//! End-to-end local build: real engine, real podman, real local OBS.
+//! End-to-end local build: real engine, podman and local OBS. Runs only with
+//! `GEECTL_LOCAL_BUILD_E2E=1`; without the marker it skips. With
+//! `GEECTL_LOCAL_BUILD_E2E_REQUIRED`, a missing marker/shape panics: the shapes
+//! job is a required check and must not go green skipped.
 //!
-//! Runs only when `GEECTL_LOCAL_BUILD_E2E` is `1` (the local-build-e2e CI
-//! job sets it). Without the marker the test skips, so `cargo test` stays
-//! green without podman or a local OBS instance. With
-//! `GEECTL_LOCAL_BUILD_E2E_REQUIRED` set, a missing marker or shape
-//! panics instead of skipping: the shapes job is a required check,
-//! and a dropped marker must not go green with both shapes skipped.
-//!
-//! With the marker set, the test builds the fixture package
-//! (`tests/local_build_e2e/geectl-e2e-hello.spec`) against the local OBS instance
-//! the job provisions: the instance serves the buildinfo, buildconfig,
-//! and base-system RPMs for the fixture project through a
-//! download-on-demand repository backed by the Tumbleweed OSS
-//! repository. The instance's bootstrap admin credentials (`Admin` /
-//! `opensuse`, the OBS development defaults) authenticate the client —
-//! no real OBS credential is used anywhere. A missing `GEECTL_LIVE_URL`
-//! with the marker set fails the test: the job must wire it, so a
-//! silent skip would hide a broken fixture.
-//!
-//! The build test checks the fixture package out from the
-//! instance and builds that checkout through the build leaf's
-//! own sequence (run-mode service run, build gate, engine
-//! build) with the validator registry wired, exactly as the
-//! CLI leaf does: a checkout identical to the server is the
-//! representative local-build proof, and the gate must not
-//! refuse it as a submission carrying no `.changes` entry.
-//! The standalone `precommit` leaf still refuses the same
-//! tree, and the gate shapes beside it (a patch change before
-//! its changelog entry, an older EVR, a plain directory) pin
-//! the same split against the real server base.
-//!
-//! The same test then creates a brand-new empty package in the
-//! fixture project, checks it out before any revision exists,
-//! commits the fixture spec as its first revision, and builds
-//! that checkout: the first-package shape, end to end.
-//!
-//! A second test runs the checked-in OBS `_service` service chain
-//! (recompress, cargo_vendor, cargo_audit) on a synthetic tarball:
-//! the service run makes no OBS client call, so the instance URL
-//! is only a formality there.
-
-// Integration tests drive the binary and the process environment directly,
-// outside the library env seam.
+//! The test builds the fixture package against the provisioned local OBS
+//! (buildinfo, buildconfig and base RPMs via a download-on-demand repository
+//! backed by Tumbleweed OSS), authenticated with the development-default
+//! bootstrap admin; no real credential anywhere. A missing `GEECTL_LIVE_URL`
+//! with the marker set fails: a silent skip would hide a broken fixture. It
+//! checks the fixture out and builds through the build leaf's own sequence
+//! (service run, build gate, engine build) with the validator registry wired,
+//! as the CLI does: a server-identical checkout must not be refused for
+//! carrying no `.changes` entry. The standalone `precommit` leaf still refuses
+//! the same tree; gate shapes beside it (patch before changelog entry, older
+//! EVR, plain directory) pin the split against the real base. Then a brand-new
+//! empty package is created, checked out before any revision, committed with
+//! the fixture spec as first revision, and built. A second test runs the
+//! checked-in `_service` chain (recompress, cargo_vendor, cargo_audit) on a
+//! synthetic tarball, making no OBS client call.
+// Integration tests drive the binary and process environment directly, outside
+// the library env seam.
 #![allow(clippy::disallowed_methods)]
 use geectl::auth::Credentials;
 use geectl::config::Config;

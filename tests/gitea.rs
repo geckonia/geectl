@@ -1,43 +1,24 @@
-//! Live tests against a disposable Gitea instance.
+//! Live tests against a disposable Gitea instance: the Gitea half of the
+//! live-test design (`docs/architecture.md`), asserting on **server state**.
+//! That catches server drift and validates auth against a real server — unit
+//! tests prove the `Authorization` header to a loopback server, these prove a
+//! real Gitea accepts the token; a rejected Bearer token fails here with
+//! `AuthFailed`.
 //!
-//! These are the Gitea half of the live-test design (see
-//! `docs/architecture.md`): a real (temporary) Gitea instance, asserting
-//! on **server state** — whatever geectl does must actually show up on
-//! the server. That is what catches drift as the server changes
-//! underneath us, and — the reason this file exists — what validates
-//! geectl's auth against a real server. The unit tests prove geectl
-//! sends the right `Authorization` header to a loopback server; these
-//! prove a real Gitea accepts the token and returns valid responses.
-//! A `Bearer` token that Gitea rejected would fail here with
-//! `AuthFailed`, not in a unit test.
+//! They run in the per-PR `test` gate against the `tests/gitea/` provisioning,
+//! skipped unless `GEECTL_GITEA_URL` is set, so `cargo test` stays green
+//! without an instance; fast enough for the gate (~20s, one prebuilt image;
+//! timings in `tests/gitea/README.md`).
 //!
-//! These tests run in the per-PR gate (the `test` job), against the
-//! instance the provisioning in `tests/gitea/` spins up. They are
-//! skipped unless `GEECTL_GITEA_URL` is set to the instance's base URL
-//! (e.g. `http://127.0.0.1:3001`), so `cargo test` stays green without
-//! an instance. They are fast enough for the gate (see
-//! `tests/gitea/README.md` for the measured timings): a single prebuilt
-//! image, ~20s end to end, where the OBS live job takes minutes.
-//!
-//! The instance is plain HTTP on localhost. That is the single
-//! sanctioned exception to geectl's https-only URL rule, and it is safe
-//! because:
-//! - the instance is loopback-only (the harness rejects any
-//!   non-loopback URL outright — see `gitea_url`),
-//! - the instance is ephemeral (created fresh per run, destroyed after),
-//! - the credentials are ephemeral (a user + token created by
-//!   `provision.sh`, never a real credential), and
-//! - the harness authenticates through geectl's own `EnvGiteaAuth`
-//!   (Bearer token), so the token goes to the same loopback-only
-//!   ephemeral instance and nowhere else.
-//!
-//! The harness talks to the instance through geectl's own `UreqClient`
-//! with `EnvGiteaAuth` — the production auth path, not a hand-rolled
-//! header. That is the point: the auth resolution, the transport guard,
-//! and the status mapping are all exercised against a real server.
-
-// Integration tests drive the binary and the process environment directly,
-// outside the library env seam.
+//! Plain HTTP on localhost is the single sanctioned exception to the https-only
+//! rule: loopback-only (harness rejects non-loopback, see `gitea_url`),
+//! ephemeral instance, ephemeral credentials from `provision.sh`, and the
+//! harness authenticates through `EnvGiteaAuth`, so the token reaches only that
+//! instance. The harness uses geectl's `UreqClient` — the production auth path,
+//! exercising resolution, transport guard and status mapping against a real
+//! server.
+// Integration tests drive the binary and process environment directly, outside
+// the library env seam.
 #![allow(clippy::disallowed_methods)]
 use geectl::auth::{AuthProvider, Credentials, EnvGiteaAuth, resolve_gitea_bearer_for_url};
 use geectl::debug::Debug;

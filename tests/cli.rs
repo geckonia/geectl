@@ -22583,42 +22583,27 @@ fn update_continue_dry_run_plans_nothing_without_a_rebase() {
     );
 }
 
-/// One mode-independent credential rule, proven across
-/// every command group that resolves OBS credentials. Each row is a
-/// mutation (or, for `working-copy`, `local-build`, and `changelog`,
-/// a leaf that resolves credentials before its own failure) run in
-/// dry-run and live, under each credential state, against a dead OBS
-/// URL (and a dead Gitea URL) so a live run that passes resolution
-/// fails on the transport, never on the real server.
+/// One mode-independent credential rule, proven across every command group
+/// resolving OBS credentials. Each row is a mutation (or a leaf resolving
+/// credentials before its own failure) run dry-run and live, under each
+/// credential state, against dead OBS/Gitea URLs so a live run passing
+/// resolution fails on transport, never the real server.
 ///
-/// The `gitea` row resolves no OBS credentials: it proves the Gitea
-/// arm follows the same shape (a dry run fails closed (51) without
-/// a token; a live run fails closed without one) whatever the OBS
-/// state, and the
-/// conflicting-token case is pinned by
-/// `gitea_repo_create_with_conflicting_token_fails_with_config_error`.
-/// `person` is not in the table: it resolves no OBS credentials and
-/// has no dry-run mode (its reads always need the Gitea token); that
-/// rule is pinned by the person/gitea read tests.
+/// The `gitea` row resolves no OBS credentials: it proves the Gitea arm's shape
+/// (dry and live fail closed 51 without a token) whatever the OBS state;
+/// conflicting tokens are pinned by
+/// `gitea_repo_create_with_conflicting_token_fails_with_config_error`. `person`
+/// is absent: no OBS credentials, no dry-run mode; pinned by the person/gitea
+/// read tests.
 ///
-/// The table asserts the resolution outcome, not the operation:
-/// half-configured credentials fail with a `ConfigError` in both
-/// modes (the context names the credential variable, proving the
-/// failure is the resolution, not the operation); conflicting
-/// credentials — a token and a Basic pair set for one scope —
-/// resolve to the token, so they behave like valid
-/// credentials in both modes. Auth precedes the operation in both
-/// modes: a dry run resolves credentials before planning, so with
-/// no credentials it fails closed (51) instead of planning, and
-/// with valid credentials the dry run plans (or reaches the leaf's
-/// own failure) and the live run reaches the operation (which
-/// fails on the dead URL with them) — except the `meta`,
-/// `service` and `branch` rows, whose dry runs read after the
-/// gate: the meta merge reads the current meta (the dead URL
-/// with credentials), the trigger reads the `_service` file
-/// (the dead URL in both states), and branching Factory reads
-/// the recorded devel project before planning. A malformed credential value (a NUL byte in the
-/// password) cannot cross execve, so that state is not covered here.
+/// The table asserts resolution, not the operation: half-configured fails
+/// `ConfigError` in both modes, context naming the variable; conflicting
+/// token-plus-Basic resolves to the token, behaving as valid. Auth precedes the
+/// operation: no credentials fails closed 51 instead of planning; valid
+/// credentials plan dry (or reach the leaf's own failure) and reach the
+/// operation live — except `meta`, `service` and `branch`, whose dry runs read
+/// after the gate (current meta, `_service` file, recorded devel). A malformed
+/// value with a NUL byte cannot cross execve and is not covered here.
 #[test]
 fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]

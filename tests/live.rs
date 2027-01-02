@@ -1,45 +1,19 @@
-//! Live tests against a live OBS instance.
+//! Live tests against a live OBS instance: layer 3 of the testing design
+//! (`docs/architecture.md`), asserting on **server state** to catch drift
+//! fixture tests cannot. They run in the required `live` CI job against the
+//! `tests/live/` provisioning, skipped unless `GEECTL_LIVE_URL` is set.
 //!
-//! These are layer 3 of the testing design (see `docs/architecture.md`):
-//! live tests against a real (temporary) OBS instance, asserting
-//! on **server state** — whatever geectl reads must reflect what the
-//! server actually holds. That is what catches drift as the server changes
-//! underneath us, which the per-PR fixture tests cannot do.
-//!
-//! These tests run in the `live` CI job, which gates PRs: it is a
-//! required status check. They run against the instance the
-//! provisioning in `tests/live/` spins up. They are skipped unless
-//! the `GEECTL_LIVE_URL` environment variable is set to the
-//! instance's base URL (e.g. `http://127.0.0.1:3000`), so `cargo
-//! test` stays green without an instance.
-//!
-//! The instance is plain HTTP on localhost. That is the single sanctioned
-//! exception to geectl's https-only URL rule, and it is safe because:
-//! - the instance is loopback-only (the harness rejects any
-//!   non-loopback URL outright — see `live_url`),
-//! - the instance is ephemeral (created fresh per run, destroyed after),
-//! - the credentials are ephemeral (the OBS development default, never a
-//!   real credential), and
-//! - the public reads (`/about`, a missing project) run with no auth at
-//!   all (`NoAuth`): nothing secret is ever on the wire for them. The
-//!   project-list read and the mutation test send the bootstrap admin
-//!   credentials to the same loopback-only ephemeral instance — the
-//!   server requires auth for the project list (`GET /source` 401s
-//!   without it).
-//!
-//! The harness talks to the instance through geectl's own `UreqClient`
-//! (not `UrlBuilder`, which rightly rejects `http://` bases) — the HTTP
-//! exception is confined to the live test targets (this file,
-//! `tests/live_obs.rs`, `tests/live_cross_instance.rs`,
-//! `tests/e2e_flow.rs`) and the live-gated `cli_gitea` tests.
-//!
-//! The mutation assertion is `live_create_project_shows_up_on_server`:
-//! it creates a project through geectl's own `ObsClient::create_project`
-//! with the bootstrap admin credentials and reads it back from the
-//! server.
-
-// Integration tests drive the binary and the process environment directly,
-// outside the library env seam.
+//! Plain HTTP on localhost is the single sanctioned https-only exception:
+//! loopback-only (harness rejects non-loopback, see `live_url`), ephemeral
+//! instance and credentials (OBS development defaults). Public reads run
+//! unauthenticated (`NoAuth`); the project-list read and mutation test send the
+//! bootstrap admin credentials to the same loopback instance (`GET /source`
+//! 401s without auth). The harness uses `UreqClient`, not `UrlBuilder` which
+//! rejects `http://` bases; the exception is confined to the live targets and
+//! live-gated `cli_gitea` tests. The mutation assertion creates a project via
+//! `ObsClient::create_project` and reads it back from the server.
+// Integration tests drive the binary and process environment directly, outside
+// the library env seam.
 #![allow(clippy::disallowed_methods)]
 use geectl::auth::Credentials;
 use geectl::error::ErrorKind;
