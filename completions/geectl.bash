@@ -4445,7 +4445,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__changelog__subcmd__validate)
-            opts="-h --target-project --target-package --target-git-ref --target-dir --entries --git-ref --submission --expect-cve --expect-bug --format --debug --debug-body --live --instance --help"
+            opts="-h --target-project --target-package --target-git-ref --target-dir --entries --git-ref --submission --expect-cve --expect-bug --allow-history-rewrite --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

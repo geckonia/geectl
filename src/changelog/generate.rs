@@ -23,8 +23,8 @@
 
 use super::version::{VersionKey, is_version_token, normalize_version_token};
 use crate::changelog::changes::{
-    Header, SEPARATOR_LEN, bullet_marker, normalize_changes_content_checked, parse_changes,
-    separator_line, weekday_abbr,
+    Header, SEPARATOR_LEN, bullet_marker, canonical_changes_ending,
+    normalize_changes_content_checked, parse_changes, separator_line, weekday_abbr,
 };
 use crate::changelog::news::NewsSection;
 use crate::changelog::validate::{
@@ -805,21 +805,13 @@ pub fn prepend_entry(old_bytes: &[u8], entry: &str) -> Result<PrependedEntry, St
                 .to_string(),
         );
     }
-    let old_content = report.text;
-    // Preserve the old file's ending: one optional blank line
-    // closing the last entry stays, excess blank lines collapse
-    // to it, a missing final newline is added. A blank-only old
-    // file reads as empty.
-    let old_content = {
-        let trimmed = old_content.trim_end_matches('\n');
-        if trimmed.is_empty() {
-            String::new()
-        } else if old_content.ends_with("\n\n") {
-            format!("{trimmed}\n\n")
-        } else {
-            format!("{trimmed}\n")
-        }
-    };
+    // Preserve the old file's ending in its canonical form:
+    // one optional blank line closing the last entry stays,
+    // excess blank lines collapse to it, a missing final
+    // newline is added. A blank-only old file reads as empty.
+    // The history-preservation check compares against the same
+    // canonical form, so a prepend never rewrites history.
+    let old_content = canonical_changes_ending(&report.text);
     let source_encoding = report.source_encoding;
     let guessed_single_byte = report.guessed_single_byte;
     // A fresh file keeps the entry's closing blank line: it is

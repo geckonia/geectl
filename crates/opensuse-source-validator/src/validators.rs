@@ -303,6 +303,10 @@ impl fmt::Debug for ChangelogInputs<'_> {
             .field("news_section", &self.options.news_section.is_some())
             .field("downgrade_allowed", &self.options.downgrade_allowed)
             .field("downgrade_deferred", &self.options.downgrade_deferred)
+            .field(
+                "history_rewrite_allowed",
+                &self.options.history_rewrite_allowed,
+            )
             .field("expected_cves", &self.expected.cves.map(|set| set.len()))
             .field("expected_bugs", &self.expected.bugs.map(|set| set.len()))
             .finish()
@@ -321,7 +325,8 @@ impl fmt::Debug for ChangelogInputs<'_> {
 /// build submits nothing, so the submission-delta rules — the
 /// ones that judge what the delta over the base carries, never
 /// the tree itself (`submission-carries-entry`,
-/// `patches-mentioned-in-changelog`, `version-downgrade`) — do
+/// `patches-mentioned-in-changelog`, `version-downgrade`, and
+/// the changes-file-format history-preservation check) — do
 /// not run for it and report skipped instead: building a
 /// checkout identical to the server, or a changed tree before
 /// its `.changes` entry is written, is not a submission. The
@@ -1081,6 +1086,12 @@ impl ChangelogValidator {
         // before the deferral, so it decides the reason.
         let downgrade_deferred = base_files.is_some();
         let downgrade_allowed = purpose == ValidationPurpose::LocalBuild;
+        // History preservation judges the delta over the base,
+        // like the downgrade: a local build files nothing, so a
+        // rewritten history is allowed there and reports skipped
+        // with a reason; a submission refuses it unless the
+        // caller recorded the rewrite as deliberate.
+        let history_rewrite_allowed = purpose == ValidationPurpose::LocalBuild;
         let default_expected = ExpectedRefs::default();
         let (options, expected) = match ctx.changelog {
             Some(inputs) => {
@@ -1098,6 +1109,8 @@ impl ChangelogValidator {
                     now: inputs.options.now.or_else(|| Some(system_now())),
                     downgrade_allowed: inputs.options.downgrade_allowed || downgrade_allowed,
                     downgrade_deferred: inputs.options.downgrade_deferred || downgrade_deferred,
+                    history_rewrite_allowed: inputs.options.history_rewrite_allowed
+                        || history_rewrite_allowed,
                     tarball_present: inputs.options.tarball_present,
                     news_lookup_failed: inputs.options.news_lookup_failed,
                 };
@@ -1109,6 +1122,7 @@ impl ChangelogValidator {
                     now: Some(system_now()),
                     downgrade_allowed,
                     downgrade_deferred,
+                    history_rewrite_allowed,
                     ..ValidateOptions::default()
                 },
                 &default_expected,

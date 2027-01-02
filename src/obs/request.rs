@@ -11782,7 +11782,7 @@ mod tests {
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
                 "skipped: entry-sequence: target has no .changes file named python-foo.changes — the newest-entry-vs-target check did not run".to_string(),
-                "skipped: changes-file-format: target has no .changes file named python-foo.changes — the older-entries-unchanged check did not run".to_string(),
+                "skipped: changes-file-format: target has no .changes file named python-foo.changes — the history-preservation check did not run".to_string(),
                 "skipped: spec-change-coverage: no .changes file with a spec in both snapshots — no spec diff to cover".to_string(),
                 "skipped: entry-claims-match-diff: no .changes file with a spec in both snapshots — no diff to check claims against".to_string(),
                 "skipped: upstream-releases: no .changes file with a readable Version in both snapshots — no range to check".to_string(),

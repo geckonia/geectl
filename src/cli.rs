@@ -452,8 +452,9 @@ pub enum ConfigCommand {
 /// The clap `Command` for the shipped binary, shared with the `geectl-gen`
 /// generator: the derive tree plus leaf-scoped flags parsed apart from the
 /// variants, so the variants keep their exact shape: `--reviewer-group`
-/// on `request search`, and `--expect-cve` / `--expect-bug` on `changelog
-/// validate`. Each rides the parse layer instead: [`try_parse_cli`] reads
+/// on `request search`, and `--expect-cve` / `--expect-bug` /
+/// `--allow-history-rewrite` on `changelog validate`. Each rides the
+/// parse layer instead: [`try_parse_cli`] reads
 /// them back out of the matches for dispatch. The expect flags are leaf-scoped
 /// (not group globals) so the generator's leaf man page for `changelog
 /// validate` lists them: clap propagates globals only at parse/help time.
@@ -495,6 +496,12 @@ pub fn cli_command() -> clap::Command {
                         .action(ArgAction::Append)
                         .value_name("EXPECT_BUG"),
                 )
+                .arg(
+                    Arg::new("allow-history-rewrite")
+                        .long("allow-history-rewrite")
+                        .help("Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte-identical up to the whole-file normalization, closing blank line included, and a difference is a changes-file-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail")
+                        .action(ArgAction::SetTrue),
+                )
         });
         restore_subcommand_order(changelog, &changelog_order)
     });
@@ -521,7 +528,8 @@ fn restore_subcommand_order(mut cmd: clap::Command, order: &[String]) -> clap::C
 
 /// Flags parsed apart from the derive tree, returned alongside the
 /// parsed [`Cli`] for dispatch: `--reviewer-group` for `request search`
-/// and `--expect-cve` / `--expect-bug` for `changelog validate`. Each
+/// and `--expect-cve` / `--expect-bug` / `--allow-history-rewrite`
+/// for `changelog validate`. Each
 /// lives in the tree, not on the command variant, so the variant
 /// keeps its exact shape. Each list is empty unless its leaf carries
 /// the flag.
@@ -533,12 +541,16 @@ pub struct ParsedFlags {
     pub expect_cve: Vec<String>,
     /// Bug references the new entries must mention, for `changelog validate`.
     pub expect_bug: Vec<String>,
+    /// A deliberate changelog-history rewrite is allowed, for
+    /// `changelog validate`.
+    pub allow_history_rewrite: bool,
 }
 
 /// Parse the CLI the way the shipped binary does: the shared
 /// command tree ([`cli_command`]) plus the separately-parsed leaf
 /// flags — the `--reviewer-group` filter for `request search` and
-/// `--expect-cve` / `--expect-bug` for `changelog validate`. The
+/// `--expect-cve` / `--expect-bug` / `--allow-history-rewrite` for
+/// `changelog validate`. The
 /// flags live in the tree, not on the command variants, so
 /// they are returned apart from the parsed [`Cli`] for dispatch;
 /// each is empty unless its leaf carries the flag.
@@ -563,7 +575,7 @@ where
         .and_then(|search| search.get_many::<String>("reviewer-group"))
         .map(|groups| groups.cloned().collect())
         .unwrap_or_default();
-    let (expect_cve, expect_bug) = matches
+    let (expect_cve, expect_bug, allow_history_rewrite) = matches
         .subcommand_matches("changelog")
         .and_then(|changelog| changelog.subcommand_matches("validate"))
         .map(|validate| {
@@ -576,6 +588,7 @@ where
                     .get_many::<String>("expect-bug")
                     .map(|ids| ids.cloned().collect())
                     .unwrap_or_default(),
+                validate.get_flag("allow-history-rewrite"),
             )
         })
         .unwrap_or_default();
@@ -585,6 +598,7 @@ where
             reviewer_group,
             expect_cve,
             expect_bug,
+            allow_history_rewrite,
         },
     ))
 }

@@ -51,7 +51,7 @@ pub enum ChangelogCommand {
     /// Validate the `.changes` entries in a package directory
     /// against the eighteen rules. Local-only by default; with
     /// `--target-project`/`--target-package` the target-relative
-    /// rules (submission-carries-entry, patches-mentioned-in-changelog, entry-sequence newest-vs-target, changes-file-format older entries, upstream-releases
+    /// rules (submission-carries-entry, patches-mentioned-in-changelog, entry-sequence newest-vs-target, changes-file-format history preservation, upstream-releases
     /// release coverage) run against the target's current files.
     /// `--target-git-ref` compares against a git ref instead, and
     /// `--target-dir` against a directory holding the target's
@@ -69,7 +69,12 @@ pub enum ChangelogCommand {
     /// changes are covered by the new entries (target only); entry-claims-match-diff
     /// checks the new entries' claims against the diff (target
     /// only). future-entry-date refuses an entry dated after the
-    /// current time. Exits non-zero naming the failing rule.
+    /// current time. Previous entries survive byte-identical up to
+    /// the whole-file normalization, closing blank line included;
+    /// `--allow-history-rewrite` records a deliberate rewrite (a
+    /// typo fix, an added bug reference, a header the source
+    /// validator itself rejects, a pruned tail) and skips that
+    /// finding with a reason. Exits non-zero naming the failing rule.
     Validate {
         /// The package directory (default: the current directory).
         #[arg(default_value = ".")]
@@ -214,7 +219,9 @@ pub enum ChangelogCommand {
 }
 
 /// Run a `changelog` subcommand, requiring the new entries to mention
-/// the expected CVE ids / bug references on `validate`.
+/// the expected CVE ids / bug references on `validate`, and allowing
+/// a deliberate changelog-history rewrite there when
+/// `allow_history_rewrite` records the decision.
 pub fn run_changelog(
     command: ChangelogCommand,
     debug: &Debug,
@@ -222,6 +229,7 @@ pub fn run_changelog(
     instance: Option<&str>,
     expect_cve: Vec<String>,
     expect_bug: Vec<String>,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     // `changelog` performs no OBS mutation. `--write` is the
     // explicit local-write flag for `generate`; `--live` counts as
@@ -251,6 +259,7 @@ pub fn run_changelog(
             submission,
             expect_cve,
             expect_bug,
+            allow_history_rewrite,
             debug,
             instance,
         ),
@@ -1063,6 +1072,7 @@ fn run_validate(
     submission: bool,
     expect_cve: Vec<String>,
     expect_bug: Vec<String>,
+    allow_history_rewrite: bool,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<CommandOutput, GeectlError> {
@@ -1149,6 +1159,7 @@ fn run_validate(
         releases,
         expected_author: expected_author.as_deref(),
         now: Some(crate::changelog::validate::system_now()),
+        history_rewrite_allowed: allow_history_rewrite,
         ..Default::default()
     };
     let expected = ExpectedRefs {
@@ -1976,6 +1987,7 @@ mod tests {
             None,
             Vec::new(),
             Vec::new(),
+            false,
         )
         .expect("validate with no expected ids validates a clean package");
         assert_eq!(payload["verdict"], "pass");
@@ -2637,6 +2649,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
+            false,
             &debug,
             None,
         )
@@ -3627,6 +3640,7 @@ mod tests {
             true,
             Vec::new(),
             Vec::new(),
+            false,
             &debug,
             None,
         )
@@ -4525,6 +4539,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
+            false,
             &debug,
             None,
         )
@@ -4550,6 +4565,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
+            false,
             &debug,
             None,
         )
@@ -4593,6 +4609,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
+            false,
             &debug,
             None,
         )
@@ -4617,6 +4634,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
+            false,
             &debug,
             None,
         )
@@ -4644,6 +4662,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
+            false,
             &debug,
             None,
         )

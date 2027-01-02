@@ -47,6 +47,7 @@ fn run(
         reviewer_group,
         expect_cve,
         expect_bug,
+        allow_history_rewrite,
     } = flags;
     let instance = cli.instance.as_deref();
     let output = match cli.command {
@@ -128,7 +129,13 @@ fn run(
             crate::cli_meta::run_meta(command, debug, cli.live, instance)?
         }
         Some(Command::Changelog { command }) => crate::cli_changelog::run_changelog(
-            command, debug, cli.live, instance, expect_cve, expect_bug,
+            command,
+            debug,
+            cli.live,
+            instance,
+            expect_cve,
+            expect_bug,
+            allow_history_rewrite,
         )?,
         Some(Command::Checkout {
             project,
@@ -1808,6 +1815,7 @@ mod tests {
         .expect("repeated expect flags on the validate leaf parse");
         assert_eq!(flags.expect_cve, vec!["CVE-2026-12345", "CVE-2026-67890"]);
         assert_eq!(flags.expect_bug, vec!["boo#1234567"]);
+        assert!(!flags.allow_history_rewrite);
         match cli.command {
             Some(Command::Changelog { command }) => match command {
                 crate::cli_changelog::ChangelogCommand::Validate { .. } => {}
@@ -1815,6 +1823,30 @@ mod tests {
             },
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn allow_history_rewrite_on_the_changelog_validate_leaf_parses() {
+        // The override rides the validate leaf apart from the
+        // `Validate` variant, like the expect flags, and is a
+        // parse error on any other leaf.
+        let (_cli, flags) = crate::cli::try_parse_cli([
+            "geectl",
+            "changelog",
+            "validate",
+            "--allow-history-rewrite",
+        ])
+        .expect("the override flag on the validate leaf parses");
+        assert!(flags.allow_history_rewrite);
+        assert!(
+            crate::cli::try_parse_cli([
+                "geectl",
+                "changelog",
+                "generate",
+                "--allow-history-rewrite",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

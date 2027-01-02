@@ -108,14 +108,25 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   space-padded, `Jul  9` not `Jul 09`; no request numbers, staging
   orders, review status, or branch/scratch project names), the file ends
   with a newline and at most one blank line closing the last entry
-  (that blank line is optional at EOF — inherited either way, never
-  trimmed into an unrelated deletion hunk), a newest entry carries
+  (that blank line is optional at EOF in a fresh file, and inherited
+  exactly as the target carries it — never trimmed into an unrelated
+  deletion hunk, never added as one either), a newest entry carries
   at most ~20
   non-blank body lines, and the submission carries at most N new
-  entries vs the target; older
-  entries match the target's up to the whole-file normalization
-  `generate --write` applies (sanctioned exceptions are named in
-  the message for the human to judge). They are matched from the end of the file, so a removed old entry is reported as removed rather than compared against a new one. The lint also checks shape and
+  entries vs the target; history is preserved — the target's text
+  survives as the exact suffix of the local text, up to the
+  whole-file normalization `generate --write` applies and the
+  canonical ending a prepend writes (excess blank lines collapse to
+  the one closing blank, a missing final newline is added). An
+  edited, re-headed, reordered or removed older entry, a dropped
+  preamble, and a dropped or added closing blank line are all the
+  one finding. A deliberate rewrite — a typo fix, an added bug
+  reference, a header the source validator itself rejects, a pruned
+  tail — passes only as a recorded decision:
+  `changelog validate --allow-history-rewrite`, or
+  `history_rewrite_allowed` in the validator options, skips the
+  finding with a reason instead of refusing. A local build allows
+  it the same way, like a downgrade: it files nothing. The lint also checks shape and
   content, not just format: a version update's detail bullets nest as
   `* ` sub-bullets under the update line (a flat detail bullet after
   the update line and before its first sub-bullet is a finding; once
@@ -276,4 +287,4 @@ an error value.
 
 ## Scope
 
-This layer validates and generates `.changes` entries; filing, OBS mutation, and commit wiring live in their own layers. all rules except entry-needs-detail are exact; entry-needs-detail is a deterministic heuristic — the NEWS section only changes its message, never whether it fires. Old entries change through the whole-file normalization: `--write` normalizes the whole file (trailing whitespace, CRLF→LF, legacy encodings to UTF-8, BOM stripped) and changes-file-format compares older entries after that normalization, so a difference normalization alone explains counts as no finding.
+This layer validates and generates `.changes` entries; filing, OBS mutation, and commit wiring live in their own layers. all rules except entry-needs-detail are exact; entry-needs-detail is a deterministic heuristic — the NEWS section only changes its message, never whether it fires. Old entries change through the whole-file normalization: `--write` normalizes the whole file (trailing whitespace, CRLF→LF, legacy encodings to UTF-8, BOM stripped) and changes-file-format compares the inherited history after that normalization, so a difference normalization alone explains counts as no finding; anything beyond it is a history rewrite and needs the recorded override.

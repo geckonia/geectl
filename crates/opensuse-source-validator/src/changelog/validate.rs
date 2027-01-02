@@ -26,7 +26,8 @@ use super::files::needs_no_source_line;
 use super::version::{VersionKey, is_version_token, normalize_version_token, same_version};
 use crate::changelog::changes::{
     ARCHIVE_SUFFIXES, Entry, ParsedChanges, SEPARATOR_LEN, added_parsed_spans, bullet_marker,
-    normalize_changes_content, parse_borrowed, same_entry, trim_trailing_ascii_whitespace,
+    canonical_changes_ending, normalize_changes_content, parse_borrowed,
+    trim_trailing_ascii_whitespace,
 };
 use crate::changelog::spec::{SpecInfo, parse_spec, source_value_matches};
 use crate::changelog::upstream::{Release, UpstreamReleases};
@@ -918,6 +919,16 @@ pub struct ValidateOptions<'a> {
     /// refusing OLDER unless the caller defers it; the registry
     /// defers whenever a base exists.
     pub downgrade_deferred: bool,
+    /// A deliberate history rewrite is allowed by a recorded
+    /// caller decision (a typo fix, an added bug reference, a
+    /// header the source validator itself rejects, a pruned
+    /// tail): the changes-file-format history-preservation
+    /// finding is skipped with a reason instead of refusing.
+    /// Default false — previous entries survive byte-identical
+    /// up to the whole-file normalization and the canonical
+    /// ending, closing blank line included, unless the caller
+    /// records the rewrite as deliberate.
+    pub history_rewrite_allowed: bool,
     /// Ignored: the entry-needs-detail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
     #[deprecated = "ignored; the entry-needs-detail rule reads `news_section` only"]
@@ -939,6 +950,7 @@ impl Default for ValidateOptions<'_> {
             now: None,
             downgrade_allowed: false,
             downgrade_deferred: false,
+            history_rewrite_allowed: false,
             tarball_present: false,
             news_lookup_failed: false,
         }
@@ -1435,7 +1447,7 @@ pub fn validate_prepared(
                 ),
                 (
                     Rule::ChangesFileFormat,
-                    "no base given — the older-entries-unchanged check did not run",
+                    "no base given — the history-preservation check did not run",
                 ),
                 (
                     Rule::UpstreamReleases,
@@ -1463,6 +1475,7 @@ pub fn validate_prepared(
                 target_snapshot,
                 target_parsed,
                 entries,
+                options.history_rewrite_allowed,
                 &mut report,
             );
             check_spec_change_coverage(local, &parsed, target_snapshot, target_parsed, &mut report);
@@ -2634,6 +2647,7 @@ fn check_target_rules(
     target: &PackageSnapshot,
     target_parsed: &Parsed,
     entries: usize,
+    history_rewrite_allowed: bool,
     report: &mut ValidationReport,
 ) {
     // submission-carries-entry: at least one `.changes` file differs from the target
@@ -2685,7 +2699,7 @@ fn check_target_rules(
             ),
             (
                 Rule::ChangesFileFormat,
-                "target exists but has no .changes files — the older-entries-unchanged check did not run",
+                "target exists but has no .changes files — the history-preservation check did not run",
             ),
         ] {
             report.skipped.push(Skipped {
@@ -2841,22 +2855,30 @@ fn check_target_rules(
         }
     }
 
-    // changes-file-format: the number of new entries, and the older entries
-    // identical to the target's up to the whole-file normalization
-    // `generate --write` applies. Sanctioned exceptions (a typo
-    // fix, an added bug reference, a header the validator itself
-    // rejects) are for the human to judge — the finding names them.
+    // changes-file-format: the number of new entries, and history
+    // preservation — the target's `.changes` text survives as the
+    // exact suffix of the local text, up to the whole-file
+    // normalization both snapshots already carry and the canonical
+    // ending a prepend writes. That one comparison covers every
+    // history rewrite the entry-by-entry match forgave or never
+    // saw: an edited, re-headed, reordered or removed older entry,
+    // a dropped preamble, and a dropped or added closing blank
+    // line at EOF. A deliberate rewrite (a typo fix, an added bug
+    // reference, a header the source validator itself rejects, a
+    // pruned tail) is the caller's recorded decision: with
+    // `history_rewrite_allowed` the finding is skipped with a
+    // reason instead of refusing.
     for (name, file) in &parsed.changes {
         let Some(target_file) = target_parsed.changes_for(name) else {
             // No target pair for this file: the check cannot run
             // for it — record the skip, like the entry-sequence
             // loop above (the empty-target case is covered by the
-            // rule-level skip).
+            // rule-level skip above).
             if !target_parsed.changes.is_empty() {
                 report.skipped.push(Skipped {
                     rule: Rule::ChangesFileFormat,
                     reason: format!(
-                        "target has no .changes file named {name} — the older-entries-unchanged check did not run"
+                        "target has no .changes file named {name} — the history-preservation check did not run"
                     ),
                 });
             }
@@ -2864,20 +2886,8 @@ fn check_target_rules(
         };
         let local_count = file.entries.len();
         let target_count = target_file.entries.len();
-        if local_count < target_count {
-            report.findings.push(Finding {
-                rule: Rule::ChangesFileFormat,
-                file: name.clone(),
-                line: 0,
-                upper_line: None,
-                message: format!(
-                    "entries removed vs the target ({local_count} local, {target_count} target) — never alter or delete a previous entry"
-                ),
-            });
-            continue;
-        }
-        let new_entries = local_count - target_count;
-        if new_entries > entries {
+        if local_count > target_count && local_count - target_count > entries {
+            let new_entries = local_count - target_count;
             report.findings.push(Finding {
                 rule: Rule::ChangesFileFormat,
                 file: name.clone(),
@@ -2888,101 +2898,56 @@ fn check_target_rules(
                 ),
             });
         }
-        // Suffix alignment, like `added_parsed_spans`: the
-        // surviving old entries are the trailing pairs that match
-        // after the whole-file normalization — never a positional
-        // slice. The old `skip(new_entries)` compared a new entry
-        // against a removed old one whenever a submission also
-        // removed a target entry (target [old], local [new1, new2]
-        // compared new2 against old) and spuriously flagged it as
-        // differing.
-        let mut matched = 0;
-        while matched < local_count && matched < target_count {
-            let local_entry = &file.entries[local_count - 1 - matched];
-            let target_entry = &target_file.entries[target_count - 1 - matched];
-            if !same_entry(file, local_entry, target_file, target_entry, matched == 0) {
-                break;
-            }
-            matched += 1;
+        // The target text, matched by stem case-insensitively
+        // like the parse pair above: an exact-name lookup would
+        // miss a case-only rename and judge no history at all.
+        let target_text = target
+            .changes_names()
+            .into_iter()
+            .find(|candidate| {
+                stem(candidate, ".changes").eq_ignore_ascii_case(stem(name, ".changes"))
+            })
+            .and_then(|candidate| target.files.get(candidate));
+        let (Some(local_text), Some(target_text)) = (local.files.get(name), target_text) else {
+            continue;
+        };
+        // An unchanged file preserves its history trivially,
+        // whatever its ending; a changed file must carry the
+        // target text as its exact suffix in canonical-ending
+        // form, so only the entries the submission adds sit
+        // above the history it inherited. Snapshots loaded from
+        // disk or pairs already carry normalized text; an
+        // API-built snapshot may not, so a suffix miss rechecks
+        // after the whole-file normalization both sides — a
+        // difference normalization alone explains is no rewrite.
+        let preserved = local_text == target_text
+            || local_text.ends_with(&canonical_changes_ending(target_text))
+            || {
+                let local_normalized = normalize_changes_content(local_text.as_bytes());
+                let target_normalized = normalize_changes_content(target_text.as_bytes());
+                local_normalized == target_normalized
+                    || local_normalized.ends_with(&canonical_changes_ending(&target_normalized))
+            };
+        if preserved {
+            continue;
         }
-        // Every target entry above the matched suffix has no
-        // surviving twin: it was edited, re-headed, or removed.
-        // Match it against the local entries above the suffix —
-        // by header first, then by body — and report the first
-        // problem, one finding per file like before. A removed
-        // entry is reported as removed, not as differing: the
-        // removal is the finding, and no new entry is ever
-        // compared against it.
-        let local_prefix = &file.entries[..local_count - matched];
-        let target_prefix = &target_file.entries[..target_count - matched];
-        for (target_idx, target_entry) in target_prefix.iter().enumerate() {
-            let twin_idx = target_entry.header.as_ref().and_then(|header| {
-                local_prefix
-                    .iter()
-                    .position(|local_entry| local_entry.header.as_ref() == Some(header))
-            });
-            if let Some(twin_idx) = twin_idx {
-                let twin = &local_prefix[twin_idx];
-                let last = twin_idx + 1 == local_count && target_idx + 1 == target_count;
-                if !same_entry(file, twin, target_file, target_entry, last) {
-                    report.findings.push(Finding {
-                        rule: Rule::ChangesFileFormat,
-                        file: name.clone(),
-                        line: twin.separator_line,
-                        upper_line: None,
-                        message: "an older entry differs from the target beyond the whole-file normalization — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
-                            .to_string(),
-                    });
-                    break;
-                }
-                // The header twin matches, so this target entry
-                // survives unchanged — check the next one.
-                continue;
-            }
-            if let Some(twin) = local_prefix
-                .iter()
-                .find(|local_entry| same_body(local_entry, target_entry))
-            {
-                report.findings.push(Finding {
-                    rule: Rule::ChangesFileFormat,
-                    file: name.clone(),
-                    line: twin.separator_line,
-                    upper_line: None,
-                    message: "an older entry differs from the target beyond the whole-file normalization — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
-                        .to_string(),
-                });
-                break;
-            }
-            // No header twin and no exact body twin — but a near
-            // body twin means the entry survives edited (re-headed
-            // with a body edit, e.g. a typo fix), not removed: it
-            // reports as differing, like the twin branches above.
-            // A genuinely removed entry has no near twin either and
-            // still reports as removed below.
-            if let Some(twin) = local_prefix
-                .iter()
-                .find(|local_entry| near_same_body(local_entry, target_entry))
-            {
-                report.findings.push(Finding {
-                    rule: Rule::ChangesFileFormat,
-                    file: name.clone(),
-                    line: twin.separator_line,
-                    upper_line: None,
-                    message: "an older entry differs from the target beyond the whole-file normalization — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
-                        .to_string(),
-                });
-                break;
-            }
-            report.findings.push(Finding {
+        if history_rewrite_allowed {
+            report.skipped.push(Skipped {
                 rule: Rule::ChangesFileFormat,
-                file: name.clone(),
-                line: 0,
-                upper_line: None,
-                message: "an older entry was removed vs the target — never alter or delete a previous entry"
-                    .to_string(),
+                reason: format!(
+                    "{name} rewrites changelog history vs the target, but a history rewrite is allowed for this run"
+                ),
             });
-            break;
+            continue;
         }
+        report.findings.push(Finding {
+            rule: Rule::ChangesFileFormat,
+            file: name.clone(),
+            line: 0,
+            upper_line: None,
+            message: "changelog history is not preserved vs the target — an older entry differs or was removed, or the preamble or closing blank line changed, beyond the whole-file normalization; never alter previous entries (a deliberate rewrite — a typo fix, an added bug reference, a header the source validator itself rejects — passes with --allow-history-rewrite)"
+                .to_string(),
+        });
     }
 }
 
@@ -6744,6 +6709,7 @@ mod tests {
                 now: None,
                 downgrade_allowed: false,
                 downgrade_deferred: false,
+                history_rewrite_allowed: false,
                 tarball_present: true,
                 news_lookup_failed: true,
             },
@@ -9636,12 +9602,12 @@ mod tests {
     }
 
     #[test]
-    fn target_rules_old_entries_do_not_compare_a_new_entry_against_a_removed_old_entry() {
+    fn target_rules_replacing_the_only_old_entry_rewrites_history() {
         // The target holds a single entry and
-        // the submission replaces it with two new entries. The
-        // removed entry is reported as removed — never by
-        // comparing a new entry against it, which spuriously
-        // flagged the second new entry as differing.
+        // the submission replaces it with two new entries: the
+        // inherited history is gone, reported as the one history
+        // finding — never by comparing a new entry against the
+        // removed one.
         let sep = "-".repeat(67);
         let target_changes = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n"
@@ -9660,26 +9626,18 @@ mod tests {
             },
         );
         assert!(
-            !report
-                .findings
-                .iter()
-                .any(|f| f.rule == Rule::ChangesFileFormat
-                    && f.message.contains("older entry differs")),
-            "findings: {:?}",
-            report.findings
-        );
-        assert!(
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("was removed")),
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved")),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn target_rules_reheaded_and_typo_fixed_old_entry_reports_differs_not_removed() {
+    fn target_rules_reheaded_and_typo_fixed_old_entry_rewrites_history() {
         // OCR nit 1 on merged #1256 (head ecd576b): a re-headed old
         // entry whose body also differs - a typo fix - has no
         // header twin and no exact body twin, so the loop fell
@@ -9703,15 +9661,7 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule == Rule::ChangesFileFormat
-                    && f.message.contains("older entry differs")),
-            "findings: {:?}",
-            report.findings
-        );
-        assert!(
-            !report
-                .findings
-                .iter()
-                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("was removed")),
+                    && f.message.contains("history is not preserved")),
             "findings: {:?}",
             report.findings
         );
@@ -9808,12 +9758,13 @@ mod tests {
     }
 
     #[test]
-    fn target_rules_old_entries_match_when_only_the_trailing_blank_line_is_trimmed() {
+    fn target_rules_dropping_the_trailing_blank_line_rewrites_history() {
         // The target's .changes ends in a blank line and the local
-        // file does not (the EOF blank line is optional either
-        // way). The difference is not an altered entry:
-        // changes-file-format stays silent over the older entries,
-        // and the file-ending check passes on both forms.
+        // file does not: the inherited closing blank line was
+        // dropped, an unrelated deletion hunk at the file tail.
+        // History preservation refuses it; the file-ending check
+        // alone passes on both forms, and a recorded deliberate
+        // rewrite passes with the finding skipped, not silent.
         let target = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -9829,12 +9780,38 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report.findings.iter().any(
-            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
-        ));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved"))
+        );
         assert!(!report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
         ));
+        let report = validate(
+            &local,
+            Some(&target),
+            &ValidateOptions {
+                history_rewrite_allowed: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved"))
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::ChangesFileFormat
+                    && s.reason.contains("history rewrite is allowed"))
+        );
     }
 
     #[test]
@@ -9871,6 +9848,100 @@ mod tests {
     }
 
     #[test]
+    fn target_rules_history_covers_preamble_reorder_and_canonical_ending() {
+        // The suffix comparison sees what the entry match could
+        // not: a dropped preamble and reordered older entries
+        // rewrite history, while the canonical ending a prepend
+        // writes — excess blank lines collapsed to one, a missing
+        // final newline added — preserves it.
+        let sep = "-".repeat(67);
+        let newest = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n"
+        );
+        let history = changes_file("- Update to 1.0", "- Initial package");
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &format!("preamble\n{history}")),
+        ]);
+        let dropped_preamble = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &format!("{newest}{history}")),
+        ]);
+        let report = validate(
+            &dropped_preamble,
+            Some(&target),
+            &ValidateOptions::default(),
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved")),
+            "findings: {:?}",
+            report.findings
+        );
+
+        // Reordered older entries: every entry survives, the
+        // history does not.
+        let entry_a = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n\n"
+        );
+        let entry_b = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &format!("{entry_a}{entry_b}")),
+        ]);
+        let reordered = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &format!("{newest}{entry_b}{entry_a}")),
+        ]);
+        let report = validate(
+            &reordered,
+            Some(&target),
+            &ValidateOptions {
+                entries: 3,
+                ..Default::default()
+            },
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved")),
+            "findings: {:?}",
+            report.findings
+        );
+
+        // Canonical endings preserve: excess trailing blanks
+        // collapse to the one closing blank, and a missing final
+        // newline is added — exactly what a prepend writes.
+        for (target_text, local_text) in [
+            (format!("{history}\n\n"), format!("{newest}{history}\n")),
+            (
+                history.trim_end_matches('\n').to_string(),
+                format!("{newest}{history}"),
+            ),
+        ] {
+            let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_text)]);
+            let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_text)]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat
+                        && f.message.contains("history is not preserved")),
+                "findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
     fn target_rules_old_entries_still_differ_when_the_last_entry_is_edited() {
         // Trimming the blank line forgives only the blank line: an
         // edited bullet in the last entry still flags, even on a
@@ -9897,11 +9968,11 @@ mod tests {
     }
 
     #[test]
-    fn target_rules_old_entries_match_when_the_target_ends_in_a_whitespace_only_line() {
-        // A trailing whitespace-only line is a blank line once the
-        // whole-file normalization trims each line, so it forgives
-        // like a trailing blank line: changes-file-format stays silent over the
-        // older entries, and the local file ends clean.
+    fn target_rules_dropping_a_whitespace_only_tail_rewrites_history() {
+        // A trailing whitespace-only line is the closing blank
+        // line once the whole-file normalization trims each line,
+        // so dropping it rewrites history like dropping a blank
+        // line; the local file ending alone is clean.
         let target = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -9920,20 +9991,24 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report.findings.iter().any(
-            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
-        ));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved"))
+        );
         assert!(!report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
         ));
     }
 
     #[test]
-    fn target_rules_old_entries_match_when_the_local_ends_in_a_whitespace_only_line() {
+    fn target_rules_adding_a_whitespace_only_tail_rewrites_history() {
         // Symmetric: the local file's trailing whitespace-only line
-        // is the same single blank line after normalization, so the
-        // older entries match and the file-ending check accepts it
-        // as the optional closing blank line.
+        // is a closing blank line the target does not carry, added
+        // at the file tail; history preservation refuses it even
+        // though the file-ending check accepts the form.
         let target = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -9952,9 +10027,13 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report.findings.iter().any(
-            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
-        ));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved"))
+        );
         assert!(!report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
         ));
@@ -13243,10 +13322,13 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("entries removed")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved"))
+        );
     }
 
     #[test]
@@ -14762,7 +14844,7 @@ mod tests {
         assert_eq!(heading_version("- Update to 1.2 and more"), None);
         // A dash with no space before it is no terminator.
         assert_eq!(heading_version("- Update to 1.2- foo"), None);
-        assert_eq!(heading_version("- Update to 1.2\u{2014} foo"), None);
+        assert_eq!(heading_version("- Update to 1.2— foo"), None);
         assert_eq!(heading_version("  4.0.7 (released ...)"), None);
         assert_eq!(
             lead_version("  4.0.7 (released ...)"),
@@ -14901,11 +14983,11 @@ mod tests {
     }
 
     #[test]
-    fn submission_keeps_entries_removed_for_a_removal_only_file() {
+    fn submission_keeps_history_finding_for_a_removal_only_file() {
         // Deleting the newest entry adds nothing — the suffix
         // match yields no added spans — but the file differs from
         // the target, so it is still part of the submission: the
-        // changes-file-format entries-removed finding survives, while the
+        // changes-file-format history finding survives, while the
         // newest-vs-target entry-sequence does not (that entry is old, and its
         // header parses).
         let sep = "-".repeat(67);
@@ -14927,7 +15009,8 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("entries removed")),
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved")),
             "findings: {:?}",
             report.findings
         );
@@ -14936,7 +15019,8 @@ mod tests {
             scoped
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("entries removed")),
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved")),
             "findings: {:?}",
             scoped.findings
         );

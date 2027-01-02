@@ -21695,7 +21695,7 @@ mod tests {
                                 "[dry-run] skipped: submission-carries-entry: no base given — nothing to compare against".to_string(),
                 "[dry-run] skipped: patches-mentioned-in-changelog: no base given — nothing to compare against".to_string(),
                 "[dry-run] skipped: entry-sequence: no base given — the newest-entry-vs-base check did not run".to_string(),
-                "[dry-run] skipped: changes-file-format: no base given — the older-entries-unchanged check did not run".to_string(),
+                "[dry-run] skipped: changes-file-format: no base given — the history-preservation check did not run".to_string(),
                 "[dry-run] skipped: upstream-releases: no base given — nothing to compare against".to_string(),
                 "[dry-run] skipped: spec-change-coverage: no base given — nothing to compare against".to_string(),
                 "[dry-run] skipped: entry-claims-match-diff: no base given — nothing to compare against".to_string(),

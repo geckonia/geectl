@@ -36,9 +36,9 @@ pub mod changes {
         ARCHIVE_SUFFIXES, added_entry_spans, bullet_marker,
     };
     pub use opensuse_source_validator::changelog::changes::{
-        ChangesFile, Entry, Header, NormalizeReport, SEPARATOR_LEN, is_separator,
-        normalize_changes_content, normalize_changes_content_checked, parse_changes, parse_header,
-        separator_line, weekday_abbr,
+        ChangesFile, Entry, Header, NormalizeReport, SEPARATOR_LEN, canonical_changes_ending,
+        is_separator, normalize_changes_content, normalize_changes_content_checked, parse_changes,
+        parse_header, separator_line, weekday_abbr,
     };
 }
 /// The file-classification helpers live in
