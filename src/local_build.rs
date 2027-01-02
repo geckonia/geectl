@@ -1,57 +1,35 @@
 //! The local-build vertical: one podman build for quick debug.
 //!
-//! The skill needs a local build, and OBS supports too many build
-//! backends to mirror, so geectl grows exactly one: podman, native
-//! arch, for quick debug. The engine is the openSUSE `build` script,
-//! reused exactly as the existing tool uses it — geectl prepares the
-//! inputs (buildinfo, buildconfig, the resolved dep list, the rpmlist)
-//! and reads the result, it does not reimplement container mechanics,
-//! dependency installation, or RPM creation.
+//! OBS has too many backends to mirror, so geectl grows exactly one: podman,
+//! native arch. The engine is the openSUSE `build` script reused as-is; geectl
+//! prepares inputs (buildinfo, buildconfig, dep list, rpmlist) and reads the
+//! result, never reimplementing container mechanics, dependency installation or
+//! RPM creation. Service runs, tarball fetching and spec-cleaner runs happen
+//! inside the one container before anything goes to the server, which stays the
+//! source of truth for service results. The engine also runs in the container
+//! (Tumbleweed image, `build` and `git` installed there, as container root for
+//! mounts/chroot): the host needs only podman.
 //!
-//! The vertical owns service runs, tarball fetching, and spec-cleaner
-//! runs: all three happen inside the one podman container, before
-//! anything goes to the server. The server stays the source of truth
-//! for service results; local is for iterating fast.
+//! Layout (one cache dir, `$XDG_CACHE_HOME/geectl/`, config `build.cache_dir`):
+//! - `pkg/<project>/<repo>/<arch>/` — shared package cache, hdrmd5-verified on
+//!   every use, temp file + atomic rename.
+//! - `sccache/<project>/<package>/<repo>-<arch>[-<flavor>]/` — compiler cache,
+//!   one store per build root, never shared across roots.
+//! - `build-roots/<project>/<package>/<repo>-<arch>[-<flavor>]/` — build root
+//!   with `.geectl-build-root` marker; a root locked by a concurrent build
+//!   mints a per-invocation `<repo>-<arch>[-<flavor>]-<pid>-<counter>/` root
+//!   with its own sccache instead of refusing.
 //!
-//! The engine runs inside the container too, like the service runs:
-//! geectl starts the build container from the Tumbleweed image,
-//! installs the `build` package and `git` in it, and runs the engine there.
-//! The host needs only podman — no `build` script on any platform —
-//! and the engine runs as container root, so it mounts filesystems
-//! and chroots into the build root the invoking user cannot.
+//! Eviction is a size cap (default 20 GiB, low-water 80%) at build start, LRU
+//! within class: pkg files, sccache stores, roots, superseded images. Never
+//! evicted: locked roots, the most recent root per (project, package), the
+//! current dep set, anything used within 24 h, the current image digest.
 //!
-//! Layout (one geectl cache dir, `$XDG_CACHE_HOME/geectl/` by
-//! default, overridable by config `build.cache_dir`):
-//! - `pkg/<project>/<repo>/<arch>/` — the shared package cache, hdrmd5-verified
-//!   on every use, written via temp file + atomic rename.
-//! - `sccache/<project>/<package>/<repo>-<arch>[-<flavor>]/` — the
-//!   compiler cache, one store per build root (never shared across
-//!   roots, so two concurrent builds of the same package in
-//!   different roots never write one tar).
-//! - `build-roots/<project>/<package>/<repo>-<arch>[-<flavor>]/` — the
-//!   build root, with a `.geectl-build-root` marker file. A build
-//!   whose derived root is locked by a concurrent build mints a
-//!   per-invocation root next to it,
-//!   `<repo>-<arch>[-<flavor>]-<pid>-<counter>/`, with its own
-//!   sccache store, instead of refusing.
-//!
-//! Eviction is a size cap (default 20 GiB, low-water 80%) enforced at
-//! build start, LRU within class, pkg files first, then sccache
-//! stores, then roots, then superseded images. Locked roots, the most
-//! recent root per (project, package), the current build's dep set,
-//! anything used within 24 h, and the current image digest are never
-//! evicted.
-//!
-//! Test story: PR-level tests use a stub podman (a script that plays
-//! the build container: run, exec, install, version, and the engine
-//! exec with a canned log and fake RPMs) — no real build runs in CI.
-//! The scheduled live run proves the real engine + image + cache end
-//! to end.
-//!
-//! Dep downloads read in memory under the transport's 100 MiB
-//! body cap and stream to disk past it, capped during the
-//! stream at the cache bound: a large dep RPM neither fills
-//! memory nor writes unbounded to the cache volume.
+//! PR tests use a stub podman playing the container (run, exec, install,
+//! version, engine exec with canned log and fake RPMs); no real build in CI.
+//! The scheduled live run proves engine + image + cache end to end. Dep
+//! downloads read in memory under the 100 MiB body cap and stream to disk past
+//! it, capped at the cache bound during the stream.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -5487,44 +5465,31 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
-    /// Download one dep RPM. A dep over the transport's 100 MiB body
-    /// cap streams to a temp file in the cache directory instead of
-    /// failing: the bytes never sit in memory at once, and the
-    /// streamed file is verified before it lands in the cache (see
-    /// `ensure_cached`).
-    /// The download URL keys on the dep's *source* package, never
-    /// the binary name: a subpackage binary lives under its source
-    /// package, and the binary name as the package segment 404s.
-    /// A 404 retries after warming the binary: on a
-    /// download-on-demand repository the daemon fetches repository
-    /// metadata only, so a binary nobody has asked for is not in
-    /// the repository yet and a direct file download 404s. Asking
-    /// the server for the binary's versions makes it fetch the
-    /// binary (the listing blocks until the fetch completes). The
-    /// retry downloads under the name the listing reports
-    /// (`<binary>.<suffix>`): the fetched file is stored under
-    /// that name. A package in a repodata module is stored under
-    /// the full EVRA filename instead, so the EVRA filename is the
-    /// second retry candidate. A warm that times out retries: the
-    /// listing blocks until the server fetches the binary, and a
-    /// cold fetch can outlast the transport's retry budget
-    /// (observed: not landed after ~128 s). At most three warm
-    /// attempts per dep, and at most six warm retries per build
-    /// shared across deps: the retries add at most ~25 minutes to
-    /// a build whatever the dep count, and each dep still gets one
-    /// warm attempt — it triggers the fetch. Once the retries are
-    /// spent, a warm that still times out returns a timeout error
-    /// naming the dep, not the original download error. Any other warm failure keeps
-    /// the original 404, and a download retry failure is returned
-    /// as-is. The retry runs even when the warm reports the binary
-    /// unavailable: the listing only triggers the fetch, the
-    /// download is the check. The returned digest is the one the
-    /// warm reported for the binary, when the download went through
-    /// the warm; it is the digest to verify the downloaded file
-    /// against.
-    // Eight arguments: the dep download's inputs — request,
-    // buildinfo, dep, project, file name, cache dir, and the
-    // dead-mirror set. Grouping them would hide the call shape.
+    /// Download one dep RPM. Over the transport's 100 MiB body cap it streams
+    /// to a temp file in the cache directory instead of failing; the streamed
+    /// file is verified before landing in the cache (see `ensure_cached`). The
+    /// URL keys on the dep's *source* package, never the binary name: a
+    /// subpackage binary lives under its source, and the binary name as package
+    /// segment 404s.
+    ///
+    /// A 404 retries after warming the binary: on a download-on-demand
+    /// repository only metadata is fetched, so an unasked binary is absent and
+    /// the file download 404s; asking for its versions makes the server fetch
+    /// it (the listing blocks until done). The retry uses the listing's
+    /// reported name (`<binary>.<suffix>`); a repodata-module package stores
+    /// under the full EVRA filename, the second retry candidate. A warm timeout
+    /// retries too — a cold fetch can outlast the transport budget (observed
+    /// not landed after ~128 s) — at most three warm attempts per dep and six
+    /// warm retries per build shared across deps (~25 minutes worst case, each
+    /// dep still gets one attempt). Retries spent, a warm timeout returns a
+    /// timeout naming the dep, not the original 404; any other warm failure
+    /// keeps the 404, and a download retry failure returns as-is. The retry
+    /// runs even when the warm reports the binary unavailable: the listing
+    /// triggers the fetch, the download is the check. The returned digest is
+    /// the warm-reported one when the download went through the warm: the
+    /// digest to verify against.
+    // Eight arguments: the dep download's inputs; grouping would hide the call
+    // shape.
     #[allow(clippy::too_many_arguments)]
     fn download_dep(
         &self,
@@ -10987,45 +10952,31 @@ impl<'a> LocalBuild<'a> {
         Ok((rpmlist_path, buildconfig_path))
     }
 
-    /// Open a shell in the build container for a built root: the
-    /// engine's `--shell-cmd` path with the given commands joined by
-    /// ` && `. The commands are shell fragments executed inside the
-    /// build container, not on the host. The shell is scripted only: a
-    /// command array, no TTY, a bounded timeout, stdout/stderr
-    /// captured as data in the result — never attached, never
-    /// unbounded. An empty command list is invalid input (no
-    /// interactive fallback). The root must exist and carry a marker
-    /// plus a preserved system tree (`.mount/.buildenv`): a root
-    /// whose build never preserved one has no shell to open, and a
-    /// root carrying the engine's `not-ready` flag is an incomplete
-    /// setup, not a root to enter — both refuse before any container
-    /// starts. The argv is the build's shape minus `--logfile`:
-    /// `--rpmlist`/`--dist`/`--arch` are passed exactly as the
-    /// existing tool passes them for a `--shell-cmd` run (they come
-    /// from the root, which the build wrote). `--logfile` is dropped
-    /// on purpose: passing it would overwrite the last build's log
-    /// that `build-log` reads; the output rides in the result
-    /// instead. The spec is passed as the recipe positional: the
-    /// engine finds no recipe in the root (it holds the built tree,
-    /// not the sources), so without it the run fails with `no recipe
-    /// files found`. The container runs rootless with the source dir
-    /// as its workdir, so the spec path resolves inside it. The
-    /// engine's scripts are patched for the rootless mounts, like
-    /// the build. The preserved root is copied into a fresh
-    /// in-container root before the engine runs: the host root sits
-    /// on a bind the engine cannot mount on (virtiofs on macOS
-    /// refuses the engine's mounts outright), so the engine enters
-    /// the copy, never the host root. The copy is discarded with the
-    /// container: the engine enters a copy, not the preserved root. The
-    /// fragments travel through stdin to `/bin/sh`, not in the
-    /// argv: the engine execs `--shell-cmd` as one program name (no
-    /// shell, no word-splitting), so a fragment string in the argv
-    /// would fail as a missing program. The `--shell-cmd` value
-    /// never reaches `--debug`: the fragments are free-form stdin
-    /// and may carry a pasted secret, so the debug line shows
-    /// `[redacted]` in its place.
-    // Eight arguments: the build-root coordinates plus the spec,
-    // the command array, and the timeout.
+    /// Open a shell in the build container for a built root: the engine's
+    /// `--shell-cmd` path, commands joined by ` && `, executed inside the
+    /// container, not the host. Scripted only: command array, no TTY, bounded
+    /// timeout, stdout/stderr captured as data, never attached or unbounded. An
+    /// empty list is invalid input, no interactive fallback. The root must
+    /// exist with marker and preserved system tree (`.mount/.buildenv`); no
+    /// preserved tree, or the engine's `not-ready` flag, refuses before any
+    /// container starts.
+    ///
+    /// Argv is the build's shape minus `--logfile`:
+    /// `--rpmlist`/`--dist`/`--arch` exactly as the existing tool passes them
+    /// (from the root the build wrote); `--logfile` dropped so the last build's
+    /// log, which `build-log` reads, is not overwritten — output rides in the
+    /// result. The spec is the recipe positional (the root holds the built
+    /// tree, not sources; without it, `no recipe files found`). The container
+    /// runs rootless with the source dir as workdir, engine scripts patched for
+    /// rootless mounts like the build. The preserved root is copied into a
+    /// fresh in-container root first: the host root sits on a bind the engine
+    /// cannot mount on (virtiofs refuses outright), so the engine enters the
+    /// copy, discarded with the container.
+    ///
+    /// Fragments travel via stdin to `/bin/sh`, not argv: the engine execs
+    /// `--shell-cmd` as one program name, so a fragment string would fail as a
+    /// missing program. The value never reaches `--debug` (fragments may carry
+    /// a pasted secret); the debug line shows `[redacted]`.
     #[allow(clippy::too_many_arguments)]
     pub fn build_shell(
         &self,

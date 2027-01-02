@@ -1,86 +1,39 @@
 //! Remote CLI commands (`geectl remote ...`).
 //!
-//! The inspection surface for what the distribution holds: file
-//! contents and downloads, listings, history, meta, search, ownership,
-//! per-product versions, and diffs — plus the group's mutations, which edit a project's repository
-//! list in its meta (`repo-add`, `repo-remove`), create, upload
-//! to, delete, restore, aggregate, release, lock, unlock, and
-//! add channels and containers to projects and packages, or
-//! create an operation-scoped trigger token
-//! (`create-token`). Each command is a thin wrapper over one `ObsClient`
-//! operation: the flags mirror the library parameters, the JSON
-//! payload carries the typed values, and the text renderer prints
-//! the same values in a human-readable form. No XML reaches the user
-//! anywhere.
+//! The inspection surface for what the distribution holds — contents,
+//! downloads, listings, history, meta, search, ownership, versions, diffs —
+//! plus mutations: repository list edits,
+//! create/upload/delete/restore/aggregate/release/lock/unlock, channels,
+//! containers, operation-scoped trigger tokens. Each command is a thin wrapper
+//! over one `ObsClient` operation: flags mirror library parameters, JSON
+//! carries typed values, text renders the same values human-readably. No XML
+//! reaches the user.
 //!
-//! The command surface follows osc's read commands where they exist
-//! (`cat`, `ls`, `log`, `meta`, `search`, `maintainer`, `whois`,
-//! `develproject`), with the deliberate deviations listed in the CLI
-//! swaps table (see `docs/cli-swaps.md`): one
-//! command per library operation instead of osc's overloaded commands,
-//! explicit project/package arguments everywhere (no working-copy
-//! context) — except `devel-project`, whose target project is an
-//! option (`--target-project`, default Factory) rather than a
-//! positional — and one flag name per concept.
+//! The surface follows osc's read commands where they exist (`cat`, `ls`,
+//! `log`, `meta`, `search`, `maintainer`, `whois`, `develproject`), with
+//! deviations in the CLI swaps table (`docs/cli-swaps.md`): one command per
+//! operation, explicit project/package arguments (no working-copy context;
+//! `devel-project` takes `--target-project`, default Factory), one flag name
+//! per concept. Diffs differ by mechanism: `revision-patch`, `project-diff` and
+//! `diff-packages` are computed client-side from per-file reads, not osc's
+//! server-side `rdiff`, so a large `project-diff` issues many requests and a
+//! differing binary is listed (`binary: true`, md5, size), not diffed.
 //!
-//! Two diffs differ from osc by mechanism, not just by name. osc
-//! `rdiff` is a server-side diff; geectl's `revision-patch` and
-//! `project-diff` are computed client-side from per-file reads (the
-//! library lists and cats the files itself), so a large `project-diff`
-//! issues many requests, and a differing binary file is listed
-//! (`binary: true`, with its md5 and size) instead of a diff.
-//! osc `rdiff`'s two-package form is `diff-packages` here, also
-//! computed client-side from per-file reads.
+//! Coordinate header: every text rendering opens with one line echoing the
+//! query coordinates (project, package, or the command's own
+//! `term:`/`login:`/`binary:`). Content commands stay verbatim (`cat`, the
+//! diffs); a synthetic empty line still carries the header. `project-meta`,
+//! `package-meta` and `whois` need none (first line is the coordinate);
+//! `list-projects` has none (nothing to echo). Others echo their coordinate:
+//! staging project/name, login, URL prefix, operation (plus scope), package, or
+//! project/repository/package. Mutations are dry-run by default, `--live`
+//! performs them; text opens header, then `dry_run:`, then result and plan.
 //!
-//! Coordinate header (design rule 1):
-//! every text rendering opens with one header line echoing the query
-//! coordinates — the required positionals, in the order project,
-//! package (`project: p package: k`), or the command's own coordinate
-//! where the query has no project (`term:`, `login:`, `binary:`).
-//! Tables stay as designed; the header is the only addition. Two
-//! commands are content commands and stay verbatim (design rule 4):
-//! `cat` (the file itself) and the diffs (`revision-patch`,
-//! `project-diff`, `diff-packages`) — a synthetic empty line (`no changes …`,
-//! `no packages`) still carries the header. Three single-object
-//! renders need no separate header because their first line already
-//! is the coordinate: `project-meta` (`name:`), `package-meta`
-//! (`name:` + `project:`) and `whois` (`login:`). `list-projects`
-//! carries no header either: the query names no project, package,
-//! or term to echo, so the table is the whole rendering.
-//! `list-staging-projects` echoes the workflow project (`project:`);
-//! `staging-project` echoes the workflow project and the staging
-//! name (`project:` + `staging:`). `search-projects-by-person`
-//! echoes the login (`login:`); `count-scmsync-projects` echoes the
-//! URL prefix (`url-prefix:`). `create-token` echoes the operation
-//! (`operation:`), plus the project and package when the token is
-//! scoped (`project:` + `package:`). `versions` echoes the package
-//! (`package:`); `published-version` echoes the project, the
-//! repository and the package (`project:` + `repository:` +
-//! `package:`).
-//!
-//! The group's mutations follow the
-//! CLI-wide rule: dry-run by default, the global `--live` performs
-//! them, and the text opens with the coordinate header, then
-//! `dry_run:`, then the result line and the plan.
-//!
-//! Documented omissions (not gaps): `list-files` text
-//! carries no md5 (a verification value, not an identifier);
-//! `package-log` text carries no comment or srcmd5 (long free text
-//! and a verification value); search tables carry no description
-//! (long free text — titles stay); `revision-patch`,
-//! `project-diff`, and `diff-packages` diffs are the server text
-//! itself, not re-rendered. `create-project` and `create-package`
-//! text carries no description (long free text); `create-token`
-//! text carries no description either (free text — the dry-run plan
-//! names it); `delete-project`
-//! text carries no comment (a message, not an identifier);
-//! `delete-package` text carries no message (long free text — the
-//! dry-run plan names a truncated message); `create-package` text
-//! carries no `force` (a boolean; the dry-run plan names it when
-//! set). `lock` and `unlock` text carry no message either (a
-//! message, not an identifier — the dry-run plan names a
-//! truncated message).
-//! The JSON payload remains the complete record in every case.
+//! Documented omissions (not gaps): text drops verification values and long
+//! free text — `list-files` md5, `package-log` comment/srcmd5, search
+//! descriptions (titles stay), create descriptions, delete/lock messages,
+//! `create-package` `force` — the dry-run plan names several. Diff text is the
+//! server text itself. JSON remains the complete record.
 
 use crate::auth::{
     Credentials, EnvGiteaAuth, FileReader, OBS_BEARER_USERNAME_GUIDANCE, OBS_CREDENTIALS_HINT,
@@ -412,44 +365,32 @@ pub enum RemoteCommand {
         /// The project to show.
         project: String,
     },
-    /// Set a project's meta, field by field or whole from a file. A
-    /// mutation: dry-run is the default (only the plan is printed);
-    /// `--live` performs the write. Field flags change only the
-    /// given fields; the rest of the meta is kept as it is. Clear a
-    /// field with `--from-file`: fields the file omits are cleared.
+    /// Set a project's meta, field by field or whole from a file. A mutation:
+    /// dry-run by default (plan only), `--live` writes. Field flags change only
+    /// the given fields; clear a field with `--from-file`, where omitted fields
+    /// are cleared.
     ///
-    /// `--from-file FILE` writes the given meta file as the whole
-    /// meta instead: the file's kind, title, description, URL,
-    /// scmsync, devel project, persons, groups, repositories, and
-    /// maintenance replace what the server holds, and fields the
-    /// file omits are cleared.
-    /// The file is the typed JSON `remote project-meta` emits (an
-    /// OBS XML `<project>` document stays accepted as a legacy
-    /// format). The file's project name must match the project.
-    /// Settings outside the typed meta (locks, publish and build
-    /// flags) survive, as in the field-wise write. `--from-file`
-    /// conflicts with every field and person flag.
+    /// `--from-file FILE` writes the file as the whole meta: kind, title,
+    /// description, URL, scmsync, devel project, persons, groups, repositories
+    /// and maintenance replace the server's, omitted fields cleared. The file
+    /// is the typed JSON `remote project-meta` emits (OBS XML `<project>`
+    /// accepted as legacy); its project name must match. Settings outside the
+    /// typed meta (locks, publish/build flags) survive. `--from-file` conflicts
+    /// with every field and person flag.
     ///
-    /// `--add-person LOGIN:ROLE` grants a role to a person;
-    /// `--remove-person LOGIN` removes every role that login holds.
-    /// Removal applies before addition, so the pair moves a person
-    /// to a new role — except a maintainer grant to someone who is
-    /// not being removed, which applies first so a handover in one
-    /// call keeps a maintainer. Roles: maintainer, bugowner,
-    /// reviewer, reader, downloader.
+    /// `--add-person LOGIN:ROLE` grants a role; `--remove-person LOGIN` removes
+    /// every role held. Removal applies before addition, moving a person to a
+    /// new role — except a maintainer grant to someone not being removed, which
+    /// applies first so a one-call handover keeps a maintainer. Roles:
+    /// maintainer, bugowner, reviewer, reader, downloader.
     ///
-    /// The field-wise write is not atomic: the field write runs
-    /// first, then each person change is a separate
-    /// read-modify-write, so a failure part-way leaves the earlier
-    /// changes applied, with no rollback. The `--from-file` write
-    /// is a single `set_project_meta` call instead — one
-    /// read-modify-write, one GET and at most one PUT when live —
-    /// so a failure leaves either the old meta or the file's meta,
-    /// never a half-written mix. A dry run reads the live meta,
-    /// so a removal is validated there too: a login holding no
-    /// role, and the last-maintainer refusal, fail in dry-run as
-    /// they do with `--live`. A dry run validates only the
-    /// repositories it changes, exactly as `--live` does.
+    /// The field-wise write is not atomic: field write first, then each person
+    /// change as its own read-modify-write; part-way failure leaves earlier
+    /// changes applied, no rollback. `--from-file` is one `set_project_meta`
+    /// read-modify-write (one GET, at most one PUT live), leaving old or file
+    /// meta, never a mix. Dry-run reads the live meta, so removals validate
+    /// there too (no-role login, last-maintainer refusal fail as live), and
+    /// validates only changed repositories, as `--live`.
     SetProjectMeta {
         /// The project whose meta is written.
         project: String,
@@ -7685,45 +7626,29 @@ fn render_package_meta(meta: &PackageMeta) -> String {
     lines.join("\n")
 }
 
-/// Confirm the package reports git-backed and tracks `branch`,
-/// by re-reading the package meta and the package's
-/// `_scmsync.obsinfo` — the server's records, not the URL just
-/// written. The obsinfo is read first and the meta last: the
-/// obsinfo URL is the last synced repo — the backend rewrites
-/// obsinfo on every sync, so a concurrent convert's sync lets
-/// the loser pass the obsinfo check against its own snapshot —
-/// while the meta's `<scmsync>` is the wired repo, so reading
-/// it last catches a winner wire that landed between the two
-/// reads. Two converts of one package pass the
-/// pre-wire re-check together; the package-meta guard then
-/// narrows the wire race to its guard-read-to-PUT transit: a
-/// winner wire the loser's guard re-read observes conflicts on
-/// the scmsync field and the loser fails at the wire as
-/// became-git-backed, so exactly one wins in practice. A loser
-/// whose wire lands inside that transit still overwrites, and
-/// the convert whose repo is then not the wired one fails here
-/// — once the winner's wire has landed — instead of reporting
-/// success for a repo the package does not sync from. A loser
-/// whose confirm meta read completes before the winner's wire
-/// lands still succeeds: the remaining window is the sync lag
-/// against the push time, since the backend must sync the
-/// loser before the winner finishes its push and wire. The obsinfo read takes
-/// `None` for the meta scmsync on purpose: passing the written
-/// URL would short-circuit the read and return it unverified,
-/// so the branch check would never run. The synced commit need
-/// not be the pushed head itself: a newer commit can land
-/// between the poll breaking and this re-read, so the commit
-/// check applies the poll's `is_current` — the pushed head or a
-/// descendant of it. The URL and the commit come from one
-/// obsinfo snapshot: the commit is parsed from the same body the
-/// URL check read, never a second GET — a winner's wire landing
-/// between two reads would pass the URL check against the
-/// loser's repo and the commit check against the loser's
-/// still-synced commit. A wire landing after the single snapshot
-/// is unavoidable check-then-report, but the two-read gap closes
-/// in practice, not by construction. The commit is gated to
-/// a full SHA first: a non-SHA server value is malformed data,
-/// never an acceptance.
+/// Confirm the package reports git-backed and tracks `branch`, re-reading the
+/// meta and `_scmsync.obsinfo` — the server's records, not the URL just
+/// written. Obsinfo first, meta last: obsinfo is the last synced repo
+/// (rewritten every sync, so a concurrent convert's sync lets the loser pass
+/// obsinfo against its own snapshot), while meta `<scmsync>` is the wired repo,
+/// so reading it last catches a winner wire landing between the reads.
+///
+/// Two converts pass the pre-wire re-check together; the package-meta guard
+/// narrows the race to its guard-read-to-PUT transit, where an observed winner
+/// wire conflicts on scmsync and the loser fails as became-git-backed: exactly
+/// one wins in practice. A loser wiring inside that transit still overwrites,
+/// then fails here once the winner's wire has landed, instead of reporting
+/// success for a repo the package does not sync from. A loser whose confirm
+/// read beats the winner's wire still succeeds: the remaining window is sync
+/// lag against push time.
+///
+/// The obsinfo read takes `None` for the meta scmsync on purpose: passing the
+/// written URL would short-circuit it unverified and the branch check would
+/// never run. The synced commit need not be the pushed head (a newer commit can
+/// land after the poll), so it must satisfy the poll's `is_current`: pushed
+/// head or a descendant. URL and commit come from one obsinfo snapshot, never a
+/// second GET a winner's wire could split. The commit must be a full SHA first:
+/// a non-SHA server value is malformed, never acceptance.
 #[allow(clippy::too_many_arguments)]
 fn confirm_convert_sync(
     client: &ObsClient,
