@@ -19,7 +19,8 @@
 //! are the tags both readings must agree on. Conditional
 //! tags are rpm-evaluated state, not model state.
 
-#![allow(clippy::disallowed_methods)] // integration test: rpmspec child + temp file, no env seam in this crate
+// Integration test: rpmspec child + temp file, no env seam in this crate.
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
 use std::process::Command;

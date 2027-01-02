@@ -1,58 +1,34 @@
-//! The literal prjconf (project configuration / buildconfig)
-//! grammar: line kinds, conditional recognition, macro
-//! definitions, macro expansion and `%if` condition
-//! evaluation.
+//! The literal prjconf (project configuration / buildconfig) grammar: line
+//! kinds, conditional recognition, macro definitions, expansion and `%if`
+//! evaluation. Model only: recognised directives, dead/unevaluatable branch
+//! meaning, solver state, findings, rendering and error mapping stay in
+//! consumers (geectl validation, buildcrab solver hints). The shared grammar is
+//! pinned against OBS server sources (`Build::read_config`/`Build::Rpm::parse`,
+//! obs-build `Build.pm` master `0f76cc9`):
+//! `%if`/`%ifarch`/`%ifnarch`/`%ifos`/`%ifnos` and
+//! `%elif`/`%elifarch`/`%elifos` are exact-case conditionals;
+//! `%elifnarch`/`%elifnos` are not and are ignored; `Macros:` sections are
+//! verbatim blobs; standard macros (`ix86`, `x86_64`, `arm`, `mips`, `sparc`,
+//! `alpha`, `power64`, `riscv`, `loongarch64`, `nil`) plus
+//! `_target_cpu`/`_target_os` (`linux`) seed before parsing.
 //!
-//! Model only, no policy: which directives a consumer
-//! recognises, what a dead or unevaluatable branch means,
-//! solver state, findings, rendering and error mapping stay
-//! in the consumer (geectl's OBS validation, buildcrab's
-//! solver hints). What is shared is the grammar both judge
-//! by, pinned against the OBS server sources: the grammar is
-//! `Build::read_config` / `Build::Rpm::parse` (obs-build
-//! `Build.pm`, master `0f76cc9`) — `%if` / `%ifarch` /
-//! `%ifnarch` / `%ifos` / `%ifnos` and `%elif` / `%elifarch`
-//! / `%elifos` are the conditionals, exact-case lowercase;
-//! `%elifnarch` / `%elifnos` are not conditionals and the
-//! server ignores those lines; `Macros:` sections are
-//! verbatim blobs; the standard macros (`ix86`, `x86_64`,
-//! `arm`, `mips`, `sparc`, `alpha`, `power64`, `riscv`,
-//! `loongarch64`, `nil`) plus `_target_cpu` and
-//! `_target_os` (`linux`) are seeded before parsing.
-//!
-//! Evaluation is bounded and fail-closed: macro expansion
-//! has a depth cap, a length cap, a per-evaluation step
-//! budget and a per-evaluation expanded-byte budget, and
-//! `%if` expressions have a nesting and token cap. Past any
-//! cap, and for any form the grammar does not model, the
-//! result is [`Unevaluatable`] — never guessed. What a
-//! consumer does with that (poison a list, refuse the parse)
-//! is its policy.
+//! Evaluation is bounded and fail-closed: expansion depth/length/step/byte caps
+//! and `%if` nesting/token caps; past any cap, or an unmodelled form, the
+//! result is [`Unevaluatable`], never guessed. Consumer policy decides what
+//! that means.
 //!
 //! # Example
 //!
 //! ```
 //! use opensuse_spec_model::prjconf::{
-//!     classify_line, ConditionalKind, PrjconfLine, PrjconfMacros,
-//! };
-//!
+//!     classify_line, ConditionalKind, PrjconfLine, PrjconfMacros};
 //! let mut macros = PrjconfMacros::with_std_macros("x86_64");
 //! macros.define("_project", "openSUSE:Factory");
-//! assert!(matches!(
-//!     classify_line("%ifarch x86_64"),
-//!     PrjconfLine::Conditional {
-//!         kind: ConditionalKind::IfArch,
-//!         argument: "x86_64",
-//!     }
-//! ));
-//! assert_eq!(
-//!     macros.eval_conditional(
-//!         ConditionalKind::If,
-//!         "\"%_project\" == \"openSUSE:Factory\"",
-//!         "x86_64",
-//!     ),
-//!     Ok(true)
-//! );
+//! assert!(matches!(classify_line("%ifarch x86_64"),
+//!     PrjconfLine::Conditional { kind: ConditionalKind::IfArch,
+//!         argument: "x86_64" }));
+//! assert_eq!(macros.eval_conditional(ConditionalKind::If,
+//!     "\"%_project\" == \"openSUSE:Factory\"", "x86_64"), Ok(true));
 //! ```
 
 use std::collections::HashMap;

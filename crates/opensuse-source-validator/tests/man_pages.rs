@@ -1,53 +1,29 @@
-//! Drift guard for the hand-written validator man pages.
+//! Drift guard for the hand-written validator man pages. Geectl's
+//! pages/completions are clap-generated and CI-guarded; the two validator
+//! binaries parse arguments by hand, so their `man/` pages are hand-written and
+//! nothing tied them to the binaries. This guard ties each page to its binary,
+//! both directions:
+//! - SYNOPSIS/OPTIONS options equal the parser's accepted option literals
+//!   (`"--force"`, `"-h"` in source);
+//! - documented value choices equal the parser's non-option literals, however
+//!   matched (`Some("...")`, match arms incl. guarded/or/tuple/constructor,
+//!   comparisons, `matches!`, membership arrays, const/static/let bindings in
+//!   those positions);
+//! - EXIT STATUS codes equal `ExitCode`/`process::exit` codes;
+//! - for `opensuse-source-check`, all three also equal its `--help` usage;
+//! - the crate README names exactly the union of both pages' options;
+//! - every documented option is probed on the built binary: not refused as
+//!   unknown, a valued option refuses a missing value, a documented choice is
+//!   accepted and an undocumented one refused.
 //!
-//! The geectl man pages and completions are generated from the
-//! clap command and guarded by the assets-drift CI step. The two
-//! validator binaries parse their arguments by hand, so their
-//! man pages under `man/` are written by hand too and nothing
-//! tied them to the binaries: an option could be added, renamed
-//! or dropped on either side and the page would keep describing
-//! the old surface. This guard ties each page to the binary it
-//! documents, in both directions:
-//!
-//! - the options in the page's SYNOPSIS and OPTIONS sections
-//!   equal the option literals the binary's argument parser
-//!   accepts (the exact `"--force"` / `"-h"` string literals in
-//!   its source);
-//! - the value choices the page documents (`tumbleweed|release`)
-//!   equal the non-option literals the parser matches, whether
-//!   as `Some("...")`, a match arm (guarded, or-pattern, tuple
-//!   and constructor arms included), a comparison, a `matches!`
-//!   pattern, a membership array (`["..."].contains(...)`), or
-//!   a const/static/let binding matched in one of those
-//!   positions;
-//! - the EXIT STATUS codes equal the codes the binary returns
-//!   through `ExitCode` or `process::exit`;
-//! - for `opensuse-source-check`, the options, choices and exit
-//!   codes also equal the ones its `--help` usage text names;
-//! - the crate README names exactly the union of both pages'
-//!   options;
-//! - every documented option is probed against the built
-//!   binary: it is not refused as unknown, an option documented
-//!   with a value refuses a missing value, and a documented
-//!   choice is accepted while an undocumented one is refused.
-//!
-//! The extraction reads the plausible shapes these files use.
-//! Removing or moving the documented surface fails closed: a
-//! parser rewritten around a derive macro or a helper call
-//! yields no matching literals here, the sets stop matching,
-//! and the guard must be taught the new shape instead of
-//! passing silently. A shape the extraction cannot read is a
-//! problem entry naming it, never a silently missing entry: an
-//! unknown exit shape (`ExitCode::from(CONST)`, an unknown
-//! `ExitCode` variant), a const/static string built by a
-//! non-literal expression, and a single-token const/static
-//! string or string array nothing matches as a choice (a
-//! usage or message constant carries whitespace and is prose,
-//! not surface). The bound is an added choice matched only
-//! through a shape not listed above, such as a helper call
-//! taking the literal: that contributes no choice here, so a
-//! new matching shape must be taught to the extraction in the
-//! same change that introduces it.
+//! Extraction reads the plausible shapes these files use and fails closed: a
+//! derive-macro/helper-call parser yields no literals, the sets stop matching,
+//! and the guard must be taught the new shape. An unreadable shape is a problem
+//! entry naming it, never silently missing: unknown exit shape, non-literal
+//! const/static string, a single-token const/static string/array nothing
+//! matches as a choice (whitespace-bearing usage/message constants are prose).
+//! The bound is a choice matched only through an unlisted shape, such as a
+//! helper call taking the literal: teach the extraction in the same change.
 
 #![cfg(feature = "registry")]
 use std::collections::BTreeSet;

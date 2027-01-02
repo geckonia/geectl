@@ -1,64 +1,33 @@
-//! The literal `baselibs.conf` grammar.
+//! The literal `baselibs.conf` grammar. Model only, no policy: what a line
+//! *is*, never what a consumer does about it. Two surfaces share this module
+//! because consumers judge the same file two ways:
+//! - [`parse_baselibs_conf`]/[`parse_baselibs_deb_conf`]: the `mkbaselibs`
+//!   directive grammar — naming, `block!`, target declarations,
+//!   dependency/scriptlet/`autoreqprov` directives, filter/placement shaping,
+//!   each with package section and `arch`/`targettype`/`targetarch` prefixes.
+//!   Generation, refusal and rendering are consumer policy; an out-of-grammar
+//!   line is [`BaselibsUnrecognised`] with its section, never dropped or
+//!   guessed.
+//! - [`baselibs_package_references`]: the reference grammar the source check
+//!   judges — every naming form (bare, `package <name>`, prefixed, indented)
+//!   and every `package <name>` segment of a configuration directive; lines
+//!   naming no plain package report unjudged with their reason. Staleness is
+//!   consumer policy.
 //!
-//! Model only, no policy: what a line *is*, never what a
-//! consumer does about it. Two literal surfaces share this
-//! module because consumers judge the same file two ways:
-//!
-//! - [`parse_baselibs_conf`] / [`parse_baselibs_deb_conf`]:
-//!   the `mkbaselibs` directive grammar — naming, `block!`,
-//!   target declarations,
-//!   dependency/scriptlet/`autoreqprov` directives, and
-//!   filter/placement shaping lines, each with its package
-//!   section and `arch`/`targettype`/`targetarch` prefixes.
-//!   Generation, refusal bounds, and rendering are consumer
-//!   policy over this model; a line outside the grammar is
-//!   recorded as [`BaselibsUnrecognised`] with its section,
-//!   never dropped and never guessed at, so a stricter
-//!   consumer refusal layer is not weakened by the shared
-//!   grammar.
-//! - [`baselibs_package_references`]: the package-reference
-//!   grammar the source check judges — every naming form
-//!   the directive grammar models (bare, `package <name>`,
-//!   prefixed, indented) and every `package <name>`
-//!   segment of a configuration directive, with lines
-//!   that name no plain package reported unjudged with
-//!   their reason instead of passing silently. Whether a
-//!   reference is stale, and what an unjudged line means
-//!   for a submission, is consumer policy.
-//!
-//! The surfaces deliberately differ where the tools they
-//! model differ, and only there:
-//!
-//! - For rpm, `mkbaselibs` collects dotted names into an
-//!   inert section (the deb collection charset names
-//!   them); the reference grammar judges dotted names as
-//!   references.
-//! - Header configuration naming no package — prefixes
-//!   alone, the `arch <src> <dst>` pair for a known target
-//!   architecture, a `targetname` template, a `targets`
-//!   declaration — is silent in
-//!   the reference grammar, where nothing can be stale.
-//!   The directive grammar records prefixes alone as
-//!   unrecognised (they narrow nothing, so the following
-//!   naming must not apply unnarrowed in silence) and
-//!   reads the `arch` pair's second architecture as a
-//!   bare naming, as stock collection does.
-//! - Indented or prefixed directive, filter, and `block!`
-//!   lines name no built package and are silent in the
-//!   reference grammar; indented naming is judged like
-//!   unindented naming, as `mkbaselibs` trims indentation.
-//!
-//! Both surfaces strip one leading UTF-8 BOM and a
-//! trailing comment (a `#` after whitespace outside a
-//! quoted value), and both read a directive or shaping
-//! word alone, with no value, as a bare naming: name
-//! collection runs before directive reading, in the deb
-//! grammar as in the rpm one. No surface is an
-//! approximation of another.
-
-/// The `arch`/`targettype`/`targetarch` prefixes narrowing
-/// one config line, stripped once each in that order with
-/// one exact value each, as `mkbaselibs` strips them.
+//! The surfaces differ only where the modelled tools differ: dotted names are
+//! an inert rpm section (deb charset names them) but judged references; header
+//! configuration naming no package (prefixes alone, known-arch `arch <src>
+//! <dst>`, `targetname`, `targets`) is silent in the reference grammar, while
+//! the directive grammar records prefixes alone unrecognised and reads the
+//! `arch` pair's second architecture as bare naming, as stock does;
+//! indented/prefixed directive, filter and `block!` lines are silent
+//! references, indented naming judged like unindented. Both strip one BOM and a
+//! trailing comment (`#` after whitespace outside quotes), and read a
+//! directive/shaping word alone as bare naming: collection runs before
+//! directive reading, deb as rpm. No surface approximates another.
+/// The `arch`/`targettype`/`targetarch` prefixes narrowing one config line,
+/// stripped once each in that order with one exact value each, as `mkbaselibs`
+/// strips them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct BaselibsPrefixes {
     /// The `arch <value>` prefix.

@@ -1733,38 +1733,28 @@ struct SubmissionScope {
     no_entries: bool,
 }
 
-/// Scope a validation report to the submission: keep only the
-/// findings the local snapshot's diff over the target snapshot is
-/// responsible for. A `.changes` file the submission does not
-/// touch contributes no findings. A file it touches keeps its
-/// file-level findings (entries removed, too many new entries, an
-/// empty file) and the line-attributed findings inside its added
-/// entry spans — a format lint on an old entry is frozen history,
-/// even when `--entries` lints it. An entry-sequence finding in an old entry
-/// is kept only when `entry_sequence_finding_refuses` says the submission is
-/// responsible (inside an added span, or the upper entry of a
-/// descending pair). A file the target lacks is the submission whole, even
-/// with no parsable entries, so its empty-file/first-line findings
-/// survive. A file the submission deletes counts as touched too:
-/// the report names the deletion (spec-has-changes-file) instead of passing silently.
-/// Spec-file findings
-/// (spec-has-changes-file/spec-has-changelog/changes-file-belongs-to-package/files-referenced-in-spec/version-tag)
-/// cannot be
-/// span-checked; they belong to the submission when it touches a
-/// `.changes` file, or when there is no target (or an empty one)
-/// and the whole local package is the submission.
-/// submission-carries-entry and patches-mentioned-in-changelog are submission-level findings,
-/// computed from the local/target comparison itself, so scoping
-/// never drops them: submission-carries-entry is the report that the submission is
-/// empty, patches-mentioned-in-changelog that a patch changed without a changelog mention.
-/// duplicate-file-name is never dropped either, on either
-/// snapshot: which copy of the name builds is unjudged, and the
-/// retained copy happening to equal the target (or the duplicate
-/// sitting in the target) does not judge it — input order must
-/// not change the verdict.
-/// Old entries change only through the whole-file normalization,
-/// which already ran on the snapshots, so a unicode-converted old
-/// entry matches its target twin and is not added.
+/// Scope a validation report to the submission: keep only findings the local
+/// snapshot's diff over the target is responsible for. An untouched `.changes`
+/// contributes none. A touched file keeps file-level findings (entries removed,
+/// too many new, empty file) and line-attributed findings inside its added
+/// entry spans; a format lint on an old entry is frozen history, even under
+/// `--entries`. An old entry-sequence finding keeps only when
+/// `entry_sequence_finding_refuses` says the submission is responsible (added
+/// span, or upper entry of a descending pair). A file the target lacks is the
+/// submission whole, even with no parsable entries. A deleted file counts as
+/// touched: the report names the deletion (spec-has-changes-file) instead of
+/// passing silently.
+///
+/// Spec-file findings (spec-has-changes-file, spec-has-changelog,
+/// changes-file-belongs-to-package, files-referenced-in-spec, version-tag)
+/// cannot be span-checked; they belong to the submission when it touches a
+/// `.changes`, or with no/empty target. submission-carries-entry and
+/// patches-mentioned-in-changelog are submission-level, computed from the
+/// comparison itself, never dropped. duplicate-file-name is never dropped on
+/// either snapshot: which copy builds is unjudged, and input order must not
+/// change the verdict. Old entries change only through whole-file
+/// normalization, already run, so a unicode-converted old entry matches its
+/// target twin and is not added.
 fn scope_parsed(
     mut report: ValidationReport,
     local: &PackageSnapshot,
@@ -4841,69 +4831,34 @@ fn check_expected_refs(
     None
 }
 
-/// The entries of `file` the submission demonstrably adds over
-/// `base`: the entries strictly newer than the newest target
-/// entry, located in the local file by header. An entry counts
-/// only when it sits above the first local entry whose header
-/// matches a target entry's header — a bullet edit to old history
-/// keeps its header, so the edited entry still bounds the added
-/// set instead of widening it to the whole file. When no local
-/// entry's header matches any target header, nothing bounds the
-/// set, so every local entry is a candidate: the net growth alone
-/// cannot bound it, because a removed target entry hides an
-/// addition behind it — with target [old] and local [new1, new2]
-/// the growth is one but both entries are new. The candidates are
-/// then reconciled against that growth: while they exceed the
-/// growth, the bottom-most entry whose body matches a target
-/// entry's body that has not already explained a drop is dropped —
-/// one target entry explains at most one dropped candidate, so
-/// duplicated bodies cannot shield a re-headed entry past the
-/// growth floor. Target entries retained in the local file are
-/// reserved before matching: a local entry carrying a target
-/// entry's header already accounts for that entry, so the target
-/// cannot also explain a drop — a genuinely new entry repeating
-/// a retained entry's body counts, its citation included. The
-/// match runs exact first, then near: a body
-/// that keeps at least half of the shorter body's lines still
-/// matches its target entry, so a header edit combined with a
-/// small body edit — a corrected header plus a typo fix in one
-/// bullet — is dropped like the header edit alone instead of
-/// supplying its old citation with zero additions. A line counts
-/// as shared when it is identical or near-identical — the same
-/// CVE/bug ids (leading zeros stripped, so CVE-2026-012345 is
-/// CVE-2026-12345), sharing at least half of the shorter line's
-/// words — so a typo fix on the sole CVE-bearing bullet of a
-/// one-line body matches too, and so does a rewording that keeps
-/// the line's substance. At the floor,
-/// where the candidates already number the growth, no drop is
-/// demanded, so a re-headed old entry in the prefix counts as
-/// added: the boundary and the growth agree, so there is no excess
-/// to reconcile, and the candidates are returned as-is there,
-/// before the reservation pass, so the ordinary prepend stays
-/// linear. That needs a misplaced boundary (two entries
-/// sharing one header, see below) or a new entry below it; with
-/// the boundary placed right, a re-headed entry in the prefix
-/// always leaves the candidates above the growth. A header edit to
-/// an old entry must not widen the set, or the edited entry would
-/// supply an old citation — a corrected header on the entry
-/// carrying the expected CVE would satisfy the expected-refs check
-/// with zero additions. What remains past the growth is explained
-/// by removed target entries, which hide no addition: both added
-/// entries count when one is removed. The edit itself is policed by
-/// older-entries-unchanged, and a header the source validator
-/// rejects is a sanctioned fix. Body identity is the limit, exact
-/// first and then near: a genuinely new entry whose body is
-/// identical to — or shares at least half of the shorter body's
-/// lines with — a target entry's body is dropped conservatively
-/// when the growth demands it and that target entry is not
-/// retained in the local file — the safe direction, a missing-ID
-/// finding, never a false pass except where every candidate
-/// matches a single target entry. A retained target entry
-/// already accounts for its body, so a new entry repeating it
-/// cannot be the retained one and counts. Known limit: two entries sharing
-/// one header (same timestamp and author) can hide an added entry
-/// behind the boundary — the finding then lands at the fallback
-/// location instead of passing.
+/// The entries of `file` the submission demonstrably adds over `base`: those
+/// above the first local entry whose header matches a target header (a bullet
+/// edit keeps its header, bounding the set instead of widening it to the whole
+/// file). With no header match, every local entry is a candidate: net growth
+/// cannot bound it (target [old], local [new1, new2] grows by one, both are
+/// new).
+///
+/// Candidates reconcile against growth: while they exceed it, drop the
+/// bottom-most whose body matches a target body not already explaining a drop —
+/// one target entry explains at most one, so duplicated bodies cannot shield a
+/// re-headed entry. Retained entries reserve first: a genuinely new entry
+/// repeating a retained body counts, citation included. Matching is exact, then
+/// near (at least half the shorter body's lines), so a header edit plus small
+/// body edit drops like the header edit alone. A shared line is identical or
+/// near-identical: same CVE/bug ids (leading zeros stripped), at least half the
+/// shorter line's words.
+///
+/// At the growth floor candidates return as-is before reservation, keeping the
+/// ordinary prepend linear; a re-headed entry then counts as added, needing a
+/// misplaced boundary or a new entry below it. A header edit must not widen the
+/// set, or it supplies an old citation with zero additions. Past the growth,
+/// removed target entries explain the excess. The edit itself is policed by
+/// older-entries-unchanged; a rejected header is a sanctioned fix. A genuinely
+/// new entry identical/near to an unretained target body drops conservatively
+/// when growth demands it — a missing-ID finding, never a false pass except
+/// where every candidate matches one target entry. Known limit: entries sharing
+/// one header can hide an added entry behind the boundary; the finding lands at
+/// the fallback location.
 fn added_entries<'a>(file: &'a ParsedChanges<'a>, base: &ParsedChanges<'_>) -> Vec<&'a Entry> {
     // The net growth bounds the prefix only through
     // reconciliation below: the prefix can legitimately exceed it

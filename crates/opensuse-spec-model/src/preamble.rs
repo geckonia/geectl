@@ -1941,44 +1941,29 @@ const MAX_EXPANDED_SPEC_VALUE_BYTES: usize = 64 * 1024;
 /// fails closed instead of recursing without bound.
 const MAX_MACRO_EXPANSION_DEPTH: usize = 32;
 
-/// Expand the spec's own `%define` / `%global` macros in
-/// `value`: `%{name}` and `%name` from the definitions,
-/// `%{?name}` and the bare `%?name` empty when undefined,
-/// `%!?name` / `%?!name` empty either way,
-/// `%{?name:value}` the value when defined and empty
-/// when not, `%{!?name:value}` / `%{?!name:value}` the
-/// inverse, the bare negated braced form empty either
-/// way, an
-/// empty conditional value reading as the bare form, and
-/// the `%{defined name}` / `%{undefined name}` /
-/// `%{with name}` / `%{without name}` builtins answering
-/// 1/0. A conditional value may itself carry macros. An
-/// unknown plain macro stays literal, and a definition
-/// recorded as `None` (an ambiguous duplicate or a guarded
-/// definition) or one rpm evaluates (`%(...)`, `%{lua`)
-/// is unresolvable, so the caller fails closed instead of
-/// reading a wrong-but-plausible value. `%%` is the escape
-/// for a literal `%` and is never re-expanded. Expansion is
-/// recursive, as RPM's is: a macro body expands in place
-/// and the result is never rescanned, so a `%` an expansion
-/// produces does not form a macro with the text after it
-/// (`%{a}{b}` with `a` = `%` is the literal `%{b}`). With
-/// `preserve_version`, `%{version}` is left as written: a
-/// source reader reads the tag scheme from it, while a
-/// version reader expands it like any other macro. The
-/// output is bounded (`MAX_EXPANDED_SPEC_VALUE_BYTES`)
-/// and the work and retained bytes draw on the
-/// collect-wide `budget`: repeated macro references
-/// multiply, so a value that would grow past the budget
-/// stays unresolved and the caller fails closed on it
-/// instead of allocating the product. `None` when the
-/// expansion captured a value this reader cannot know —
-/// a guarded or ambiguous macro, one rpm evaluates, an
-/// unexpandable form, or an over-budget expansion — so
-/// the snapshot/seed is unresolvable instead of a literal
-/// leftover a later redefinition could launder. A macro
-/// not yet defined stays literal and is not unresolvable:
-/// it expands at use, as RPM's snapshot does.
+/// Expand the spec's own `%define`/`%global` macros in `value`:
+/// `%{name}`/`%name` from definitions; `%{?name}` and bare `%?name` empty when
+/// undefined; `%!?name`/`%?!name` empty either way; `%{?name:value}` the value
+/// when defined, `%{!?name:value}`/`%{?!name:value}` the inverse, bare negated
+/// braced empty either way, empty conditional value reading as the bare form;
+/// `%{defined name}`/`%{undefined name}`/`%{with name}`/`%{without name}`
+/// answering 1/0. A conditional value may carry macros. An unknown plain macro
+/// stays literal. A `None` definition (ambiguous duplicate, guarded) or one rpm
+/// evaluates (`%(...)`, `%{lua`) is unresolvable: the caller fails closed
+/// instead of reading a wrong-but-plausible value. `%%` is a literal `%`, never
+/// re-expanded.
+///
+/// Expansion is recursive as RPM's: a body expands in place, the result never
+/// rescanned (`%{a}{b}` with `a` = `%` is literal `%{b}`). With
+/// `preserve_version`, `%{version}` stays as written for a source reader; a
+/// version reader expands it. Output is bounded
+/// (`MAX_EXPANDED_SPEC_VALUE_BYTES`) and work/retained bytes draw on the
+/// collect-wide `budget`: an over-budget value stays unresolved rather than
+/// allocating the product. `None` when expansion captured an unknowable value —
+/// guarded/ambiguous, rpm-evaluated, unexpandable, over-budget — so the
+/// snapshot is unresolvable, not a leftover a redefinition could launder. A
+/// not-yet-defined macro stays literal, expanding at use as RPM's snapshot
+/// does.
 fn expand_spec_macros_checked(
     value: &str,
     defs: &HashMap<String, Option<String>>,

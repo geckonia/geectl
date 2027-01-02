@@ -1,89 +1,36 @@
-//! The RPM capability and rich-dependency grammar.
+//! The RPM capability and rich-dependency grammar. A capability is a name
+//! optionally bounded by an operator and EVR (`foo >= 1:2.0-1`,
+//! `/usr/bin/foo`); parenthesised names are ordinary (`pkgconfig(foo)`). A rich
+//! dependency is recognised by boolean shape — leading parenthesis or keyword —
+//! never parentheses alone.
 //!
-//! A capability is a name, optionally bounded by a
-//! comparison operator and an EVR (`libfoo.so.1()(64bit)`,
-//! `foo >= 1:2.0-1`, `/usr/bin/foo`). Parenthesised names
-//! are ordinary capabilities (`pkgconfig(foo)`,
-//! `cmake(Foo)`, `perl(Module)`, `foo(x86-64)`); a rich
-//! (boolean) dependency is recognised by its boolean
-//! shape - a leading parenthesis or a boolean keyword -
-//! never by the mere presence of parentheses.
+//! [`RichDependency`] is the boolean tree: `and`/`or`/`with` chains, single
+//! `without`, single `if`/`unless` with optional `else`, one operator kind per
+//! level, nesting by parentheses. Old SUSE spellings record in the same tree:
+//! `=>`/`=<` to `>=`/`<=`, `a | b` to `or`, `!foo` to `not`, `-foo` to
+//! depreferred (ranking, never exclusion). Rendering is canonical; the tree is
+//! the conversion.
 //!
-//! [`RichDependency`] is the boolean tree over plain
-//! capabilities: `and`/`or`/`with` chains, a single
-//! `without`, and a single `if`/`unless` with an optional
-//! `else`, one operator kind per parenthesised level,
-//! nesting through explicit parentheses. The old SUSE
-//! build-dependency spellings record in the same tree, in
-//! boolean operations as well as plain dependencies:
-//! `=>`/`=<` bounds convert to the typed `>=`/`<=`
-//! comparison, `a | b` alternatives (parenthesised or
-//! not) convert to an `or` chain, `!foo` converts to a
-//! `not` node, and `-foo` converts to a depreferred
-//! node - the prjconf `Prefer: -foo` ranking spelling,
-//! kept distinct from negation because a consumer ranks
-//! it, never excludes by it. Rendering is canonical
-//! (`>=`, `or`, `(not foo)`, `-foo`), so the typed tree
-//! is the conversion, never a token-filtered text.
-//! The pre-boolean zypp spellings are tag-dependent, as
-//! libsolv reads them, and record through
-//! [`RichDependency::parse_tagged`]: `packageand(a:b:c)`
-//! in `Supplements` alone converts to an `and` over its
-//! operands (`pattern:foo` kept whole, empty operands
-//! skipped, namespace operands converting as in rich),
-//! `modalias(...)`/`language(...)`/`filesystem(...)`
-//! in `Supplements` record as
-//! namespace nodes, `locale(...)` and the split-provides
-//! `pkg:/file` form in `Provides` record as the forms
-//! that generate supplements, and `otherproviders(sym)`
-//! in `Conflicts` alone records as the self-conflict
-//! node. The solver `namespace:splitprovides(...)` and
-//! `namespace:otherproviders(...)` forms read back
-//! where they render. Inside a rich dependency only the namespace
-//! spellings recurse; `packageand` there is a plain
-//! recorded name, never converted. There is no zypp
-//! `packageor`/`packagenot`/`packagewith` spelling;
-//! those bases fail closed in every tag. In a tag where
-//! a spelling has no zypp meaning it is the plain
-//! recorded capability name RPM carries.
+//! Zypp spellings are tag-dependent ([`RichDependency::parse_tagged`]):
+//! `packageand(a:b:c)` in `Supplements` alone converts to `and`;
+//! `modalias`/`language`/`filesystem` there are namespace nodes; `locale(...)`
+//! and `pkg:/file` in `Provides` are supplement-generating forms;
+//! `otherproviders(sym)` in `Conflicts` alone is the self-conflict node; solver
+//! `namespace:` forms read back where they render. Inside rich only namespaces
+//! recurse. No `packageor`/`packagenot`/`packagewith` exists; those bases fail
+//! closed. Where a spelling has no zypp meaning it is the plain name.
 //!
-//! A macro-bearing leaf records as its own node,
-//! [`RichDependency::MacroCapability`], never as a literal
-//! [`Capability`]: the name and EVR atoms keep their macro
-//! spans as written (`%{name} => %{version}` converts to
-//! the typed `>=` bound over the unexpanded atoms, so a
-//! consumer converts the spelling without token-filtering
-//! text), and expansion is the consumer's state, not the
-//! grammar's. A macro atom is literal segments and macro
-//! constructs in one token - a plain or brace invocation,
-//! an expression, or a shell construct - whose literal
-//! segments judge in the recorded name/EVR grammar with
-//! each construct standing as one atom segment. A
-//! conditional construct (`%{?dist}`) records only as a
-//! segment of a larger atom (`1.0%{?dist}`): an atom made
-//! of conditional constructs alone can expand to nothing,
-//! so it names no capability and fails closed, as do a
-//! parameter or unsupported construct, an unclosed or
-//! inexact span, a brace argument carrying dependency
-//! structure (whitespace, `|`, a comparison), and a
-//! definition keyword in dependency position. Which
-//! shapes a consumer judges, resolves, expands, or refuses
-//! as unmodelled is consumer policy, read off the tree -
-//! a consumer that judges only some shapes refuses the
-//! rest whole, never by filtering tokens out of the text
-//! before parsing.
+//! A macro-bearing leaf is [`RichDependency::MacroCapability`]: atoms keep
+//! macro spans as written, expansion is consumer state. A conditional construct
+//! records only within a larger atom (`1.0%{?dist}`); conditional-only atoms,
+//! parameter/unsupported constructs, unclosed/inexact spans, brace arguments
+//! carrying dependency structure, and definition keywords fail closed.
+//! Judged/refused shapes are consumer policy, read off the tree.
 //!
-//! Parsing fails closed. A name outside the recorded
-//! capability charset, a malformed EVR, a mixed-operator
-//! level, an unparenthesised boolean other than the old
-//! `|` alternatives, a dangling `|`/`!`/`-`, or nesting
-//! past the depth bound is unparsable, never widened
-//! into a judged capability. A plain [`Capability`]
-//! carries no macro text and none of the old spellings
-//! but the bounds: `!foo` and `-foo` parse as rich nodes
-//! only, a leading `-` is never a capability name, and
-//! the depreferred `-foo` ranking form carries no macro
-//! leaf.
+//! Parsing fails closed: bad charset name, malformed EVR, mixed-operator level,
+//! unparenthesised boolean other than `|`, dangling `|`/`!`/`-`, excess
+//! nesting. A plain [`Capability`] carries no macro text and no old spellings
+//! but bounds; depreferred `-foo` carries no macro leaf.
 
 use crate::document::{
     MacroArgumentSeparator, MacroConstruct, MacroConstructKind, parse_macro_construct_with_budget,
