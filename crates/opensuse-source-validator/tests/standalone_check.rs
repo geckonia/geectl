@@ -109,6 +109,50 @@ fn downgrade_against_base_refuses_on_every_target_kind() {
 }
 
 #[test]
+fn history_rewrite_against_base_refuses_unless_recorded() {
+    // The head rewrites the older entry against --base: the
+    // check refuses it, and --allow-history-rewrite records
+    // the deliberate rewrite, skipped with its reason.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path().join("base");
+    package(&base, GOOD_SPEC);
+    let dir = tmp.path().join("foo");
+    package(&dir, GOOD_SPEC);
+    fs::write(
+        dir.join("foo.changes"),
+        "-------------------------------------------------------------------\n\
+         Wed Dec 23 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Fix a crash (boo#123456)\n\n\
+         -------------------------------------------------------------------\n\
+         Mon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Initial packages\n",
+    )
+    .expect("write rewritten changes");
+    let out = run_os(&[OsStr::new("--base"), base.as_os_str(), dir.as_os_str()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout: {stdout}");
+    assert!(
+        stdout.contains("history is not preserved"),
+        "default refuses the rewrite: {stdout}"
+    );
+    let out = run_os(&[
+        OsStr::new("--base"),
+        base.as_os_str(),
+        OsStr::new("--allow-history-rewrite"),
+        dir.as_os_str(),
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("history is not preserved"),
+        "recorded override does not refuse: {stdout}"
+    );
+    assert!(
+        stdout.contains("history rewrite is allowed"),
+        "skip carries its reason: {stdout}"
+    );
+}
+
+#[test]
 fn forbidden_files_path_fails() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path().join("foo");

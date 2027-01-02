@@ -72,7 +72,7 @@ use crate::pull_request::{
     ReviewRequestOutcome, SkippedSearchItem, SubmitFiling, SubmitTarget, Submitted,
 };
 use crate::table::render_table;
-use crate::validators::{Severity, ValidatorRegistry};
+use crate::validators::{Severity, ValidationOverrides, ValidatorRegistry};
 use crate::working_copy::{self, Backend};
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -616,6 +616,7 @@ pub fn run_pull_request(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     // The exit code is the validate outcome's; every other leaf
     // exits 0. The validate arm assigns it from inside its
@@ -820,7 +821,11 @@ pub fn run_pull_request(
             with_gitea_try_obs(debug, instance, |obs, gitea| {
                 let reference: PullRequestRef = reference.parse()?;
                 refuse_obs_ref(&reference, "validate")?;
-                let client = PullRequestClient::new(obs, Some(gitea));
+                // The tree check judges the head against the
+                // base, so it carries the same recorded
+                // override the filing leaves do.
+                let client = PullRequestClient::new(obs, Some(gitea))
+                    .with_validators(history_validators(allow_history_rewrite));
                 let validation = client.validate_gitea(&reference)?;
                 exit_code = validate_exit_code(validation.verdict);
                 Ok(CommandOutput::new(
@@ -929,6 +934,7 @@ pub fn run_pull_request(
                     args.scmsync_base.as_deref(),
                     forward_message,
                     &args.allow_missing_factory_dep,
+                    allow_history_rewrite,
                     live,
                     instance,
                 ),
@@ -942,6 +948,7 @@ pub fn run_pull_request(
                     args.scmsync_base.as_deref(),
                     forward_message,
                     &args.allow_missing_factory_dep,
+                    allow_history_rewrite,
                     live,
                     instance,
                 ),
@@ -983,7 +990,9 @@ pub fn run_pull_request(
             None,
             |client, reference, dry_run| client.reopen(reference, dry_run),
         ),
-        PullRequestCommand::Submit(args) => submit(args, debug, live, instance),
+        PullRequestCommand::Submit(args) => {
+            submit(args, debug, live, instance, allow_history_rewrite)
+        }
         PullRequestCommand::Cleanup => cleanup(debug, live, instance),
         PullRequestCommand::Search(args) => {
             // The backend parses to route to the arm; the rest of
@@ -1188,6 +1197,7 @@ fn submit(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let filing = submit_filing(&args);
@@ -1198,7 +1208,7 @@ fn submit(
     // the checkout supplies the rest, and a directory without a
     // geectl checkout record is refused as before.
     if submit_has_complete_git_flags(&filing) {
-        return submit_git_from_flags(&filing, debug, instance, &dry_run);
+        return submit_git_from_flags(&filing, debug, instance, &dry_run, allow_history_rewrite);
     }
     let wc = if live {
         working_copy::open(&current_dir()?)
@@ -1249,8 +1259,9 @@ fn submit(
                     };
                 // The source-vs-base validator registry: the
                 // built-ins run on every OBS-arm filing, live and
-                // dry-run alike.
-                let validators = ValidatorRegistry::new();
+                // dry-run alike, carrying the recorded
+                // `--allow-history-rewrite` override.
+                let validators = history_validators(allow_history_rewrite);
                 let client = PullRequestClient::new(Some(obs), None)
                     .with_debug(debug.clone())
                     .with_open_pr_reader(gitea.as_ref().map(|g| g as &dyn OpenPrReader))
@@ -1289,6 +1300,7 @@ fn submit(
             // dry-run too. The base and the flags validate after
             // it: auth precedes validation, in both modes.
             let token = gitea_token_for(&base, &instances, instance)?;
+            refuse_history_rewrite_on_gitea_submit(allow_history_rewrite)?;
             let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
             let gitea = GiteaClient::with_base(
                 &http,
@@ -1364,6 +1376,7 @@ fn submit_git_from_flags(
     debug: &Debug,
     instance: Option<&str>,
     dry_run: &DryRun,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     let (base, instances) = gitea_instance()?;
     // The token resolves before any flag validation: auth
@@ -1373,6 +1386,7 @@ fn submit_git_from_flags(
     // contacted, in dry-run as in live runs; a half-configured
     // or malformed token fails here, in dry-run too.
     let token = gitea_token_for(&base, &instances, instance)?;
+    refuse_history_rewrite_on_gitea_submit(allow_history_rewrite)?;
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let gitea = GiteaClient::with_base(
         &http,
@@ -1408,6 +1422,33 @@ fn submit_git_from_flags(
             dry_run,
         ),
     ))
+}
+
+/// The validator registry a pull-request leaf judges a
+/// submission with: the built-ins carrying the recorded
+/// `--allow-history-rewrite` override, the same one mechanism
+/// the filing leaves record — submit's OBS arm, both merge
+/// forwards, and the tree validate all build it here.
+fn history_validators(allow_history_rewrite: bool) -> ValidatorRegistry {
+    ValidatorRegistry::new().with_overrides(ValidationOverrides {
+        history_rewrite_allowed: allow_history_rewrite,
+        ..ValidationOverrides::default()
+    })
+}
+
+/// Refuse `--allow-history-rewrite` on a Gitea submit: filing
+/// a pull request runs no source-vs-base check, so the flag
+/// would record a decision nothing judges. The OBS arm
+/// records it at filing; on Gitea the leaves that judge the
+/// tree are `pull-request validate` and the merge forward.
+fn refuse_history_rewrite_on_gitea_submit(allow_history_rewrite: bool) -> Result<(), GeectlError> {
+    if allow_history_rewrite {
+        return Err(GeectlError::new(
+            ErrorKind::UnsupportedFlagForBackend,
+            "--allow-history-rewrite does not apply to a Gitea submit: filing a pull request runs no source-vs-base check — record it on pull-request validate or merge, where the tree is judged",
+        ));
+    }
+    Ok(())
 }
 
 /// The submit flags as the backend-neutral filing the library
@@ -1706,6 +1747,7 @@ fn merge_obs(
     scmsync_base: Option<&str>,
     forward_message: Option<&str>,
     allow_missing_factory_dep: &[String],
+    allow_history_rewrite: bool,
     live: bool,
     instance: Option<&str>,
 ) -> Result<CommandOutput, GeectlError> {
@@ -1737,8 +1779,10 @@ fn merge_obs(
             ));
         }
         // The source-vs-base validator registry: the built-ins run
-        // on the accept-coupled forward, live and dry-run alike.
-        let validators = ValidatorRegistry::new();
+        // on the accept-coupled forward, live and dry-run alike,
+        // carrying the recorded `--allow-history-rewrite`
+        // override the forward re-judges with.
+        let validators = history_validators(allow_history_rewrite);
         let client = PullRequestClient::new(Some(obs), None)
             .with_debug(debug.clone())
             .with_validators(validators);
@@ -1835,6 +1879,7 @@ fn merge_gitea(
     scmsync_base: Option<&str>,
     forward_message: Option<&str>,
     allow_missing_factory_dep: &[String],
+    allow_history_rewrite: bool,
     live: bool,
     instance: Option<&str>,
 ) -> Result<CommandOutput, GeectlError> {
@@ -1863,8 +1908,10 @@ fn merge_gitea(
             None => None,
         };
         // The source-vs-base validator registry: the built-ins run
-        // on the merge's forward, live and dry-run alike.
-        let validators = ValidatorRegistry::new();
+        // on the merge's forward, live and dry-run alike,
+        // carrying the recorded `--allow-history-rewrite`
+        // override the forward re-judges with.
+        let validators = history_validators(allow_history_rewrite);
         let client = PullRequestClient::new(obs.as_ref(), Some(gitea))
             .with_debug(debug.clone())
             .with_validators(validators);
@@ -4413,6 +4460,7 @@ mod tests {
             &Debug::disabled(),
             true,
             None,
+            false,
         )
         .expect_err("an empty reviewer group must fail in the preflight");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
@@ -7700,6 +7748,33 @@ mod tests {
     }
 
     #[test]
+    fn history_validators_carry_the_recorded_override() {
+        // Submit's OBS arm, both merge forwards, and the tree
+        // validate build their registry here.
+        assert!(history_validators(true).overrides().history_rewrite_allowed);
+        assert!(
+            !history_validators(false)
+                .overrides()
+                .history_rewrite_allowed
+        );
+    }
+
+    #[test]
+    fn history_rewrite_flag_refuses_on_a_gitea_submit() {
+        // A Gitea submit judges no tree, so the recorded
+        // override refuses there instead of passing silently;
+        // without the flag the arm proceeds.
+        assert!(refuse_history_rewrite_on_gitea_submit(false).is_ok());
+        let err = refuse_history_rewrite_on_gitea_submit(true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(
+            err.context.contains("--allow-history-rewrite"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
     fn merge_scmsync_base_parses() {
         use clap::FromArgMatches;
         let command = PullRequestCommand::augment_subcommands(clap::Command::new("pull-request"));
@@ -7913,6 +7988,7 @@ mod tests {
             &debug,
             true,
             None,
+            false,
         )
         .unwrap();
         assert!(output.payload["target"]["commit"].is_null());
@@ -7946,6 +8022,7 @@ mod tests {
             &debug,
             true,
             None,
+            false,
         )
         .unwrap();
         let lines = lines.lock().unwrap();

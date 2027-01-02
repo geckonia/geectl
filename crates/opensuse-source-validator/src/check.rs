@@ -24,7 +24,7 @@ use crate::changelog::validate::PackageSnapshot;
 use crate::support::flatten_one_line;
 use crate::validators::{
     EffectivePackage, ServiceListingKind, ServicePolicy, Severity, TargetKind, ValidationCtx,
-    ValidatorRegistry,
+    ValidationOverrides, ValidatorRegistry,
 };
 
 /// The options one check run carries. The service entry runs
@@ -34,7 +34,10 @@ use crate::validators::{
 pub struct CheckOptions {
     pub base: Option<PathBuf>,
     pub entries: Option<usize>,
-    pub force: bool,
+    /// The recorded overrides for the run: the one bypass
+    /// mechanism, carrying `--force` and
+    /// `--allow-history-rewrite` alike.
+    pub overrides: ValidationOverrides,
     pub target: Option<TargetKind>,
     /// The package the directory files as, when the caller
     /// knows it; `None` leaves the name-target rule skipped,
@@ -118,7 +121,7 @@ pub fn run_check(
         // An empty base directory is a first submission: there
         // is no base to compare against.
         .filter(|base| !base.files().is_empty());
-    let mut registry = ValidatorRegistry::new().with_force(options.force);
+    let mut registry = ValidatorRegistry::new().with_overrides(options.overrides);
     if let Some(entries) = options.entries {
         registry = registry.with_entries(entries);
     }

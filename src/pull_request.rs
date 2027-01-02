@@ -1891,11 +1891,14 @@ pub struct PullRequestClient<'a> {
     /// error — the actionable cause, not a shrug.
     gitea_client_error: Option<GeectlError>,
     /// The source-vs-base validator registry the OBS-arm filings
-    /// run: the client owns it, and a filing without one refuses
-    /// instead of silently skipping every source-vs-base check —
-    /// the check is mandatory at filing, so the registry is wired
-    /// by the CLI on every filing client, never left to the filing
-    /// site. A client built for reads carries none.
+    /// and the Gitea tree validation run: the client owns it,
+    /// and a filing without one refuses instead of silently
+    /// skipping every source-vs-base check — the check is
+    /// mandatory at filing, so the registry is wired by the CLI
+    /// on every filing client, never left to the filing site.
+    /// A client built for reads carries none; the tree
+    /// validation then runs the default registry, and a wired
+    /// registry's recorded overrides judge there too.
     validators: Option<ValidatorRegistry>,
 }
 
@@ -1954,10 +1957,14 @@ impl<'a> PullRequestClient<'a> {
     }
 
     /// Wire the source-vs-base validator registry the OBS-arm
-    /// filings run: the filing check is mandatory, so a client
-    /// that files without one refuses instead of silently skipping
-    /// every source-vs-base check — see
-    /// [`SrFiling::check_source_validators`].
+    /// filings and the Gitea tree validation run: the filing
+    /// check is mandatory, so a client that files without one
+    /// refuses instead of silently skipping every
+    /// source-vs-base check — see
+    /// [`SrFiling::check_source_validators`]. The tree
+    /// validation ([`Self::validate_gitea`]) runs the wired
+    /// registry when one is wired, recorded overrides
+    /// included, and the default registry otherwise.
     pub fn with_validators(mut self, validators: ValidatorRegistry) -> Self {
         self.validators = Some(validators);
         self
@@ -3021,7 +3028,12 @@ impl<'a> PullRequestClient<'a> {
     /// a multi-package repo, and with one the resolved root holds
     /// no spec file — either way a verdict over the wrong files
     /// would be worse than no verdict. The filing check stays
-    /// authoritative; this run never gates a merge.
+    /// authoritative; this run never gates a merge. A registry
+    /// wired with [`Self::with_validators`] judges the trees,
+    /// so a recorded `--allow-history-rewrite` override skips
+    /// the history-preservation finding with its reason here
+    /// exactly as at filing; without one the default registry
+    /// enforces every rule.
     pub fn validate_gitea(
         &self,
         reference: &PullRequestRef,
@@ -3295,7 +3307,11 @@ impl<'a> PullRequestClient<'a> {
         // must not fail the run.
         head_view.fetch_blobs(gitea, &head_owner, &head_repo_name, true)?;
         base_view.fetch_blobs(gitea, &base_owner, &base_repo_name, false)?;
-        let registry = ValidatorRegistry::new();
+        // The wired registry when the caller recorded one —
+        // its overrides judge the tree exactly as they judge a
+        // filing — else the default registry, every rule
+        // enforced.
+        let registry = self.validators.clone().unwrap_or_default();
         let ctx = ValidationCtx {
             target_kind: target.as_ref().map(|(project, _)| target_kind_for(project)),
             // The resolved OBS package is the synced source
@@ -10891,6 +10907,81 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             validation.report.findings.is_empty(),
             "a clean pair has no findings: {:?}",
             validation.report.findings
+        );
+    }
+
+    #[test]
+    fn validate_gitea_history_rewrite_refuses_by_default_and_skips_when_recorded() {
+        // The head rewrites the older entry: the default
+        // registry refuses it, and a wired registry carrying
+        // the recorded override skips the finding with its
+        // reason — the same judgement the filing leaves make.
+        let rewritten = TREE_CHANGES_TWO.replace("Initial package", "Initial packages");
+        let http = || {
+            tree_validation_http(
+                &tree_json(&package_tree_entries_21(), false),
+                &[
+                    (
+                        "foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN_21,
+                    ),
+                    (
+                        "foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        rewritten.as_str(),
+                    ),
+                ],
+                &tree_json(&package_tree_entries(), false),
+                &[
+                    (
+                        "foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN,
+                    ),
+                    (
+                        "foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_ONE,
+                    ),
+                ],
+            )
+        };
+        let http_default = http();
+        let gitea = gitea_client(&http_default);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Fail);
+        assert!(
+            validation
+                .report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == "changes-file-format"),
+            "default refuses the rewrite: {:?}",
+            validation.report.findings
+        );
+        let http_recorded = http();
+        let gitea = gitea_client(&http_recorded);
+        let registry =
+            ValidatorRegistry::new().with_overrides(crate::validators::ValidationOverrides {
+                history_rewrite_allowed: true,
+                ..crate::validators::ValidationOverrides::default()
+            });
+        let validation = act_client(None, Some(&gitea))
+            .with_validators(registry)
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert!(
+            validation
+                .report
+                .skipped
+                .iter()
+                .any(|line| line.contains("history rewrite is allowed")),
+            "skip carries its reason: {:?}",
+            validation.report.skipped
         );
     }
 

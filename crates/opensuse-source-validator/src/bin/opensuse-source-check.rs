@@ -25,10 +25,11 @@ use std::process::ExitCode;
 
 use opensuse_source_validator::check::{CheckError, CheckOptions, run_check};
 use opensuse_source_validator::support::flatten_one_line;
-use opensuse_source_validator::validators::TargetKind;
+use opensuse_source_validator::validators::{TargetKind, ValidationOverrides};
 
 const USAGE: &str = "\
 usage: opensuse-source-check [--base DIR] [--entries N] [--force]
+                             [--allow-history-rewrite]
                              [--target tumbleweed|release] DIR
        opensuse-source-check -h|--help
        opensuse-source-check -V|--version
@@ -42,6 +43,10 @@ before submission. Findings print one per line as
                  (copyright-holder, version-downgrade, changelog)
   --entries N    newest N .changes entries to lint
   --force        downgrade error findings to warnings
+  --allow-history-rewrite
+                 allow a deliberate rewrite of changelog history
+                 vs --base: the history-preservation finding is
+                 skipped with a reason instead of refusing
   --target KIND  submission target kind: tumbleweed or release
                  (default: none). Accepted for compatibility;
                  the version-downgrade guard judges the full EVR
@@ -63,6 +68,7 @@ struct Args {
     base: Option<PathBuf>,
     entries: Option<usize>,
     force: bool,
+    allow_history_rewrite: bool,
     target: Option<TargetKind>,
 }
 
@@ -71,6 +77,7 @@ fn parse_args<I: Iterator<Item = OsString>>(mut args: I) -> Result<Args, String>
     let mut base = None;
     let mut entries = None;
     let mut force = false;
+    let mut allow_history_rewrite = false;
     let mut target = None;
     while let Some(arg) = args.next() {
         // Match the ASCII options without requiring a positional
@@ -82,6 +89,12 @@ fn parse_args<I: Iterator<Item = OsString>>(mut args: I) -> Result<Args, String>
                     return Err("--force given twice".to_string());
                 }
                 force = true;
+            }
+            Some("--allow-history-rewrite") => {
+                if allow_history_rewrite {
+                    return Err("--allow-history-rewrite given twice".to_string());
+                }
+                allow_history_rewrite = true;
             }
             Some("--base") => {
                 if base.is_some() {
@@ -135,6 +148,7 @@ fn parse_args<I: Iterator<Item = OsString>>(mut args: I) -> Result<Args, String>
         base,
         entries,
         force,
+        allow_history_rewrite,
         target,
     })
 }
@@ -196,7 +210,11 @@ fn main() -> ExitCode {
     let options = CheckOptions {
         base: args.base,
         entries: args.entries,
-        force: args.force,
+        overrides: ValidationOverrides {
+            force: args.force,
+            history_rewrite_allowed: args.allow_history_rewrite,
+            ..ValidationOverrides::default()
+        },
         target: args.target,
         // The directory alone names no filing package, so
         // the name-target rule reports skipped.
@@ -227,5 +245,31 @@ fn main() -> ExitCode {
             );
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args(argv.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn allow_history_rewrite_parses_and_refuses_a_repeat() {
+        // The recorded override rides this leaf like every
+        // other submission-judging leaf, beside --force in
+        // the one overrides struct.
+        let args = parse(&["--base", "base", "--allow-history-rewrite", "pkg"])
+            .expect("the override flag parses");
+        assert!(args.allow_history_rewrite);
+        assert!(!args.force);
+        let args = parse(&["pkg"]).expect("a plain directory parses");
+        assert!(!args.allow_history_rewrite);
+        let err = parse(&["--allow-history-rewrite", "--allow-history-rewrite", "pkg"])
+            .err()
+            .expect("a repeated override flag refuses");
+        assert_eq!(err, "--allow-history-rewrite given twice");
     }
 }

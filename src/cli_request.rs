@@ -1528,6 +1528,7 @@ pub fn run_request(
             no_forward,
             forward_message.as_deref(),
             &allow_missing_factory_dep,
+            allow_history_rewrite,
             live,
             instance,
         ),
@@ -4172,6 +4173,7 @@ fn accept(
     no_forward: bool,
     forward_message: Option<&str>,
     allow_missing_factory_dep: &[String],
+    allow_history_rewrite: bool,
     live: bool,
     instance: Option<&str>,
 ) -> Result<CommandOutput, GeectlError> {
@@ -4231,6 +4233,7 @@ fn accept(
         id,
         forward_message,
         allow_missing_factory_dep,
+        allow_history_rewrite,
         live,
         instance,
     )
@@ -4405,6 +4408,18 @@ pub(crate) fn branch_cleanup_line(
     }
 }
 
+/// The forward validator registry: the accept-coupled forward
+/// re-judges the submission against its link parent with the
+/// same recorded `--allow-history-rewrite` override the filing
+/// leaf carries, so a rewrite allowed into devel does not
+/// refuse again at the forward to Factory.
+fn forward_validators(allow_history_rewrite: bool) -> ValidatorRegistry {
+    ValidatorRegistry::new().with_overrides(ValidationOverrides {
+        history_rewrite_allowed: allow_history_rewrite,
+        ..ValidationOverrides::default()
+    })
+}
+
 /// Forward an accepted submit request: resolve each submit action's
 /// hop and file the forwards, or record the plan in dry-run. The
 /// accept-coupled forward, shared by `request accept` and
@@ -4416,6 +4431,7 @@ pub(crate) fn forward(
     id: &str,
     message: Option<&str>,
     allow_missing_factory_dep: &[String],
+    allow_history_rewrite: bool,
     live: bool,
     instance: Option<&str>,
 ) -> Result<CommandOutput, GeectlError> {
@@ -4423,8 +4439,10 @@ pub(crate) fn forward(
     with_client(debug, instance, |client| {
         // The source-vs-base validator registry: the built-ins run
         // on every forward, live and dry-run alike — a forward
-        // without one refuses live.
-        let validators = ValidatorRegistry::new();
+        // without one refuses live. The forward re-judges the
+        // submission against its link parent, so it carries the
+        // same recorded override the filing leaf did.
+        let validators = forward_validators(allow_history_rewrite);
         let result = client.forward_request(
             id,
             message,
@@ -7843,6 +7861,16 @@ mod tests {
         assert!(!registry.force());
         assert!(!registry.overrides().history_rewrite_allowed);
         assert_eq!(registry.entries(), Some(1));
+    }
+
+    #[test]
+    fn forward_validators_carry_the_recorded_override() {
+        assert!(forward_validators(true).overrides().history_rewrite_allowed);
+        assert!(
+            !forward_validators(false)
+                .overrides()
+                .history_rewrite_allowed
+        );
     }
 
     #[test]

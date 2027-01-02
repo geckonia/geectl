@@ -877,6 +877,36 @@ impl PackageSnapshot {
     }
 }
 
+/// The caller's recorded overrides for one validation run: the
+/// one mechanism every deliberate bypass rides, whichever leaf
+/// or call site records it — `changelog validate`, the
+/// precommit gate, SR filing, the accept/merge forward,
+/// `pull-request submit` / `validate`, and
+/// `opensuse-source-check` all set the same fields, and a
+/// bypass is never silent: the rule it names reports skipped
+/// with the reason, or (for `force`) its findings downgrade to
+/// warnings and stay reported. Every field defaults to false:
+/// a caller that records nothing gets every rule enforced.
+/// The overrides ride beside [`ValidateOptions`], never inside
+/// it, so the options literal a consumer constructs keeps its
+/// shape and no second bypass source hides in the context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ValidationOverrides {
+    /// Bypass validator refusals: error findings downgrade to
+    /// warnings, still reported (`--force` on a filing leaf).
+    pub force: bool,
+    /// A deliberate changelog-history rewrite is allowed
+    /// (`--allow-history-rewrite`): the history-preservation
+    /// finding reports skipped with a reason instead.
+    pub history_rewrite_allowed: bool,
+    /// A deliberate version downgrade is allowed: the
+    /// version-downgrade guard and the upstream-releases OLDER
+    /// finding report skipped with a reason instead. An
+    /// unjudgeable EVR comparison still refuses — the allowance
+    /// covers a proven downgrade, never an unreadable one.
+    pub downgrade_allowed: bool,
+}
+
 /// Options for [`validate`].
 pub struct ValidateOptions<'a> {
     /// Newest N entries to lint for format (changes-file-format), and the number of
@@ -898,11 +928,12 @@ pub struct ValidateOptions<'a> {
     /// author check. `None` means no identity resolved — the rule
     /// is skipped with a reason, never passed silently.
     pub expected_author: Option<&'a str>,
-    /// A downgrade is allowed by a recorded caller decision (an
-    /// intentional downgrade): the upstream-releases OLDER
-    /// finding is skipped with a reason instead of refusing.
-    /// Default false — no target kind allows a downgrade by
-    /// itself, Factory included.
+    /// Ignored: a recorded downgrade decision rides
+    /// [`ValidationOverrides::downgrade_allowed`] and reaches
+    /// the run through [`validate_with_overrides`]. Kept so
+    /// code constructing this struct with the field keeps
+    /// compiling; setting it bypasses nothing.
+    #[deprecated = "ignored; record the decision in ValidationOverrides and pass validate_with_overrides"]
     pub downgrade_allowed: bool,
     /// The current time as Unix seconds, for future-entry-date:
     /// an entry header dated after it refuses. Injected, never
@@ -919,15 +950,16 @@ pub struct ValidateOptions<'a> {
     /// refusing OLDER unless the caller defers it; the registry
     /// defers whenever a base exists.
     pub downgrade_deferred: bool,
-    /// A deliberate history rewrite is allowed by a recorded
-    /// caller decision (a typo fix, an added bug reference, a
-    /// header the source validator itself rejects, a pruned
-    /// tail): the changes-file-format history-preservation
-    /// finding is skipped with a reason instead of refusing.
-    /// Default false — previous entries survive byte-identical
-    /// up to the whole-file normalization and the canonical
-    /// ending, closing blank line included, unless the caller
-    /// records the rewrite as deliberate.
+    /// Ignored: a recorded history-rewrite decision rides
+    /// [`ValidationOverrides::history_rewrite_allowed`] and
+    /// reaches the run through [`validate_with_overrides`].
+    /// Kept so code constructing this struct with the field
+    /// keeps compiling; setting it bypasses nothing —
+    /// previous entries survive byte-identical up to the
+    /// whole-file normalization and the canonical ending,
+    /// closing blank line included, unless the caller records
+    /// the rewrite in the overrides.
+    #[deprecated = "ignored; record the decision in ValidationOverrides and pass validate_with_overrides"]
     pub history_rewrite_allowed: bool,
     /// Ignored: the entry-needs-detail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
@@ -1196,11 +1228,27 @@ pub fn validate(
     target: Option<&PackageSnapshot>,
     options: &ValidateOptions,
 ) -> ValidationReport {
-    validate_prepared(
+    validate_with_overrides(local, target, options, ValidationOverrides::default())
+}
+
+/// Validate a local package snapshot, optionally against the
+/// target snapshot, under the caller's recorded
+/// [`ValidationOverrides`]: a deliberate history rewrite or
+/// downgrade the overrides allow reports skipped with a
+/// reason instead of refusing, and with default overrides
+/// every rule enforces exactly as [`validate`] does.
+pub fn validate_with_overrides(
+    local: &PackageSnapshot,
+    target: Option<&PackageSnapshot>,
+    options: &ValidateOptions,
+    overrides: ValidationOverrides,
+) -> ValidationReport {
+    validate_prepared_with_overrides(
         PreparedValidation::new(local, target),
         options,
         &ExpectedRefs::default(),
         false,
+        overrides,
     )
 }
 
@@ -1214,11 +1262,34 @@ pub fn validate_with_expected_refs(
     options: &ValidateOptions,
     expected: &ExpectedRefs,
 ) -> ValidationReport {
-    validate_prepared(
+    validate_with_expected_refs_and_overrides(
+        local,
+        target,
+        options,
+        expected,
+        ValidationOverrides::default(),
+    )
+}
+
+/// Validate a local package snapshot, optionally against the
+/// target snapshot, requiring the new entries to mention the
+/// expected CVE and bug references and honouring the caller's
+/// recorded [`ValidationOverrides`]: the expected-refs and
+/// overrides forms in one run, so neither decision rides a
+/// second mechanism.
+pub fn validate_with_expected_refs_and_overrides(
+    local: &PackageSnapshot,
+    target: Option<&PackageSnapshot>,
+    options: &ValidateOptions,
+    expected: &ExpectedRefs,
+    overrides: ValidationOverrides,
+) -> ValidationReport {
+    validate_prepared_with_overrides(
         PreparedValidation::new(local, target),
         options,
         expected,
         false,
+        overrides,
     )
 }
 
@@ -1228,6 +1299,23 @@ pub fn validate_prepared(
     options: &ValidateOptions,
     expected: &ExpectedRefs,
     submission: bool,
+) -> ValidationReport {
+    validate_prepared_with_overrides(
+        prepared,
+        options,
+        expected,
+        submission,
+        ValidationOverrides::default(),
+    )
+}
+
+#[doc(hidden)]
+pub fn validate_prepared_with_overrides(
+    prepared: PreparedValidation<'_>,
+    options: &ValidateOptions,
+    expected: &ExpectedRefs,
+    submission: bool,
+    overrides: ValidationOverrides,
 ) -> ValidationReport {
     let PreparedValidation {
         local,
@@ -1475,7 +1563,7 @@ pub fn validate_prepared(
                 target_snapshot,
                 target_parsed,
                 entries,
-                options.history_rewrite_allowed,
+                overrides.history_rewrite_allowed,
                 &mut report,
             );
             check_spec_change_coverage(local, &parsed, target_snapshot, target_parsed, &mut report);
@@ -1484,7 +1572,7 @@ pub fn validate_prepared(
                 &parsed,
                 target_parsed,
                 options.releases.as_ref(),
-                options.downgrade_allowed,
+                overrides.downgrade_allowed,
                 options.downgrade_deferred,
                 &mut report,
             );
@@ -6756,6 +6844,74 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
+    fn deprecated_bypass_option_fields_bypass_nothing() {
+        // The recorded-override mechanism is the only bypass:
+        // the deprecated `ValidateOptions` fields keep
+        // compiling but are ignored, so a history rewrite and
+        // a downgrade still refuse when only they are set.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &format!("{}\n", changes_file("- Update to 1.0", "- Initial package")),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Update to 2.0\n  * Fix a crash (boo#123456)"),
+            ),
+        ]);
+        let report = validate(
+            &local,
+            Some(&target),
+            &ValidateOptions {
+                history_rewrite_allowed: true,
+                downgrade_allowed: true,
+                ..ValidateOptions::default()
+            },
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("history is not preserved")),
+            "deprecated history field bypasses nothing: {:?}",
+            report.findings
+        );
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.1")),
+            (
+                "foo.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update to 1.1", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.2")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 1.2", "- Initial package"),
+            ),
+        ]);
+        let report = validate(
+            &local,
+            Some(&target),
+            &ValidateOptions {
+                downgrade_allowed: true,
+                ..ValidateOptions::default()
+            },
+        );
+        assert!(
+            !upstream_releases_findings(&report).is_empty(),
+            "deprecated downgrade field bypasses nothing: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
     fn entry_needs_detail_passes_when_the_entry_states_no_visible_changes() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
@@ -9817,12 +9973,13 @@ mod tests {
         assert!(!report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
         ));
-        let report = validate(
+        let report = validate_with_overrides(
             &local,
             Some(&target),
-            &ValidateOptions {
+            &ValidateOptions::default(),
+            ValidationOverrides {
                 history_rewrite_allowed: true,
-                ..Default::default()
+                ..ValidationOverrides::default()
             },
         );
         assert!(
@@ -14439,11 +14596,15 @@ mod tests {
                 &changes_file_dated(TARGET_HEADER, "- Update to 1.2", "- Initial package"),
             ),
         ]);
-        let options = ValidateOptions {
-            downgrade_allowed: true,
-            ..ValidateOptions::default()
-        };
-        let report = validate(&local, Some(&target), &options);
+        let report = validate_with_overrides(
+            &local,
+            Some(&target),
+            &ValidateOptions::default(),
+            ValidationOverrides {
+                downgrade_allowed: true,
+                ..ValidationOverrides::default()
+            },
+        );
         assert!(
             upstream_releases_findings(&report).is_empty(),
             "findings: {:?}",

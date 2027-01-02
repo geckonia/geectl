@@ -128,9 +128,13 @@ fn run(
         Some(Command::Gitea { command }) => {
             crate::cli_gitea::run_gitea(command, debug, cli.live, instance)?
         }
-        Some(Command::PullRequest { command }) => {
-            crate::cli_pull_request::run_pull_request(command, debug, cli.live, instance)?
-        }
+        Some(Command::PullRequest { command }) => crate::cli_pull_request::run_pull_request(
+            command,
+            debug,
+            cli.live,
+            instance,
+            allow_history_rewrite,
+        )?,
         Some(Command::Person { command }) => {
             crate::cli_person::run_person(command, debug, cli.live, instance)?
         }
@@ -1861,9 +1865,11 @@ mod tests {
     #[test]
     fn allow_history_rewrite_parses_on_every_submission_leaf() {
         // One flag definition, one recorded override: the
-        // precommit gate and the SR filing leaves carry the
-        // same flag the validate leaf does, and it stays a
-        // parse error on leaves that judge no submission.
+        // precommit gate, the SR filing leaves, the
+        // accept-coupled forward, and the pull-request submit,
+        // merge, and validate leaves carry the same flag the
+        // changelog validate leaf does, and it stays a parse
+        // error on leaves that judge no submission.
         for args in [
             vec![
                 "geectl",
@@ -1910,6 +1916,33 @@ mod tests {
                 "x",
                 "--action-json",
                 "{}",
+                "--allow-history-rewrite",
+            ],
+            vec![
+                "geectl",
+                "request",
+                "accept",
+                "123",
+                "--allow-history-rewrite",
+            ],
+            vec![
+                "geectl",
+                "pull-request",
+                "submit",
+                "--allow-history-rewrite",
+            ],
+            vec![
+                "geectl",
+                "pull-request",
+                "merge",
+                "obs:123",
+                "--allow-history-rewrite",
+            ],
+            vec![
+                "geectl",
+                "pull-request",
+                "validate",
+                "gitea:openSUSE/geectl#1",
                 "--allow-history-rewrite",
             ],
         ] {

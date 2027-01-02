@@ -79,6 +79,7 @@ assert!(skipped.iter().any(|line| line.contains("version-downgrade")));
 directory before submission — no geectl, OBS client, or auth:
 
     opensuse-source-check [--base DIR] [--entries N] [--force]
+                          [--allow-history-rewrite]
                           [--target tumbleweed|release] DIR
 
 Findings print one per line; rules that could not run print as

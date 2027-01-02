@@ -456,8 +456,9 @@ pub enum ConfigCommand {
 /// `changelog validate`, and `--allow-history-rewrite` on every leaf
 /// that judges a submission against its target (`changelog validate`,
 /// `local-build precommit`, `request file` / `refile` /
-/// `file-multi-action`): one flag definition, one recorded override,
-/// whichever leaf carries it. Each rides the
+/// `file-multi-action` / `accept`, `pull-request submit` /
+/// `merge` / `validate`): one flag definition, one recorded
+/// override, whichever leaf carries it. Each rides the
 /// parse layer instead: [`try_parse_cli`] reads
 /// them back out of the matches for dispatch. The expect flags are leaf-scoped
 /// (not group globals) so the generator's leaf man page for `changelog
@@ -505,7 +506,9 @@ pub fn cli_command() -> clap::Command {
         restore_subcommand_order(changelog, &changelog_order)
     });
     // The same recorded override on the other leaves that judge
-    // a submission: the precommit gate and the SR filing leaves.
+    // a submission: the precommit gate, the SR filing leaves,
+    // the accept-coupled forward, and the pull-request submit,
+    // merge-forward, and tree-validate leaves.
     let cmd = cmd.mut_subcommand("local-build", |local_build| {
         let order = subcommand_names(&local_build);
         let local_build = local_build.mut_subcommand("precommit", |precommit| {
@@ -516,10 +519,19 @@ pub fn cli_command() -> clap::Command {
     let cmd = cmd.mut_subcommand("request", |request| {
         let order = subcommand_names(&request);
         let mut request = request;
-        for leaf in ["file", "refile", "file-multi-action"] {
+        for leaf in ["file", "refile", "file-multi-action", "accept"] {
             request = request.mut_subcommand(leaf, |leaf| leaf.arg(allow_history_rewrite_arg()));
         }
         restore_subcommand_order(request, &order)
+    });
+    let cmd = cmd.mut_subcommand("pull-request", |pull_request| {
+        let order = subcommand_names(&pull_request);
+        let mut pull_request = pull_request;
+        for leaf in ["submit", "merge", "validate"] {
+            pull_request =
+                pull_request.mut_subcommand(leaf, |leaf| leaf.arg(allow_history_rewrite_arg()));
+        }
+        restore_subcommand_order(pull_request, &order)
     });
     restore_subcommand_order(cmd, &top_order)
 }
@@ -636,6 +648,18 @@ where
         matches
             .subcommand_matches("request")
             .and_then(|request| request.subcommand_matches("file-multi-action")),
+        matches
+            .subcommand_matches("request")
+            .and_then(|request| request.subcommand_matches("accept")),
+        matches
+            .subcommand_matches("pull-request")
+            .and_then(|pull_request| pull_request.subcommand_matches("submit")),
+        matches
+            .subcommand_matches("pull-request")
+            .and_then(|pull_request| pull_request.subcommand_matches("merge")),
+        matches
+            .subcommand_matches("pull-request")
+            .and_then(|pull_request| pull_request.subcommand_matches("validate")),
     ]
     .into_iter()
     .flatten()

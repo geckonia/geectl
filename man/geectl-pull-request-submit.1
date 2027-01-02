@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-pull\-request\-submit \- File a submission from the working copy in the current directory: an OBS submit request from an OBS\-native checkout, a Gitea pull request from a git\-backed one. The checkout\*(Aqs backend decides; the other arm\*(Aqs flags are refused, except the submission text: `\-\-title`/`\-\-body` work on both arms, and on OBS they compose `\-\-description` (the title as the headline, the body after a blank line). Dry\-run by default; mutates only with `\-\-live`
 .SH SYNOPSIS
-\fBgeectl pull\-request submit\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-description\fR] [\fB\-\-changes\-entry\fR] [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-\-source\-rev\fR] [\fB\-\-repo\fR] [\fB\-\-head\fR] [\fB\-\-base\fR] [\fB\-\-title\fR] [\fB\-\-body\fR] [\fB\-\-draft\fR] [\fB\-\-allow\-parallel\-open\fR] [\fB\-\-expected\-head\-sha\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBgeectl pull\-request submit\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-description\fR] [\fB\-\-changes\-entry\fR] [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-\-source\-rev\fR] [\fB\-\-repo\fR] [\fB\-\-head\fR] [\fB\-\-base\fR] [\fB\-\-title\fR] [\fB\-\-body\fR] [\fB\-\-draft\fR] [\fB\-\-allow\-parallel\-open\fR] [\fB\-\-expected\-head\-sha\fR] [\fB\-\-allow\-history\-rewrite\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
 File a submission from the working copy in the current directory: an OBS submit request from an OBS\-native checkout, a Gitea pull request from a git\-backed one. The checkout\*(Aqs backend decides; the other arm\*(Aqs flags are refused, except the submission text: `\-\-title`/`\-\-body` work on both arms, and on OBS they compose `\-\-description` (the title as the headline, the body after a blank line). Dry\-run by default; mutates only with `\-\-live`
 .SH OPTIONS
@@ -56,6 +56,9 @@ Open a second pull request for a base branch that already carries an open one by
 .TP
 \fB\-\-expected\-head\-sha\fR \fI<EXPECTED_HEAD_SHA>\fR
 Pin the filing to this checked head commit: the pull request is created only while the head branch still carries it, and a head that moves while filing closes the pull request just filed. Gitea only
+.TP
+\fB\-\-allow\-history\-rewrite\fR
+Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte\-identical up to the whole\-file normalization, closing blank line included, and a difference is a changes\-file\-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

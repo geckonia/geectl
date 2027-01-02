@@ -4,10 +4,13 @@
 .SH NAME
 geectl\-pull\-request\-validate \- Validate a Gitea pull request\*(Aqs git trees with the source\-vs\-base validator registry: the head tree against the base tree. Copyright, changelog, source\-files, patches\-applied, spec\-shape, forbidden\-files\-paths, and name\-target run fully; byte\-content, baselibs, stale\-changes, rust\-service, and service\-mode (modes against the submission allowlist for a Factory target, generated `_service:*` files stray in a git tree) judge the head bytes the tree view carries; version\-downgrade judges the full EVR against the base tree on every target kind; source\-urls runs scan\-only, with no downloader on a tree (the `http:` URL warning still fires). A read, always live. An OBS handle is refused: the tree check is a Gitea pull\-request read. The filing check stays authoritative — this run never gates a merge. A failing run still emits the JSON report and exits 24
 .SH SYNOPSIS
-\fBgeectl pull\-request validate\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIREFERENCE\fR> 
+\fBgeectl pull\-request validate\fR [\fB\-\-allow\-history\-rewrite\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIREFERENCE\fR> 
 .SH DESCRIPTION
 Validate a Gitea pull request\*(Aqs git trees with the source\-vs\-base validator registry: the head tree against the base tree. Copyright, changelog, source\-files, patches\-applied, spec\-shape, forbidden\-files\-paths, and name\-target run fully; byte\-content, baselibs, stale\-changes, rust\-service, and service\-mode (modes against the submission allowlist for a Factory target, generated `_service:*` files stray in a git tree) judge the head bytes the tree view carries; version\-downgrade judges the full EVR against the base tree on every target kind; source\-urls runs scan\-only, with no downloader on a tree (the `http:` URL warning still fires). A read, always live. An OBS handle is refused: the tree check is a Gitea pull\-request read. The filing check stays authoritative — this run never gates a merge. A failing run still emits the JSON report and exits 24
 .SH OPTIONS
+.TP
+\fB\-\-allow\-history\-rewrite\fR
+Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte\-identical up to the whole\-file normalization, closing blank line included, and a difference is a changes\-file\-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

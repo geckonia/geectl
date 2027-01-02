@@ -28,8 +28,8 @@ use crate::changelog::target::{
 };
 use crate::changelog::upstream::{UpstreamReleases, UpstreamSource, detect_source, list_releases};
 use crate::changelog::validate::{
-    ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, ValidateOptions,
-    parse_expected_bug_ref, validate_prepared,
+    ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, ValidateOptions, ValidationOverrides,
+    parse_expected_bug_ref, validate_prepared_with_overrides,
 };
 use crate::config::{Config, Identity, VC_MAILADDR_VAR, VC_REALNAME_VAR};
 use crate::debug::{Debug, escape_display_name, strip_terminal_controls};
@@ -1159,8 +1159,13 @@ fn run_validate(
         releases,
         expected_author: expected_author.as_deref(),
         now: Some(crate::changelog::validate::system_now()),
-        history_rewrite_allowed: allow_history_rewrite,
         ..Default::default()
+    };
+    // The recorded override, the one bypass mechanism every
+    // submission-judging leaf shares — never a validate option.
+    let overrides = ValidationOverrides {
+        history_rewrite_allowed: allow_history_rewrite,
+        ..ValidationOverrides::default()
     };
     let expected = ExpectedRefs {
         cves: if expected_cves.is_empty() {
@@ -1174,7 +1179,8 @@ fn run_validate(
             Some(&expected_bugs)
         },
     };
-    let report = validate_prepared(prepared, &options, &expected, submission);
+    let report =
+        validate_prepared_with_overrides(prepared, &options, &expected, submission, overrides);
     let skipped = report.skipped.clone();
     let target_text = match &target {
         Some(target) => format!(" {}", target_text_line(target)),
