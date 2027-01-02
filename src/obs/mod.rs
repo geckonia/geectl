@@ -1,129 +1,31 @@
-//! OBS operations: the devel-project lookup, the open-submit-request
-//! check, and submit-request filing.
+//! OBS operations: devel lookup, open-SR check, SR filing. The
+//! `pub use` re-exports are the promised API: `crate::obs::X`,
+//! never a leaf module.
 //!
-//! This is the library surface a tool uses to move a package update
-//! through the distribution. An agent (for example freshcrab) drives
-//! it like this: resolve the package's devel project, read the devel
-//! version, check no open submit request already targets the package,
-//! build a validated submit-request payload, and file it — or, in
-//! dry-run, log exactly what would be filed and file nothing.
+//! Rules:
+//! - An SR targets DEVEL, or Factory from the recorded devel,
+//!   verified live at filing. Scmsync-fed targets are refused.
+//! - Filing supersedes the user's open SRs for the same hop:
+//!   [`SrFiling::file`] files first, then supersedes;
+//!   [`SrFiling::refile`] adds the named old request only.
+//! - Description: headline (≤160 chars), then staging/needs/
+//!   rebuilds lines, validated by [`SrPayload`]; supplied CVE ids
+//!   must be named in `.changes`.
+//! - A failed lookup is an error, never "none".
+//! - Lifecycle: file, supersede, delete branch. Home sources carry
+//!   `opt_sourceupdate="cleanup"`; explicit delete is refused while
+//!   open requests involve the package unless forced.
+//! - Semantics follow the OBS API server, not osc: `superseded_by`
+//!   required and unverified, supersede only from
+//!   `new`/`review`/`declined`, package delete closes open
+//!   requests. Cleanup is refused for non-home sources and
+//!   devel-used packages; devel forwards use
+//!   [`SrPayload::without_cleanup`].
 //!
-//! The `pub use` re-exports below are that public surface: callers use
-//! `crate::obs::X`, never a leaf module. The re-exports stay — they are
-//! the promised API, not indirection to remove.
-//!
-//! Behaviour rules, from the openSUSE packaging guide
-//! (`references/osc-usage.md` "Requests" and "Lookup",
-//! `references/request-text.md` "SR and PR messages",
-//! `references/git-workflow.md` "Submitting changes", and
-//! `references/changelog-rules.md"):
-//! - A submit request targets the DEVEL project, or Factory from
-//!   the recorded devel project and package: a Factory target is
-//!   verified live at filing against the target package meta.
-//! - A scmsync-fed target is refused at filing: the target project
-//!   meta carries `<scmsync>`, so the project syncs from git and
-//!   takes no submit requests.
-//! - Filing supersedes the open submit requests for the payload's
-//!   hop — the same source and target — from the authenticated
-//!   user. [`SrFiling::file`] files the new request first, then
-//!   supersedes each open one for that hop with it; the supersede
-//!   is unconditional within the hop. [`SrFiling::refile`]
-//!   supersedes the named old request plus the other open ones for
-//!   the hop, and refuses when the named request is for another
-//!   hop. The open-request check is also available on its own as
-//!   [`ObsClient::has_open_sr`].
-//! - The SR description follows the guide's message format: one
-//!   headline (at most 160 characters), then `- ` lines for
-//!   staging, needs, and rebuilds. The library validates the
-//!   description lengths (see [`SrPayload`]).
-//! - A security fix's `.changes` entry must name every CVE it fixes.
-//!   When
-//!   the caller supplies CVE ids, [`SrPayload::new`] refuses a
-//!   `.changes` entry that does not name each of them.
-//! - A failed lookup must never read as good news: a lookup that
-//!   errors (transport, auth, unexpected response) returns an error,
-//!   never a silent "not found" or "no open SR". Only a successful
-//!   response that carries no result reads as "none" / "false".
-//! - The full submit-request lifecycle is file -> supersede -> delete
-//!   branch, and the branch dies by default: every payload from a home
-//!   source carries `opt_sourceupdate="cleanup"`, so OBS deletes the
-//!   source branch
-//!   when the request is accepted (and the source project with it,
-//!   when that was its last package and it is not a top-level home
-//!   project). A superseded request always points at a real
-//!   replacement: [`SrFiling::refile`] files the new request first and
-//!   only then supersedes the old one with it. The old branch still
-//!   needs an explicit delete — a superseded request never reaches
-//!   accept, so the server-side cleanup never runs for it — and so
-//!   does any branch whose request was filed without the attribute or
-//!   was declined. Deleting a branch refuses while requests in `new`,
-//!   `review`, or `declined` state involve the package as a submit
-//!   source or target, because the API would silently revoke/decline
-//!   them; the caller resolves those requests first, or forces the
-//!   delete explicitly (see [`ObsClient::delete_package`]).
-//! - The supersede and delete semantics are validated against the OBS
-//!   API server code, not copied from osc. osc's flow is a reference
-//!   to check against, not ground truth: where osc and the API
-//!   disagree, the API wins and the discrepancy is documented on the
-//!   method. Concretely: `superseded_by` is required by the server
-//!   (a supersede without it is refused); superseding is allowed from
-//!   `new`, `review`, and `declined` but refused from any final state
-//!   (`accepted`, `superseded`, `revoked`); the server does not verify
-//!   that `superseded_by` names a real request, so the file-first
-//!   ordering is what makes the link real; and a package delete does
-//!   not fail on open requests — it revokes them as source and
-//!   declines them as target — which is why the library refuses the
-//!   delete instead of letting the API close them silently.
-//! - The source-update attribute is validated against the OBS API
-//!   server code, not copied from osc: the only values the server
-//!   accepts are `update`, `noupdate`, and `cleanup`
-//!   (`BsRequestAction::VALID_SOURCEUPDATE_OPTIONS`); the library
-//!   emits `cleanup` by default for a home source, refuses cleanup
-//!   for any other source, and refuses any other value. On
-//!   accept the server deletes the source package
-//!   (`BsRequestActionSubmit` calls `source_cleanup`), and the source
-//!   project with it when it was its last package — except a
-//!   top-level `home:<user>` project, which is never deleted. The
-//!   server also defaults to cleanup itself when no value is given
-//!   and the source is the filer's branch project for the target, but
-//!   the library sends the value explicitly: the server default only
-//!   covers branch projects, and pr-guard refuses a `home:`
-//!   subproject filing without it. Cleanup is refused at creation
-//!   when the source project is not local, or when the source package
-//!   is used as a devel package by other packages; and the filer must
-//!   be able to modify the source. A forward from a devel project
-//!   uses [`SrPayload::without_cleanup`]: accept with cleanup would
-//!   delete the devel package.
-//!
-//! Credentials come from geectl's auth surface (`EnvObsAuth`:
-//! Signature via `GEECTL_OBS_USERNAME` + `GEECTL_OBS_SSH_KEY`,
-//! preferred — for api.opensuse.org the public key registers
-//! in SUSE ID at id.suse.com, not on the OBS profile — or
-//! Basic via `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` or
-//! `GEECTL_OBS_PASSWORD_FILE` as a fallback only, or an OBS API
-//! token (Bearer) on instances supporting it; api.opensuse.org
-//! rejects Bearer). Every remote operation needs
-//! credentials (see Credentials in `docs/architecture.md`): client
-//! construction refuses without them, before any backend is
-//! contacted. No credential
-//! is stored here, and no request carries one over cleartext http
-//! except to a loopback host (the transport guard in `http.rs`).
-//!
-//! The OBS API base is `https://api.opensuse.org` by default. A
-//! custom base is accepted for a test instance (see
-//! [`ObsClient::with_base`]): it must be `https://` with a host, or
-//! `http://` on a loopback host. URLs are built with the encoders
-//! from `url.rs` (one encoder per context); the base itself is
-//! carried as a string because the URL builder rightly rejects
-//! `http://` bases, and the test instance is plain http on loopback
-//! (the same reason the live harness builds its URLs as strings).
-//!
-//! The live executor that actually branches, bumps, cleans, builds,
-//! and runs the package gates is NOT part of this module: the library
-//! files, supersedes, and deletes; the caller owns the package work.
-//! Branch deletion stays a separate explicit call — the caller decides
-//! when a branch is safe to delete — but the full sequence (file ->
-//! supersede -> delete branch) is documented on [`SrFiling::refile`].
+//! Credentials via `EnvObsAuth`; construction refuses without
+//! them, nothing stored or cleartext except loopback. Custom bases
+//! are https or loopback http. The caller owns package work and
+//! deletion timing; the library files, supersedes, deletes.
 
 pub(crate) mod branch;
 pub(crate) mod build;

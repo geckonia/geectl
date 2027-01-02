@@ -1,168 +1,38 @@
-//! geectl — Geeko Controller, a CLI for openSUSE packaging workflows.
+//! geectl — Geeko Controller, a CLI for openSUSE packaging. The
+//! library is the core; the binary is a thin CLI over it, so tools
+//! (freshcrab) link the same logic instead of shelling out.
 //!
-//! The library is the core of geectl: the binary is a thin CLI over it, so
-//! tools (e.g. freshcrab) can link the same logic instead of shelling out.
-//!
-//! It carries the pieces the design doc names as load-bearing:
-//! - [`error`]: the centralized error store (one definition per error kind,
-//!   with code, message, remediation, and exit code).
-//! - [`url`]: the single URL builder (one encoder per context: path segments
-//!   vs query values).
-//! - [`changelog`]: the `.changes` validation/generation layer — the eighteen
-//!   rules over a package snapshot, and the diff-derived skeleton
-//!   entry generator with upstream NEWS extraction.
-//! - [`http`]: the HTTP client trait with a bounded timeout, plus a ureq
-//!   implementation.
-//! - [`auth`]: the credential types and resolution — OBS username
-//!   and SSH key (Signature, preferred; for api.opensuse.org the
-//!   public key registers in SUSE ID at id.suse.com), OBS
-//!   user/pass (Basic, fallback only), Gitea token (Bearer), and
-//!   the Gitea SSH key — resolved from environment variables or
-//!   mounted secret files. A consumer that must select, pass
-//!   through, mount, or fingerprint exactly the credential
-//!   resolution picks reads its `auth::ResolvedCredential`
-//!   descriptor (effective scope, winning form, source
-//!   variables with their origins, file path, SSH key kind
-//!   and agent dependency, no secret values) instead of
-//!   mirroring the precedence rules. A descriptor read
-//!   back from storage is untrusted — a report/fingerprint,
-//!   not an authorization to pass through or mount;
-//!   re-resolve live first (see `auth::ResolvedCredential`).
-//!   No credentials are stored anywhere here; the one
-//!   stored session token is the OBS session
-//!   cookie, persisted only on opt-in (see `session_cookie`). A
-//!   credential rejected with 401 trips a persisted circuit
-//!   breaker keyed by a salted fingerprint, never the secret
-//!   (see `auth_breaker`).
-//! - [`config`]: the XDG config file (endpoint URLs and
-//!   non-credential settings, never credentials) and the
-//!   secure-write primitive.
-//! - the CLI layer (`cli`, the `cli_*` command groups, and
-//!   `cli_dispatch`): the clap definition for every command
-//!   group and the binary dispatch over it, internal to the
-//!   crate so the derive tree never freezes into the library
-//!   surface. The shipped binary enters through [`run_cli`];
-//!   the `geectl-gen` generator builds its assets from
-//!   [`cli_command`], the same command tree the binary parses,
-//!   so the generated assets can never drift from the CLI.
-//!   That entry is the one deliberate clap-typed exception: it
-//!   returns a `clap::Command`, so a downstream linker of it
-//!   couples to the clap major version.
-//! - `env`: environment access — process-environment reads,
-//!   child-process commands, and thread spawns, with per-thread
-//!   pinned overrides under `cfg(test)` so tests never mutate
-//!   the process environment.
-//! - [`debug`]: the debug channel — one coherent `--debug` stream of
-//!   human-readable lines on stderr (HTTP attempts, retries, library
-//!   decision points), with bodies only behind `--debug-body`.
-//! - [`metrics`]: the observability counters — process-wide atomic
-//!   totals (HTTP requests, retries, and errors; package-cache hits
-//!   and misses) readable as one snapshot, printed as one summary
-//!   line on the debug channel when a command finishes.
-//! - [`obs`]: the OBS operations (one module per cluster, `src/obs/`) a tool
-//!   uses to move a package update
-//!   through the distribution — devel-project lookup, devel version,
-//!   open-submit-request check, submit-request filing, superseding,
-//!   branch cleanup, branch-project and branch-package creation,
-//!   file upload, reading service state and service definitions
-//!   (and parsing a `_service` text strictly for a submission
-//!   judge),
-//!   and reading and acting on requests (show, log, search,
-//!   accept/decline/revoke, reviews, comments), with dry-run
-//!   as the default for mutations.
-//! - [`pull_request`]: the uniform pull-request surface — one handle and
-//!   one read shape for an OBS submit request and a Gitea pull request.
-//! - [`pull_request_handle`]: the pull-request handle vocabulary — the
-//!   backend-neutral handle, the unified status, the endpoint shape, and
-//!   the filed-provenance record, plus the update-target read shape.
-//! - [`xml`]: the minimal XML document editor for the small documents
-//!   geectl rewrites in place (a package `_meta`, a `_link`) —
-//!   internal only, so XML never leaves the library.
-//! - [`text`]: mixed-encoding text decoding — valid UTF-8 with legacy-encoded runs, transcoded.
-//! - [`staging`]: the git-obs staging workflow over Gitea
-//!   pull requests: search, group, and remove.
-//! - [`gitea`]: the Gitea operations for git-backed packages — repo
-//!   read, fork, repo delete — plus the `branch` composite (Gitea
-//!   fork + OBS `cmd=fork`) behind the uniform flow. Internal
-//!   plumbing, not the user-facing surface: the uniform flow verbs
-//!   (`branch`, `submit`, …) are what an agent calls. The module is
-//!   public so the live harness can exercise the typed operations;
-//!   the `Gitea*` types never appear in a uniform-flow signature.
-//! - [`local_build`]: the local-build vertical — one podman build for
-//!   quick debug, with the shared pkg cache, per-root sccache,
-//!   and the size-capped eviction policy. The server stays the source
-//!   of truth; local is for iterating fast.
-//! - [`buildcrab`]: the buildcrab engine surface — typed engine
-//!   selection for local builds, the pinned engine identity, and
-//!   the JSON request/info/verdict contract. Stock is the default;
-//!   buildcrab is opt-in and fails closed on a missing or skewed
-//!   binary.
-//! - [`version`]: the one RPM version ordering and the typed
-//!   EVR (`[epoch:]version[-release]`) parsed fail-closed over
-//!   it, for consumers comparing EVRs.
-//! - [`capability`]: the RPM capability and
-//!   rich-dependency grammar (`Capability`,
-//!   `MacroCapability`, `RichDependency`) parsed
-//!   fail-closed; which tree shapes a consumer judges
-//!   is consumer policy.
-//! - [`working_copy`]: the git working copy — checkout, update,
-//!   status, diff, add, rm, addremove, commit, pull, and resolve
-//!   over one OBS package or one git-backed package, through the
-//!   `git` binary.
-//! - [`periodic`]: the daily periodic cache cleanup — the scheduler
-//!   entries that run `local-build prune --apply` once a day, on
-//!   Linux (systemd user timer), macOS (launchd agent) and Windows
-//!   (Task Scheduler).
+//! - [`error`] error store; [`url`] URL builder, one encoder per
+//!   context; [`changelog`] `.changes` rules; [`http`] bounded
+//!   client; [`config`] XDG config, never credentials.
+//! - [`auth`] credentials (OBS Signature, Basic fallback, Gitea
+//!   Bearer/SSH), session cookie, persisted 401 breaker. CLI layer
+//!   internal; [`run_cli`] entry, [`cli_command`] feeds
+//!   `geectl-gen`. [`debug`]/[`metrics`] stream and counters.
+//! - [`obs`] OBS operations, dry-run default;
+//!   [`pull_request`] uniform SR/PR surface; [`xml`] editor;
+//!   [`text`] mixed-encoding decoding; [`staging`] git-obs staging;
+//!   [`gitea`] git-backed operations.
+//! - [`local_build`]/[`buildcrab`] podman build vertical;
+//!   [`version`]/[`capability`] EVR grammar; [`working_copy`] git
+//!   checkout/update/commit/pull; [`periodic`] daily prune.
 //!
 //! # Public-surface bounds
 //!
-//! - Public enums are exhaustive — geectl-native, validator
-//!   and changelog re-exports, and spec-model `TagNumber`
-//!   (a closed shape set) alike: adding a variant is a
-//!   breaking change for exhaustive matches downstream, and
-//!   lands only as one. Match with a wildcard arm where a
-//!   future variant must not break the build. The one
-//!   exception is the spec-model classification/document
-//!   enums (`SectionKind`, `ConditionalKind`,
-//!   `ParserDirectiveKind`, `MacroKind`, `LineKind`,
-//!   `ConditionalIssue`), `#[non_exhaustive]` there and
-//!   through the re-export.
-//! - The auth circuit breaker is internal: a tripped breaker
-//!   surfaces to consumers as the refusal error on the request
-//!   that would have carried the rejected credential. There is
-//!   no public handle to inspect or reset breaker state, so
-//!   the salted-fingerprint state never becomes API.
-//! - The raw oscrc text is internal for the same reason in
-//!   reverse: it carries plaintext passwords.
-//!   `oscrc::read_oscrc_sections` is the public read surface
-//!   and never returns a password.
-//!   The one plaintext return that stays public is
-//!   `auth::load_dotenv`, the opt-in startup-load seam; its
-//!   map carries values as written and is secret-bearing by
-//!   contract.
-//!
-//! # Example
-//!
-//! Build a request URL through the one URL builder: path
-//! segments and query values are encoded per context, and a
-//! non-https base is refused:
+//! Public enums are exhaustive, except spec-model enums
+//! (`#[non_exhaustive]` via re-export). Auth breaker and raw oscrc
+//! are internal; `oscrc::read_oscrc_sections` never returns a
+//! password; `auth::load_dotenv` is the one secret-bearing return.
 //!
 //! ```
-//! use geectl::error::GeectlError;
-//! use geectl::url::UrlBuilder;
-//!
+//! use geectl::{error::GeectlError, url::UrlBuilder};
 //! fn main() -> Result<(), GeectlError> {
 //!     let url = UrlBuilder::new("https://api.opensuse.org")?
-//!         .segment("source")
-//!         .segment("devel:tools")
-//!         .segment("geectl")
-//!         .query("view", "info+meta")
-//!         .build();
-//!     assert_eq!(
-//!         url,
-//!         "https://api.opensuse.org/source/devel:tools/geectl?view=info%2Bmeta"
-//!     );
-//!     // An http:// base is refused: credentials never ride cleartext.
+//!         .segment("source").segment("devel:tools")
+//!         .segment("geectl").query("view", "info+meta").build();
+//!     let expected = concat!("https://api.opensuse.org/source/",
+//!         "devel:tools/geectl?view=info%2Bmeta");
+//!     assert_eq!(url, expected);
 //!     assert!(UrlBuilder::new("http://api.opensuse.org").is_err());
 //!     Ok(())
 //! }
