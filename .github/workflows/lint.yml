@@ -54,6 +54,25 @@ jobs:
         with:
           narration-scan: both
           narration-allowlist-file: .narration-allowlist
+          narration-comment-length: "true"
+          narration-comment-width-exempt-paths: |
+            src/cli.rs
+            src/cli_branch.rs
+            src/cli_build.rs
+            src/cli_changelog.rs
+            src/cli_check.rs
+            src/cli_dispatch.rs
+            src/cli_gitea.rs
+            src/cli_local_build.rs
+            src/cli_maintenance.rs
+            src/cli_meta.rs
+            src/cli_person.rs
+            src/cli_prjconf.rs
+            src/cli_ptf.rs
+            src/cli_pull_request.rs
+            src/cli_remote.rs
+            src/cli_request.rs
+            src/cli_service.rs
           dependency-review-fail-on-severity: high
           dependency-review-comment-summary-in-pr: on-failure
           # Mirrors deny.toml.
