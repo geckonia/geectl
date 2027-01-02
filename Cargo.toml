@@ -56,10 +56,10 @@ name = "hot_paths"
 harness = false
 
 [dependencies]
-# The buildcrab engine geectl links, rpm backend only: the
-# conversion API and the self-exec dispatch, with none of
-# the other backends' parser trees linked.
-buildcrab-backends = { version = "0.1.2", default-features = false, features = ["rpm"] }
+# The buildcrab engine geectl links, rpm and deb backends:
+# the conversion API and the self-exec dispatch, with none
+# of the other backends' parser trees linked.
+buildcrab-backends = { version = "0.1.2", default-features = false, features = ["rpm", "deb"] }
 # The validator crate, versioned in lockstep; the path is the
 # workspace form, stripped from the published manifest.
 opensuse-source-validator = { version = "0.6.3", path = "crates/opensuse-source-validator" }

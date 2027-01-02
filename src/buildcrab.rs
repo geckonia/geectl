@@ -5,7 +5,7 @@
 //!
 //! Buildcrab is the default and only local-build engine, linked
 //! as a normal crate dependency (`buildcrab-backends`, rpm
-//! feature only). On a Linux host of the target arch geectl
+//! and deb features). On a Linux host of the target arch geectl
 //! delivers its own executable into the build container and
 //! self-executes the linked engine through its hidden token;
 //! a host that cannot do that (macOS, cross-arch) delivers a
@@ -833,7 +833,7 @@ pub fn check_info_against_pin(info: &BuildcrabInfo) -> Result<(), String> {
 
 /// Check the info output against the delivery's expected
 /// engine version, a contract range covering the version
-/// geectl speaks, and the `rpm` backend declared.
+/// geectl speaks, and the `rpm` and `deb` backends declared.
 pub fn check_info_against_expected(
     info: &BuildcrabInfo,
     expected_version: &str,
@@ -850,8 +850,10 @@ pub fn check_info_against_expected(
             info.contract_range.min, info.contract_range.max
         ));
     }
-    if info.backend("rpm").is_none() {
-        return Err("buildcrab binary declares no rpm backend".to_string());
+    for backend in ["rpm", "deb"] {
+        if info.backend(backend).is_none() {
+            return Err(format!("buildcrab binary declares no {backend} backend"));
+        }
     }
     Ok(())
 }
@@ -1569,7 +1571,8 @@ mod tests {
                 "engine_version": BUILDCRAB_PINNED_VERSION,
                 "contract_range": {"min": 1, "max": 1},
                 "backends": [
-                    {"id": "rpm", "capabilities": [], "execution_modes": ["engine-root"], "claimed": []}
+                    {"id": "rpm", "capabilities": [], "execution_modes": ["engine-root"], "claimed": []},
+                    {"id": "deb", "capabilities": [], "execution_modes": ["engine-root"], "claimed": []}
                 ]
             })
             .to_string(),
@@ -1584,6 +1587,68 @@ mod tests {
         let mut no_rpm = info;
         no_rpm.backends.clear();
         assert!(check_info_against_pin(&no_rpm).is_err());
+    }
+
+    #[test]
+    fn linked_dispatch_declares_the_deb_backend() {
+        // The deb feature is linked into the self-exec
+        // dispatch: the info document the delivered copy
+        // reports declares the deb backend with claimed
+        // tuples, and a deb request routes to that backend
+        // instead of refusing as unknown.
+        let dir = tempfile::tempdir().unwrap();
+        let info_path = dir.path().join("info.json");
+        let code = buildcrab_backends::dispatch::run_embedder_dispatch_os(
+            std::ffi::OsStr::new("geectl"),
+            &[
+                std::ffi::OsString::from(BUILDCRAB_SELF_EXEC_TOKEN),
+                std::ffi::OsString::from("info"),
+                info_path.clone().into_os_string(),
+            ],
+        );
+        assert_eq!(code, Some(0));
+        let info = parse_info(&std::fs::read_to_string(&info_path).unwrap()).unwrap();
+        let deb = info.backend("deb").expect("deb backend declared");
+        assert!(!deb.claimed.is_empty(), "deb claimed tuples declared");
+        check_info_against_expected(&info, BUILDCRAB_LINKED_VERSION).unwrap();
+
+        let sources = dir.path().join("sources");
+        std::fs::create_dir_all(sources.join("debian")).unwrap();
+        std::fs::write(
+            sources.join("debian/control"),
+            "Source: demo\nMaintainer: Demo <demo@example.invalid>\n\nPackage: demo\nArchitecture: any\nDescription: demo\n",
+        )
+        .unwrap();
+        let request = serde_json::json!({
+            "contract_version": 1,
+            "backend": "deb",
+            "recipe": "debian/control",
+            "sources": sources,
+            "arch": "x86_64",
+            "distro": {"id": "debian"},
+            "root_layout": {"root": dir.path().join("root")},
+        });
+        let request_path = dir.path().join("request.json");
+        std::fs::write(&request_path, request.to_string()).unwrap();
+        let verdict_path = dir.path().join("verdict.json");
+        let code = buildcrab_backends::dispatch::run_embedder_dispatch_os(
+            std::ffi::OsStr::new("geectl"),
+            &[
+                std::ffi::OsString::from(BUILDCRAB_SELF_EXEC_TOKEN),
+                std::ffi::OsString::from("run"),
+                request_path.into_os_string(),
+                verdict_path.clone().into_os_string(),
+            ],
+        );
+        assert_eq!(code, Some(1));
+        let verdict: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&verdict_path).unwrap()).unwrap();
+        let text = verdict.to_string();
+        assert!(
+            !text.contains("unknown backend"),
+            "deb request did not route to the deb backend: {text}"
+        );
+        assert_eq!(verdict["backend"], "deb", "{text}");
     }
 
     #[test]
