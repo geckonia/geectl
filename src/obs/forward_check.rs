@@ -1,63 +1,39 @@
-//! The forward check: whether a devel package's current sources are
-//! already on their way to openSUSE:Factory, and who may forward
-//! them when they are not.
+//! The forward check: whether a devel package's current sources are already on
+//! their way to openSUSE:Factory, and who may forward them when not. The skill
+//! scripts' decision procedure (`forward-check.py`, `autoforward-gate.sh`) as
+//! typed reads over existing leaves — request search, meta, listings, package
+//! log, link target, Gitea raw files. A forward is filed only on `DUE`, or
+//! `MINE-DECLINED` once the decline is fixed.
 //!
-//! The decision procedure of the skill's `forward-check.py` and
-//! `autoforward-gate.sh`, as typed reads over the leaves that
-//! already exist — request search, package/project meta, file
-//! listings, package log, link target, Gitea raw files — so the
-//! skill stops shelling out to scripts and reads verdicts instead.
-//! A forward is filed only on `DUE`, or on `MINE-DECLINED` once the
-//! decline is fixed.
+//! Verdicts, in decision order:
+//! - `NOT-LANDED` (own devel request open) / `DEVEL-DECLINED` (declined).
+//! - `WRONG-DEVEL`: Factory develops it elsewhere, or under another spelling.
+//! - `GONE`: no longer in the devel project.
+//! - `MINE-OPEN`/`FORWARDED`: an open forward for the hop, yours or another's,
+//!   current or stale.
+//! - `IN-FACTORY`: Factory already holds the devel files.
+//! - `FORWARDED` (accepted): an accepted forward since the last devel change
+//!   carries current sources.
+//! - `MINE-DECLINED`/`DECLINED`: a declined forward of current sources.
+//! - Role step: an explicit reviewer anywhere gates (`MAINTAINERS`); a package
+//!   maintainer, or project maintainer when the package has none, may forward;
+//!   anyone else `MAINTAINERS`. Role allowing and Factory never held it:
+//!   `NEW-IN-FACTORY`, unless your accepted request created the devel package,
+//!   then `DUE`. Factory holds/held it: `FOREIGN-DECLINED` for an older foreign
+//!   declined forward, else `DUE`.
+//! - `UNKNOWN`: a lookup failed, never read as done; a verdict with reason, not
+//!   an error, so batches stay useful.
 //!
-//! The verdicts, in the order the decision takes them:
-//!
-//! - `NOT-LANDED` — your own request to the devel project is still
-//!   open; `DEVEL-DECLINED` — it was declined.
-//! - `WRONG-DEVEL` — Factory develops the package in another
-//!   project, or holds it under another spelling.
-//! - `GONE` — the package is no longer in the devel project.
-//! - `MINE-OPEN` / `FORWARDED` — an open forward for the hop, yours
-//!   or someone else's, current or stale.
-//! - `IN-FACTORY` — Factory already holds the devel package's
-//!   files.
-//! - `FORWARDED` (accepted) — an accepted forward since the last
-//!   devel change carries the current sources.
-//! - `MINE-DECLINED` / `DECLINED` — a declined forward of the
-//!   current sources, yours or someone else's.
-//! - Then the role step, from the maintainer/reviewer roles: an
-//!   explicit reviewer anywhere gates the forward (`MAINTAINERS`);
-//!   a maintainer of the package, or of the project when the package
-//!   has none, may forward; anyone else may not (`MAINTAINERS`).
-//!   When the role allows it and Factory never held the package:
-//!   `NEW-IN-FACTORY`, unless an accepted request of yours created
-//!   the devel package — then `DUE`, noting that. When Factory
-//!   holds or held it: `FOREIGN-DECLINED` for an older declined
-//!   forward of someone else's, else `DUE`.
-//! - `UNKNOWN` — a lookup failed; never read as done. A verdict
-//!   carrying the reason, not an error, so a batch run stays
-//!   useful.
-//!
-//! Two places the scripts could not decide, the library can. The
-//! scripts raised a lookup when they could not tell whether
-//! Factory ever held a package (no typed leaf listed deleted
-//! revisions); the include-deleted listing answers it here. And a
-//! 404 on a file listing is only "gone" when the package meta
-//! agrees — a package the meta still names is hidden, not gone,
-//! and fails closed instead of reading as absent.
-//!
-//! Sources are equal when their files are: a linked devel
-//! package's srcmd5 also covers the link, so it differs from
-//! Factory's for the same files. A forward holds the current
-//! sources when its source revision equals the devel srcmd5, or
-//! the devel package's files at that revision equal its current
-//! files. Listings never expand a link, so a listing that carries
-//! `_link` is resolved by hand, up to five links deep; a link with
-//! its own `_service` is the exception, its service results in
-//! neither listing. A link that names no project or package reads
-//! the missing attribute as the linking package's own, hop by hop;
-//! a `<branch/>` link merges three ways against its `baserev` —
-//! an unreadable base listing is UNKNOWN, never a guess.
+//! Two script undecidables the library decides: whether Factory ever held the
+//! package (include-deleted listing), and a listing 404 is "gone" only when
+//! meta agrees — a meta-named package is hidden, failing closed. Sources are
+//! equal when files are (a linked devel srcmd5 covers the link too). A forward
+//! holds current sources when its source revision equals the devel srcmd5, or
+//! its files at that revision equal current files. Listings never expand links:
+//! a `_link` listing resolves by hand, five deep; a link with its own
+//! `_service` is the exception, its results in neither listing. Missing link
+//! attributes read as the linking package's own, hop by hop; a `<branch/>` link
+//! merges three ways against `baserev`, unreadable base is UNKNOWN.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};

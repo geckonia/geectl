@@ -1,55 +1,31 @@
-//! Merged-repo metadata: one judged cell's candidate binaries
-//! beside the whole published target repository they would
-//! merge into, for an installcheck judge.
+//! Merged-repo metadata: one judged cell's candidate binaries beside the whole
+//! published target repository they would merge into, for an installcheck
+//! judge. Candidates are the package's succeeded build-results cells via
+//! `list_binaries`, fileinfo and each RPM header. The target is published
+//! repodata (primary and filelists, checksum-verified, joined by pkgid) of the
+//! rpmmd download-on-demand sources reachable through the target repository's
+//! paths and downloads.
 //!
-//! The candidate side is the package's succeeded build-results
-//! cells, read through `list_binaries`, the fileinfo file list,
-//! and each candidate RPM's own header. The target side is the
-//! published repodata (primary and filelists,
-//! checksum-verified and joined by pkgid) of the rpmmd
-//! download-on-demand sources reachable through the target
-//! repository's paths and downloads.
+//! `complete` is exactly that whole published repository: the union over every
+//! reachable source serving the cell. Binaries built in the target or an
+//! intermediate repository but unpublished are not enumerated — that is the
+//! judged set's definition, not incompleteness. Any reachable source not fully
+//! readable (unsupported repotype, unreadable/malformed repodata, incomplete
+//! join) is an error; a cell returns only when both sides fully read, never
+//! partial.
 //!
-//! `complete` means exactly that whole published target
-//! repository: the union of the published repodata of every
-//! reachable source that serves the cell. Binaries built in the
-//! target or an intermediate path repository but not published
-//! into that repodata are not in the published repository and
-//! are not enumerated; that is the definition of the judged
-//! set, not incompleteness. Any reachable source that cannot
-//! be fully read — an unsupported repotype, unreadable or
-//! malformed repodata, an incomplete join — is an error. A
-//! cell is returned only when both sides were fully read:
-//! incompleteness is an error, never a partial cell.
-//!
-//! The target side also stands alone as a reusable snapshot:
-//! [`ObsClient::target_repo_snapshot`] returns the whole
-//! published repository with its [`RepoSnapshotIdentity`]
-//! attached, and [`ObsClient::repo_snapshot_identity`] is the
-//! cheap repomd-only probe of that identity, so a consumer
-//! can cache an index of the snapshot keyed by identity and
-//! revalidate it without re-reading whole-distro metadata.
-//! An unreadable source is an error from both, never a
-//! partial identity or snapshot.
-//!
-//! The candidate side also stands alone:
-//! [`ObsClient::candidate_repo_cells`] returns the judged
-//! cells' candidate binaries beside the target snapshot
-//! identity, probed repomd-only, without reading target
-//! repodata. A consumer holding a cached index of that
-//! identity judges with no target re-read; a consumer
-//! without one reads the target through
-//! [`ObsClient::target_repo_snapshot`] or
-//! [`ObsClient::merged_repo_cells`].
-//!
-//! The same-name reads judge every succeeded cell against
-//! the target repository of the same name. The mapped reads
-//! ([`ObsClient::candidate_repo_cells_mapped`] and
-//! [`ObsClient::merged_repo_cells_mapped`]) judge only the
-//! succeeded cells a [`RepoCellMapping`] names, each
-//! against the mapping's target project and repository, so
-//! a branch repository that the target project does not
-//! define maps onto the repository it would merge into.
+//! The target side stands alone: [`ObsClient::target_repo_snapshot`] returns it
+//! with [`RepoSnapshotIdentity`], [`ObsClient::repo_snapshot_identity`] is the
+//! cheap repomd-only probe, so consumers cache an index by identity and
+//! revalidate without re-reading whole-distro metadata. Unreadable source
+//! errors from both. The candidate side stands alone too:
+//! [`ObsClient::candidate_repo_cells`] returns candidates beside the probed
+//! identity without target repodata. Same-name reads judge every succeeded cell
+//! against the same-name target repository; mapped reads
+//! ([`ObsClient::candidate_repo_cells_mapped`],
+//! [`ObsClient::merged_repo_cells_mapped`]) judge only cells a
+//! [`RepoCellMapping`] names, against its target, so an undefined branch
+//! repository maps onto its merge target.
 
 use super::ObsClient;
 use super::ProjectMeta;
@@ -2135,70 +2111,40 @@ fn same_name_repo_cell_mappings(
 }
 
 impl<'a> ObsClient<'a> {
-    /// The merged-repo cells for `package`: one cell per
-    /// candidate build-results cell (repository/architecture)
-    /// where the package, or one of its multibuild flavours,
-    /// succeeded in `candidate_project`, carrying the candidate
-    /// binaries beside the whole published target repository of
-    /// the same name in `target_project`. Results naming
-    /// another project never select a cell. No succeeded cell
-    /// reads as an empty list.
+    /// The merged-repo cells for `package`: one per candidate cell
+    /// (repository/architecture) where the package or a multibuild flavour
+    /// succeeded in `candidate_project`, candidates beside the whole published
+    /// same-name target repository in `target_project`. Results naming another
+    /// project never select a cell; no succeeded cell is an empty list.
     ///
-    /// Candidate binaries are the cell's `.rpm` files excluding
-    /// the source RPMs (`.src.rpm` and `.nosrc.rpm`) and the
-    /// debuginfo/debugsource binaries, which
-    /// publish to the separate debug repository rather than the
-    /// target repository and are not part of the judged set.
-    /// Each candidate is read through the fileinfo file list
-    /// (name, arch, EVR, provides, requires with prerequires
-    /// merged in, conflicts, obsoletes, file paths) and its own
-    /// RPM header, downloaded to a temporary file and parsed
-    /// header-only: the header carries the file directory/ghost
-    /// kind, digest, link target, mode, and owner the fileinfo
-    /// file list does not report. The two reads must agree on
-    /// name, arch, EVR, and the file path set; a disagreement
-    /// (including an empty fileinfo file list beside a
-    /// non-empty header file list) is an error.
+    /// Candidates are the cell's `.rpm` files excluding source RPMs and
+    /// debuginfo/debugsource (separate debug repository, not judged). Each is
+    /// read via fileinfo (name, arch, EVR, provides, requires with prerequires
+    /// merged, conflicts, obsoletes, paths) and its RPM header (downloaded to a
+    /// temp file, header-only: directory/ghost kind, digest, link target, mode,
+    /// owner). The reads must agree on name, arch, EVR and path set;
+    /// disagreement, empty fileinfo beside a non-empty header included, is an
+    /// error.
     ///
-    /// Target binaries are the whole published target
-    /// repository: the union of the published repodata of the
-    /// rpmmd download-on-demand sources reachable through the
-    /// target repository's paths and downloads that serve the
-    /// cell. Every installable architecture row its download's
-    /// archfilter allows is kept (source `src`/`nosrc` rows are
-    /// not installable and never enter the target set),
-    /// multilib and duplicate
-    /// name-and-architecture versions included; only
-    /// an exact duplicate binary (the same pkgid in two
-    /// sources, with identical metadata) is deduplicated,
-    /// first source winning; the same pkgid with differing
-    /// metadata is an error. Primary
-    /// and filelists are checksum-verified, parsed whole under
-    /// caps, and joined by pkgid, so target files carry their
-    /// directory/ghost kind. Repodata carries no per-file
-    /// digest, link target, mode, or owner, so those fields
-    /// are `None` except on a target binary co-owning a
-    /// candidate non-directory path (usrmerge aliases
-    /// included; a shared directory alone never triggers a
-    /// read): its RPM is downloaded from its source
-    /// repository, verified against the primary row, and its
-    /// header per-file identity filled in. The read is
-    /// bounded and refuses the whole cell past a bound, never
-    /// a partial fill: at most 64 co-owning RPMs per cell,
-    /// each at most 2 GiB, 8 GiB across the cell.
+    /// Target binaries are the whole published repository: union of repodata
+    /// from reachable rpmmd sources serving the cell, every installable arch
+    /// row the download's archfilter allows (`src`/`nosrc` never enter),
+    /// multilib and duplicate versions included. Only exact duplicates (same
+    /// pkgid, identical metadata) deduplicate, first source winning; same
+    /// pkgid, differing metadata errors. Primary/filelists are
+    /// checksum-verified, parsed whole under caps, joined by pkgid for
+    /// directory/ghost kind. Repodata has no per-file digest/link/mode/owner,
+    /// so those are `None` except on a target binary co-owning a candidate
+    /// non-directory path (usrmerge aliases included; shared directory alone
+    /// never triggers): its RPM downloads, verifies against the primary row,
+    /// and header identity fills in — bounded, refusing the whole cell past a
+    /// bound (64 co-owning RPMs, 2 GiB each, 8 GiB per cell), never partial.
     ///
-    /// `complete` is that whole published repository, fully
-    /// read. Binaries built in the target or an intermediate
-    /// path repository but not published into the repodata are
-    /// not in the published repository and are not enumerated.
-    /// A target repository with no rpmmd source reachable that
-    /// way (an OBS-published-only repository) is an error, as
-    /// is any reachable source that is unsupported, unreadable,
-    /// or incomplete, and an empty published target: a returned
-    /// cell is always `complete` and `judged`, and
-    /// incompleteness never reads as a partial cell. Requires
-    /// credentials; the repodata downloads themselves send
-    /// none, like every mirror download.
+    /// `complete` is that repository fully read; unpublished binaries are not
+    /// enumerated. No reachable rpmmd source, any
+    /// unsupported/unreadable/incomplete source, and an empty published target
+    /// are errors: a returned cell is always `complete` and `judged`. Requires
+    /// credentials; repodata downloads send none.
     pub fn merged_repo_cells(
         &self,
         candidate_project: &str,
