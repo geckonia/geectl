@@ -3,99 +3,120 @@
 //! (contract version 1) geectl speaks to a buildcrab binary inside
 //! the build container.
 //!
-//! Delivery is an explicit binary, not a linked dependency: the
-//! caller names a host buildcrab binary (config
-//! `build.buildcrab_binary` or the hidden `--buildcrab-binary`
-//! flag), geectl copies it into the build container, probes it
-//! with `info`, and refuses when the reported engine version or
-//! contract range does not match the pin below. A missing binary
-//! fails closed before anything runs. There is no fallback to the
-//! stock engine. For an unclaimed target, the caller receives the
-//! engine's refusal verdict; the claim scope is tracked in #1466.
+//! Buildcrab is the default and only local-build engine, linked
+//! as a normal crate dependency (`buildcrab-backends`, rpm
+//! feature only). On a Linux host of the target arch geectl
+//! delivers its own executable into the build container and
+//! self-executes the linked engine through its hidden token;
+//! a host that cannot do that (macOS, cross-arch) delivers a
+//! caller-supplied pinned binary instead (config
+//! `build.buildcrab_binary` or `--buildcrab-binary`, the
+//! archive path). Either copy is probed with `info` and
+//! refused when the reported engine version or contract range
+//! does not match the expected version for its delivery kind.
+//! There is no fallback engine. For an
+//! unclaimed target, the caller receives the engine's refusal
+//! verdict; the claim scope is tracked in #1466.
 //!
-//! Pin update path: build the binary from the pinned commit, bump
-//! [`BUILDCRAB_PINNED_SHA`] and [`BUILDCRAB_PINNED_VERSION`]
-//! together in one change, and let the local-build end-to-end job
-//! gate the bump. The pin is a full commit SHA, never a branch or
-//! a floating tag.
+//! The pinned version is a buildcrab release version and
+//! [`BUILDCRAB_PINNED_SHA`] is that release's commit. The
+//! dependency version, [`BUILDCRAB_PINNED_VERSION`], and
+//! [`BUILDCRAB_PINNED_SHA`] move together in one change; the
+//! local-build end-to-end job exercises the supplied-binary
+//! delivery against the pin.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::{Component, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorKind, GeectlError};
 
-/// The buildcrab commit the shipped pin names: the `v0.1.0`
-/// release tag commit. The binary the caller supplies is
+/// The buildcrab commit the shipped pin names. The
+/// binary the caller supplies is
 /// expected to be built from this commit; the `info` probe
 /// proves the version, and the SHA is recorded in every plan
 /// and build record so a skew is diagnosable.
-pub const BUILDCRAB_PINNED_SHA: &str = "668fe11455df2040d8c6374f8f25231112b49e8d";
+pub const BUILDCRAB_PINNED_SHA: &str = "fd7a1a647e3a927a26416878a502815a4a74df13";
 /// The buildcrab version at [`BUILDCRAB_PINNED_SHA`]: the
 /// `engine_version` the `info` probe and every verdict must
 /// report, exactly.
-pub const BUILDCRAB_PINNED_VERSION: &str = "0.1.0";
+pub const BUILDCRAB_PINNED_VERSION: &str = "0.1.2";
+/// The engine version linked into this geectl binary: a
+/// self-exec delivery reports exactly this, never the pin.
+pub const BUILDCRAB_LINKED_VERSION: &str = buildcrab_backends::ENGINE_VERSION;
+/// Hidden token routing a delivered geectl copy into the
+/// linked engine dispatch.
+pub const BUILDCRAB_SELF_EXEC_TOKEN: &str = buildcrab_backends::dispatch::SELF_EXEC_TOKEN;
 /// The request/verdict contract version geectl speaks.
 pub const BUILDCRAB_CONTRACT_VERSION: u32 = 1;
 /// Where the delivered binary lands inside the build container.
 pub const BUILDCRAB_CONTAINER_BINARY: &str = "/usr/local/bin/buildcrab";
-/// Capabilities a buildcrab build requires, by contract name. The
-/// stock engine always passes `--changelog`, so a buildcrab build
-/// without the changelog capability would silently produce RPMs
-/// that differ from the stock build: the capability is required,
-/// and the engine refuses naming it until it declares it.
+/// Capabilities a buildcrab build requires, by contract name. A
+/// local build without the changelog capability would silently
+/// produce RPMs that differ from a server build: the capability
+/// is required, and the engine refuses naming it until it
+/// declares it.
 pub const BUILDCRAB_REQUIRED_CAPABILITIES: &[&str] = &["changelog"];
 
-/// Which engine runs a local build. The stock openSUSE `build`
-/// script is the default; buildcrab is opt-in per invocation.
+/// Which engine runs a local build: buildcrab, the default and
+/// only engine. The single variant keeps the serialized
+/// `engine` field in plans and build records typed; selecting
+/// any other engine by name refuses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BuildEngine {
-    /// The stock engine: the `build` package installed in the
-    /// container.
+    /// The buildcrab engine, linked into geectl: delivered
+    /// into the container by self-exec on Linux matching-arch
+    /// hosts, as a caller-supplied pinned binary elsewhere.
     #[default]
-    Stock,
-    /// The buildcrab engine: the caller-supplied pinned binary
-    /// delivered into the container.
     Buildcrab,
 }
 
 impl BuildEngine {
-    /// The stable name (`stock` / `buildcrab`): the CLI flag value
-    /// and the serialized form.
+    /// The stable name (`buildcrab`): the CLI flag value and the
+    /// serialized form.
     pub fn name(self) -> &'static str {
         match self {
-            BuildEngine::Stock => "stock",
             BuildEngine::Buildcrab => "buildcrab",
         }
     }
 
-    /// The engine a name selects, or the refusal naming the known
-    /// names.
+    /// The engine a name selects, or the refusal naming the only
+    /// engine. `stock` refuses by name: there is no fallback.
     pub fn from_name(name: &str) -> Result<Self, GeectlError> {
         match name {
-            "stock" => Ok(BuildEngine::Stock),
             "buildcrab" => Ok(BuildEngine::Buildcrab),
             other => Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!("unknown build engine {other:?}: known engines are stock, buildcrab"),
+                format!(
+                    "build engine {other:?} is not available: buildcrab is the only local-build engine"
+                ),
             )),
         }
     }
 }
 
-/// The buildcrab selection's inputs: the host binary to deliver
-/// into the container and the canonical distro target the request
-/// names. The distro is explicit because geectl's build
-/// coordinates (project, repository, arch) do not name a distro:
-/// the claimed-entry check matches the distro exactly, so guessing
-/// one from the project would claim support nobody proved.
+/// The buildcrab selection's inputs: the optional supplied
+/// binary to deliver into the container and the canonical
+/// distro target the request names. The distro resolves flag
+/// over config over the project name's own proof
+/// (`openSUSE:Factory`, `openSUSE:Leap:<release>`; see
+/// [`derive_distro`]): a project that proves no distro leaves
+/// it empty and the validator refuses naming the flag and
+/// config keys, because the claimed-entry check matches the
+/// distro exactly and guessing one would claim support nobody
+/// proved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildcrabOptions {
-    /// The host buildcrab binary, built from
-    /// [`BUILDCRAB_PINNED_SHA`].
-    pub binary: PathBuf,
+    /// The caller-supplied buildcrab binary, built from
+    /// [`BUILDCRAB_PINNED_SHA`]: the archive delivery for
+    /// hosts that cannot self-execute. `None` self-executes
+    /// the linked engine on Linux matching-arch hosts and
+    /// refuses by name elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<PathBuf>,
     /// The canonical distro id (e.g. `openSUSE:Factory`).
     pub distro: String,
     /// The canonical distro release (e.g. `16.0` for
@@ -152,22 +173,24 @@ fn validate_canonical(field: &str, value: &str, colon: bool) -> Result<(), Geect
     }
 }
 
-/// Validate the buildcrab options: canonical distro names and a
-/// binary that exists as a regular file. A missing binary fails
-/// closed here, before any fetch or container work — selecting
-/// buildcrab without delivering the pinned binary is a
-/// configuration error, never a silent stock build.
+/// Validate the buildcrab options: canonical distro names and,
+/// when a binary is supplied, a regular executable file. A
+/// supplied binary that cannot run fails closed here, before
+/// any fetch or container work, never a silent fallback build.
 pub fn validate_buildcrab_options(options: &BuildcrabOptions) -> Result<(), GeectlError> {
     validate_canonical("distro", &options.distro, true)?;
     if let Some(release) = &options.distro_release {
         validate_canonical("distro release", release, false)?;
     }
-    let metadata = std::fs::metadata(&options.binary).map_err(|e| {
+    let Some(binary) = &options.binary else {
+        return Ok(());
+    };
+    let metadata = std::fs::metadata(binary).map_err(|e| {
         GeectlError::new(
             ErrorKind::ConfigError,
             format!(
                 "buildcrab binary {} cannot be read: {e}; build it from the pinned commit {BUILDCRAB_PINNED_SHA} and name it with build.buildcrab_binary or --buildcrab-binary",
-                options.binary.display()
+                binary.display()
             ),
         )
     })?;
@@ -176,7 +199,7 @@ pub fn validate_buildcrab_options(options: &BuildcrabOptions) -> Result<(), Geec
             ErrorKind::ConfigError,
             format!(
                 "buildcrab binary {} is not a regular file",
-                options.binary.display()
+                binary.display()
             ),
         ));
     }
@@ -186,14 +209,111 @@ pub fn validate_buildcrab_options(options: &BuildcrabOptions) -> Result<(), Geec
         if metadata.permissions().mode() & 0o111 == 0 {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                format!(
-                    "buildcrab binary {} is not executable",
-                    options.binary.display()
-                ),
+                format!("buildcrab binary {} is not executable", binary.display()),
             ));
         }
     }
     Ok(())
+}
+
+/// How the engine binary reaches the build container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EngineDeliveryKind {
+    /// This geectl executable, self-executing the linked
+    /// engine through [`BUILDCRAB_SELF_EXEC_TOKEN`].
+    SelfExec,
+    /// A caller-supplied pinned buildcrab binary.
+    Supplied,
+}
+
+/// The resolved engine delivery for one build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineDelivery {
+    SelfExec { exe: PathBuf },
+    Supplied { binary: PathBuf },
+}
+
+impl EngineDelivery {
+    pub fn kind(&self) -> EngineDeliveryKind {
+        match self {
+            EngineDelivery::SelfExec { .. } => EngineDeliveryKind::SelfExec,
+            EngineDelivery::Supplied { .. } => EngineDeliveryKind::Supplied,
+        }
+    }
+
+    /// The host path copied into the container.
+    pub fn path(&self) -> &PathBuf {
+        match self {
+            EngineDelivery::SelfExec { exe } => exe,
+            EngineDelivery::Supplied { binary } => binary,
+        }
+    }
+
+    /// The `engine_version` the delivered copy must report:
+    /// the linked version for self-exec, the pin for a
+    /// supplied archive binary.
+    pub fn expected_version(&self) -> &'static str {
+        match self {
+            EngineDelivery::SelfExec { .. } => BUILDCRAB_LINKED_VERSION,
+            EngineDelivery::Supplied { .. } => BUILDCRAB_PINNED_VERSION,
+        }
+    }
+
+    /// In-container argv prefix for the engine surface:
+    /// the delivered binary, plus the self-exec token when
+    /// the copy is geectl itself.
+    pub fn container_argv_prefix(&self) -> Vec<String> {
+        match self {
+            EngineDelivery::SelfExec { .. } => vec![
+                BUILDCRAB_CONTAINER_BINARY.to_string(),
+                BUILDCRAB_SELF_EXEC_TOKEN.to_string(),
+            ],
+            EngineDelivery::Supplied { .. } => {
+                vec![BUILDCRAB_CONTAINER_BINARY.to_string()]
+            }
+        }
+    }
+}
+
+/// Resolve the engine delivery for a host/target pair. A
+/// supplied binary is the archive path and wins on any host
+/// of the target arch. Without one, only a Linux host of the
+/// target arch can self-execute; every other shape refuses
+/// by name with no fallback.
+pub fn select_engine_delivery(
+    host_os: &str,
+    host_arch: &str,
+    target_arch: &str,
+    supplied: Option<PathBuf>,
+    current_exe: Option<PathBuf>,
+) -> Result<EngineDelivery, GeectlError> {
+    if host_arch != target_arch {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "buildcrab delivery for {target_arch} on a {host_arch} host cannot run in the build container; build on a {target_arch} host, with no fallback"
+            ),
+        ));
+    }
+    if let Some(binary) = supplied {
+        return Ok(EngineDelivery::Supplied { binary });
+    }
+    if host_os != "linux" {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "buildcrab self-exec needs a Linux host, this host is {host_os}: supply the pinned archive binary with --buildcrab-binary or build.buildcrab_binary, with no fallback"
+            ),
+        ));
+    }
+    match current_exe {
+        Some(exe) => Ok(EngineDelivery::SelfExec { exe }),
+        None => Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            "buildcrab self-exec cannot name the current executable; supply the pinned archive binary with --buildcrab-binary or build.buildcrab_binary, with no fallback",
+        )),
+    }
 }
 
 /// One resolved dependency in the request: the name, the
@@ -225,25 +345,64 @@ pub struct BuildcrabDependency {
     pub origin: Option<String>,
 }
 
-/// The distro target in the request. No settings travel: the
-/// buildconfig text geectl fetches has no contract field, and
-/// converting it to settings is the engine's distro-config
-/// parsing, not a geectl reimplementation. The request names the
-/// distro only; a claimed build needs that delivery designed
-/// before it can be correct, and until then the engine's
-/// unclaimed refusal is the honest result.
+/// The distro target in the request: the distro identity and
+/// the buildconfig settings converted from the `_buildconfig`
+/// geectl fetched (macros, optflags, release, buildflags), via
+/// the conversion API in `buildcrab-backends` — the same code
+/// the engine's own OBS surface applies, linked rather than
+/// reimplemented. A buildconfig the conversion refuses fails
+/// the build before the engine runs, naming the directive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildcrabDistro {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub release: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub settings: BTreeMap<String, Vec<String>>,
+}
+
+/// The build metadata geectl can state faithfully: the package
+/// being built and the host architecture. Incarnation,
+/// disturl, buildtime, and vcs are scheduler facts a local
+/// build does not have; they stay absent, never invented.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildcrabMetadata {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub host_arch: Option<String>,
+}
+
+impl BuildcrabMetadata {
+    fn is_empty(&self) -> bool {
+        self.package.is_none() && self.host_arch.is_none()
+    }
+}
+
+/// The distro target a project name alone proves, when it
+/// proves one: `openSUSE:Factory` is the Factory distro with
+/// no release, `openSUSE:Leap:<release>` is Leap at that
+/// release. Any other project (a home or devel project, a
+/// branch) proves nothing about its target distro, so the
+/// caller names it with `--buildcrab-distro` or the config
+/// instead of geectl guessing a wrong package.
+pub fn derive_distro(project: &str) -> Option<(String, Option<String>)> {
+    if project == "openSUSE:Factory" {
+        return Some(("openSUSE:Factory".to_string(), None));
+    }
+    if let Some(release) = project.strip_prefix("openSUSE:Leap:")
+        && !release.is_empty()
+        && !release.contains(':')
+    {
+        return Some(("openSUSE:Leap".to_string(), Some(release.to_string())));
+    }
+    None
 }
 
 /// The build-root layout in the request. The directories are the
-/// rpm topdir shape under `.build.packages`, the directory the
-/// stock engine links its output through, so the sync-out and the
-/// record's RPM collection read both engines' outputs the same
-/// way.
+/// rpm topdir shape under `.build.packages`, so the sync-out and
+/// the record's RPM collection read the engine's output the same
+/// way as the preserved root layout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildcrabRootLayout {
     pub root: PathBuf,
@@ -272,8 +431,9 @@ impl BuildcrabRootLayout {
 
 /// The contract-version-1 request geectl writes for one build.
 /// Only fields geectl honours are present: a field no layer
-/// honours (changelog text, sccache store, preinstall image,
-/// metadata) is absent, never sent to be refused or dropped.
+/// honours yet (sccache store, preinstall image) is absent,
+/// never sent to be refused or dropped, and the flag that
+/// would need it refuses by name instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildcrabRequest {
     pub contract_version: u32,
@@ -301,6 +461,32 @@ pub struct BuildcrabRequest {
     pub release: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub log_path: Option<PathBuf>,
+    /// The multibuild flavor, as the contract variant.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub variant: Option<String>,
+    /// The parallel job count, when the caller named one;
+    /// absent leaves the backend default.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub jobs: Option<NonZeroU32>,
+    /// The converted `.changes` changelog text, stamped with
+    /// `source_date_epoch` from the same conversion.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub changelog: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub source_date_epoch: Option<u64>,
+    /// Caller macro defines, `name value` per entry.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub defines: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub with_features: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub without_features: Vec<String>,
+    /// Whether `%check` runs, when the caller named it;
+    /// absent leaves the backend default.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub checks: Option<bool>,
+    #[serde(skip_serializing_if = "BuildcrabMetadata::is_empty", default)]
+    pub metadata: BuildcrabMetadata,
 }
 
 fn init_preparation() -> String {
@@ -650,9 +836,19 @@ pub fn parse_info(text: &str) -> Result<BuildcrabInfo, String> {
 /// refusal for an unclaimed target, and a caller-side pre-check
 /// could only drift from it.
 pub fn check_info_against_pin(info: &BuildcrabInfo) -> Result<(), String> {
-    if info.engine_version != BUILDCRAB_PINNED_VERSION {
+    check_info_against_expected(info, BUILDCRAB_PINNED_VERSION)
+}
+
+/// Check the info output against the delivery's expected
+/// engine version, a contract range covering the version
+/// geectl speaks, and the `rpm` backend declared.
+pub fn check_info_against_expected(
+    info: &BuildcrabInfo,
+    expected_version: &str,
+) -> Result<(), String> {
+    if info.engine_version != expected_version {
         return Err(format!(
-            "buildcrab binary reports version {}, the pin is {BUILDCRAB_PINNED_VERSION} ({BUILDCRAB_PINNED_SHA}); deliver the pinned binary or bump the pin",
+            "buildcrab binary reports version {}, expected {expected_version}; deliver the matching binary or bump the pin",
             info.engine_version
         ));
     }
@@ -675,13 +871,22 @@ pub fn check_info_against_pin(info: &BuildcrabInfo) -> Result<(), String> {
 /// manifest. Anything else is schema-invalid and the caller
 /// synthesizes its own failure verdict instead.
 pub fn parse_verdict(text: &str) -> Result<BuildcrabVerdict, String> {
+    parse_verdict_expected(text, BUILDCRAB_PINNED_VERSION)
+}
+
+/// Parse and validate a verdict against the delivery's
+/// expected engine version.
+pub fn parse_verdict_expected(
+    text: &str,
+    expected_version: &str,
+) -> Result<BuildcrabVerdict, String> {
     let verdict: BuildcrabVerdict =
         serde_json::from_str(text).map_err(|e| format!("verdict is not valid JSON: {e}"))?;
-    validate_verdict(&verdict)?;
+    validate_verdict(&verdict, expected_version)?;
     Ok(verdict)
 }
 
-fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
+fn validate_verdict(verdict: &BuildcrabVerdict, expected_version: &str) -> Result<(), String> {
     if verdict.contract_version != BUILDCRAB_CONTRACT_VERSION {
         return Err(format!(
             "verdict contract_version {} is not the {BUILDCRAB_CONTRACT_VERSION} geectl speaks",
@@ -702,9 +907,9 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
     // success verdict must name rpm, and a verdict naming
     // another backend is not this build's verdict.
     validate_token("engine_version", &verdict.engine_version)?;
-    if verdict.engine_version != BUILDCRAB_PINNED_VERSION {
+    if verdict.engine_version != expected_version {
         return Err(format!(
-            "verdict engine_version {} is not the pinned {BUILDCRAB_PINNED_VERSION} ({BUILDCRAB_PINNED_SHA})",
+            "verdict engine_version {} is not the expected {expected_version}",
             verdict.engine_version
         ));
     }
@@ -1059,13 +1264,22 @@ fn sanitize_diagnostic(diagnostic: String) -> String {
 /// the invalid output. The diagnostic is sanitized so the
 /// verdict reparses as itself.
 pub fn synthesized_failure_verdict(diagnostic: String) -> BuildcrabVerdict {
+    synthesized_failure_verdict_expected(diagnostic, BUILDCRAB_PINNED_VERSION)
+}
+
+/// The synthesized failure verdict naming the delivery's
+/// expected engine version.
+pub fn synthesized_failure_verdict_expected(
+    diagnostic: String,
+    expected_version: &str,
+) -> BuildcrabVerdict {
     BuildcrabVerdict {
         contract_version: BUILDCRAB_CONTRACT_VERSION,
         supported_contract_versions: ContractRange {
             min: BUILDCRAB_CONTRACT_VERSION,
             max: BUILDCRAB_CONTRACT_VERSION,
         },
-        engine_version: BUILDCRAB_PINNED_VERSION.to_string(),
+        engine_version: expected_version.to_string(),
         backend: Some("rpm".to_string()),
         outcome: "failure".to_string(),
         unchanged: false,
@@ -1105,15 +1319,148 @@ mod tests {
 
     #[test]
     fn engine_names_round_trip_and_refuse_unknown() {
-        assert_eq!(BuildEngine::default(), BuildEngine::Stock);
-        assert_eq!(BuildEngine::from_name("stock").unwrap(), BuildEngine::Stock);
+        // Buildcrab is the default and only local-build engine:
+        // the stock engine is refused by name, never a fallback.
+        assert_eq!(BuildEngine::default(), BuildEngine::Buildcrab);
         assert_eq!(
             BuildEngine::from_name("buildcrab").unwrap(),
             BuildEngine::Buildcrab
         );
+        let err = BuildEngine::from_name("stock").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("stock") && err.context.contains("buildcrab is the only"),
+            "{}",
+            err.context
+        );
         let err = BuildEngine::from_name("obs-build").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err.context.contains("stock, buildcrab"), "{}", err.context);
+        assert!(
+            err.context.contains("buildcrab is the only"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn distro_derivation_only_proves_factory_and_leap() {
+        assert_eq!(
+            derive_distro("openSUSE:Factory"),
+            Some(("openSUSE:Factory".to_string(), None))
+        );
+        assert_eq!(
+            derive_distro("openSUSE:Leap:16.0"),
+            Some(("openSUSE:Leap".to_string(), Some("16.0".to_string())))
+        );
+        assert_eq!(derive_distro("home:scarabeus_iv"), None);
+        assert_eq!(derive_distro("devel:tools"), None);
+        assert_eq!(derive_distro("openSUSE:Leap:"), None);
+        assert_eq!(derive_distro("openSUSE:Leap:16.0:Update"), None);
+    }
+
+    #[test]
+    fn delivery_linux_matching_arch_self_execs_current_exe() {
+        let exe = PathBuf::from("/usr/bin/geectl");
+        let delivery =
+            select_engine_delivery("linux", "x86_64", "x86_64", None, Some(exe.clone())).unwrap();
+        assert_eq!(delivery, EngineDelivery::SelfExec { exe });
+        assert_eq!(delivery.kind(), EngineDeliveryKind::SelfExec);
+        assert_eq!(delivery.expected_version(), BUILDCRAB_LINKED_VERSION);
+        assert_eq!(
+            delivery.container_argv_prefix(),
+            vec![
+                BUILDCRAB_CONTAINER_BINARY.to_string(),
+                BUILDCRAB_SELF_EXEC_TOKEN.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn delivery_macos_without_supplied_binary_refuses_named() {
+        // A macOS geectl binary is Mach-O: it cannot run in the
+        // Linux build container, so self-exec is not an option
+        // and no archive is fetched implicitly. The refusal
+        // names the supplied-binary path; there is no fallback.
+        let err = select_engine_delivery(
+            "macos",
+            "aarch64",
+            "aarch64",
+            None,
+            Some(PathBuf::from("/opt/homebrew/bin/geectl")),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("macos"), "{}", err.context);
+        assert!(
+            err.context.contains("--buildcrab-binary"),
+            "{}",
+            err.context
+        );
+        assert!(err.context.contains("no fallback"), "{}", err.context);
+    }
+
+    #[test]
+    fn delivery_supplied_binary_is_the_archive_path_on_any_host() {
+        // The explicit binary (the archive path macOS and
+        // cross-arch hosts use) wins even on Linux, and it is
+        // probed against the pin, not the linked version.
+        for os in ["linux", "macos"] {
+            let binary = PathBuf::from("/opt/buildcrab/buildcrab");
+            let delivery = select_engine_delivery(
+                os,
+                "aarch64",
+                "aarch64",
+                Some(binary.clone()),
+                Some(PathBuf::from("/usr/bin/geectl")),
+            )
+            .unwrap();
+            assert_eq!(delivery, EngineDelivery::Supplied { binary });
+            assert_eq!(delivery.kind(), EngineDeliveryKind::Supplied);
+            assert_eq!(delivery.expected_version(), BUILDCRAB_PINNED_VERSION);
+            assert_eq!(
+                delivery.container_argv_prefix(),
+                vec![BUILDCRAB_CONTAINER_BINARY.to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_arch_mismatch_refuses_named_without_fallback() {
+        // Cross-arch with no supplied binary: the current
+        // executable cannot run as the target-arch engine.
+        let err = select_engine_delivery(
+            "linux",
+            "x86_64",
+            "aarch64",
+            None,
+            Some(PathBuf::from("/usr/bin/geectl")),
+        )
+        .unwrap_err();
+        assert!(err.context.contains("x86_64"), "{}", err.context);
+        assert!(err.context.contains("aarch64"), "{}", err.context);
+        assert!(err.context.contains("no fallback"), "{}", err.context);
+        // A supplied binary does not rescue an arch mismatch
+        // either: the container arch is the target arch.
+        let err = select_engine_delivery(
+            "linux",
+            "x86_64",
+            "aarch64",
+            Some(PathBuf::from("/opt/buildcrab/buildcrab")),
+            Some(PathBuf::from("/usr/bin/geectl")),
+        )
+        .unwrap_err();
+        assert!(err.context.contains("aarch64"), "{}", err.context);
+    }
+
+    #[test]
+    fn delivery_linux_without_current_exe_refuses_named() {
+        let err = select_engine_delivery("linux", "x86_64", "x86_64", None, None).unwrap_err();
+        assert!(
+            err.context.contains("current executable"),
+            "{}",
+            err.context
+        );
+        assert!(err.context.contains("no fallback"), "{}", err.context);
     }
 
     #[test]
@@ -1142,7 +1489,7 @@ mod tests {
     #[test]
     fn missing_binary_fails_closed() {
         let options = BuildcrabOptions {
-            binary: PathBuf::from("/nonexistent/buildcrab"),
+            binary: Some(PathBuf::from("/nonexistent/buildcrab")),
             distro: "openSUSE:Factory".to_string(),
             distro_release: None,
         };
@@ -1244,7 +1591,7 @@ mod tests {
         let mut skewed = info.clone();
         skewed.engine_version = "9.9.9".to_string();
         let err = check_info_against_pin(&skewed).unwrap_err();
-        assert!(err.contains(BUILDCRAB_PINNED_SHA), "{err}");
+        assert!(err.contains(BUILDCRAB_PINNED_VERSION), "{err}");
         let mut no_rpm = info;
         no_rpm.backends.clear();
         assert!(check_info_against_pin(&no_rpm).is_err());
@@ -1459,7 +1806,7 @@ mod tests {
         ] {
             let verdict = synthesized_failure_verdict(diagnostic.to_string());
             assert!(!verdict.is_success(), "{diagnostic:?}");
-            validate_verdict(&verdict).unwrap();
+            validate_verdict(&verdict, BUILDCRAB_PINNED_VERSION).unwrap();
             let text = serde_json::to_string(&verdict).unwrap();
             assert_eq!(parse_verdict(&text).unwrap(), verdict, "{diagnostic:?}");
             let clean = verdict.diagnostic.as_deref().unwrap();
@@ -1533,6 +1880,10 @@ mod tests {
             distro: BuildcrabDistro {
                 id: "openSUSE:Factory".to_string(),
                 release: None,
+                settings: BTreeMap::from([(
+                    "macros".to_string(),
+                    vec!["%vendor openSUSE".to_string()],
+                )]),
             },
             dependencies: vec![BuildcrabDependency {
                 name: "glibc".to_string(),
@@ -1552,6 +1903,18 @@ mod tests {
             root_preparation: "init".to_string(),
             release: None,
             log_path: Some(PathBuf::from("/tmp/root/.build.log")),
+            variant: Some("test".to_string()),
+            jobs: NonZeroU32::new(4),
+            changelog: Some("* Wed May 27 2026 Jane <jane@example.com>\n- Update\n".to_string()),
+            source_date_epoch: Some(1_779_000_000),
+            defines: vec!["demo 1".to_string()],
+            with_features: vec!["ssl".to_string()],
+            without_features: vec!["doc".to_string()],
+            checks: Some(false),
+            metadata: BuildcrabMetadata {
+                package: Some("foo".to_string()),
+                host_arch: Some("x86_64".to_string()),
+            },
         };
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["contract_version"], 1);
@@ -1561,8 +1924,20 @@ mod tests {
         assert_eq!(value["dependencies"][0]["preinstall"], true);
         assert!(value["dependencies"][0].get("vminstall").is_none());
         assert_eq!(value["root_layout"]["rpms"], ".build.packages/RPMS");
+        // The converted request fields travel.
+        assert_eq!(value["distro"]["settings"]["macros"][0], "%vendor openSUSE");
+        assert_eq!(value["variant"], "test");
+        assert_eq!(value["jobs"], 4);
+        assert!(value["changelog"].as_str().unwrap().contains("- Update"));
+        assert_eq!(value["source_date_epoch"], 1_779_000_000);
+        assert_eq!(value["defines"][0], "demo 1");
+        assert_eq!(value["with_features"][0], "ssl");
+        assert_eq!(value["without_features"][0], "doc");
+        assert_eq!(value["checks"], false);
+        assert_eq!(value["metadata"]["package"], "foo");
+        assert_eq!(value["metadata"]["host_arch"], "x86_64");
         // No unhonoured field travels.
-        for field in ["changelog", "sccache_store", "preinstall_image", "metadata"] {
+        for field in ["sccache_store", "preinstall_image"] {
             assert!(value.get(field).is_none(), "{field} must not travel");
         }
     }

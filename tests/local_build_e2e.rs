@@ -42,6 +42,9 @@
 
 // Integration tests drive the binary and the process environment directly, outside the library env seam.
 #![allow(clippy::disallowed_methods)]
+#[path = "common/mod.rs"]
+mod common;
+use common::buildcrab_options;
 use geectl::auth::Credentials;
 use geectl::config::Config;
 use geectl::debug::Debug;
@@ -93,16 +96,13 @@ fn enabled_from(marker: Option<&str>, required: bool) -> bool {
 }
 
 /// The container shape the build runs in, from
-/// `GEECTL_LOCAL_BUILD_E2E_SHAPE`: `rootless` (the default) or
-/// `privileged`. An unknown value fails fast: a typo must not
-/// silently run the rootless shape. When the required marker is
-/// set, a missing shape fails fast too: the privileged step
-/// silently running rootless would report both shapes green
-/// with only one shape built.
+/// `GEECTL_LOCAL_BUILD_E2E_SHAPE`: `rootless`, the only shape.
+/// An unknown value fails fast: a typo must not silently run
+/// a shape nobody named. When the required marker is set, a
+/// missing shape fails fast too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
     Rootless,
-    Privileged,
 }
 
 fn shape() -> Shape {
@@ -116,14 +116,16 @@ fn shape() -> Shape {
 
 fn shape_from(shape: Option<&str>, required: bool) -> Shape {
     match shape {
-        Some("privileged") => Shape::Privileged,
+        Some("privileged") => {
+            panic!("the privileged shape is gone: --privileged refuses with the buildcrab engine")
+        }
         Some("rootless") => Shape::Rootless,
         None if !required => Shape::Rootless,
         None => panic!(
             "GEECTL_LOCAL_BUILD_E2E_SHAPE is not set: the local-build-e2e workflow must wire it"
         ),
         Some(other) => {
-            panic!("GEECTL_LOCAL_BUILD_E2E_SHAPE must be 'rootless' or 'privileged'; got '{other}'")
+            panic!("GEECTL_LOCAL_BUILD_E2E_SHAPE must be 'rootless'; got '{other}'")
         }
     }
 }
@@ -134,7 +136,6 @@ fn required_marker_turns_a_missing_e2e_marker_into_a_failure() {
     assert!(enabled_from(Some("1"), false));
     assert!(!enabled_from(None, false));
     assert!(!enabled_from(Some("true"), false));
-    assert_eq!(shape_from(Some("privileged"), true), Shape::Privileged);
     assert_eq!(shape_from(Some("rootless"), true), Shape::Rootless);
     assert_eq!(shape_from(None, false), Shape::Rootless);
 }
@@ -445,14 +446,8 @@ fn real_podman_build_of_fixture_package_succeeds() {
         .expect("the live base is a loopback http URL")
         .with_debug(debug.clone());
     let shape = shape();
-    eprintln!(
-        "local-build e2e shape: {}",
-        if shape == Shape::Privileged {
-            "privileged"
-        } else {
-            "rootless"
-        }
-    );
+    let _ = shape;
+    eprintln!("local-build e2e shape: rootless");
     assert!(
         on_path("git"),
         "git is not on PATH: checking the fixture package out needs it"
@@ -582,11 +577,11 @@ fn real_podman_build_of_fixture_package_succeeds() {
         std::env::consts::ARCH,
     )
     .live();
-    request.privileged = shape == Shape::Privileged;
+    request.buildcrab = Some(buildcrab_options("geectl:e2e"));
     let record = build
         .build_with_deadline(&request, deadline)
         .expect("local build of the identical checkout succeeds");
-    assert_green_build(&record, "geectl-e2e-hello", request.privileged);
+    assert_green_build(&record, "geectl-e2e-hello", false);
 
     // The empty-package shape: a brand-new package in the
     // fixture project has no revision yet, so checkout succeeds
@@ -682,11 +677,11 @@ fn real_podman_build_of_fixture_package_succeeds() {
         std::env::consts::ARCH,
     )
     .live();
-    request.privileged = shape == Shape::Privileged;
+    request.buildcrab = Some(buildcrab_options("geectl:e2e"));
     let record = build
         .build_with_deadline(&request, deadline)
         .expect("local build of the first-revision checkout succeeds");
-    assert_green_build(&record, &package, request.privileged);
+    assert_green_build(&record, &package, false);
 }
 
 /// The checked-in OBS `_service` service chain runs for real:

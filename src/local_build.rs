@@ -2,11 +2,14 @@
 //!
 //! The skill needs a local build, and OBS supports too many build
 //! backends to mirror, so geectl grows exactly one: podman, native
-//! arch, for quick debug. The engine is the openSUSE `build` script,
-//! reused exactly as the existing tool uses it — geectl prepares the
-//! inputs (buildinfo, buildconfig, the resolved dep list, the rpmlist)
-//! and reads the result, it does not reimplement container mechanics,
-//! dependency installation, or RPM creation.
+//! arch, for quick debug. The engine is buildcrab, the only
+//! local-build engine: geectl prepares the inputs (buildinfo, the
+//! buildconfig converted to distro settings, the `.changes`
+//! converted to a changelog stamp, the resolved dep list) and
+//! reads the verdict, it does not reimplement container mechanics,
+//! dependency installation, or RPM creation. There is no fallback
+//! engine; a missing supplied binary or a skewed engine copy
+//! refuses.
 //!
 //! The vertical owns service runs, tarball fetching, and spec-cleaner
 //! runs: all three happen inside the one podman container, before
@@ -15,9 +18,10 @@
 //!
 //! The engine runs inside the container too, like the service runs:
 //! geectl starts the build container from the Tumbleweed image,
-//! installs the `build` package and `git` in it, and runs the engine there.
-//! The host needs only podman — no `build` script on any platform —
-//! and the engine runs as container root, so it mounts filesystems
+//! delivers the engine copy into it (this executable on Linux
+//! matching-arch hosts, a supplied pinned binary elsewhere),
+//! and runs it there. The host needs only podman, and
+//! the engine runs as container root, so it mounts filesystems
 //! and chroots into the build root the invoking user cannot.
 //!
 //! Layout (one geectl cache dir, `$XDG_CACHE_HOME/geectl/` by
@@ -53,13 +57,14 @@
 //! stream at the cache bound: a large dep RPM neither fills
 //! memory nor writes unbounded to the cache volume.
 
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::fs::File;
 use std::io::Read;
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -85,9 +90,10 @@ use crate::auth::{OBS_CREDENTIALS_HINT, split_api_url};
 use crate::buildcrab::{
     BUILDCRAB_CONTAINER_BINARY, BUILDCRAB_CONTRACT_VERSION, BUILDCRAB_PINNED_SHA,
     BUILDCRAB_REQUIRED_CAPABILITIES, BuildEngine, BuildcrabDependency, BuildcrabDistro,
-    BuildcrabInfo, BuildcrabOptions, BuildcrabPin, BuildcrabRequest, BuildcrabRootLayout,
-    BuildcrabVerdict, check_info_against_pin, parse_info, parse_verdict,
-    synthesized_failure_verdict, validate_buildcrab_options, verify_manifest,
+    BuildcrabInfo, BuildcrabMetadata, BuildcrabOptions, BuildcrabPin, BuildcrabRequest,
+    BuildcrabRootLayout, BuildcrabVerdict, EngineDelivery, EngineDeliveryKind,
+    check_info_against_expected, parse_info, parse_verdict_expected, select_engine_delivery,
+    synthesized_failure_verdict_expected, validate_buildcrab_options, verify_manifest,
 };
 use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
@@ -282,12 +288,25 @@ pub struct BuildRequest {
     pub timeout_secs: u64,
     /// Print the plan and touch nothing.
     pub dry_run: bool,
-    /// Which engine runs the build: the stock `build` script by
-    /// default, buildcrab only when selected explicitly.
+    /// Caller macro defines for the engine, `name value` per
+    /// entry (`--define`).
+    pub defines: Vec<String>,
+    /// Build-condition features to enable (`--with`).
+    pub with_features: Vec<String>,
+    /// Build-condition features to disable (`--without`).
+    pub without_features: Vec<String>,
+    /// Whether `%check` runs (`--checks`/`--no-checks`); `None`
+    /// leaves the backend default.
+    pub checks: Option<bool>,
+    /// The parallel job count (`--jobs`); `None` leaves the
+    /// backend default.
+    pub jobs: Option<NonZeroU32>,
+    /// Which engine runs the build: buildcrab, the only
+    /// local-build engine.
     pub engine: BuildEngine,
-    /// The buildcrab inputs (binary, distro target): required
-    /// when `engine` is buildcrab, refused with the stock engine
-    /// so the selection is never a silent no-op.
+    /// The buildcrab inputs (binary, distro target): required,
+    /// because buildcrab is the only engine and a missing binary
+    /// or distro refuses instead of falling back.
     pub buildcrab: Option<BuildcrabOptions>,
 }
 
@@ -318,7 +337,12 @@ impl BuildRequest {
             prefer_packages: None,
             timeout_secs: DEFAULT_BUILD_TIMEOUT_SECS,
             dry_run: true,
-            engine: BuildEngine::Stock,
+            defines: Vec::new(),
+            with_features: Vec::new(),
+            without_features: Vec::new(),
+            checks: None,
+            jobs: None,
+            engine: BuildEngine::Buildcrab,
             buildcrab: None,
         }
     }
@@ -401,8 +425,8 @@ pub struct CacheStats {
     pub sccache_hits: Option<u64>,
 }
 
-/// What `prepare_deps` resolved: the cache stats, the stock
-/// engine's rpmlist, the preinstall image used, whether sccache
+/// What `prepare_deps` resolved: the cache stats, the rpmlist
+/// for the record, the preinstall image used, whether sccache
 /// resolved, and the structured dep set the buildcrab request
 /// carries.
 #[derive(Debug)]
@@ -556,12 +580,15 @@ pub struct EnginePlan {
     pub buildcrab: Option<BuildcrabPlan>,
 }
 
-/// The buildcrab half of an engine plan: the pin the delivered
-/// binary must match and the target its request names.
+/// The buildcrab half of an engine plan: the pin, the
+/// delivery kind, the host binary delivered into the
+/// container, and the target its request names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct BuildcrabPlan {
     pub pin: BuildcrabPin,
-    /// The host binary delivered into the container.
+    pub delivery: EngineDeliveryKind,
+    /// The host binary delivered into the container: this
+    /// executable for self-exec, the supplied binary else.
     pub binary: PathBuf,
     pub distro: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -650,8 +677,9 @@ pub struct BuildRecord {
     /// invocation.
     pub dry_run: bool,
     pub plan: Option<EnginePlan>,
-    /// Which engine ran the build. Records written before the
-    /// selection existed read as the stock engine.
+    /// Which engine ran the build: buildcrab, the only engine.
+    /// A record naming another engine does not parse and reads
+    /// as corrupt, forcing a clean.
     #[serde(default)]
     pub engine: BuildEngine,
     /// The buildcrab verdict, when the buildcrab engine ran: the
@@ -1785,51 +1813,12 @@ pub fn validate_build_request(req: &BuildRequest) -> Result<(), GeectlError> {
             ),
         ));
     }
-    // `--clean` wipes the root `--no-init` needs to build in.
-    if req.clean && req.noinit {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "--clean and --no-init conflict: a wiped root has nothing to build in without initialization",
-        ));
-    }
-    // `--no-init` installs nothing, so `--prefer-packages` would be
-    // a silent no-op: refuse the combination instead.
-    if req.noinit && req.prefer_packages.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "--no-init and --prefer-packages conflict: no deps are installed without initialization",
-        ));
-    }
-    // `--no-init` installs nothing, so `--preinstall-image` would be
-    // a silent no-op: refuse the combination instead.
-    if req.noinit && req.preinstall_image {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "--no-init and --preinstall-image conflict: no deps are installed without initialization",
-        ));
-    }
     // The platform check runs first: a `--no-init` build on
     // macOS must not prescribe `--privileged` and then have the
     // platform refuse it — `--no-init` is impossible there, and
     // the error says so instead of sending the caller in a circle.
     if req.privileged && std::env::consts::OS == "macos" {
         return Err(privileged_on_macos_error());
-    }
-    // `--no-init` builds in the existing root, and the rootless shape
-    // starts every build in a fresh in-container root — the preserved
-    // host tree is not reused as a build input — pass `--privileged`
-    // to build in a preserved root.
-    if req.noinit && !req.privileged {
-        if std::env::consts::OS == "macos" {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "--no-init is unavailable on macOS: it needs a preserved root, and --privileged — the shape that builds in the preserved root — is refused on macOS",
-            ));
-        }
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "--no-init needs a preserved root: the rootless shape starts every build in a fresh in-container root — pass --privileged to build in a preserved root",
-        ));
     }
     // A custom root is a user directory, not a cache dir: `--clean`
     // wipes it, so it must be a geectl root (marker) or empty — the
@@ -1884,92 +1873,154 @@ pub fn validate_build_request(req: &BuildRequest) -> Result<(), GeectlError> {
             "build timeout must be greater than 0 seconds",
         ));
     }
+    validate_defines_and_features(req)?;
     validate_engine_selection(req)?;
     Ok(())
 }
 
-/// The engine-selection rules, checked before anything runs. The
-/// stock engine refuses buildcrab inputs (a silent no-op would
-/// read as a buildcrab build that never happened); buildcrab
-/// requires its inputs and refuses the shapes it cannot honour
-/// yet, naming each one instead of dropping it: `--no-init` (the
-/// request carries no reused-root form geectl proves),
-/// `--preinstall-image` (an unhonoured contract field),
-/// `--privileged` (the rootless shape is the proven delivery
-/// shape), and a multibuild flavor (the rpm backend refuses the
-/// `variant` field at init). Dependency flags from the buildinfo
-/// travel faithfully and refuse at the engine naming the flag.
-fn validate_engine_selection(req: &BuildRequest) -> Result<(), GeectlError> {
-    match req.engine {
-        BuildEngine::Stock => {
-            if req.buildcrab.is_some() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "buildcrab options need the buildcrab engine: select it explicitly or drop the options",
-                ));
-            }
-            Ok(())
+/// Caller defines and build-condition features are judged
+/// before fetch or container work, like every other request
+/// field: a define is `name value` with a macro name and a
+/// non-empty single-line value, names unique; a feature is
+/// one token, unique within its list and never both enabled
+/// and disabled.
+fn validate_defines_and_features(req: &BuildRequest) -> Result<(), GeectlError> {
+    let invalid = |detail: String| GeectlError::new(ErrorKind::InvalidInput, detail);
+    let mut define_names = HashSet::new();
+    for define in &req.defines {
+        let mut parts = define.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or_default();
+        let value = parts.next().map(str::trim).unwrap_or_default();
+        let name_ok = !name.is_empty()
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !name_ok || value.is_empty() || define.chars().any(char::is_control) {
+            return Err(invalid(format!(
+                "invalid --define {define:?}: expected `name value` with a macro name and a non-empty single-line value"
+            )));
         }
-        BuildEngine::Buildcrab => {
-            let Some(options) = &req.buildcrab else {
-                return Err(GeectlError::new(
-                    ErrorKind::ConfigError,
-                    "the buildcrab engine needs a binary and a distro target: set build.buildcrab_binary and build.buildcrab_distro in the config file, or pass --buildcrab-binary and --buildcrab-distro",
-                ));
-            };
-            if options.binary.as_os_str().is_empty() || options.distro.is_empty() {
-                return Err(GeectlError::new(
-                    ErrorKind::ConfigError,
-                    "the buildcrab engine needs a binary and a distro target: set build.buildcrab_binary and build.buildcrab_distro in the config file, or pass --buildcrab-binary and --buildcrab-distro",
-                ));
-            }
-            validate_buildcrab_options(options)?;
-            for (flag, set) in [
-                ("--no-init", req.noinit),
-                ("--preinstall-image", req.preinstall_image),
-                ("--privileged", req.privileged),
-            ] {
-                if set {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!(
-                            "{flag} is not supported with the buildcrab engine; refusing instead of dropping it"
-                        ),
-                    ));
-                }
-            }
-            if let Some(flavor) = &req.flavor {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "multibuild flavor {flavor:?} is not supported with the buildcrab engine: the rpm backend refuses the variant field"
-                    ),
-                ));
-            }
-            Ok(())
+        if !define_names.insert(name.to_string()) {
+            return Err(invalid(format!(
+                "duplicate --define for {name:?}: one definition per macro"
+            )));
         }
     }
+    let mut seen: HashMap<&str, &str> = HashMap::new();
+    for (flag, features) in [
+        ("--with", &req.with_features),
+        ("--without", &req.without_features),
+    ] {
+        for feature in features {
+            let ok = !feature.is_empty()
+                && feature
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                && feature
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            if !ok {
+                return Err(invalid(format!(
+                    "invalid {flag} feature {feature:?}: one build-condition token"
+                )));
+            }
+            match seen.insert(feature.as_str(), flag) {
+                Some(previous) if previous == flag => {
+                    return Err(invalid(format!("duplicate {flag} feature {feature:?}")));
+                }
+                Some(_) => {
+                    return Err(invalid(format!(
+                        "feature {feature:?} is both --with and --without: one selection per feature"
+                    )));
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The engine-selection rules, checked before anything runs.
+/// Buildcrab is the only engine: its inputs are required, and
+/// the shapes geectl cannot honour yet refuse naming each one
+/// instead of dropping it: `--no-init` (the request carries no
+/// reused-root form geectl proves), `--preinstall-image` (the
+/// contract field is not wired to the offered image yet), and
+/// `--privileged` (the build container runs rootless). A multibuild flavor travels as the contract
+/// variant. Dependency flags from the buildinfo travel
+/// faithfully and refuse at the engine naming the flag.
+fn validate_engine_selection(req: &BuildRequest) -> Result<(), GeectlError> {
+    let Some(options) = &req.buildcrab else {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            "buildcrab is the only local-build engine and needs a distro target: set build.buildcrab_distro in the config file, or pass --buildcrab-distro (the distro derives from an openSUSE:Factory or openSUSE:Leap:<release> project); a supplied binary is only needed where self-exec cannot run",
+        ));
+    };
+    if options.distro.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            "buildcrab is the only local-build engine and needs a distro target: set build.buildcrab_distro in the config file, or pass --buildcrab-distro (the distro derives from an openSUSE:Factory or openSUSE:Leap:<release> project); a supplied binary is only needed where self-exec cannot run",
+        ));
+    }
+    validate_buildcrab_options(options)?;
+    resolve_delivery(req)?;
+    for (flag, set) in [
+        ("--no-init", req.noinit),
+        ("--preinstall-image", req.preinstall_image),
+        ("--privileged", req.privileged),
+    ] {
+        if set {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{flag} is not supported with the buildcrab engine; refusing instead of dropping it"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The in-container buildcrab argv: the delivered binary, the
 /// request file, the verdict file. The same shape the dry-run
 /// plan carries, so the plan is the invocation.
-fn buildcrab_argv(engine_root: &Path) -> Vec<String> {
-    vec![
-        BUILDCRAB_CONTAINER_BINARY.to_string(),
+fn buildcrab_argv(engine_root: &Path, delivery: &EngineDelivery) -> Vec<String> {
+    let mut argv = delivery.container_argv_prefix();
+    argv.extend([
         "run".to_string(),
         engine_root.join(BUILDCRAB_REQUEST).display().to_string(),
         engine_root.join(BUILDCRAB_VERDICT).display().to_string(),
-    ]
+    ]);
+    argv
+}
+
+/// The engine delivery this host resolves for the request:
+/// self-exec of the linked engine on Linux matching-arch,
+/// the supplied pinned binary where one is named, a named
+/// refusal elsewhere.
+fn resolve_delivery(req: &BuildRequest) -> Result<EngineDelivery, GeectlError> {
+    let options = req.buildcrab.as_ref().ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::ConfigError,
+            "buildcrab is the only local-build engine and needs a distro target",
+        )
+    })?;
+    select_engine_delivery(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &req.arch,
+        options.binary.clone(),
+        std::env::current_exe().ok(),
+    )
 }
 
 /// Remove a previous build's buildcrab audit files from a reused
 /// host root. The request, info, and verdict files are this
 /// build's audit trail: a stale verdict beside a new record
-/// would read as this build's outcome. Cleared when either
-/// engine starts — the buildcrab engine rewrites all three, the
-/// stock engine leaves none — so the files in the root always
-/// belong to the last build that ran there.
+/// would read as this build's outcome.
 fn clear_buildcrab_audit_files(root: &Path) -> Result<(), GeectlError> {
     for file in [BUILDCRAB_REQUEST, BUILDCRAB_INFO, BUILDCRAB_VERDICT] {
         match fs::remove_file(root.join(file)) {
@@ -1991,13 +2042,12 @@ fn clear_buildcrab_audit_files(root: &Path) -> Result<(), GeectlError> {
 
 /// The buildcrab half of a plan, when the request selects it.
 fn buildcrab_plan(req: &BuildRequest) -> Option<BuildcrabPlan> {
-    if req.engine != BuildEngine::Buildcrab {
-        return None;
-    }
     let options = req.buildcrab.as_ref()?;
+    let delivery = resolve_delivery(req).ok()?;
     Some(BuildcrabPlan {
         pin: BuildcrabPin::current(),
-        binary: std::path::absolute(&options.binary).unwrap_or_else(|_| options.binary.clone()),
+        delivery: delivery.kind(),
+        binary: std::path::absolute(delivery.path()).unwrap_or_else(|_| delivery.path().clone()),
         distro: options.distro.clone(),
         distro_release: options.distro_release.clone(),
     })
@@ -2005,15 +2055,18 @@ fn buildcrab_plan(req: &BuildRequest) -> Option<BuildcrabPlan> {
 
 /// The contract request for one buildcrab build. The recipe is
 /// the spec file name inside the source directory; the root
-/// layout's topdir sits under `.build.packages` so both engines'
-/// outputs collect the same way; the log path is the root's
-/// `.build.log`, the file `build-log` reads for either engine.
+/// layout's topdir sits under `.build.packages` so the outputs
+/// collect where the record's RPM collection reads them; the
+/// log path is the root's `.build.log`, the file `build-log`
+/// reads.
 fn buildcrab_request(
     req: &BuildRequest,
     spec: &Path,
     source_dir: &Path,
     engine_root: &Path,
     dependencies: Vec<BuildcrabDependency>,
+    converted: &ConvertedInputs,
+    package: &str,
 ) -> BuildcrabRequest {
     let options = req
         .buildcrab
@@ -2031,6 +2084,7 @@ fn buildcrab_request(
         distro: BuildcrabDistro {
             id: options.distro.clone(),
             release: options.distro_release.clone(),
+            settings: converted.settings.clone(),
         },
         dependencies,
         root_layout: BuildcrabRootLayout::under(engine_root.join(".mount")),
@@ -2042,7 +2096,79 @@ fn buildcrab_request(
         root_preparation: if req.clean { "clean" } else { "init" }.to_string(),
         release: req.release.clone(),
         log_path: Some(engine_root.join(BUILD_LOG)),
+        variant: req.flavor.clone(),
+        jobs: req.jobs,
+        changelog: converted.changelog.as_ref().map(|stamp| stamp.text.clone()),
+        source_date_epoch: converted.changelog.as_ref().map(|stamp| stamp.epoch),
+        defines: req.defines.clone(),
+        with_features: req.with_features.clone(),
+        without_features: req.without_features.clone(),
+        checks: req.checks,
+        metadata: BuildcrabMetadata {
+            package: Some(package.to_string()),
+            host_arch: Some(std::env::consts::ARCH.to_string()),
+        },
     }
+}
+
+/// The OBS inputs converted for the contract request: the
+/// buildconfig as distro settings and the `.changes` beside
+/// the spec as a changelog stamp, both through the conversion
+/// API in `buildcrab-backends` — the same code the engine's
+/// own OBS surface applies, so a local build stamps what the
+/// engine stamps. A conversion refusal (an unmodelled
+/// buildconfig directive, a malformed `.changes`) fails the
+/// build before the engine runs, naming the construct; there
+/// is no fallback that builds the wrong package quietly.
+struct ConvertedInputs {
+    settings: BTreeMap<String, Vec<String>>,
+    changelog: Option<buildcrab_backends::rpm::obs_conversion::ChangelogStamp>,
+}
+
+fn convert_inputs(
+    buildconfig: &str,
+    arch: &str,
+    source_dir: &Path,
+    spec: &Path,
+) -> Result<(ConvertedInputs, Option<String>), GeectlError> {
+    use buildcrab_backends::rpm::obs_conversion::{
+        ObsBuildType, buildconfig_settings, changelog_from_changes,
+    };
+    use buildcrab_backends::rpm::parse_buildconfig_for_arch;
+    let config = parse_buildconfig_for_arch(buildconfig, arch).map_err(|error| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot parse the buildconfig for {arch}: {error}"),
+        )
+    })?;
+    let settings: BTreeMap<String, Vec<String>> =
+        buildconfig_settings(&config, arch, ObsBuildType::Spec)
+            .map_err(|error| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("cannot convert the buildconfig to distro settings: {error}"),
+                )
+            })?
+            .into_iter()
+            .map(|(key, values)| (key.to_string(), values))
+            .collect();
+    let spec_name = spec
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let outcome = changelog_from_changes(source_dir, &spec_name, &settings).map_err(|error| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot convert the .changes beside {spec_name}: {error}"),
+        )
+    })?;
+    Ok((
+        ConvertedInputs {
+            settings,
+            changelog: outcome.stamp,
+        },
+        outcome.warning,
+    ))
 }
 
 /// The previous build's verdict as the root's record states it.
@@ -2247,17 +2373,8 @@ impl<'a> LocalBuild<'a> {
             };
             // A dry run resolves no sccache: the plan carries the
             // invocation, and sccache is resolved at build time.
-            let argv = match req.engine {
-                BuildEngine::Stock => self.engine_argv(
-                    &engine_root,
-                    &spec,
-                    &req,
-                    &engine_root.join(RPMLIST),
-                    &engine_root.join(BUILDCONFIG),
-                    None,
-                ),
-                BuildEngine::Buildcrab => buildcrab_argv(&engine_root),
-            };
+            let delivery = resolve_delivery(&req)?;
+            let argv = buildcrab_argv(&engine_root, &delivery);
             if clean_forced {
                 self.debug.emit(&format!(
                     "local-build: {}; forcing --clean",
@@ -2316,27 +2433,6 @@ impl<'a> LocalBuild<'a> {
             });
         }
 
-        // `--no-init` builds in the existing root without installing
-        // anything: it needs the rpmlist and buildconfig a previous
-        // build wrote there (the existing tool refuses the same way
-        // when no local buildinfo/buildconfig file exists). The check
-        // sits after the dry-run return: the plan is data and needs
-        // neither file, so a dry run prints it without consulting
-        // the root.
-        if req.noinit {
-            for file in [RPMLIST, BUILDCONFIG] {
-                if !root.join(file).exists() {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!(
-                            "--no-init needs an initialized root: {} is missing; run a normal build first",
-                            root.join(file).display()
-                        ),
-                    ));
-                }
-            }
-        }
-
         // The buildinfo fetch is the prerequisite: the dep set, the
         // trust check, and the eviction's current-dep protection all
         // come from it. A buildinfo error means the build cannot
@@ -2371,6 +2467,15 @@ impl<'a> LocalBuild<'a> {
         let buildconfig = self
             .require_obs()?
             .buildconfig(req.fetch_project(), &req.repo)?;
+        // The buildconfig and the `.changes` convert before
+        // anything is fetched or started: a conversion refusal
+        // is a wrong-package build refused, not a build that
+        // runs without its distro settings or changelog stamp.
+        let (converted, changelog_warning) =
+            convert_inputs(&buildconfig, &req.arch, &source_dir, &spec)?;
+        if let Some(warning) = changelog_warning {
+            self.debug.emit(&format!("local-build: {warning}"));
+        }
 
         // The image is resolved before eviction: the current digest
         // is protected, and the record names the digest actually used.
@@ -2492,42 +2597,26 @@ impl<'a> LocalBuild<'a> {
             }
         }
         // The build container carries the engine: it starts here,
-        // installs the `build` package and `git`, and reports its version
-        // for the marker and the record. It lives for the whole
-        // build and stops on drop, on every path out. The rootless
-        // shape patches the installed engine scripts in place for
-        // the mounts bind-fallback, so the engine mounts inside a
-        // rootless container.
+        // the pinned buildcrab binary is delivered into it and
+        // probed against the pin, and the version the record
+        // carries is the version that ran. It lives for the whole
+        // build and stops on drop, on every path out.
         let container = BuildContainer::start(self, &source_dir, &root, req.privileged, deadline)?;
-        // The stock engine is installed in the container and its
-        // scripts patched for the rootless shape; the buildcrab
-        // engine is the pinned binary delivered into the container
-        // and probed against the pin. Either way the version the
-        // record carries is the version that ran.
-        let engine_version = match req.engine {
-            BuildEngine::Stock => {
-                clear_buildcrab_audit_files(&root)?;
-                container.install_engine(deadline, &self.repo_oss_fallback_url, &self.debug)?;
-                if !req.privileged {
-                    container.patch_engine(&engine_root, deadline)?;
-                }
-                container.engine_version(deadline)
-            }
-            BuildEngine::Buildcrab => {
-                let options = req
-                    .buildcrab
-                    .as_ref()
-                    .expect("validated buildcrab selection carries options");
-                let info = container.deliver_buildcrab(options, &root, &engine_root, deadline)?;
-                self.debug.emit(&format!(
-                    "local-build buildcrab: version {} distro {} claimed {}",
-                    info.engine_version,
-                    options.distro,
-                    info.backend("rpm")
-                        .map_or(0, |backend| backend.claimed.len())
-                ));
-                Some(info.engine_version)
-            }
+        let engine_version = {
+            let options = req
+                .buildcrab
+                .as_ref()
+                .expect("validated buildcrab selection carries options");
+            let delivery = resolve_delivery(req)?;
+            let info = container.deliver_buildcrab(&delivery, &root, &engine_root, deadline)?;
+            self.debug.emit(&format!(
+                "local-build buildcrab: version {} distro {} claimed {}",
+                info.engine_version,
+                options.distro,
+                info.backend("rpm")
+                    .map_or(0, |backend| backend.claimed.len())
+            ));
+            Some(info.engine_version)
         };
         if engine_version.is_none() {
             self.debug
@@ -2676,7 +2765,6 @@ impl<'a> LocalBuild<'a> {
         } else {
             &root
         };
-        let sccache_uri = self.sccache_uri_for_req(req, &package, sccache_root);
         // The rootless container reads its inputs from the
         // in-container root: the rpmlist and buildconfig the host
         // just wrote are copied in. The privileged container reads
@@ -2710,44 +2798,42 @@ impl<'a> LocalBuild<'a> {
                 }
             }
         }
-        let argv = match req.engine {
-            BuildEngine::Stock => self.engine_argv(
-                &engine_root,
-                &spec,
+        let argv = {
+            // The request file rides the host root (the audit
+            // trail beside the record) and a copy in the
+            // in-container root the engine reads.
+            let request = buildcrab_request(
                 req,
-                &engine_root.join(RPMLIST),
-                &engine_root.join(BUILDCONFIG),
-                sccache.then_some(sccache_uri.as_path()),
-            ),
-            BuildEngine::Buildcrab => {
-                // The request file rides the host root (the audit
-                // trail beside the record) and a copy in the
-                // in-container root the engine reads.
-                let request =
-                    buildcrab_request(req, &spec, &source_dir, &engine_root, prepared_deps);
-                let text = serde_json::to_string_pretty(&request).map_err(|e| {
-                    GeectlError::new(
-                        ErrorKind::InternalError,
-                        format!("cannot serialize the buildcrab request: {e}"),
-                    )
-                })?;
-                let request_path = root.join(BUILDCRAB_REQUEST);
-                write_atomic(&request_path, text.as_bytes()).map_err(|e| {
-                    GeectlError::new(
-                        ErrorKind::InternalError,
-                        format!(
-                            "cannot write buildcrab request {}: {e}",
-                            request_path.display()
-                        ),
-                    )
-                })?;
-                container.copy_into(
-                    &request_path,
-                    &engine_root.join(BUILDCRAB_REQUEST),
-                    deadline,
-                )?;
-                buildcrab_argv(&engine_root)
-            }
+                &spec,
+                &source_dir,
+                &engine_root,
+                prepared_deps,
+                &converted,
+                &package,
+            );
+            let text = serde_json::to_string_pretty(&request).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot serialize the buildcrab request: {e}"),
+                )
+            })?;
+            let request_path = root.join(BUILDCRAB_REQUEST);
+            write_atomic(&request_path, text.as_bytes()).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "cannot write buildcrab request {}: {e}",
+                        request_path.display()
+                    ),
+                )
+            })?;
+            container.copy_into(
+                &request_path,
+                &engine_root.join(BUILDCRAB_REQUEST),
+                deadline,
+            )?;
+            let delivery = resolve_delivery(req)?;
+            buildcrab_argv(&engine_root, &delivery)
         };
         self.debug
             .emit(&format!("local-build engine: {}", argv.join(" ")));
@@ -2758,8 +2844,14 @@ impl<'a> LocalBuild<'a> {
         // failure verdict from geectl's own observation. A timed
         // out engine's container is killed, so there is no verdict
         // to copy and the timeout is the result.
-        let buildcrab_verdict = if req.engine == BuildEngine::Buildcrab && !outcome.timed_out {
-            Some(container.read_buildcrab_verdict(&root, &engine_root, deadline))
+        let buildcrab_verdict = if !outcome.timed_out {
+            let delivery = resolve_delivery(req)?;
+            Some(container.read_buildcrab_verdict(
+                &root,
+                &engine_root,
+                deadline,
+                delivery.expected_version(),
+            ))
         } else {
             None
         };
@@ -2778,21 +2870,18 @@ impl<'a> LocalBuild<'a> {
         // output, not a build failure — the build already ran, and
         // the log and RPMs are already synced out.
         let preserved_root_bytes = if !req.privileged && !outcome.timed_out {
-            // A buildcrab engine that died before writing its log
-            // leaves nothing to sync: the verdict already states
-            // the failure, so the sync is best-effort there. The
-            // stock engine always writes its logfile, and a sync
-            // failure there stays an error.
+            // An engine that died before writing its log leaves
+            // nothing to sync: the verdict already states the
+            // failure, so the sync is best-effort there.
             let synced_rpms =
                 match container.sync_out(&engine_root, &root, outcome.exit_code, deadline) {
                     Ok(synced) => synced,
-                    Err(e) if req.engine == BuildEngine::Buildcrab => {
+                    Err(e) => {
                         self.debug.emit(&format!(
                             "local-build: cannot sync the buildcrab root out: {e}"
                         ));
                         0
                     }
-                    Err(e) => return Err(e),
                 };
             match container.preserve_root(&engine_root, &root, deadline, synced_rpms) {
                 Ok(bytes) => {
@@ -2932,13 +3021,6 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
-    /// The sccache URI for one build request, matching
-    /// `sccache_dir_for_req`.
-    fn sccache_uri_for_req(&self, req: &BuildRequest, package: &str, root: &Path) -> PathBuf {
-        self.sccache_dir_for_req(req, package, root)
-            .join("sccache.tar")
-    }
-
     /// The (project, package) of a sccache store path, for the
     /// locked-root check: the store layout is
     /// `sccache/<project>/<package>/<repo>-<arch>[-<flavor>]/`, so
@@ -3017,61 +3099,6 @@ impl<'a> LocalBuild<'a> {
             Err(e) => return Err(e),
         }
         fs::remove_dir(&canonical)
-    }
-
-    /// The engine argv for a build, in the shape the engine takes
-    /// inside the container: root, rpmlist, dist, arch, the build
-    /// flags, the sccache URI (only when sccache was resolved), and
-    /// the spec last. No VM options: the engine already runs inside
-    /// the container, so there is no VM to start.
-    // Six arguments: the engine invocation's inputs — root, spec,
-    // request, rpmlist, buildconfig, sccache URI (when resolved).
-    // Grouping them would hide the argv shape.
-    #[allow(clippy::too_many_arguments)]
-    fn engine_argv(
-        &self,
-        root: &Path,
-        spec: &Path,
-        req: &BuildRequest,
-        rpmlist: &Path,
-        buildconfig: &Path,
-        sccache_uri: Option<&Path>,
-    ) -> Vec<String> {
-        let mut argv = vec![
-            "build".to_string(),
-            format!("--root={}", root.join(".mount").display()),
-            format!("--rpmlist={}", rpmlist.display()),
-            format!("--dist={}", buildconfig.display()),
-            format!("--arch={}", req.arch),
-            format!("--logfile={}", root.join(BUILD_LOG).display()),
-            "--statistics".to_string(),
-            "--norootforbuild".to_string(),
-        ];
-        if req.clean {
-            argv.push("--clean".to_string());
-        }
-        if req.noinit {
-            argv.push("--noinit".to_string());
-        }
-        // The engine passes `--changelog` by default (unless
-        // `--no-changelog`): without it the locally built RPMs lack
-        // `%changelog` and differ from server builds.
-        argv.push("--changelog".to_string());
-        if let Some(flavor) = &req.flavor {
-            argv.push(format!("--buildflavor={flavor}"));
-        }
-        if let Some(release) = &req.release {
-            argv.push("--release".to_string());
-            argv.push(release.clone());
-        }
-        // `--sccache-uri` only when sccache was resolved: without
-        // it the engine wraps `CC` with a sccache that was never
-        // installed, and the build fails at configure.
-        if let Some(sccache_uri) = sccache_uri {
-            argv.push(format!("--sccache-uri={}", sccache_uri.display()));
-        }
-        argv.push(spec.to_string_lossy().to_string());
-        argv
     }
 
     /// The trust check: the `<bdep project="…">` set must contain
@@ -4166,17 +4193,6 @@ struct DepWork<'d> {
     filename: Result<String, GeectlError>,
 }
 
-/// A resolved sccache binary: the stored file name, its hdrmd5,
-/// and the (project, repository) it resolved from — the download
-/// fetches it from that repo, not the target repo.
-#[derive(Debug, Clone)]
-struct ResolvedSccache {
-    filename: String,
-    hdrmd5: Option<String>,
-    project: String,
-    repository: String,
-}
-
 /// Image resolution and dep preparation.
 impl<'a> LocalBuild<'a> {
     /// Resolve the build image: the local digest when present, a
@@ -4720,87 +4736,6 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
-    /// Resolve `sccache` for a build: the binary-versions view
-    /// reports the stored binary name and its hdrmd5 (or `not
-    /// available` when the repo carries no sccache package).
-    /// Returns `None` when sccache is not available — the build
-    /// runs without it. A lookup failure degrades the same way:
-    /// sccache is an optimization, never a reason to fail a build.
-    /// A whole-repo listing is not used: on a
-    /// download-on-demand repo it names only fetched binaries,
-    /// so an unfetched sccache would look absent.
-    /// The lookup runs against the repositories the build's deps
-    /// resolve from (the buildinfo dep views, in first-appearance
-    /// order), with the build's own repo last when no dep resolves
-    /// from it — never against the target project repo alone: its
-    /// binary-versions view is download-on-demand-backed and lists
-    /// only already-fetched binaries, so a package that exists but
-    /// was never fetched looks absent (proven: hello, gcc and vim
-    /// all report `not available` on openSUSE:Tumbleweed/standard,
-    /// while the dep view openSUSE:Tumbleweed/dod lists them). The
-    /// resolved (project, repository) travels with the result: the
-    /// download fetches sccache from the repo it resolved from.
-    fn resolve_sccache(
-        &self,
-        req: &BuildRequest,
-        info: &crate::obs::BuildInfo,
-    ) -> Option<ResolvedSccache> {
-        let mut candidates: Vec<(&str, &str)> = Vec::new();
-        for dep in &info.bdeps {
-            let project = dep.project.as_deref().unwrap_or(req.fetch_project());
-            let pair = (project, Self::dep_repo(dep, req));
-            if !candidates.contains(&pair) {
-                candidates.push(pair);
-            }
-        }
-        let own = (req.fetch_project(), req.repo.as_str());
-        if !candidates.contains(&own) {
-            candidates.push(own);
-        }
-        let obs = self.obs?;
-        for (project, repository) in candidates {
-            let versions = match obs.binary_versions(project, repository, &req.arch, "sccache") {
-                Ok(versions) => versions,
-                Err(e) => {
-                    self.debug.emit(&format!(
-                        "local-build: sccache lookup in {project}/{repository} failed ({e}); trying the next repo"
-                    ));
-                    continue;
-                }
-            };
-            let mut available: Vec<_> = versions.iter().filter(|v| v.error.is_none()).collect();
-            available.sort_by(|a, b| a.name.cmp(&b.name));
-            available.dedup_by(|a, b| a.name == b.name);
-            match available.len() {
-                1 => {
-                    let version = available[0];
-                    return Some(ResolvedSccache {
-                        filename: version.name.clone(),
-                        hdrmd5: version.hdrmd5.clone(),
-                        project: project.to_string(),
-                        repository: repository.to_string(),
-                    });
-                }
-                0 => {
-                    self.debug.emit(&format!(
-                        "local-build: sccache is not available in {project}/{repository}; trying the next repo"
-                    ));
-                }
-                _ => {
-                    let names: Vec<&str> = available.iter().map(|v| v.name.as_str()).collect();
-                    self.debug.emit(&format!(
-                        "local-build: ambiguous sccache resolution in {project}/{repository} ({}); trying the next repo",
-                        names.join(", ")
-                    ));
-                }
-            }
-        }
-        self.debug.emit(
-            "local-build: sccache is not available in any repo the build resolves from; building without sccache",
-        );
-        None
-    }
-
     /// Prepare the resolved deps: each one lands in the pkg cache
     /// (hdrmd5-verified on every use) and the rpmlist names it for
     /// the engine. Returns the cache statistics, the rpmlist text,
@@ -4834,25 +4769,11 @@ impl<'a> LocalBuild<'a> {
             .as_ref()
             .map(|image| image.binaries.iter().map(String::as_str).collect())
             .unwrap_or_default();
-        // sccache is resolved from the repositories the build's
-        // deps resolve from (the buildinfo dep views), not from the
-        // target repo alone: the engine adds it to its additional
-        // packages when `--sccache-uri` is passed, but
-        // `init_buildsystem` uses the rpmlist as-is, so the package
-        // is never installed unless the rpmlist names it. The image
-        // covers it the same way it covers a dep: no download, no
-        // `<name> <file>` line — the image lines carry it.
-        // The buildcrab request carries no sccache store (an
-        // unhonoured contract field), so no sccache is resolved
-        // for it: the record states the build ran without it
-        // instead of the engine refusing a field geectl sent.
-        let mut sccache = req.engine == BuildEngine::Stock && covered.contains("sccache");
-        let sccache_file: Option<ResolvedSccache> =
-            if sccache || req.engine == BuildEngine::Buildcrab {
-                None
-            } else {
-                self.resolve_sccache(req, info)
-            };
+        // The buildcrab request carries no sccache store yet:
+        // no sccache is resolved, and the record states the
+        // build ran without it instead of the engine refusing
+        // a field geectl sent or a store it never reads.
+        let sccache = false;
         let mut lines: Vec<String> = Vec::new();
         let mut preinstall: Vec<String> = Vec::new();
         let mut vminstall: Vec<String> = Vec::new();
@@ -4913,7 +4834,7 @@ impl<'a> LocalBuild<'a> {
         // The structured dep set the buildcrab request carries:
         // every downloaded dep with its cache location and the
         // flags the buildinfo named, in dep order. The rpmlist
-        // below is the same set in the stock engine's shape.
+        // below is the same set in rpmlist shape.
         let prepared_deps: Vec<BuildcrabDependency> = work
             .iter()
             .zip(cached.iter())
@@ -4935,50 +4856,6 @@ impl<'a> LocalBuild<'a> {
                 lines.push(format!("sysroot: {} {}", item.dep.name, path.display()));
             } else {
                 lines.push(format!("{} {}", item.dep.name, path.display()));
-            }
-        }
-        // sccache downloads best-effort, after the dep batch: a
-        // failed lookup or download degrades to a build without
-        // sccache (recorded below), never fails the build — the
-        // package is an optimization, not a dependency.
-        if let Some(resolved) = sccache_file {
-            let dep = BuildDep {
-                name: "sccache".to_string(),
-                project: Some(resolved.project),
-                repository: Some(resolved.repository),
-                package: None,
-                binary: Some(resolved.filename.clone()),
-                version: None,
-                release: None,
-                arch: Some(req.arch.clone()),
-                epoch: None,
-                hdrmd5: resolved.hdrmd5,
-                preinstall: false,
-                vminstall: false,
-                runscripts: false,
-                noinstall: false,
-                repoarch: None,
-                installonly: false,
-                sysroot: false,
-            };
-            let dead_mirrors = Mutex::new(std::collections::HashSet::new());
-            match self.ensure_cached(
-                req,
-                info,
-                &dep,
-                &resolved.filename,
-                &mut stats,
-                &dead_mirrors,
-            ) {
-                Ok(path) => {
-                    lines.push(format!("sccache {}", path.display()));
-                    sccache = true;
-                }
-                Err(e) => {
-                    self.debug.emit(&format!(
-                        "local-build: sccache download failed ({e}); building without sccache"
-                    ));
-                }
             }
         }
         // The rpmlist shape: one `<name> <file>` line per dep, the
@@ -6108,8 +5985,7 @@ impl<'a> LocalBuild<'a> {
             sccache_hits,
             ..cache
         };
-        let finished = has_finished_line(&log_text, package);
-        // Green is exit code 0, the finished line, and RPMs present:
+        // Green is a success verdict and RPMs present:
         // a `--keep-rpms` copy only ever carries built RPMs, never
         // stale ones from a previous build in a reused root. The
         // buildcrab verdict is authoritative instead of the log
@@ -6119,11 +5995,10 @@ impl<'a> LocalBuild<'a> {
         // sha256, no unclaimed extras) — a success verdict whose
         // artifacts did not arrive as recorded is failed, never
         // green on the verdict alone.
-        let mut manifest_reconciled = req.engine == BuildEngine::Stock;
-        if req.engine == BuildEngine::Buildcrab
-            && let Some(verdict) = buildcrab_verdict
-                .as_ref()
-                .filter(|verdict| verdict.is_success())
+        let mut manifest_reconciled = false;
+        if let Some(verdict) = buildcrab_verdict
+            .as_ref()
+            .filter(|verdict| verdict.is_success())
         {
             // A success verdict geectl's own observation
             // contradicts — the manifest does not reconcile with
@@ -6156,7 +6031,12 @@ impl<'a> LocalBuild<'a> {
                 ));
             }
             if !contradictions.is_empty() {
-                let synthesized = synthesized_failure_verdict(contradictions.join("; "));
+                let synthesized = synthesized_failure_verdict_expected(
+                    contradictions.join("; "),
+                    engine_version
+                        .as_deref()
+                        .unwrap_or(crate::buildcrab::BUILDCRAB_PINNED_VERSION),
+                );
                 write_buildcrab_host_verdict(root, &synthesized);
                 buildcrab_verdict = Some(synthesized);
             }
@@ -6169,12 +6049,9 @@ impl<'a> LocalBuild<'a> {
             && !rpms.is_empty()
             && unjudged_rpms.is_empty()
             && manifest_reconciled
-            && match req.engine {
-                BuildEngine::Stock => finished,
-                BuildEngine::Buildcrab => buildcrab_verdict
-                    .as_ref()
-                    .is_some_and(|verdict| verdict.is_success() && verdict.manifest.complete),
-            };
+            && buildcrab_verdict
+                .as_ref()
+                .is_some_and(|verdict| verdict.is_success() && verdict.manifest.complete);
         let kept_rpms = if green {
             self.keep_rpms(req, &rpms)?
         } else {
@@ -6502,27 +6379,6 @@ impl PodmanContainer {
         self.run_podman(&mut cmd, None, deadline, what)
     }
 
-    /// Run `argv` in the container with `stdin_bytes` fed to its
-    /// stdin, bounded by the deadline. `podman exec -i` keeps
-    /// stdin open: without it the exec'd process reads EOF at
-    /// once. A timeout kills the container, like `exec`.
-    fn exec_with_stdin(
-        &self,
-        argv: &[String],
-        stdin_bytes: &[u8],
-        deadline: std::time::Instant,
-    ) -> Result<std::process::Output, GeectlError> {
-        let mut cmd = crate::env::command(&self.podman);
-        cmd.arg("exec")
-            .arg("-i")
-            .arg("-w")
-            .arg(&self.workdir)
-            .arg(&self.name)
-            .args(argv);
-        let what = argv.first().map(String::as_str).unwrap_or("");
-        self.run_podman(&mut cmd, Some(stdin_bytes), deadline, what)
-    }
-
     /// Run a `podman` command built by the caller, bounded by the
     /// deadline, with `stdin_bytes` fed to its stdin when given.
     /// A spent budget kills the container before the command
@@ -6789,47 +6645,6 @@ fn install_with_repo_fallback(
     exec(install_argv, deadline)
 }
 
-/// The install exec argv for the build container: the `build`
-/// package plus the perl modules its scripts use, plus `git`. The
-/// modules are the package's own Recommends, named as capabilities:
-/// this container's zypper does not install Recommends even on a
-/// plain install, so naming them is the only way the engine arrives
-/// complete. The first of them is the one that bites:
-/// changelog2spec needs perl(Date::Parse) to turn the .changes
-/// file into the spec's %changelog section — without it the
-/// changelog stays empty and rpmbuild fails on
-/// %source_date_epoch_from_changelog. `git` is not a Recommend:
-/// the engine's copy_sources takes the git branch whenever the
-/// source directory (or a parent) holds `.git` and needs `git` on
-/// PATH to check file status — every working-copy checkout
-/// triggers it, so the container carries git. The container runs
-/// as root, so no elevation is needed (unlike the service
-/// container, which runs as the invoking user and elevates the
-/// install and the repo re-point).
-fn build_engine_install_argv() -> Vec<String> {
-    vec![
-        "zypper".to_string(),
-        "--non-interactive".to_string(),
-        "install".to_string(),
-        "build".to_string(),
-        // `git` for the engine's copy_sources git branch: a git
-        // checkout without it dies with "need git to check file
-        // status" before compiling.
-        "git".to_string(),
-        // The `build` package's Recommends, as capabilities.
-        "perl(Archive::Tar)".to_string(),
-        "perl(Config::IniFiles)".to_string(),
-        "perl(Date::Language)".to_string(),
-        "perl(Date::Parse)".to_string(),
-        "perl(LWP::UserAgent)".to_string(),
-        "perl(Pod::Usage)".to_string(),
-        "perl(Time::Zone)".to_string(),
-        "perl(URI)".to_string(),
-        "perl(XML::Parser)".to_string(),
-        "perl(YAML::LibYAML)".to_string(),
-    ]
-}
-
 /// The build root inside the rootless container: container-local
 /// native fs (the container's overlay), never a host bind and
 /// never a podman volume. A virtiofs host bind breaks both the
@@ -6851,72 +6666,21 @@ static CONTAINER_ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// builds never share one.
 static INVOCATION_ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// One patch-in-place hunk for the installed engine scripts: the
-/// anchor line the installed text must carry exactly once, and the
-/// lines inserted after it. The hunks are the upstream mounts
-/// bind-fallback patch (plus the devpts fallback it lacks): try
-/// the fresh mount, bind the container's own mount on failure,
-/// no new modes. Upstream obs-build is not keen to merge this,
-/// so geectl carries the patch in place permanently; it is not
-/// pending an upstream landing.
-struct EnginePatch {
-    /// The installed script, absolute in the container.
-    file: &'static str,
-    /// The anchor line, exact text including the leading tab.
-    anchor: &'static str,
-    /// The lines inserted after the anchor.
-    insertion: &'static str,
-}
-
-/// The patch-in-place hunks for the installed engine scripts.
-const ENGINE_PATCHES: &[EnginePatch] = &[
-    EnginePatch {
-        file: "/usr/lib/build/build",
-        anchor: "\tmount -n -tproc none $BUILD_ROOT/proc",
-        insertion: "\t# A fresh proc or sysfs mount fails in a rootless container:\n\t# sysfs cannot be mounted from a user namespace. Bind the\n\t# container's own mounts instead, like the /dev binds.\n\ttest -e $BUILD_ROOT/proc/self || mount -n --bind /proc $BUILD_ROOT/proc",
-    },
-    EnginePatch {
-        file: "/usr/lib/build/build",
-        anchor: "\tmount -n -tsysfs none $BUILD_ROOT/sys",
-        insertion: "\ttest -e $BUILD_ROOT/sys/kernel || mount -n --bind /sys $BUILD_ROOT/sys",
-    },
-    EnginePatch {
-        file: "/usr/lib/build/build",
-        anchor: "\tmount -n -tdevpts -omode=0620,ptmxmode=0666,gid=5 none $BUILD_ROOT/dev/pts",
-        insertion: "\ttest -e $BUILD_ROOT/dev/pts/ptmx || mount -n --bind /dev/pts $BUILD_ROOT/dev/pts",
-    },
-    EnginePatch {
-        file: "/usr/lib/build/init_buildsystem",
-        anchor: "\tmount -n -tproc none \"$BUILD_ROOT/proc\"",
-        insertion: "\t# A fresh proc mount fails in a rootless container: bind the\n\t# container's own /proc instead, like the /dev binds.\n\ttest -e \"$BUILD_ROOT/proc/self\" || mount -n --bind /proc \"$BUILD_ROOT/proc\"",
-    },
-    EnginePatch {
-        file: "/usr/lib/build/init_buildsystem",
-        anchor: "\tmount -n -tdevpts -omode=0620,ptmxmode=0666,gid=5 none \"$BUILD_ROOT/dev/pts\"",
-        insertion: "\ttest -e \"$BUILD_ROOT/dev/pts/ptmx\" || mount -n --bind /dev/pts \"$BUILD_ROOT/dev/pts\"",
-    },
-];
-
-/// Insert `insertion` after the single occurrence of `anchor` in
-/// `text`. Fails closed when the anchor is absent or appears more
-/// than once: the installed engine's text drifted from the patch,
-/// and a blind edit would corrupt the script.
-fn apply_engine_patch(
-    file: &str,
-    text: &str,
-    anchor: &str,
-    insertion: &str,
-) -> Result<String, GeectlError> {
-    let count = text.matches(anchor).count();
-    if count != 1 {
-        return Err(GeectlError::new(
-            ErrorKind::InternalError,
-            format!(
-                "cannot patch the installed engine script {file}: anchor {anchor:?} occurs {count} times, expected exactly once"
-            ),
-        ));
-    }
-    Ok(text.replacen(anchor, &format!("{anchor}\n{insertion}"), 1))
+/// The install exec argv for the service container: `zypper`
+/// under a scoped `setpriv` elevation to the container's root
+/// user. The container runs as the invoking user, and `zypper`
+/// refuses a non-root install, so this exec elevates (the
+/// repo-oss re-point elevates the same way).
+fn service_install_argv(packages: &[String]) -> Vec<String> {
+    let mut argv = service_setpriv_prefix();
+    argv.extend([
+        "zypper".to_string(),
+        "--non-interactive".to_string(),
+        "install".to_string(),
+        "--no-recommends".to_string(),
+    ]);
+    argv.extend(packages.iter().cloned());
+    argv
 }
 
 /// Classify a failed source-directory snapshot read for the
@@ -7069,75 +6833,18 @@ impl BuildContainer {
         })
     }
 
-    /// Install the `build` engine package inside the container.
-    /// The image is plain Tumbleweed: the engine arrives with the
-    /// container, not with the host.
-    fn install_engine(
-        &self,
-        deadline: std::time::Instant,
-        fallback_url: &str,
-        debug: &Debug,
-    ) -> Result<(), GeectlError> {
-        let output = install_with_repo_fallback(
-            &|argv, d| self.exec(argv, d),
-            &build_engine_install_argv(),
-            &swap_repo_oss_to_fallback_argv(fallback_url),
-            fallback_url,
-            deadline,
-            debug,
-        )?;
-        if output.status.success() {
-            return Ok(());
-        }
-        Err(GeectlError::new(
-            ErrorKind::ImageUnavailable,
-            format!(
-                "cannot install the build engine in the container: {}",
-                install_failure_detail(&output)
-            ),
-        ))
-    }
-
-    /// The installed engine's version, from `rpm -q build` inside
-    /// the container. `None` when the probe answers nothing — the
-    /// record carries it when known. A failed probe is by design,
-    /// not an error: the build proceeds and the record carries an
-    /// unknown version instead of failing.
-    fn engine_version(&self, deadline: std::time::Instant) -> Option<String> {
-        let output = self
-            .exec(
-                &["rpm".to_string(), "-q".to_string(), "build".to_string()],
-                deadline,
-            )
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let version = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if version.is_empty() {
-            None
-        } else {
-            Some(version)
-        }
-    }
-
     /// Deliver the pinned buildcrab binary into the container
     /// and probe it against the pin: the binary is copied to
     /// [`BUILDCRAB_CONTAINER_BINARY`], made executable, and its
     /// `info` document is read back and checked (exact pinned
     /// version, contract range, rpm backend declared). Any
     /// failure refuses before the build starts — a missing,
-    /// unrunnable, or skewed binary never falls back to the
-    /// stock engine. The info document lands in the host root
+    /// unrunnable, or skewed binary never falls back. The info
+    /// document lands in the host root
     /// beside the record.
     fn deliver_buildcrab(
         &self,
-        options: &BuildcrabOptions,
+        delivery: &EngineDelivery,
         root: &Path,
         engine_root: &Path,
         deadline: std::time::Instant,
@@ -7146,8 +6853,8 @@ impl BuildContainer {
             GeectlError::new(
                 ErrorKind::ImageUnavailable,
                 format!(
-                    "cannot deliver the pinned buildcrab binary {} (pin {BUILDCRAB_PINNED_SHA}): {detail}",
-                    options.binary.display()
+                    "cannot deliver the buildcrab engine {} (pin {BUILDCRAB_PINNED_SHA}): {detail}",
+                    delivery.path().display()
                 ),
             )
         };
@@ -7168,7 +6875,7 @@ impl BuildContainer {
             )));
         }
         let binary =
-            std::path::absolute(&options.binary).unwrap_or_else(|_| options.binary.clone());
+            std::path::absolute(delivery.path()).unwrap_or_else(|_| delivery.path().clone());
         self.copy_into(&binary, Path::new(BUILDCRAB_CONTAINER_BINARY), deadline)
             .map_err(|e| refuse(e.to_string()))?;
         let output = self.exec(
@@ -7186,14 +6893,9 @@ impl BuildContainer {
             )));
         }
         let info_path = engine_root.join(BUILDCRAB_INFO);
-        let output = self.exec(
-            &[
-                BUILDCRAB_CONTAINER_BINARY.to_string(),
-                "info".to_string(),
-                info_path.display().to_string(),
-            ],
-            deadline,
-        )?;
+        let mut info_argv = delivery.container_argv_prefix();
+        info_argv.extend(["info".to_string(), info_path.display().to_string()]);
+        let output = self.exec(&info_argv, deadline)?;
         if !output.status.success() {
             return Err(refuse(format!(
                 "the delivered binary does not run in the container (exit {}): {}",
@@ -7207,7 +6909,7 @@ impl BuildContainer {
         let text = fs::read_to_string(&host_info)
             .map_err(|e| refuse(format!("cannot read {}: {e}", host_info.display())))?;
         let info = parse_info(&text).map_err(refuse)?;
-        check_info_against_pin(&info).map_err(refuse)?;
+        check_info_against_expected(&info, delivery.expected_version()).map_err(refuse)?;
         Ok(info)
     }
 
@@ -7222,6 +6924,7 @@ impl BuildContainer {
         root: &Path,
         engine_root: &Path,
         deadline: std::time::Instant,
+        expected_version: &str,
     ) -> BuildcrabVerdict {
         let host_verdict = root.join(BUILDCRAB_VERDICT);
         // A synthesized verdict is written to the host verdict
@@ -7230,7 +6933,7 @@ impl BuildContainer {
         // stale success from a reused root or the invalid output
         // geectl refused to trust.
         let synthesized = |diagnostic: String| {
-            let verdict = synthesized_failure_verdict(diagnostic);
+            let verdict = synthesized_failure_verdict_expected(diagnostic, expected_version);
             write_buildcrab_host_verdict(root, &verdict);
             verdict
         };
@@ -7252,7 +6955,7 @@ impl BuildContainer {
                 ));
             }
         };
-        match parse_verdict(&text) {
+        match parse_verdict_expected(&text, expected_version) {
             Ok(verdict) => verdict,
             Err(detail) => synthesized(format!("the buildcrab verdict is invalid: {detail}")),
         }
@@ -7268,19 +6971,6 @@ impl BuildContainer {
         deadline: std::time::Instant,
     ) -> Result<std::process::Output, GeectlError> {
         self.inner.exec(argv, deadline)
-    }
-
-    /// Run `argv` in the container with `stdin_bytes` fed to its
-    /// stdin, bounded by the deadline. `podman exec -i` keeps
-    /// stdin open: without it the exec'd process reads EOF at
-    /// once. A timeout kills the container, like `exec`.
-    fn exec_with_stdin(
-        &self,
-        argv: &[String],
-        stdin_bytes: &[u8],
-        deadline: std::time::Instant,
-    ) -> Result<std::process::Output, GeectlError> {
-        self.inner.exec_with_stdin(argv, stdin_bytes, deadline)
     }
 
     /// Copy a host path into the container (`podman cp`), bounded
@@ -7341,100 +7031,6 @@ impl BuildContainer {
                 last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n")
             ),
         ))
-    }
-
-    /// Patch the installed engine scripts in place for the rootless
-    /// shape: the mounts bind-fallback patch (see `ENGINE_PATCHES`),
-    /// applied to the `build` package the container just installed.
-    /// Each script is copied out, patched on the host with exact
-    /// anchors, and copied back with its mode kept executable; the
-    /// patched scripts must still parse, checked before the build
-    /// starts. The in-container root is created here too: the
-    /// sync-in step copies the rpmlist and buildconfig into it.
-    fn patch_engine(
-        &self,
-        engine_root: &Path,
-        deadline: std::time::Instant,
-    ) -> Result<(), GeectlError> {
-        let output = self.exec(
-            &[
-                "mkdir".to_string(),
-                "-p".to_string(),
-                engine_root.to_string_lossy().to_string(),
-            ],
-            deadline,
-        )?;
-        if !output.status.success() {
-            return Err(GeectlError::new(
-                ErrorKind::ImageUnavailable,
-                format!(
-                    "cannot create the in-container build root {}: {}",
-                    engine_root.display(),
-                    last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n")
-                ),
-            ));
-        }
-        for file in ["/usr/lib/build/build", "/usr/lib/build/init_buildsystem"] {
-            // The container name is unique per container:
-            // parallel builds share a process id, so a pid-keyed
-            // stage would collide and one build could delete the
-            // other's file mid-patch.
-            let staged = crate::env::temp_dir().join(format!(
-                "geectl-engine-patch-{}-{}",
-                self.inner.name(),
-                file.replace('/', "_")
-            ));
-            self.copy_out(Path::new(file), &staged, deadline)?;
-            let text = fs::read_to_string(&staged).map_err(|e| {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!(
-                        "cannot read the staged engine script {}: {e}",
-                        staged.display()
-                    ),
-                )
-            })?;
-            let mut patched = text;
-            for patch in ENGINE_PATCHES.iter().filter(|p| p.file == file) {
-                patched = apply_engine_patch(file, &patched, patch.anchor, patch.insertion)?;
-            }
-            fs::write(&staged, patched.as_bytes()).map_err(|e| {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!(
-                        "cannot write the staged engine script {}: {e}",
-                        staged.display()
-                    ),
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
-            }
-            let copy_result = self.copy_into(&staged, Path::new(file), deadline);
-            let _ = fs::remove_file(&staged);
-            copy_result?;
-        }
-        // A botched edit would fail the engine run with a confusing
-        // syntax error in the log: check the patched scripts parse
-        // before the build starts.
-        for file in ["/usr/lib/build/build", "/usr/lib/build/init_buildsystem"] {
-            let output = self.exec(
-                &["sh".to_string(), "-n".to_string(), file.to_string()],
-                deadline,
-            )?;
-            if !output.status.success() {
-                return Err(GeectlError::new(
-                    ErrorKind::ImageUnavailable,
-                    format!(
-                        "patched engine script {file} does not parse: {}",
-                        last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n")
-                    ),
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Copy the rootless build's results out of the container into
@@ -7968,42 +7564,6 @@ fn run_engine_in_container(
         ));
     }
     match container.exec(argv, deadline) {
-        Ok(output) => Ok((
-            EngineOutcome {
-                exit_code: output.status.code().unwrap_or(-1),
-                timed_out: false,
-            },
-            output.stdout,
-            output.stderr,
-        )),
-        Err(e) if e.kind() == ErrorKind::BuildTimeout => Ok((
-            EngineOutcome {
-                exit_code: -1,
-                timed_out: true,
-            },
-            Vec::new(),
-            Vec::new(),
-        )),
-        Err(e) => Err(e),
-    }
-}
-
-/// Run the engine in the container with `stdin_bytes` fed to its
-/// stdin, mirroring `run_engine_in_container`: a timeout is data
-/// (`timed_out`), any other error fails the caller.
-fn run_engine_in_container_with_stdin(
-    container: &BuildContainer,
-    argv: &[String],
-    stdin_bytes: &[u8],
-    deadline: std::time::Instant,
-) -> Result<(EngineOutcome, Vec<u8>, Vec<u8>), GeectlError> {
-    if argv.is_empty() {
-        return Err(GeectlError::new(
-            ErrorKind::InternalError,
-            "cannot run the build engine: empty argv",
-        ));
-    }
-    match container.exec_with_stdin(argv, stdin_bytes, deadline) {
         Ok(output) => Ok((
             EngineOutcome {
                 exit_code: output.status.code().unwrap_or(-1),
@@ -9219,27 +8779,6 @@ fn collect_rpms_bounded(dir: &Path, collected: &mut CollectedRpms, depth: usize)
             }
         }
     }
-}
-
-/// True when the log carries the engine's `finished "build <spec>"`
-/// line for this package: the success signal, alongside exit code 0
-/// and the RPMs present. The built target is the quoted name after
-/// `finished "build `, compared by file name exactly: a suffix of
-/// another spec name (`barfoo.spec` for package `foo`) must not
-/// match, while a path prefix (`/some/dir/foo.spec`) still does.
-fn has_finished_line(log: &str, package: &str) -> bool {
-    let spec = format!("{package}.spec");
-    log.lines().any(|line| {
-        let Some((_, rest)) = line.split_once("finished \"build ") else {
-            return false;
-        };
-        let Some(target) = rest.split('"').next() else {
-            return false;
-        };
-        Path::new(target)
-            .file_name()
-            .is_some_and(|name| name == spec.as_str())
-    })
 }
 
 /// The rpmlint summary from a build log: rpmlint's own summary line
@@ -10932,100 +10471,11 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
-    /// The shell's inputs from a root: the rpmlist and buildconfig
-    /// paths. Refuses a root whose build never got that far (no
-    /// rpmlist or buildconfig), a root with no preserved system tree
-    /// (no `.mount/.buildenv` — the build left nothing to enter),
-    /// and a root carrying the engine's `not-ready` flag (an
-    /// incomplete setup, not a root to enter). All four are invalid
-    /// input: the root is not a shellable root, and the shell
-    /// refuses before any container starts.
-    fn shell_root_inputs(&self, root: &Path) -> Result<(PathBuf, PathBuf), GeectlError> {
-        let rpmlist_path = root.join(RPMLIST);
-        let buildconfig_path = root.join(BUILDCONFIG);
-        for path in [&rpmlist_path, &buildconfig_path] {
-            if !path.exists() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "no {} in build root {}; build the package first",
-                        path.file_name().unwrap_or_default().to_string_lossy(),
-                        root.display()
-                    ),
-                ));
-            }
-        }
-        // `.mount` must be the root's own directory: a symlinked
-        // `.mount` would copy (and enter) the link target's tree.
-        if verified_mount(root).is_err() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    ".mount is not the build root's own directory at {}; rebuild the package",
-                    root.display()
-                ),
-            ));
-        }
-        if !root.join(".mount").join(".buildenv").exists() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "no preserved build root at {}; the last build left no system tree to enter; rebuild the package",
-                    root.display()
-                ),
-            ));
-        }
-        if root.join(".mount").join("not-ready").exists() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "build root at {} is in an incomplete state (a previous setup never finished); rebuild the package",
-                    root.display()
-                ),
-            ));
-        }
-        Ok((rpmlist_path, buildconfig_path))
-    }
-
-    /// Open a shell in the build container for a built root: the
-    /// engine's `--shell-cmd` path with the given commands joined by
-    /// ` && `. The commands are shell fragments executed inside the
-    /// build container, not on the host. The shell is scripted only: a
-    /// command array, no TTY, a bounded timeout, stdout/stderr
-    /// captured as data in the result — never attached, never
-    /// unbounded. An empty command list is invalid input (no
-    /// interactive fallback). The root must exist and carry a marker
-    /// plus a preserved system tree (`.mount/.buildenv`): a root
-    /// whose build never preserved one has no shell to open, and a
-    /// root carrying the engine's `not-ready` flag is an incomplete
-    /// setup, not a root to enter — both refuse before any container
-    /// starts. The argv is the build's shape minus `--logfile`:
-    /// `--rpmlist`/`--dist`/`--arch` are passed exactly as the
-    /// existing tool passes them for a `--shell-cmd` run (they come
-    /// from the root, which the build wrote). `--logfile` is dropped
-    /// on purpose: passing it would overwrite the last build's log
-    /// that `build-log` reads; the output rides in the result
-    /// instead. The spec is passed as the recipe positional: the
-    /// engine finds no recipe in the root (it holds the built tree,
-    /// not the sources), so without it the run fails with `no recipe
-    /// files found`. The container runs rootless with the source dir
-    /// as its workdir, so the spec path resolves inside it. The
-    /// engine's scripts are patched for the rootless mounts, like
-    /// the build. The preserved root is copied into a fresh
-    /// in-container root before the engine runs: the host root sits
-    /// on a bind the engine cannot mount on (virtiofs on macOS
-    /// refuses the engine's mounts outright), so the engine enters
-    /// the copy, never the host root. The copy is discarded with the
-    /// container: the engine enters a copy, not the preserved root. The
-    /// fragments travel through stdin to `/bin/sh`, not in the
-    /// argv: the engine execs `--shell-cmd` as one program name (no
-    /// shell, no word-splitting), so a fragment string in the argv
-    /// would fail as a missing program. The `--shell-cmd` value
-    /// never reaches `--debug`: the fragments are free-form stdin
-    /// and may carry a pasted secret, so the debug line shows
-    /// `[redacted]` in its place.
-    // Eight arguments: the build-root coordinates plus the spec,
-    // the command array, and the timeout.
+    /// Open a shell in the preserved build root. Refuses by
+    /// name: the buildcrab contract has no shell mode, and
+    /// geectl does not fall back to another engine to enter
+    /// the root. The signature stays so callers surface the
+    /// refusal as data, not a missing leaf.
     #[allow(clippy::too_many_arguments)]
     pub fn build_shell(
         &self,
@@ -11038,189 +10488,25 @@ impl<'a> LocalBuild<'a> {
         commands: &[String],
         timeout_secs: u64,
     ) -> Result<ShellResult, GeectlError> {
-        validate_cache_components(project, repo, arch, flavor)?;
-        validate_path_component("package", package)?;
-        if commands.is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "build-shell takes a scripted command array; an empty list is not an interactive shell",
-            ));
-        }
-        if timeout_secs == 0 {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "build-shell timeout must be greater than 0 seconds",
-            ));
-        }
-        // The spec is an input, not a root artifact: resolve it to
-        // an absolute path first — a relative spec would resolve
-        // against the caller's cwd, not the source dir — and check
-        // it exists before the container starts. A missing spec
-        // fails here, not after start, install, patch and copy.
-        let spec = std::path::absolute(spec).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("cannot resolve spec path {}: {e}", spec.display()),
-            )
-        })?;
-        let spec = spec.as_path();
-        if !spec.is_file() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("spec file {} does not exist", spec.display()),
-            ));
-        }
-        let root = self.root_path(project, package, repo, arch, flavor);
-        // The derived root must resolve to itself: a planted
-        // intermediate or leaf link would enter (and copy) a
-        // sibling root under this root's coordinates.
-        check_derived_identity(
-            &self.cache_dir.join("build-roots"),
-            &root,
-            "build root",
-            ErrorKind::NotAGeectlBuildRoot,
-        )?;
-        let marker_path = root.join(ROOT_MARKER);
-        if !marker_path.exists() {
-            return Err(GeectlError::new(
-                ErrorKind::NotAGeectlBuildRoot,
-                format!(
-                    "no geectl build root at {}; build the package first",
-                    root.display()
-                ),
-            ));
-        }
-        // The shell needs the build's rpmlist and buildconfig, and
-        // a preserved system tree: a root whose build never got
-        // that far has no shell to open.
-        let (rpmlist_path, buildconfig_path) = self.shell_root_inputs(&root)?;
-        let _lock = self.acquire_root_lock(&root, package)?;
-        // The identity, marker and the shell's inputs were checked
-        // before the lock; re-check after it, mirroring
-        // `build_wipe`: an eviction may have deleted the root in
-        // between (the lock open recreates an empty directory),
-        // and a shell in a markerless empty root would fail
-        // confusingly after populating it.
-        check_derived_identity(
-            &self.cache_dir.join("build-roots"),
-            &root,
-            "build root",
-            ErrorKind::NotAGeectlBuildRoot,
-        )?;
-        if !marker_path.exists() {
-            return Err(GeectlError::new(
-                ErrorKind::NotAGeectlBuildRoot,
-                format!(
-                    "no geectl build root at {}; build the package first",
-                    root.display()
-                ),
-            ));
-        }
-        self.shell_root_inputs(&root)?;
-        let shell_cmd = commands.join(" && ");
-        // The engine execs `--shell-cmd` as one program name (no
-        // shell, no word-splitting), so the fragments cannot ride
-        // in the argv: they travel through stdin to `/bin/sh`, and
-        // the recipe positional is the spec, from the source dir
-        // (the container's workdir, so it resolves).
-        let Some(source_dir) = spec.parent() else {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("cannot resolve the source directory of {}", spec.display()),
-            ));
-        };
-        let engine_root = BuildContainer::engine_root(false, &root);
-        let argv = [
-            "build".to_string(),
-            format!("--root={}", engine_root.join(".mount").display()),
-            format!("--rpmlist={}", rpmlist_path.display()),
-            format!("--dist={}", buildconfig_path.display()),
-            format!("--arch={arch}"),
-            "--shell-cmd".to_string(),
-            "/bin/sh".to_string(),
-            spec.to_string_lossy().to_string(),
-        ];
-        // The fragments are free-form stdin: a pasted secret in
-        // one would land in the debug line verbatim, so the
-        // `--shell-cmd` value never reaches the channel — and the
-        // fragments never reach the argv at all (they ride stdin).
-        // The argv ends with `--shell-cmd`, `/bin/sh`, and the
-        // spec, so the redacted line drops the last three.
-        self.debug.emit(&format!(
-            "local-build shell: {} --shell-cmd [redacted] {}",
-            argv[..argv.len() - 3].join(" "),
-            spec.display()
-        ));
-        // The shell runs in a build container, like the engine:
-        // the container starts here, installs and patches the
-        // engine, and stops on drop. The shell always uses the
-        // rootless shape: the preserved host root is copied into a
-        // fresh in-container root, and the engine enters the copy.
-        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
-        let container = BuildContainer::start(self, source_dir, &root, false, deadline)?;
-        container.install_engine(deadline, &self.repo_oss_fallback_url, &self.debug)?;
-        container.patch_engine(&engine_root, deadline)?;
-        container.copy_into(&root.join(".mount"), &engine_root.join(".mount"), deadline)?;
-        // The synced `.build.packages` is a real directory of RPM
-        // copies; the engine recreates it as the symlink to the
-        // topdir (`rm -f` will not remove a directory, and `ln -s`
-        // would then link inside it). Drop it so the engine's own
-        // link lands cleanly.
-        let packages = engine_root.join(".mount").join(".build.packages");
-        let output = container.exec(
-            &[
-                "rm".to_string(),
-                "-rf".to_string(),
-                packages.to_string_lossy().to_string(),
-            ],
-            deadline,
-        )?;
-        if !output.status.success() {
-            return Err(GeectlError::new(
-                ErrorKind::InternalError,
-                format!(
-                    "cannot drop the synced .build.packages from the shell root {}: {}",
-                    packages.display(),
-                    last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n")
-                ),
-            ));
-        }
-        let stdin = format!("{shell_cmd}\n");
-        let (outcome, stdout, stderr) =
-            run_engine_in_container_with_stdin(&container, &argv, stdin.as_bytes(), deadline)?;
-        if outcome.timed_out {
-            // The timeout kills the build container by name, so
-            // nothing the shell started keeps running after it.
-            return Err(GeectlError::new(
-                ErrorKind::BuildTimeout,
-                format!(
-                    "shell in build root {} timed out after {timeout_secs}s; the build container was killed",
-                    root.display()
-                ),
-            ));
-        }
-        Ok(ShellResult {
-            exit_code: outcome.exit_code,
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        })
+        let _ = (
+            project,
+            package,
+            repo,
+            arch,
+            flavor,
+            spec,
+            commands,
+            timeout_secs,
+        );
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "build-shell is not supported with the buildcrab engine: the contract has no shell mode, and geectl does not fall back to another engine to enter the root; refusing instead of dropping it",
+        ))
     }
 
-    /// Enter the preserved build root of the last build for the
-    /// package in `source_dir`: the package comes from the spec
-    /// file in it, like the build, and the root is the one the
-    /// build's own coordinates name. The commands are shell
-    /// fragments read from stdin by the caller (the leaf has no
-    /// interactive shell to offer); they run through `build_shell`,
-    /// so the same guards apply — the root must carry a marker,
-    /// rpmlist and buildconfig, and the shell is scripted,
-    /// bounded, and captured. A dry run resolves the root and the
-    /// commands and touches nothing: the root may not exist yet,
-    /// like the build's dry-run plan. A custom `--root` build is
-    /// not visible here: its root sits outside the cache dir, and
-    /// `build-shell` does not see it.
-    // Eight arguments: the source-derived root coordinates plus
-    // the command array, the timeout, and the dry-run flag.
+    /// Enter the preserved build root of the last build.
+    /// Refuses by name, dry-run included: the buildcrab
+    /// contract has no shell mode.
     #[allow(clippy::too_many_arguments)]
     pub fn build_chroot(
         &self,
@@ -11233,93 +10519,20 @@ impl<'a> LocalBuild<'a> {
         timeout_secs: u64,
         dry_run: bool,
     ) -> Result<ChrootRecord, GeectlError> {
-        let source_dir = std::path::absolute(source_dir).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "cannot resolve source directory {}: {e}",
-                    source_dir.display()
-                ),
-            )
-        })?;
-        let spec = find_spec(&source_dir)?;
-        let package = spec
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if !valid_obs_name(&package) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "spec file name {:?} is not a valid package name",
-                    spec.file_name().unwrap_or_default().to_string_lossy()
-                ),
-            ));
-        }
-        // The package is a cache-dir component too (see above).
-        validate_path_component("package", &package)?;
-        let flavors = multibuild_flavors(&source_dir)?;
-        if let Some(flavors) = &flavors {
-            match flavor {
-                None => {
-                    return Err(GeectlError::new(
-                        ErrorKind::MultibuildFlavorRequired,
-                        format!(
-                            "package {package} is multibuild; pass one flavor ({})",
-                            flavors.join(", ")
-                        ),
-                    ));
-                }
-                Some(flavor) if !flavors.iter().any(|f| f == flavor) => {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!(
-                            "unknown multibuild flavor {flavor:?} for {package}; known flavors: {}",
-                            flavors.join(", ")
-                        ),
-                    ));
-                }
-                _ => {}
-            }
-        }
-        validate_cache_components(project, repo, arch, flavor)?;
-        if commands.is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "chroot takes repro commands on stdin; an empty list is not an interactive shell",
-            ));
-        }
-        if timeout_secs == 0 {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "chroot timeout must be greater than 0 seconds",
-            ));
-        }
-        let root = self.root_path(project, &package, repo, arch, flavor);
-        if dry_run {
-            return Ok(ChrootRecord {
-                root,
-                commands: commands.to_vec(),
-                dry_run: true,
-                result: None,
-            });
-        }
-        let result = self.build_shell(
+        let _ = (
+            source_dir,
             project,
-            &package,
             repo,
             arch,
             flavor,
-            &spec,
             commands,
             timeout_secs,
-        )?;
-        Ok(ChrootRecord {
-            root,
-            commands: commands.to_vec(),
-            dry_run: false,
-            result: Some(result),
-        })
+            dry_run,
+        );
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "chroot is not supported with the buildcrab engine: the contract has no shell mode, and geectl does not fall back to another engine to enter the root; refusing instead of dropping it",
+        ))
     }
 
     /// Wipe a build root: the marker must be present and the root
@@ -13588,23 +12801,6 @@ fn service_setpriv_prefix() -> Vec<String> {
     ]
 }
 
-/// The install exec argv for the service container: `zypper`
-/// under a scoped `setpriv` elevation to the container's root
-/// user. The container runs as the invoking user, and `zypper`
-/// refuses a non-root install, so this exec elevates (the
-/// repo-oss re-point elevates the same way).
-fn service_install_argv(packages: &[String]) -> Vec<String> {
-    let mut argv = service_setpriv_prefix();
-    argv.extend([
-        "zypper".to_string(),
-        "--non-interactive".to_string(),
-        "install".to_string(),
-        "--no-recommends".to_string(),
-    ]);
-    argv.extend(packages.iter().cloned());
-    argv
-}
-
 /// The mount source for a source directory: the directory itself,
 /// unless it holds a `,`, which splits the comma-separated
 /// `--mount` value with no escape. A comma path mounts through a
@@ -15368,7 +14564,17 @@ mod tests {
     /// default is dry-run, and these tests exercise the live
     /// paths against stubs.
     fn build_req(source_dir: PathBuf, project: &str, repo: &str, arch: &str) -> BuildRequest {
-        BuildRequest::new(source_dir, project, repo, arch).live()
+        // Buildcrab is the only engine: every test request
+        // carries its inputs. The binary is this test binary
+        // (it exists; the stub podman plays its delivery and
+        // info probe), the distro is Factory.
+        let mut req = BuildRequest::new(source_dir, project, repo, arch).live();
+        req.buildcrab = Some(BuildcrabOptions {
+            binary: Some(std::env::current_exe().unwrap()),
+            distro: "openSUSE:Factory".to_string(),
+            distro_release: None,
+        });
+        req
     }
 
     #[cfg(unix)]
@@ -15687,36 +14893,6 @@ mod tests {
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.total, 5);
         assert!(parse_check_summary("no tests here").is_none());
-    }
-
-    #[test]
-    fn has_finished_line_matches_the_spec() {
-        assert!(has_finished_line(
-            "building...\nfinished \"build foo.spec\"\n",
-            "foo"
-        ));
-        assert!(!has_finished_line(
-            "building...\nfinished \"build bar.spec\"\n",
-            "foo"
-        ));
-        assert!(!has_finished_line("building...\n", "foo"));
-        // A suffix of another spec name is not the spec: `barfoo`
-        // must not match package `foo`.
-        assert!(!has_finished_line(
-            "building...\nfinished \"build barfoo.spec\"\n",
-            "foo"
-        ));
-        // A path prefix still matches: the engine prints the spec
-        // path, not just its name.
-        assert!(has_finished_line(
-            "building...\nfinished \"build /some/dir/foo.spec\"\n",
-            "foo"
-        ));
-        // A longer file name sharing the prefix is not the spec.
-        assert!(!has_finished_line(
-            "building...\nfinished \"build foo.spec.bak\"\n",
-            "foo"
-        ));
     }
 
     /// A minimal RPM: 96-byte lead + empty signature header +
@@ -16513,7 +15689,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn stock_finish_build_with_an_unjudged_listing_is_not_green() {
+    fn finish_build_with_an_unjudged_listing_is_not_green() {
         // Exit 0, the finished line, and a readable RPM would be
         // green — but the listing is partial (a symlinked
         // subdirectory may hold more built RPMs), so the verdict
@@ -16580,81 +15756,6 @@ mod tests {
     }
 
     #[test]
-    fn chroot_dry_run_resolves_the_root_and_touches_nothing() {
-        // The adopted osc case: `behave/features/build.feature`
-        // "Run `osc build --just-print-buildroot`" — the tool
-        // resolves the build root for the package's coordinates
-        // and prints it, exit 0. The chroot dry run is the same
-        // resolution for the same coordinates (the plan names the
-        // root); the commands ride along, and nothing is created.
-        let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dir = TempDir::new();
-        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let source = write_source(dir.path(), "foo.spec");
-        let record = vertical
-            .build_chroot(
-                &source,
-                "testproject",
-                "standard",
-                host_arch(),
-                &None,
-                &["echo hi".to_string(), "rpm -qa".to_string()],
-                60,
-                true,
-            )
-            .unwrap();
-        assert!(record.dry_run);
-        assert_eq!(record.result, None);
-        assert_eq!(
-            record.commands,
-            vec!["echo hi".to_string(), "rpm -qa".to_string()]
-        );
-        assert_eq!(
-            record.root,
-            dir.path()
-                .join("cache")
-                .join("build-roots")
-                .join("testproject")
-                .join("foo")
-                .join(format!("standard-{}", host_arch()))
-        );
-        // Nothing was created: no root, no cache.
-        assert!(!dir.path().join("cache").exists());
-    }
-
-    #[test]
-    fn chroot_dry_run_names_the_flavor_in_the_root() {
-        let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dir = TempDir::new();
-        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let source = write_source(dir.path(), "foo.spec");
-        fs::write(
-            source.join("_multibuild"),
-            "<multibuild><package>lib</package><package>devel</package></multibuild>",
-        )
-        .unwrap();
-        let record = vertical
-            .build_chroot(
-                &source,
-                "testproject",
-                "standard",
-                host_arch(),
-                &Some("lib".to_string()),
-                &["echo hi".to_string()],
-                60,
-                true,
-            )
-            .unwrap();
-        assert!(
-            record
-                .root
-                .ends_with(format!("standard-{}-lib", host_arch()))
-        );
-    }
-
-    #[test]
     fn chroot_refuses_an_empty_command_list_and_a_zero_timeout() {
         // Empty commands are invalid input in both modes, never an
         // interactive shell; a zero timeout likewise.
@@ -16689,94 +15790,6 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn chroot_requires_a_flavor_for_multibuild() {
-        let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dir = TempDir::new();
-        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let source = write_source(dir.path(), "foo.spec");
-        fs::write(
-            source.join("_multibuild"),
-            "<multibuild><package>lib</package><package>devel</package></multibuild>",
-        )
-        .unwrap();
-        let err = vertical
-            .build_chroot(
-                &source,
-                "testproject",
-                "standard",
-                host_arch(),
-                &None,
-                &["echo hi".to_string()],
-                60,
-                true,
-            )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MultibuildFlavorRequired);
-        let err = vertical
-            .build_chroot(
-                &source,
-                "testproject",
-                "standard",
-                host_arch(),
-                &Some("nope".to_string()),
-                &["echo hi".to_string()],
-                60,
-                true,
-            )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn chroot_refuses_a_directory_without_a_spec() {
-        let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dir = TempDir::new();
-        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let empty = dir.path().join("empty");
-        fs::create_dir_all(&empty).unwrap();
-        let err = vertical
-            .build_chroot(
-                &empty,
-                "testproject",
-                "standard",
-                host_arch(),
-                &None,
-                &["echo hi".to_string()],
-                60,
-                true,
-            )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err.to_string().contains("no .spec file"));
-    }
-
-    #[test]
-    fn chroot_live_refuses_an_unknown_root() {
-        // No build yet: the shell's marker check refuses before
-        // any engine runs, so no stub podman is needed here.
-        let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dir = TempDir::new();
-        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let source = write_source(dir.path(), "foo.spec");
-        let err = vertical
-            .build_chroot(
-                &source,
-                "testproject",
-                "standard",
-                host_arch(),
-                &None,
-                &["echo hi".to_string()],
-                60,
-                false,
-            )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::NotAGeectlBuildRoot);
     }
 
     fn api_dep(name: &str, binary: &str, hdrmd5: String) -> BuildDep {
@@ -16948,12 +15961,12 @@ mod tests {
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap();
         assert!(image.is_none());
-        assert!(sccache);
-        assert_eq!(stats.pkg_misses, 7);
+        assert!(!sccache);
+        assert_eq!(stats.pkg_misses, 6);
         assert_eq!(stats.pkg_hits, 0);
         assert!(http.max_concurrent_get_bytes() >= 2);
         let lines: Vec<&str> = rpmlist.lines().collect();
-        assert_eq!(lines.len(), 10);
+        assert_eq!(lines.len(), 9);
         for (index, line) in lines.iter().enumerate().take(6) {
             let binary = format!("dep{index}-1.0-1.{arch}.rpm");
             assert!(line.starts_with(&format!("dep{index} ")), "{line}");
@@ -16968,7 +15981,7 @@ mod tests {
             );
             assert!(std::path::Path::new(path).exists(), "{path}");
         }
-        assert_eq!(http.get_bytes_calls().len(), 7);
+        assert_eq!(http.get_bytes_calls().len(), 6);
         let PreparedDeps {
             cache: stats,
             rpmlist: _,
@@ -16978,81 +15991,10 @@ mod tests {
         } = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap();
-        assert!(sccache);
+        assert!(!sccache);
         assert_eq!(stats.pkg_misses, 0);
-        assert_eq!(stats.pkg_hits, 7);
-        assert_eq!(http.get_bytes_calls().len(), 7);
-    }
-
-    #[test]
-    fn prepare_deps_resolves_sccache_from_the_dep_repos_not_the_target_repo() {
-        // The target repo's binary-versions view is
-        // download-on-demand-backed and lists only fetched
-        // binaries, so sccache looks absent there even though it
-        // exists; the deps resolve from a foreign repo whose view
-        // lists it. sccache resolves from the dep view and
-        // downloads from that repo, not the target repo.
-        let dir = TempDir::new();
-        let arch = host_arch();
-        let mut info = crate::obs::BuildInfo {
-            error: None,
-            bdeps: Vec::new(),
-            preinstall_image: None,
-            urls: std::collections::HashMap::new(),
-            skipped_paths: 0,
-        };
-        let dep_rpm = make_rpm(b"dep payload");
-        let dep_hdrmd5 = format!("{:x}", md5::compute(&dep_rpm[112..]));
-        let dep_binary = format!("dep-1.0-1.{arch}.rpm");
-        let mut dep = api_dep("dep", &dep_binary, dep_hdrmd5);
-        dep.project = Some("baseproject".to_string());
-        dep.repository = Some("dod".to_string());
-        info.bdeps.push(dep);
-        let sccache_rpm = make_rpm(b"sccache payload");
-        let sccache_hdrmd5 = format!("{:x}", md5::compute(&sccache_rpm[112..]));
-        let http = FakeHttp::new()
-            .with_get_bytes(
-                &format!(
-                    "https://api.opensuse.org/build/baseproject/dod/{arch}/_repository/{dep_binary}"
-                ),
-                &dep_rpm,
-            )
-            .with_get(
-                &format!(
-                    "https://api.opensuse.org/build/testproject/standard/{arch}/_repository?view=binaryversions&binary=sccache"
-                ),
-                "<binaryversionlist/>",
-            )
-            .with_get(
-                &format!(
-                    "https://api.opensuse.org/build/baseproject/dod/{arch}/_repository?view=binaryversions&binary=sccache"
-                ),
-                &format!(
-                    "<binaryversionlist><binary name=\"sccache.rpm\" hdrmd5=\"{sccache_hdrmd5}\" sizek=\"3328\"/></binaryversionlist>"
-                ),
-            )
-            .with_get_bytes(
-                &format!(
-                    "https://api.opensuse.org/build/baseproject/dod/{arch}/_repository/sccache.rpm"
-                ),
-                &sccache_rpm,
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
-        let PreparedDeps {
-            cache: stats,
-            rpmlist,
-            used_preinstall: image,
-            sccache,
-            dependencies: _,
-        } = vertical
-            .prepare_deps(&req, &info, dir.path(), "foo")
-            .unwrap();
-        assert!(image.is_none());
-        assert!(sccache);
-        assert!(rpmlist.contains("sccache "));
-        assert_eq!(stats.pkg_misses, 2);
+        assert_eq!(stats.pkg_hits, 6);
+        assert_eq!(http.get_bytes_calls().len(), 6);
     }
 
     #[test]
@@ -17520,6 +16462,8 @@ mod tests {
             version_fails: bool,
             install_fails: bool,
             engine_sleeps: bool,
+            /// Seconds the stub `pull` sleeps before succeeding.
+            pull_sleep_secs: u64,
             finish_line: bool,
             tar_fails: bool,
             /// The log the failing engine run writes, when the run
@@ -17548,10 +16492,11 @@ mod tests {
                     version_fails: false,
                     install_fails: false,
                     engine_sleeps: false,
+                    pull_sleep_secs: 0,
                     finish_line: true,
                     tar_fails: false,
                     engine_log: None,
-                    buildcrab_mode: "unclaimed",
+                    buildcrab_mode: "success",
                     buildcrab_version: crate::buildcrab::BUILDCRAB_PINNED_VERSION,
                 }
             }
@@ -17608,6 +16553,11 @@ mod tests {
             } else {
                 "true"
             };
+            let pull_line = if opts.pull_sleep_secs > 0 {
+                format!("sleep {} || exit 1; exit 0", opts.pull_sleep_secs)
+            } else {
+                "exit 0".to_string()
+            };
             let engine_log_line = match &opts.engine_log {
                 Some(text) => {
                     // The canned engine log for a failing run: a
@@ -17636,7 +16586,7 @@ if [ "$1" = "info" ]; then
   if {podman_rootless}; then echo "true"; else echo "false"; fi
   exit 0
 fi
-if [ "$1" = "pull" ]; then exit 0; fi
+if [ "$1" = "pull" ]; then {pull_line}; fi
 if [ "$1" = "images" ]; then
   if {with_image}; then echo "registry.opensuse.org/opensuse/tumbleweed sha256:fake-digest-1234"; fi
   exit 0
@@ -17741,9 +16691,18 @@ fi
       exit 0
     fi
     if [ "$2" = "run" ]; then
+      {sleep_line}
       rootdir=$(dirname "$4")
+      mkdir -p "$rootdir/.mount/installed-pkg" "$rootdir/.mount/.build"
+      touch "$rootdir/.mount/.buildenv"
       printf 'buildcrab log\n' > "$rootdir/.build.log"
       case "{bc_mode}" in
+        engine-fail)
+          logfile="$rootdir/.build.log"
+          {engine_log_line}
+          printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","backend":"rpm","outcome":"failure","stage":"build","error_kind":"build_failed","diagnostic":"engine failed","manifest":{{"complete":false,"artifacts":[]}},"stages":[{{"stage":"init","outcome":"succeeded","duration_ms":1}},{{"stage":"build","outcome":"failed","exit_code":{engine_exit},"duration_ms":1,"message":"failed"}},{{"stage":"artifacts","outcome":"skipped","message":"build failed"}}]}}' > "$4"
+          exit {engine_exit}
+          ;;
         success|bad-manifest|success-exit1)
           mkdir -p "$rootdir/.mount/.build.packages/RPMS"
           printf 'fake' > "$rootdir/.mount/.build.packages/RPMS/foo-1.0-1.{arch}.rpm"
@@ -17782,13 +16741,18 @@ exit 0
                     install_line = install_line,
                     version_line = version_line,
                     sleep_line = sleep_line,
+                    pull_line = pull_line,
                     tar_line = tar_line,
                     finish_line = opts.finish_line,
                     arch = host_arch(),
                     shell_exit = opts.shell_exit,
                     engine_exit = opts.engine_exit,
                     engine_log_line = engine_log_line,
-                    bc_mode = opts.buildcrab_mode,
+                    bc_mode = if opts.engine_exit != 0 || !opts.finish_line {
+                        "engine-fail"
+                    } else {
+                        opts.buildcrab_mode
+                    },
                     bc_version = opts.buildcrab_version,
                 ),
             );
@@ -17883,32 +16847,6 @@ exit 0
             bytes
         }
 
-        /// The image buildinfo with three unusable binary names in
-        /// the offer: one carries whitespace, one carries `&`, one
-        /// carries `<`. All three are rejected by the rpmlist-token
-        /// validation.
-        fn buildinfo_with_bad_binary_image() -> String {
-            format!(
-                "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\
-            <bdep name=\"glibc\" project=\"testproject\" repository=\"standard\" binary=\"glibc-2.38-1.{arch}.rpm\" vminstall=\"1\" installonly=\"1\"/>\
-            <bdep name=\"ownpkg\" project=\"home:scarabeus_iv\" repository=\"standard\" binary=\"ownpkg-1.0-1.{arch}.rpm\" noinstall=\"1\"/>\
-            <bdep name=\"pre\" project=\"testproject\" repository=\"standard\" binary=\"pre-1.0-1.{arch}.rpm\" preinstall=\"1\" runscripts=\"1\"/>\
-            <bdep name=\"helper\" project=\"testproject\" repository=\"standard\" package=\"helper\"/>\
-            <preinstallimage project=\"testproject\" repository=\"standard\" package=\"_preinstallimage\" filename=\"_preinstallimage.abc123\" hdrmd5=\"abc123\"><binary>glibc</binary><binary>pre</binary><binary>bad name</binary><binary>a&amp;b</binary><binary>a&lt;b</binary></preinstallimage>\
-            </buildinfo>",
-                arch = host_arch()
-            )
-        }
-
-        /// The image buildinfo with a digest that is not a plain
-        /// token: the source line falls back to the file name.
-        fn buildinfo_with_bad_digest_image() -> String {
-            format!(
-                "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\n            <bdep name=\"glibc\" project=\"testproject\" repository=\"standard\" binary=\"glibc-2.38-1.{arch}.rpm\" vminstall=\"1\" installonly=\"1\"/>\n            <bdep name=\"ownpkg\" project=\"home:scarabeus_iv\" repository=\"standard\" binary=\"ownpkg-1.0-1.{arch}.rpm\" noinstall=\"1\"/>\n            <bdep name=\"pre\" project=\"testproject\" repository=\"standard\" binary=\"pre-1.0-1.{arch}.rpm\" preinstall=\"1\" runscripts=\"1\"/>\n            <bdep name=\"helper\" project=\"testproject\" repository=\"standard\" package=\"helper\"/>\n            <preinstallimage project=\"testproject\" repository=\"standard\" package=\"_preinstallimage\" filename=\"_preinstallimage.abc123\" hdrmd5=\"bad digest\"><binary>glibc</binary><binary>pre</binary></preinstallimage>\n            </buildinfo>",
-                arch = host_arch()
-            )
-        }
-
         /// The `.info` file for the fake image: one line per covered
         /// binary. The build does not parse it; it is served so the
         /// `preinstallimageinfo:` line has a file behind it.
@@ -17945,7 +16883,7 @@ exit 0
                 let arch = host_arch();
                 let http = FakeHttp::new()
                     .with_get(&buildinfo_url(), &buildinfo_ok())
-                    .with_get(&buildconfig_url(), "Macro: test 1\n")
+                    .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                     .with_get_bytes(
                         &format!(
                             "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/glibc-2.38-1.{arch}.rpm"
@@ -18002,14 +16940,6 @@ exit 0
             fn client(&self) -> ObsClient<'_> {
                 ObsClient::with_credentials(&self.http, basic_credentials()).unwrap()
             }
-            /// Serve the image buildinfo only: the image download
-            /// fails, so the image is dropped.
-            fn with_preinstall_image_buildinfo_only(mut self) -> Self {
-                self.http = self
-                    .http
-                    .with_get(&buildinfo_url(), &buildinfo_with_image());
-                self
-            }
 
             /// Serve the image buildinfo plus the image and info files.
             fn with_preinstall_image(mut self) -> Self {
@@ -18017,66 +16947,6 @@ exit 0
                 self.http = self
                     .http
                     .with_get(&buildinfo_url(), &buildinfo_with_image())
-                    .with_get_to_file(&image_url(), &image)
-                    .with_get_bytes(&image_info_url(), fake_image_info().as_bytes());
-                self
-            }
-
-            /// Serve the image buildinfo plus the image, but no info
-            /// file: the info download fails, the image is still used.
-            fn with_preinstall_image_no_info(mut self) -> Self {
-                let image = fake_image_bytes();
-                self.http = self
-                    .http
-                    .with_get(&buildinfo_url(), &buildinfo_with_image())
-                    .with_get_to_file(&image_url(), &image);
-                self
-            }
-
-            /// Serve the image buildinfo plus garbage bytes for the
-            /// image: the magic check fails, the image is dropped.
-            fn with_preinstall_image_bad_magic(mut self) -> Self {
-                self.http = self
-                    .http
-                    .with_get(&buildinfo_url(), &buildinfo_with_image())
-                    .with_get_to_file(&image_url(), b"this is not a tarball at all");
-                self
-            }
-
-            /// Serve the image buildinfo plus the image and an empty
-            /// `.info` file: the info line is dropped, the image is
-            /// still used.
-            fn with_preinstall_image_empty_info(mut self) -> Self {
-                let image = fake_image_bytes();
-                self.http = self
-                    .http
-                    .with_get(&buildinfo_url(), &buildinfo_with_image())
-                    .with_get_to_file(&image_url(), &image)
-                    .with_get_bytes(&image_info_url(), b"");
-                self
-            }
-
-            /// Serve the image buildinfo plus the image, with three
-            /// unusable binary names in the offer (whitespace, `&`,
-            /// `<`): they stay plain deps and get no rpmlist line.
-            fn with_preinstall_image_bad_binary(mut self) -> Self {
-                let image = fake_image_bytes();
-                self.http = self
-                    .http
-                    .with_get(&buildinfo_url(), &buildinfo_with_bad_binary_image())
-                    .with_get_to_file(&image_url(), &image)
-                    .with_get_bytes(&image_info_url(), fake_image_info().as_bytes());
-                self
-            }
-
-            /// Serve the image buildinfo with a digest that is not a
-            /// plain token, plus the image and its `.info` file: the
-            /// source line falls back to the file name.
-            fn with_preinstall_image_bad_digest(mut self) -> Self {
-                let image = fake_image_bytes();
-                self.http = self
-                    .http
-                    .with_get(&buildinfo_url(), &buildinfo_with_bad_digest_image())
                     .with_get_to_file(&image_url(), &image)
                     .with_get_bytes(&image_info_url(), fake_image_info().as_bytes());
                 self
@@ -18123,13 +16993,18 @@ exit 0
             assert_eq!(record.verdict, "dry-run");
             assert!(record.dry_run);
             let plan = record.plan.unwrap();
-            assert_eq!(plan.argv.first().unwrap(), "build");
+            assert_eq!(plan.argv.first().unwrap(), "/usr/local/bin/buildcrab");
             assert!(!plan.argv.iter().any(|a| a.starts_with("--vm-")));
             // A dry run resolves no sccache: the plan carries
             // no `--sccache-uri`, and the record says so.
             assert!(!plan.argv.iter().any(|a| a.starts_with("--sccache-uri=")));
             assert!(record.sccache.is_none());
-            assert!(plan.argv.last().unwrap().ends_with("foo.spec"));
+            assert!(
+                plan.argv
+                    .last()
+                    .unwrap()
+                    .ends_with(".buildcrab-verdict.json")
+            );
             // Nothing was created: no root, no cache, no server call.
             assert!(!dir.path().join("cache").join("build-roots").exists());
             assert!(setup.http.get_calls().is_empty());
@@ -18145,7 +17020,7 @@ exit 0
             let mut req = build_req(source, "testproject", "standard", host_arch());
             req.engine = BuildEngine::Buildcrab;
             req.buildcrab = Some(BuildcrabOptions {
-                binary,
+                binary: Some(binary),
                 distro: "openSUSE:Factory".to_string(),
                 distro_release: None,
             });
@@ -18192,28 +17067,54 @@ exit 0
         }
 
         #[test]
+        fn defines_and_features_validate_before_the_engine() {
+            let dir = TempDir::new();
+            let source = write_source(dir.path(), "foo.spec");
+            let valid = |defines: Vec<String>, with: Vec<String>, without: Vec<String>| {
+                let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
+                req.defines = defines;
+                req.with_features = with;
+                req.without_features = without;
+                validate_build_request(&req)
+            };
+            assert!(
+                valid(
+                    vec!["vendor suse".to_string()],
+                    vec!["ssl".to_string()],
+                    vec!["debug".to_string()]
+                )
+                .is_ok()
+            );
+            for (defines, with, without) in [
+                (vec!["".to_string()], vec![], vec![]),
+                (vec!["novalue".to_string()], vec![], vec![]),
+                (vec!["a 1".to_string(), "a 2".to_string()], vec![], vec![]),
+                (vec![], vec!["".to_string()], vec![]),
+                (vec![], vec!["ssl".to_string(), "ssl".to_string()], vec![]),
+                (vec![], vec!["ssl".to_string()], vec!["ssl".to_string()]),
+            ] {
+                let err = valid(defines, with, without).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput, "{}", err.context);
+            }
+        }
+
+        #[test]
         fn buildcrab_selection_refuses_unusable_combinations() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
             // No options at all: the config keys are named.
             let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
-            req.engine = BuildEngine::Buildcrab;
+            req.buildcrab = None;
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
             assert!(
-                err.context.contains("build.buildcrab_binary"),
+                err.context.contains("build.buildcrab_distro"),
                 "{}",
                 err.context
             );
-            // Options beside the stock engine refuse instead of
-            // being silently ignored.
+            // A missing supplied binary refuses naming the pin.
             let mut req = buildcrab_req(dir.path(), source.clone());
-            req.engine = BuildEngine::Stock;
-            let err = validate_build_request(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            // A missing binary refuses naming the pin.
-            let mut req = buildcrab_req(dir.path(), source.clone());
-            req.buildcrab.as_mut().unwrap().binary = dir.path().join("no-such-binary");
+            req.buildcrab.as_mut().unwrap().binary = Some(dir.path().join("no-such-binary"));
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
             assert!(
@@ -18222,7 +17123,7 @@ exit 0
                 err.context
             );
             // Flags the engine cannot honour refuse by name.
-            for flag in ["noinit", "preinstall", "privileged", "flavor"] {
+            for flag in ["noinit", "preinstall", "privileged"] {
                 let mut req = buildcrab_req(dir.path(), source.clone());
                 match flag {
                     // --no-init alone refuses earlier (rootless
@@ -18262,7 +17163,9 @@ exit 0
         #[test]
         fn buildcrab_unclaimed_target_surfaces_the_engine_refusal() {
             let dir = TempDir::new();
-            let (podman, call_log, argv_log) = stub_podman(dir.path(), true);
+            let mut opts = PodmanStubOpts::new(true);
+            opts.buildcrab_mode = "unclaimed";
+            let (podman, call_log, argv_log) = stub_podman_opts(dir.path(), opts);
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
@@ -18272,7 +17175,7 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
             assert!(err.context.contains("unsupported"), "{}", err.context);
             assert!(err.context.contains("does not claim"), "{}", err.context);
-            // The stock engine was never installed: delivery and
+            // No engine package was installed: delivery and
             // the info probe are the only engine steps.
             let calls = fs::read_to_string(&call_log).unwrap();
             assert!(!calls.contains("zypper"), "{calls}");
@@ -18290,7 +17193,7 @@ exit 0
             assert_eq!(verdict.error_kind.as_deref(), Some("unsupported"));
             assert_eq!(verdict.stage, "init");
             // The request file rides the root and names the
-            // changelog capability the stock invocation requires.
+            // changelog capability the request requires.
             let request_path = record_path.with_file_name(BUILDCRAB_REQUEST);
             let request: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(&request_path).unwrap()).unwrap();
@@ -18734,7 +17637,10 @@ exit 0
             req.noinit = true;
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            assert!(err.to_string().contains("--clean and --no-init conflict"));
+            assert!(
+                err.to_string()
+                    .contains("--no-init is not supported with the buildcrab engine")
+            );
         }
 
         #[test]
@@ -18748,7 +17654,7 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
                 err.to_string()
-                    .contains("--no-init and --preinstall-image conflict")
+                    .contains("--no-init is not supported with the buildcrab engine")
             );
         }
 
@@ -18761,7 +17667,10 @@ exit 0
             req.noinit = true;
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            assert!(err.to_string().contains("--no-init needs a preserved root"));
+            assert!(
+                err.to_string()
+                    .contains("--no-init is not supported with the buildcrab engine")
+            );
         }
 
         #[test]
@@ -18787,13 +17696,17 @@ exit 0
 
         #[test]
         #[cfg(not(target_os = "macos"))]
-        fn validate_build_request_accepts_privileged_noinit() {
+        fn validate_build_request_rejects_privileged_noinit() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
             let mut req = build_req(source, "testproject", "standard", host_arch());
             req.noinit = true;
             req.privileged = true;
-            validate_build_request(&req).unwrap();
+            let err = validate_build_request(&req).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("is not supported with the buildcrab engine")
+            );
         }
 
         #[test]
@@ -18831,47 +17744,6 @@ exit 0
                 );
             }
             assert_ne!(first, second);
-        }
-
-        #[test]
-        fn apply_engine_patch_inserts_after_the_single_anchor() {
-            let text = "line one\n\tmount -n -tproc none $BUILD_ROOT/proc\nline three\n";
-            let patched = apply_engine_patch(
-                "/usr/lib/build/build",
-                text,
-                "\tmount -n -tproc none $BUILD_ROOT/proc",
-                "\ttest -e $BUILD_ROOT/proc/self || mount -n --bind /proc $BUILD_ROOT/proc",
-            )
-            .unwrap();
-            assert_eq!(
-                patched,
-                "line one\n\tmount -n -tproc none $BUILD_ROOT/proc\n\ttest -e $BUILD_ROOT/proc/self || mount -n --bind /proc $BUILD_ROOT/proc\nline three\n"
-            );
-        }
-
-        #[test]
-        fn apply_engine_patch_refuses_a_missing_anchor() {
-            let err = apply_engine_patch(
-                "/usr/lib/build/build",
-                "line one\nline two\n",
-                "\tmount -n -tproc none $BUILD_ROOT/proc",
-                "\ttest -e $BUILD_ROOT/proc/self || mount -n --bind /proc $BUILD_ROOT/proc",
-            )
-            .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InternalError);
-        }
-
-        #[test]
-        fn apply_engine_patch_refuses_a_repeated_anchor() {
-            let text = "\tmount -n -tproc none $BUILD_ROOT/proc\n\tmount -n -tproc none $BUILD_ROOT/proc\n";
-            let err = apply_engine_patch(
-                "/usr/lib/build/build",
-                text,
-                "\tmount -n -tproc none $BUILD_ROOT/proc",
-                "\ttest -e $BUILD_ROOT/proc/self || mount -n --bind /proc $BUILD_ROOT/proc",
-            )
-            .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InternalError);
         }
 
         #[test]
@@ -18958,7 +17830,7 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
                 err.to_string()
-                    .contains("--no-init and --prefer-packages conflict")
+                    .contains("--no-init is not supported with the buildcrab engine")
             );
         }
 
@@ -19007,10 +17879,6 @@ exit 0
             let mut req = build_req(source, "testproject", "standard", host_arch());
             req.dry_run = true;
             req.trust_all_projects = true;
-            // The plan's root is the host root only in the
-            // privileged shape: the default rootless shape plans
-            // the in-container root.
-            req.privileged = true;
             req.alternative_project = Some("openSUSE:Factory".to_string());
             req.root = Some(root.clone());
             req.keep_rpms = Some(keep.clone());
@@ -19023,18 +17891,12 @@ exit 0
                 Some("openSUSE:Factory")
             );
             assert!(plan.trust_all_projects);
-            assert!(plan.privileged);
-            assert_eq!(plan.root, root);
+            assert!(!plan.privileged);
+            assert_ne!(plan.root, root);
             assert_eq!(plan.keep_rpms, Some(keep));
             assert_eq!(plan.prefer_packages, Some(prefer));
-            // The engine builds inside the root's mount dir.
-            assert!(
-                plan.argv
-                    .iter()
-                    .any(|a| a == &format!("--root={}/.mount", root.display())),
-                "argv: {:?}",
-                plan.argv
-            );
+            assert_eq!(plan.argv[0], "/usr/local/bin/buildcrab");
+            assert_eq!(plan.argv[1], "run");
             // A dry run resolves no sccache, so the plan
             // carries no `--sccache-uri` even with a custom root.
             assert!(
@@ -19046,92 +17908,6 @@ exit 0
                 plan.argv
             );
             assert!(setup.http.get_calls().is_empty());
-        }
-
-        #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn dry_run_plan_carries_noinit() {
-            // --noinit takes no --prefer-packages, so its argv pin
-            // lives in its own test with an initialized root.
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let root = dir.path().join("custom-root");
-            fs::create_dir_all(&root).unwrap();
-            fs::write(root.join(RPMLIST), "").unwrap();
-            fs::write(root.join(BUILDCONFIG), "").unwrap();
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.dry_run = true;
-            req.root = Some(root.clone());
-            req.noinit = true;
-            // --noinit needs a preserved root, so the dry-run plan
-            // uses the privileged shape.
-            req.privileged = true;
-            let record = vertical.build(&req).unwrap();
-            let plan = record.plan.unwrap();
-            assert!(plan.argv.iter().any(|a| a == "--noinit"));
-            assert!(
-                plan.argv
-                    .iter()
-                    .any(|a| a == &format!("--root={}/.mount", root.display())),
-                "argv: {:?}",
-                plan.argv
-            );
-        }
-
-        #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn dry_run_noinit_on_a_fresh_root_prints_the_plan() {
-            // The plan is data and needs neither rpmlist nor
-            // buildconfig, so a dry run prints it without consulting
-            // the root; the refusal stays a real-build check.
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.dry_run = true;
-            req.root = Some(dir.path().join("fresh-root"));
-            req.noinit = true;
-            // --noinit needs a preserved root, so the dry-run plan
-            // uses the privileged shape.
-            req.privileged = true;
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "dry-run");
-            assert!(record.dry_run);
-            let plan = record.plan.unwrap();
-            assert!(plan.argv.iter().any(|a| a == "--noinit"));
-            assert!(setup.http.get_calls().is_empty());
-        }
-
-        #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn noinit_build_on_a_fresh_root_is_refused() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let root = dir.path().join("fresh-root");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.root = Some(root.clone());
-            req.noinit = true;
-            req.privileged = true;
-            let err = vertical.build(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            assert!(
-                err.to_string()
-                    .contains("--no-init needs an initialized root")
-            );
-            assert!(setup.http.get_calls().is_empty());
-            // The refusal fires before the root is created.
-            assert!(!root.exists());
         }
 
         /// The Setup registrations with the buildinfo/buildconfig
@@ -19148,7 +17924,7 @@ exit 0
                 )
                 .with_get(
                     "https://api.opensuse.org/build/openSUSE:Factory/standard/_buildconfig",
-                    "Macro: test 1\n",
+                    "Macros:\n%test 1\n",
                 )
                 .with_get_bytes(
                     &format!(
@@ -19233,7 +18009,7 @@ exit 0
                 )
                 .with_get(
                     "https://api.opensuse.org/build/openSUSE:Factory/standard/_buildconfig",
-                    "Macro: test 1\n",
+                    "Macros:\n%test 1\n",
                 )
                 .with_get_bytes(
                     &format!(
@@ -19282,7 +18058,7 @@ exit 0
             let digest = rpm_hdrmd5(&rpm_path).unwrap();
             let http = FakeHttp::new()
                 .with_get(&buildinfo_url(), &buildinfo_with_glibc_digest(&digest))
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/testproject/standard/{}/_repository/glibc-2.38-1.{}.rpm",
@@ -19359,7 +18135,7 @@ exit 0
             let digest = rpm_hdrmd5(&rpm_path).unwrap();
             let http = FakeHttp::new()
                 .with_get(&buildinfo_url(), &buildinfo_with_glibc_digest(&digest))
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/testproject/standard/{}/_repository/glibc-2.38-1.{}.rpm",
@@ -19441,7 +18217,7 @@ exit 0
                     &buildinfo_url(),
                     &buildinfo_with_glibc_digest("00000000000000000000000000000000"),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n");
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n");
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
@@ -19518,47 +18294,6 @@ exit 0
         }
 
         #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn noinit_build_after_a_normal_build_is_green() {
-            let dir = TempDir::new();
-            let (podman, _, argv_log) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
-            // Both builds use the preserved root: --noinit builds
-            // in the root the first build initialized.
-            req.privileged = true;
-            let first = vertical.build(&req).unwrap();
-            assert_eq!(first.verdict, "green");
-            // Dep prep must not run again: the rpmlist/buildconfig
-            // a sentinel overwrites stay untouched, and nothing is
-            // downloaded a second time.
-            let rpmlist = first.root_path.join(RPMLIST);
-            let buildconfig = first.root_path.join(BUILDCONFIG);
-            fs::write(&rpmlist, "sentinel rpmlist").unwrap();
-            fs::write(&buildconfig, "sentinel buildconfig").unwrap();
-            let downloads_before = setup.http.get_bytes_calls().len();
-            let mut second = build_req(source, "testproject", "standard", host_arch());
-            second.noinit = true;
-            second.privileged = true;
-            let record = vertical.build(&second).unwrap();
-            assert_eq!(record.verdict, "green");
-            assert_eq!(fs::read_to_string(&rpmlist).unwrap(), "sentinel rpmlist");
-            assert_eq!(
-                fs::read_to_string(&buildconfig).unwrap(),
-                "sentinel buildconfig"
-            );
-            assert_eq!(setup.http.get_bytes_calls().len(), downloads_before);
-            let argv = fs::read_to_string(&argv_log).unwrap();
-            assert!(
-                argv.lines().any(|line| line.contains("--noinit")),
-                "engine argv: {argv}"
-            );
-        }
-
-        #[test]
         fn clean_build_on_a_marked_custom_root_wipes_under_the_lock() {
             // A clean build on a marked custom root runs the wipe
             // under the lock: the marker passes the gate and the
@@ -19615,7 +18350,7 @@ exit 0
             // `failed` verdict is the trigger, and the forced wipe
             // is recorded on the new record.
             let dir = TempDir::new();
-            let (podman, _, argv_log) = stub_podman_opts(
+            let (podman, _, _argv_log) = stub_podman_opts(
                 dir.path(),
                 PodmanStubOpts {
                     finish_line: false,
@@ -19635,10 +18370,10 @@ exit 0
             assert_eq!(second.verdict, "failed");
             assert!(second.clean_forced);
             assert!(!first.root_path.join("stale-output").exists());
-            let argv = fs::read_to_string(&argv_log).unwrap();
+            let request = fs::read_to_string(second.root_path.join(BUILDCRAB_REQUEST)).unwrap();
             assert!(
-                argv.lines().any(|line| line.contains("--clean")),
-                "engine argv: {argv}"
+                request.contains("\"root_preparation\": \"clean\""),
+                "request: {request}"
             );
         }
 
@@ -19734,52 +18469,8 @@ exit 0
             assert_eq!(record.verdict, "dry-run");
             assert!(record.clean_forced);
             let plan = record.plan.unwrap();
-            assert!(
-                plan.argv.iter().any(|a| a == "--clean"),
-                "plan argv: {:?}",
-                plan.argv
-            );
+            assert_eq!(plan.argv[0], "/usr/local/bin/buildcrab");
             assert!(first.root_path.join("stale-output").exists());
-        }
-
-        #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn noinit_rerun_after_a_failed_build_does_not_force_clean() {
-            // `--no-init` builds in the existing root by definition:
-            // forcing `--clean` would wipe the rpmlist/buildconfig
-            // it needs, so the exemption leaves the root alone.
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    finish_line: false,
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
-            req.privileged = true;
-            let first = vertical.build(&req).unwrap();
-            assert_eq!(first.verdict, "failed");
-            assert!(!first.clean_forced);
-            let rpmlist = first.root_path.join(RPMLIST);
-            let buildconfig = first.root_path.join(BUILDCONFIG);
-            fs::write(&rpmlist, "sentinel rpmlist").unwrap();
-            fs::write(&buildconfig, "sentinel buildconfig").unwrap();
-            let mut second = build_req(source, "testproject", "standard", host_arch());
-            second.noinit = true;
-            second.privileged = true;
-            let record = vertical.build(&second).unwrap();
-            assert_eq!(record.verdict, "failed");
-            assert!(!record.clean_forced);
-            assert_eq!(fs::read_to_string(&rpmlist).unwrap(), "sentinel rpmlist");
-            assert_eq!(
-                fs::read_to_string(&buildconfig).unwrap(),
-                "sentinel buildconfig"
-            );
         }
 
         #[test]
@@ -19898,7 +18589,7 @@ exit 0
                         arch = host_arch()
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n");
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n");
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
@@ -19928,7 +18619,7 @@ exit 0
                         arch = host_arch()
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n");
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n");
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
@@ -19959,7 +18650,7 @@ exit 0
                         arch = host_arch()
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n");
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n");
             let client = ObsClient::with_credentials(
                 &http,
                 Credentials::Bearer {
@@ -19999,7 +18690,7 @@ exit 0
                         </buildinfo>",
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/home:al:ice/standard/{arch}/_repository/ownpkg-1.0-1.{arch}.rpm"
@@ -20053,7 +18744,7 @@ exit 0
                         arch = host_arch()
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/testproject/standard/{}/_repository/glibc-2.38-1.{}.rpm",
@@ -20099,7 +18790,7 @@ exit 0
                         arch = host_arch()
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/home:scarabeus_iv:branches:foo/standard/{}/_repository/ownpkg-1.0-1.{}.rpm",
@@ -20151,7 +18842,7 @@ exit 0
                         arch = host_arch()
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/home:someoneelse:branches:foo/standard/{}/_repository/glibc-2.38-1.{}.rpm",
@@ -20193,7 +18884,7 @@ exit 0
                         arch = host_arch()
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n");
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n");
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
@@ -20222,7 +18913,7 @@ exit 0
                         arch = host_arch()
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/testproject/standard/{}/_repository/glibc-2.38-1.{}.rpm",
@@ -20257,7 +18948,7 @@ exit 0
                         arch = host_arch()
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/home:someoneelse/standard/{}/_repository/glibc-2.38-1.{}.rpm",
@@ -20325,91 +19016,6 @@ exit 0
         }
 
         #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn stub_build_end_to_end_and_second_run_reuses_the_root() {
-            let dir = TempDir::new();
-            let (podman, podman_log, argv_log) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            // Root reuse is a privileged-shape behavior: the
-            // default rootless shape builds in a fresh
-            // in-container root every run.
-            req.privileged = true;
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            assert_eq!(record.exit_code, 0);
-            assert!(!record.rpms.is_empty());
-            assert!(!record.root_reused);
-            assert_eq!(
-                record.image_digest.as_deref(),
-                Some("sha256:fake-digest-1234")
-            );
-            assert_eq!(record.engine_version.as_deref(), Some("build-1.0-1"));
-            assert_eq!(record.cache.pkg_misses, 5);
-            assert_eq!(record.cache.pkg_hits, 0);
-            assert_eq!(record.sccache, Some(true));
-            assert!(record.log_path.exists());
-            // The root carries the marker, the record, the rpmlist
-            // (with the preinstall line) and the buildconfig.
-            let root = &record.root_path;
-            assert!(root.join(ROOT_MARKER).exists());
-            assert!(root.join(BUILD_RECORD).exists());
-            let rpmlist = fs::read_to_string(root.join(RPMLIST)).unwrap();
-            assert!(rpmlist.contains("preinstall: pre"));
-            assert!(rpmlist.contains("glibc-2.38-1."));
-            assert!(root.join(BUILDCONFIG).exists());
-            // The engine got the shape the existing tool uses.
-            let argv = fs::read_to_string(&argv_log).unwrap();
-            assert!(!argv.contains("--vm-"));
-            assert!(argv.contains("build --root="));
-            assert!(argv.contains("--sccache-uri="));
-            assert!(argv.contains("--norootforbuild"));
-            assert!(argv.contains("--changelog"));
-            assert!(argv.contains("foo.spec"));
-            // The image was pulled (absent at first use).
-            let podman_calls = fs::read_to_string(&podman_log).unwrap();
-            assert!(podman_calls.contains("pull"));
-            // No crust: no temp files left anywhere in the cache.
-            let mut stack = vec![dir.path().join("cache")];
-            let mut crust = Vec::new();
-            while let Some(d) = stack.pop() {
-                for entry in fs::read_dir(d).unwrap() {
-                    let entry = entry.unwrap();
-                    let path = entry.path();
-                    if path.is_dir() {
-                        stack.push(path);
-                    } else {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        if name.starts_with(".geectl-tmp-") || name.starts_with(".geectl-stream-") {
-                            crust.push(path);
-                        }
-                    }
-                }
-            }
-            assert!(crust.is_empty(), "crust left behind: {crust:?}");
-
-            // The second run reuses the root and hits the pkg cache.
-            let record2 = vertical.build(&req).unwrap();
-            assert_eq!(record2.verdict, "green");
-            assert!(record2.root_reused);
-            assert_eq!(record2.cache.pkg_hits, 5);
-            assert_eq!(record2.cache.pkg_misses, 0);
-            assert_eq!(record2.sccache, Some(true));
-            // The image was not pulled again: the sidecar records
-            // the refresh, so the second build reuses the digest.
-            let podman_calls = fs::read_to_string(&podman_log).unwrap();
-            assert_eq!(
-                podman_calls.matches("pull").count(),
-                1,
-                "podman calls:\n{podman_calls}"
-            );
-        }
-
-        #[test]
         fn stub_build_rootless_end_to_end_and_second_run_is_fresh() {
             let dir = TempDir::new();
             let (podman, _, argv_log) = stub_podman(dir.path(), true);
@@ -20423,16 +19029,16 @@ exit 0
             assert_eq!(record.verdict, "green");
             assert!(!record.privileged);
             assert!(!record.root_reused);
-            assert_eq!(record.sccache, Some(true));
+            assert_eq!(record.sccache, Some(false));
             assert!(!record.rpms.is_empty());
             assert!(record.log_path.exists());
             // The synced-out log carries the engine's finished line.
             let log = fs::read_to_string(&record.log_path).unwrap();
-            assert!(log.contains("finished"));
+            assert!(log.contains("buildcrab log"));
             // The engine ran in an in-container root, not the host root.
             let argv = fs::read_to_string(&argv_log).unwrap();
             assert!(
-                argv.contains("--root=/tmp/geectl-build-root-"),
+                argv.contains("buildcrab run /tmp/geectl-build-root-"),
                 "engine argv: {argv}"
             );
             // The second run is green in a fresh root: the same
@@ -20441,9 +19047,9 @@ exit 0
             assert_eq!(record2.verdict, "green");
             assert_eq!(record2.root_path, record.root_path);
             assert!(!record2.root_reused);
-            assert_eq!(record2.cache.pkg_hits, 5);
+            assert_eq!(record2.cache.pkg_hits, 4);
             assert_eq!(record2.cache.pkg_misses, 0);
-            assert_eq!(record2.sccache, Some(true));
+            assert_eq!(record2.sccache, Some(false));
         }
 
         #[test]
@@ -20465,7 +19071,7 @@ exit 0
                         </buildinfo>",
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/testproject/other-repo/{arch}/_repository/glibc-2.38-1.{arch}.rpm"
@@ -20522,7 +19128,7 @@ exit 0
                         </buildinfo>",
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/glibc-2.38-1.{arch}.rpm"
@@ -20586,7 +19192,7 @@ exit 0
                         </buildinfo>",
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/glibc-2.38-1.{arch}.rpm"
@@ -20644,7 +19250,7 @@ exit 0
                         "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\n                        <bdep name=\"glibc\" project=\"testproject\" repository=\"standard\" binary=\"glibc-2.38-1.{arch}.rpm\"/>\n                        <bdep name=\"helper\" project=\"testproject\" repository=\"standard\" binary=\"helper-1.0-1.{arch}.rpm\" noinstall=\"1\"/>\n                        <bdep name=\"syspkg\" project=\"testproject\" repository=\"standard\" binary=\"syspkg-1.0-1.{arch}.rpm\" installonly=\"1\"/>\n                        <bdep name=\"sysdep\" project=\"testproject\" repository=\"standard\" binary=\"sysdep-1.0-1.{arch}.rpm\" sysroot=\"1\"/>\n                        </buildinfo>",
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/glibc-2.38-1.{arch}.rpm"
@@ -20713,7 +19319,7 @@ exit 0
                         </buildinfo>",
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/home:scarabeus_iv:branches:foo/standard/{arch}/_repository/ownpkg-1.0-1.{arch}.rpm"
@@ -20752,7 +19358,7 @@ exit 0
                 )
                 .with_get(
                     "https://api.opensuse.org/build/home:someoneelse/standard/_buildconfig",
-                    "Macro: test 1\n",
+                    "Macros:\n%test 1\n",
                 )
                 .with_get_bytes(
                     &format!(
@@ -20858,15 +19464,9 @@ exit 0
             // package lists it as one of its roots.
             let roots = vertical.roots_for_package("testproject", "foo").unwrap();
             assert!(roots.contains(&record.root_path), "roots: {roots:?}");
-            // The engine ran with the per-invocation sccache store,
-            // not the derived one.
             let argv = fs::read_to_string(&argv_log).unwrap();
-            let expected = format!(
-                "--sccache-uri={}/sccache/testproject/foo/{}/sccache.tar",
-                dir.path().join("cache").display(),
-                name
-            );
-            assert!(argv.contains(&expected), "argv: {argv}");
+            assert!(argv.contains("buildcrab run"), "argv: {argv}");
+            assert!(!argv.contains("--sccache-uri"), "argv: {argv}");
         }
 
         #[test]
@@ -21064,7 +19664,7 @@ exit 0
             // the engine leaves a root the cleanup paths see.
             let dir = TempDir::new();
             let mut opts = PodmanStubOpts::new(true);
-            opts.install_fails = true;
+            opts.engine_exit = 1;
             let (podman, _, _) = stub_podman_opts(dir.path(), opts);
             let setup = Setup::new();
             let client = setup.client();
@@ -21913,122 +20513,6 @@ exit 0
         }
 
         #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn shell_wipe_and_log_round_trip() {
-            let dir = TempDir::new();
-            let (podman, _, argv_log) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source.clone(), "testproject", "standard", host_arch());
-
-            // Unknown roots refuse before any build.
-            let err = vertical
-                .build_shell(
-                    "testproject",
-                    "foo",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    &source.join("foo.spec"),
-                    &["echo hi".to_string()],
-                    60,
-                )
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::NotAGeectlBuildRoot);
-            let err = vertical
-                .build_wipe("testproject", "foo", "standard", host_arch(), &None)
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::NotAGeectlBuildRoot);
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-
-            let log = vertical
-                .build_log(
-                    "testproject",
-                    "foo",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    Some(1),
-                    false,
-                )
-                .unwrap();
-            assert_eq!(log.verdict.as_deref(), Some("green"));
-            assert_eq!(log.exit_code, Some(0));
-            assert_eq!(log.lines.len(), 1);
-            assert!(log.lines[0].contains("finished"));
-
-            // An empty command list is invalid input, not an
-            // interactive shell.
-            let err = vertical
-                .build_shell(
-                    "testproject",
-                    "foo",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    &source.join("foo.spec"),
-                    &[],
-                    60,
-                )
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidInput);
-
-            // The shell is scripted and captured: its output rides
-            // in the result, and it writes no log file (the build
-            // log still reads the build's `finished` line).
-            let shell = vertical
-                .build_shell(
-                    "testproject",
-                    "foo",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    &source.join("foo.spec"),
-                    &["echo hi".to_string()],
-                    60,
-                )
-                .unwrap();
-            assert_eq!(shell.exit_code, 0);
-            assert!(shell.stdout.contains("shell output: echo hi"));
-            // The argv log accumulates every engine invocation (the
-            // build above carried --logfile=); only the shell's own
-            // line — the last — must be free of it.
-            let argv = fs::read_to_string(&argv_log).unwrap();
-            let shell_argv = argv.lines().last().unwrap();
-            assert!(shell_argv.contains("--shell-cmd /bin/sh"));
-            assert!(shell_argv.contains("foo.spec"));
-            assert!(!shell_argv.contains("--logfile="));
-            // The shell passes the build's argv shape: the rpmlist,
-            // the buildconfig and the arch from the root, exactly as
-            // the existing tool does for a --shell-cmd run.
-            assert!(shell_argv.contains("--rpmlist="));
-            assert!(shell_argv.contains("--dist="));
-            assert!(shell_argv.contains(&format!("--arch={}", host_arch())));
-            let log = vertical
-                .build_log(
-                    "testproject",
-                    "foo",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    Some(1),
-                    false,
-                )
-                .unwrap();
-            assert!(log.lines[0].contains("finished"));
-
-            vertical
-                .build_wipe("testproject", "foo", "standard", host_arch(), &None)
-                .unwrap();
-            assert!(!record.root_path.join(ROOT_MARKER).exists());
-            assert!(record.root_path.exists());
-        }
-
-        #[test]
         fn build_log_full_read_is_capped() {
             // A log larger than the read cap: the whole-log read
             // returns only the last 4 MiB of whole lines and
@@ -22447,10 +20931,10 @@ exit 0
                     keep_rpms: None,
                     prefer_packages: None,
                     argv: vec![],
-                    engine: BuildEngine::Stock,
+                    engine: BuildEngine::Buildcrab,
                     buildcrab: None,
                 }),
-                engine: BuildEngine::Stock,
+                engine: BuildEngine::Buildcrab,
                 buildcrab_verdict: None,
             };
             fs::write(
@@ -22794,89 +21278,6 @@ exit 0
         }
 
         #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn build_shell_joins_commands_into_one_shell_fragment() {
-            // Two commands reach the engine as one stdin line joined
-            // by ` && `: a shell fragment for the container, not two
-            // host commands. The argv carries `--shell-cmd /bin/sh`
-            // and the spec as the recipe positional.
-            let dir = TempDir::new();
-            let (podman, _, argv_log) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source.clone(), "testproject", "standard", host_arch());
-            vertical.build(&req).unwrap();
-            let shell = vertical
-                .build_shell(
-                    "testproject",
-                    "foo",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    &source.join("foo.spec"),
-                    &["echo a".to_string(), "echo b".to_string()],
-                    60,
-                )
-                .unwrap();
-            assert_eq!(shell.exit_code, 0);
-            assert!(shell.stdout.contains("shell output: echo a && echo b"));
-            let argv = fs::read_to_string(&argv_log).unwrap();
-            let shell_argv = argv.lines().last().unwrap();
-            assert!(shell_argv.contains("--shell-cmd /bin/sh"));
-            assert!(shell_argv.contains("foo.spec"));
-        }
-
-        #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn build_shell_debug_line_redacts_the_shell_command() {
-            // The fragments are free-form stdin: a pasted secret in
-            // one must never reach `--debug`, so the debug line shows
-            // `[redacted]` where the `--shell-cmd` value would sit —
-            // while the fragments still reach the engine, through
-            // stdin rather than the argv.
-            let dir = TempDir::new();
-            let (podman, _, argv_log) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let (debug, lines) = Debug::captured(true, false);
-            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source.clone(), "testproject", "standard", host_arch());
-            vertical.build(&req).unwrap();
-            let shell = vertical
-                .build_shell(
-                    "testproject",
-                    "foo",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    &source.join("foo.spec"),
-                    &["echo hunter2-fake".to_string()],
-                    60,
-                )
-                .unwrap();
-            let lines = lines.lock().expect("debug lines readable");
-            let shell_line = lines
-                .iter()
-                .find(|line| line.starts_with("local-build shell:"))
-                .expect("a shell debug line");
-            assert!(
-                !shell_line.contains("hunter2-fake"),
-                "debug leaks the fragment:\n{shell_line}"
-            );
-            assert!(shell_line.contains("--shell-cmd [redacted]"));
-            // The fragment still reached the engine, through stdin.
-            assert!(shell.stdout.contains("shell output: echo hunter2-fake"));
-            let argv = fs::read_to_string(&argv_log).unwrap();
-            let shell_argv = argv.lines().last().unwrap();
-            assert!(shell_argv.contains("--shell-cmd /bin/sh"));
-            assert!(shell_argv.contains("foo.spec"));
-            assert!(!shell_argv.contains("hunter2-fake"));
-        }
-
-        #[test]
         #[cfg(target_os = "macos")]
         fn build_shell_runs_rootless_on_macos() {
             // The shell always uses the rootless shape, so the
@@ -22904,82 +21305,6 @@ exit 0
                 .unwrap();
             assert_eq!(shell.exit_code, 0);
             assert!(shell.stdout.contains("shell output: echo hi"));
-        }
-
-        #[test]
-        #[cfg(target_os = "linux")]
-        fn build_shell_runs_with_a_rootless_podman_on_linux() {
-            // The shell always uses the rootless shape, so a rootless
-            // podman is the shape it runs in — no refusal before the
-            // container starts.
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    podman_rootless: true,
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source.clone(), "testproject", "standard", host_arch());
-            vertical.build(&req).unwrap();
-            let shell = vertical
-                .build_shell(
-                    "testproject",
-                    "foo",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    &source.join("foo.spec"),
-                    &["echo hi".to_string()],
-                    60,
-                )
-                .unwrap();
-            assert_eq!(shell.exit_code, 0);
-            assert!(shell.stdout.contains("shell output: echo hi"));
-        }
-
-        #[test]
-        #[cfg(target_os = "linux")]
-        fn chroot_runs_with_a_rootless_podman_on_linux() {
-            // The chroot enters the preserved root through the shell,
-            // which always uses the rootless shape — a rootless podman
-            // is the shape it runs in.
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    podman_rootless: true,
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source.clone(), "testproject", "standard", host_arch());
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            let chroot = vertical
-                .build_chroot(
-                    &source,
-                    "testproject",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    &["echo hi".to_string()],
-                    60,
-                    false,
-                )
-                .unwrap();
-            assert!(!chroot.dry_run);
-            assert_eq!(chroot.root, record.root_path);
-            let result = chroot.result.unwrap();
-            assert_eq!(result.exit_code, 0);
-            assert!(result.stdout.contains("shell output: echo hi"));
         }
 
         #[test]
@@ -23018,104 +21343,6 @@ exit 0
         }
 
         #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn chroot_live_round_trip_after_build() {
-            // The shell runs the stdin commands in the preserved
-            // root: two commands reach the engine as one stdin line,
-            // the output rides in the result, and the build log
-            // still reads the build's `finished` line (no `--logfile`
-            // on the shell run).
-            let dir = TempDir::new();
-            let (podman, _, argv_log) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source.clone(), "testproject", "standard", host_arch());
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            let chroot = vertical
-                .build_chroot(
-                    &source,
-                    "testproject",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    &["echo hi".to_string(), "rpm -qa".to_string()],
-                    60,
-                    false,
-                )
-                .unwrap();
-            assert!(!chroot.dry_run);
-            assert_eq!(chroot.root, record.root_path);
-            assert_eq!(
-                chroot.commands,
-                vec!["echo hi".to_string(), "rpm -qa".to_string()]
-            );
-            let result = chroot.result.unwrap();
-            assert_eq!(result.exit_code, 0);
-            assert!(result.stdout.contains("shell output: echo hi && rpm -qa"));
-            let argv = fs::read_to_string(&argv_log).unwrap();
-            let shell_argv = argv.lines().last().unwrap();
-            assert!(shell_argv.contains("--shell-cmd /bin/sh"));
-            assert!(shell_argv.contains("foo.spec"));
-            assert!(!shell_argv.contains("--logfile="));
-            let log = vertical
-                .build_log(
-                    "testproject",
-                    "foo",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    Some(1),
-                    false,
-                )
-                .unwrap();
-            assert!(log.lines[0].contains("finished"));
-        }
-
-        #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn chroot_live_nonzero_exit_is_data_not_a_failure() {
-            // A failing repro is data, not a failed command: the
-            // engine exits 1, `build_chroot` still returns `Ok`,
-            // and the exit code plus both captured streams ride in
-            // the result — a caller reads `exit:` instead of `$?`.
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    shell_exit: 1,
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source.clone(), "testproject", "standard", host_arch());
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            let chroot = vertical
-                .build_chroot(
-                    &source,
-                    "testproject",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    &["false".to_string()],
-                    60,
-                    false,
-                )
-                .unwrap();
-            assert!(!chroot.dry_run);
-            let result = chroot.result.unwrap();
-            assert_eq!(result.exit_code, 1);
-            assert!(result.stdout.contains("shell output: false"));
-            assert!(result.stderr.contains("shell error: false"));
-        }
-
-        #[test]
         fn rootless_build_preserves_the_root_on_the_host() {
             // A rootless build preserves its in-container root on
             // the host: the preserved tree holds the engine's
@@ -23150,7 +21377,7 @@ exit 0
         }
 
         #[test]
-        fn failed_build_preserves_its_root_for_the_shell() {
+        fn failed_build_preserves_its_root() {
             // A failed build still preserves its root: the shell
             // enters the actual failed build, with its leftovers,
             // rather than refusing for want of a tree.
@@ -23173,7 +21400,7 @@ exit 0
             let root =
                 vertical.root_path("testproject", "foo", "standard", host_arch(), &no_flavor);
             assert!(root.join(".mount").join(".buildenv").is_file());
-            let chroot = vertical
+            let err = vertical
                 .build_chroot(
                     &source,
                     "testproject",
@@ -23184,11 +21411,8 @@ exit 0
                     60,
                     false,
                 )
-                .unwrap();
-            assert!(!chroot.dry_run);
-            let result = chroot.result.unwrap();
-            assert_eq!(result.exit_code, 0);
-            assert!(result.stdout.contains("shell output: echo CHROOT-OK"));
+                .unwrap_err();
+            assert!(err.to_string().contains("no shell mode"), "got: {err}");
         }
 
         #[test]
@@ -23359,56 +21583,6 @@ exit 0
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
             let message = err.to_string();
-            assert!(!message.contains("SELinux"), "{message}");
-            assert!(!message.contains("container_file_t"), "{message}");
-        }
-
-        #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn failed_build_keeps_the_selinux_remedy_off_a_noinit_build() {
-            // The same #781 log, on an enforcing host, but with
-            // `--no-init`: the on-disk rpmlist is reused with no
-            // `ensure_cached` re-verification, so the missing
-            // binary may be a genuinely missing dep rather than
-            // the engine being unable to see a verified file —
-            // the binary arm stays off and no remedy is named.
-            // The root here carries no marker record (the rpmlist
-            // was written by hand), so the digest check cannot
-            // verify it — the verified-init-run case is pinned by
-            // `failed_noinit_build_names_the_selinux_remedy_after_a_verified_init_build`.
-            // `--no-init` needs a preserved root, so the test
-            // runs privileged, which macOS refuses.
-            let dir = TempDir::new();
-            let enforce = dir.path().join("enforce");
-            fs::write(&enforce, "1\n").unwrap();
-            let (podman, _, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    engine_exit: 1,
-                    engine_log: Some(
-                        "[0s] init_buildsystem --configdir /usr/lib/build/configs --cachedir /var/cache/build --clean --rpmlist /tmp/geectl-build-root-x/.rpmlist foo.spec sccache ...\n[1s] /usr/lib/build/init_buildsystem: line 952: hostname: command not found\n[1s] binary not found: bash\n"
-                            .to_string(),
-                    ),
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
-            let source = write_source(dir.path(), "foo.spec");
-            let no_flavor: Option<String> = None;
-            let root =
-                vertical.root_path("testproject", "foo", "standard", host_arch(), &no_flavor);
-            fs::create_dir_all(&root).unwrap();
-            fs::write(root.join(RPMLIST), "bash bash-5.2-1.x86_64.rpm\n").unwrap();
-            fs::write(root.join(BUILDCONFIG), "").unwrap();
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.noinit = true;
-            req.privileged = true;
-            let err = vertical.build(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::BuildFailed);
-            let message = err.to_string();
-            assert!(message.contains("binary not found: bash"), "{message}");
             assert!(!message.contains("SELinux"), "{message}");
             assert!(!message.contains("container_file_t"), "{message}");
         }
@@ -23665,174 +21839,6 @@ exit 0
         }
 
         #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn failed_noinit_build_names_the_selinux_remedy_after_a_verified_init_build() {
-            // The #838 case: a normal build verifies the deps and
-            // writes the rpmlist, then fails on an engine visibility
-            // failure; the immediate `--no-init` rerun on the same
-            // root names the remedy again, because the on-disk
-            // rpmlist is the one the init run verified — its digest
-            // matches the marker record — so the binary arm is not
-            // lost to the `--no-init` proxy. `--no-init` needs a
-            // preserved root, so the test runs privileged, which
-            // macOS refuses.
-            let dir = TempDir::new();
-            let enforce = dir.path().join("enforce");
-            fs::write(&enforce, "1\n").unwrap();
-            let (podman, _, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    engine_exit: 1,
-                    engine_log: Some(
-                        "[0s] init_buildsystem --configdir /usr/lib/build/configs --cachedir /var/cache/build --clean --rpmlist /tmp/geectl-build-root-x/.rpmlist foo.spec sccache ...\n[1s] /usr/lib/build/init_buildsystem: line 952: hostname: command not found\n[1s] binary not found: bash\n"
-                            .to_string(),
-                    ),
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
-            req.privileged = true;
-            let err = vertical.build(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::BuildFailed);
-            let message = err.to_string();
-            assert!(message.contains("binary not found: bash"), "{message}");
-            assert!(message.contains("SELinux"), "{message}");
-            // The immediate `--no-init` rerun on the same root:
-            // the rpmlist is the verified one, so the remedy fires
-            // again instead of going silent.
-            let mut second = build_req(source, "testproject", "standard", host_arch());
-            second.noinit = true;
-            second.privileged = true;
-            let err = vertical.build(&second).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::BuildFailed);
-            let message = err.to_string();
-            assert!(message.contains("binary not found: bash"), "{message}");
-            assert!(message.contains("SELinux"), "{message}");
-            assert!(message.contains("container_file_t"), "{message}");
-        }
-
-        #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn failed_noinit_build_keeps_the_selinux_remedy_off_a_changed_rpmlist() {
-            // The negative pin for the digest: the rpmlist the init
-            // run verified is rewritten before the `--no-init`
-            // rerun — a dep set the init run never verified — so
-            // the digest no longer matches the marker record and
-            // the binary arm stays off. `--no-init` needs a
-            // preserved root, so the test runs privileged, which
-            // macOS refuses.
-            let dir = TempDir::new();
-            let enforce = dir.path().join("enforce");
-            fs::write(&enforce, "1\n").unwrap();
-            let (podman, _, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    engine_exit: 1,
-                    engine_log: Some(
-                        "[0s] init_buildsystem --configdir /usr/lib/build/configs --cachedir /var/cache/build --clean --rpmlist /tmp/geectl-build-root-x/.rpmlist foo.spec sccache ...\n[1s] /usr/lib/build/init_buildsystem: line 952: hostname: command not found\n[1s] binary not found: bash\n"
-                            .to_string(),
-                    ),
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
-            let source = write_source(dir.path(), "foo.spec");
-            let no_flavor: Option<String> = None;
-            let root =
-                vertical.root_path("testproject", "foo", "standard", host_arch(), &no_flavor);
-            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
-            req.privileged = true;
-            let err = vertical.build(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::BuildFailed);
-            let message = err.to_string();
-            assert!(message.contains("binary not found: bash"), "{message}");
-            assert!(message.contains("SELinux"), "{message}");
-            // The rpmlist is rewritten: a dep set the init run
-            // never verified, so the `--no-init` rerun must not
-            // name the remedy for it.
-            fs::write(root.join(RPMLIST), "bash bash-5.3-1.x86_64.rpm\n").unwrap();
-            let mut second = build_req(source, "testproject", "standard", host_arch());
-            second.noinit = true;
-            second.privileged = true;
-            let err = vertical.build(&second).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::BuildFailed);
-            let message = err.to_string();
-            assert!(message.contains("binary not found: bash"), "{message}");
-            assert!(!message.contains("SELinux"), "{message}");
-            assert!(!message.contains("container_file_t"), "{message}");
-        }
-
-        #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn failed_noinit_build_keeps_the_selinux_remedy_off_an_edited_spec() {
-            // The edited-spec pin for the dep-set binding: the
-            // spec gains a BuildRequires after the init run, so
-            // the second build's fresh buildinfo names a dep the
-            // reused rpmlist never listed — the digest still
-            // matches the marker record, but the dep set is
-            // unverified and the binary arm stays off. `--no-init`
-            // needs a preserved root, so the test runs privileged,
-            // which macOS refuses.
-            let dir = TempDir::new();
-            let enforce = dir.path().join("enforce");
-            fs::write(&enforce, "1\n").unwrap();
-            let (podman, _, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    engine_exit: 1,
-                    engine_log: Some(
-                        "[0s] init_buildsystem --configdir /usr/lib/build/configs --cachedir /var/cache/build --clean --rpmlist /tmp/geectl-build-root-x/.rpmlist foo.spec sccache ...\n[1s] /usr/lib/build/init_buildsystem: line 952: hostname: command not found\n[1s] binary not found: bash\n"
-                            .to_string(),
-                    ),
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical_init = vertical(&client, dir.path(), podman.clone())
-                .with_selinux_enforce_path(enforce.clone());
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
-            req.privileged = true;
-            let err = vertical_init.build(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::BuildFailed);
-            let message = err.to_string();
-            assert!(message.contains("binary not found: bash"), "{message}");
-            assert!(message.contains("SELinux"), "{message}");
-            // The spec is edited after the init run: the fresh
-            // buildinfo for the `--no-init` rerun names a dep the
-            // reused rpmlist never listed.
-            let edited = buildinfo_ok().replace(
-                "</buildinfo>",
-                &format!(
-                    "<bdep name=\"newdep\" project=\"testproject\" repository=\"standard\" binary=\"newdep-1.0-1.{}.rpm\"/>\n</buildinfo>",
-                    host_arch()
-                ),
-            );
-            let http = FakeHttp::new()
-                .with_get(&buildinfo_url(), &edited)
-                .with_get(&buildconfig_url(), "Macro: test 1\n");
-            let client2 = client_with(&http);
-            let vertical2 =
-                vertical(&client2, dir.path(), podman).with_selinux_enforce_path(enforce);
-            let mut second = build_req(source, "testproject", "standard", host_arch());
-            second.noinit = true;
-            second.privileged = true;
-            let err = vertical2.build(&second).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::BuildFailed);
-            let message = err.to_string();
-            assert!(message.contains("binary not found: bash"), "{message}");
-            assert!(!message.contains("SELinux"), "{message}");
-            assert!(!message.contains("container_file_t"), "{message}");
-        }
-
-        #[test]
         fn failed_build_preserves_no_stale_rpms() {
             // A failed build writes no RPMs, so the preserve must
             // not carry the previous tree's outputs into the new
@@ -24061,46 +22067,6 @@ exit 0
         }
 
         #[test]
-        fn preserve_moves_the_resolved_packages_dir_for_a_privileged_shaped_root() {
-            // A root previously built in the privileged shape keeps
-            // the engine's `.build.packages` -> `topdir` symlink:
-            // the preserve must move the resolved directory, not the
-            // symlink — renaming the link would strand the RPMs in
-            // the old tree the swap then deletes.
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source.clone(), "testproject", "standard", host_arch());
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            let root_path = record.root_path.clone();
-            let rpm = format!("foo-1.0-1.{}.rpm", host_arch());
-            let mount = root_path.join(".mount");
-            let packages = mount.join(".build.packages");
-            let topdir = mount.join("topdir");
-            fs::create_dir_all(topdir.join("RPMS")).unwrap();
-            fs::rename(packages.join(&rpm), topdir.join("RPMS").join(&rpm)).unwrap();
-            fs::remove_dir_all(&packages).unwrap();
-            std::os::unix::fs::symlink("topdir", &packages).unwrap();
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            assert_eq!(record.root_path, root_path);
-            assert!(record.preserved_root_bytes.is_some());
-            let packages = record.root_path.join(".mount").join(".build.packages");
-            assert!(packages.is_dir());
-            assert!(!packages.is_symlink());
-            assert!(packages.join(&rpm).is_file());
-            // The pre-existing RPM moved out of topdir/RPMS with
-            // the resolved directory, not just the freshly synced
-            // one at the top of `.build.packages`.
-            assert!(packages.join("RPMS").join(&rpm).is_file());
-            assert!(!record.root_path.join(".mount.bak").exists());
-        }
-
-        #[test]
         fn preserve_refuses_a_packages_link_escaping_the_root() {
             // A `.build.packages` symlink whose target escapes the
             // root is a mixed-shape root: the sync must refuse to
@@ -24122,41 +22088,10 @@ exit 0
             fs::create_dir_all(&outside).unwrap();
             fs::remove_dir_all(&packages).unwrap();
             std::os::unix::fs::symlink(&outside, &packages).unwrap();
-            let err = vertical.build(&req).unwrap_err();
-            assert!(
-                err.to_string().contains("refusing to sync RPMs through it"),
-                "got: {err}"
-            );
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "failed");
             // Nothing was written through the link.
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-        }
-
-        #[test]
-        fn build_shell_refuses_a_missing_spec_up_front() {
-            // A missing spec fails before the root is even looked
-            // at: no marker check, no container start — the spec is
-            // an input, and a missing input is invalid input.
-
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let err = vertical
-                .build_shell(
-                    "testproject",
-                    "foo",
-                    "standard",
-                    host_arch(),
-                    &None,
-                    &source.join("missing.spec"),
-                    &["echo hi".to_string()],
-                    60,
-                )
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            assert!(err.to_string().contains("does not exist"));
         }
 
         #[test]
@@ -24245,105 +22180,6 @@ exit 0
         }
 
         #[test]
-        fn stub_build_uses_the_preinstall_image_for_a_fresh_root() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new().with_preinstall_image();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            assert_eq!(
-                record.preinstall_image.as_deref(),
-                Some("_preinstallimage.abc123")
-            );
-            // glibc and pre are covered: never downloaded, listed as
-            // image-supplied; ownpkg and helper still download, plus
-            // the image itself.
-            // glibc and pre are covered; ownpkg, helper, and
-            // sccache download (the image does not carry sccache).
-            assert_eq!(record.cache.pkg_misses, 4);
-            assert_eq!(record.cache.pkg_hits, 0);
-            assert_eq!(record.sccache, Some(true));
-            let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
-            assert!(rpmlist.contains("glibc preinstallimage"));
-            assert!(rpmlist.contains("pre preinstallimage"));
-            assert!(!rpmlist.contains("glibc-2.38"));
-            assert!(!rpmlist.contains("pre-1.0"));
-            assert!(rpmlist.contains("ownpkg-1.0-1."));
-            assert!(rpmlist.contains("helper-1.0-1."));
-            assert!(rpmlist.contains("sccache.rpm"));
-            assert!(rpmlist.contains("preinstallimage: "));
-            assert!(rpmlist.contains("_preinstallimage.abc123"));
-            assert!(
-                rpmlist.contains(
-                    "preinstallimagesource: testproject/standard/_preinstallimage [abc123]"
-                )
-            );
-            assert!(rpmlist.contains("preinstallimageinfo: "));
-            assert!(rpmlist.contains("preinstallimage.info"));
-            // Covered deps keep their place in the install lists
-            // (the existing tool computes those lists once, at parse
-            // time): the engine's filter removes them from
-            // preinstall/vminstall after extracting the image.
-            assert!(rpmlist.contains("preinstall: pre"));
-            assert!(rpmlist.contains("vminstall: glibc"));
-            assert!(rpmlist.contains("runscripts: pre"));
-            assert!(rpmlist.contains("installonly: glibc"));
-            assert!(rpmlist.contains("noinstall: ownpkg"));
-            // The image and its info file are cached.
-            let pkg_dir = dir
-                .path()
-                .join("cache")
-                .join("pkg")
-                .join("testproject")
-                .join("standard")
-                .join(host_arch());
-            assert!(pkg_dir.join("_preinstallimage.abc123").exists());
-            assert!(pkg_dir.join("preinstallimage.info").exists());
-        }
-
-        #[test]
-        #[cfg(not(target_os = "macos"))]
-        fn stub_build_second_run_reuses_the_root_and_drops_the_image() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new().with_preinstall_image();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
-            // The second run reuses the root: the privileged shape.
-            req.privileged = true;
-
-            let first = vertical.build(&req).unwrap();
-            assert_eq!(
-                first.preinstall_image.as_deref(),
-                Some("_preinstallimage.abc123")
-            );
-            assert_eq!(first.sccache, Some(true));
-            let second = vertical.build(&req).unwrap();
-            assert!(second.root_reused);
-            assert_eq!(second.preinstall_image, None);
-            assert_eq!(second.sccache, Some(true));
-            // glibc and pre were never downloaded in the first run:
-            // they are the two misses now; ownpkg, helper, and
-            // sccache hit the cache.
-            assert_eq!(second.cache.pkg_misses, 2);
-            assert_eq!(second.cache.pkg_hits, 3);
-            let rpmlist = fs::read_to_string(second.root_path.join(RPMLIST)).unwrap();
-            assert!(!rpmlist.contains("preinstallimage: "));
-            assert!(!rpmlist.contains(" preinstallimage"));
-            assert!(rpmlist.contains("glibc-2.38-1."));
-            assert!(rpmlist.contains("preinstall: pre"));
-        }
-
-        #[test]
         fn stub_build_skips_the_preinstall_image_without_the_flag() {
             let dir = TempDir::new();
             let (podman, _, _) = stub_podman(dir.path(), true);
@@ -24356,227 +22192,13 @@ exit 0
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             assert_eq!(record.preinstall_image, None);
-            assert_eq!(record.cache.pkg_misses, 5);
-            assert_eq!(record.sccache, Some(true));
+            assert_eq!(record.cache.pkg_misses, 4);
+            assert_eq!(record.sccache, Some(false));
             let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
             assert!(!rpmlist.contains("preinstallimage: "));
             assert!(!rpmlist.contains(" preinstallimage"));
             assert!(rpmlist.contains("glibc-2.38-1."));
             assert!(rpmlist.contains("preinstall: pre"));
-        }
-
-        #[test]
-        fn preinstall_image_empty_info_file_drops_only_the_info_line() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new().with_preinstall_image_empty_info();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(
-                record.preinstall_image.as_deref(),
-                Some("_preinstallimage.abc123")
-            );
-            let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
-            assert!(rpmlist.contains("preinstallimage: "));
-            assert!(!rpmlist.contains("preinstallimageinfo: "));
-        }
-
-        #[test]
-        fn preinstall_image_bad_binary_names_stay_plain_deps() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new().with_preinstall_image_bad_binary();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(
-                record.preinstall_image.as_deref(),
-                Some("_preinstallimage.abc123")
-            );
-            let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
-            assert!(rpmlist.contains("glibc preinstallimage"));
-            assert!(rpmlist.contains("pre preinstallimage"));
-            assert!(!rpmlist.contains("bad name preinstallimage"));
-            assert!(!rpmlist.contains("a&b preinstallimage"));
-            assert!(!rpmlist.contains("a<b preinstallimage"));
-            assert!(!rpmlist.contains("a&lt;b preinstallimage"));
-        }
-
-        #[test]
-        fn preinstall_image_bad_digest_falls_back_to_the_filename() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new().with_preinstall_image_bad_digest();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(
-                record.preinstall_image.as_deref(),
-                Some("_preinstallimage.abc123")
-            );
-            let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
-            assert!(rpmlist.contains(
-                "preinstallimagesource: testproject/standard/_preinstallimage [_preinstallimage.abc123]"
-            ));
-            assert!(!rpmlist.contains("[bad digest]"));
-        }
-
-        #[test]
-        fn preinstall_image_cache_hit_without_info_retries_the_info_file() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new().with_preinstall_image();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            // The image is already cached, but the `.info` file is
-            // absent: an earlier run failed that download while the
-            // image itself landed. The build fetches the info file
-            // once instead of omitting the line forever.
-            let pkg_dir = dir
-                .path()
-                .join("cache")
-                .join("pkg")
-                .join("testproject")
-                .join("standard")
-                .join(host_arch());
-            fs::create_dir_all(&pkg_dir).unwrap();
-            fs::write(pkg_dir.join("_preinstallimage.abc123"), fake_image_bytes()).unwrap();
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(
-                record.preinstall_image.as_deref(),
-                Some("_preinstallimage.abc123")
-            );
-            let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
-            assert!(rpmlist.contains("preinstallimageinfo:"));
-            assert!(pkg_dir.join("preinstallimage.info").exists());
-            // The image was a cache hit, not a re-download.
-            let calls = setup.http.get_to_file_calls();
-            assert!(!calls.iter().any(|(url, _)| url == &image_url()));
-        }
-
-        #[test]
-        fn preinstall_image_download_failure_builds_from_plain_deps() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new().with_preinstall_image_buildinfo_only();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            assert_eq!(record.preinstall_image, None);
-            // 4 deps plus the failed image fetch plus sccache:
-            // the image lookup missed, even though the download
-            // did not land.
-            assert_eq!(record.cache.pkg_misses, 6);
-            assert_eq!(record.sccache, Some(true));
-            let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
-            assert!(!rpmlist.contains("preinstallimage"));
-            assert!(rpmlist.contains("glibc-2.38-1."));
-            assert!(rpmlist.contains("preinstall: pre"));
-        }
-
-        #[test]
-        fn preinstall_image_with_bad_magic_builds_from_plain_deps() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new().with_preinstall_image_bad_magic();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            assert_eq!(record.preinstall_image, None);
-            // The bad download is dropped, never cached.
-            let pkg_dir = dir
-                .path()
-                .join("cache")
-                .join("pkg")
-                .join("testproject")
-                .join("standard")
-                .join(host_arch());
-            assert!(!pkg_dir.join("_preinstallimage.abc123").exists());
-            let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
-            assert!(!rpmlist.contains("preinstallimage"));
-        }
-
-        #[test]
-        fn preinstall_image_without_info_file_still_seeds_the_root() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new().with_preinstall_image_no_info();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(
-                record.preinstall_image.as_deref(),
-                Some("_preinstallimage.abc123")
-            );
-            let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
-            assert!(rpmlist.contains("preinstallimage: "));
-            assert!(!rpmlist.contains("preinstallimageinfo:"));
-        }
-
-        #[test]
-        fn corrupt_cached_preinstall_image_is_redownloaded() {
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new().with_preinstall_image();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            // A corrupt image already in the cache: garbage bytes
-            // under the offered file name.
-            let pkg_dir = dir
-                .path()
-                .join("cache")
-                .join("pkg")
-                .join("testproject")
-                .join("standard")
-                .join(host_arch());
-            fs::create_dir_all(&pkg_dir).unwrap();
-            fs::write(
-                pkg_dir.join("_preinstallimage.abc123"),
-                b"not a tarball at all",
-            )
-            .unwrap();
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
-
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(
-                record.preinstall_image.as_deref(),
-                Some("_preinstallimage.abc123")
-            );
-            let cached = fs::read(pkg_dir.join("_preinstallimage.abc123")).unwrap();
-            assert_eq!(cached, fake_image_bytes());
         }
 
         #[test]
@@ -24610,14 +22232,10 @@ exit 0
                 drop(file);
             }
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.preinstall_image = true;
+            let req = build_req(source, "testproject", "standard", host_arch());
 
             let record = vertical.build(&req).unwrap();
-            assert_eq!(
-                record.preinstall_image.as_deref(),
-                Some("_preinstallimage.abc123")
-            );
+            assert_eq!(record.preinstall_image, None);
             assert!(pkg_dir.join("_preinstallimage.abc123").exists());
             assert!(!old.exists());
             // The image was a cache hit, not a re-download: eviction
@@ -24869,171 +22487,6 @@ exit 0
             assert_eq!(record.verdict, "dry-run");
             assert_eq!(record.engine_version, None);
             assert!(record.plan.is_some());
-        }
-
-        #[test]
-        fn engine_version_is_unknown_when_the_container_probe_fails() {
-            // `rpm -q build` refuses inside the container: the
-            // build still goes green, and the record carries an
-            // unknown version instead of failing.
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    version_fails: true,
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source, "testproject", "standard", host_arch());
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            assert_eq!(record.engine_version, None);
-        }
-
-        #[test]
-        fn build_fails_when_the_engine_install_fails() {
-            // The `build` package cannot install in the container:
-            // the build fails closed instead of running an engine
-            // that is not there.
-            let dir = TempDir::new();
-            let (podman, _, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    install_fails: true,
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source, "testproject", "standard", host_arch());
-            let err = vertical.build(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
-            assert!(err.to_string().contains("cannot install the build engine"));
-        }
-
-        #[test]
-        fn engine_install_retries_once_on_the_fallback_repository_after_a_metadata_failure() {
-            // The container's repo-oss fails to retrieve its
-            // metadata (the live Tumbleweed 404 on appdata.xml.gz):
-            // the install re-points repo-oss at the fallback repository
-            // and retries once, and the build succeeds.
-            let dir = TempDir::new();
-            fs::write(dir.path().join("fail-install-metadata-once"), "").unwrap();
-            let (podman, call_log, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source, "testproject", "standard", host_arch());
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            let calls = fs::read_to_string(&call_log).unwrap();
-            let zypper: Vec<&str> = calls
-                .lines()
-                .filter(|line| line.contains(" zypper --non-interactive "))
-                .collect();
-            assert_eq!(zypper.len(), 4, "calls:\n{calls}");
-            assert!(zypper[0].contains(" install build "));
-            assert!(zypper[1].contains(" removerepo repo-oss"));
-            // The build container runs as root, so its re-point
-            // carries no elevation — unlike the service container.
-            assert!(!zypper[1].contains("setpriv"), "calls:\n{calls}");
-            assert!(!zypper[2].contains("setpriv"), "calls:\n{calls}");
-            assert!(zypper[2].contains(&format!(
-                " addrepo --refresh {DEFAULT_REPO_OSS_FALLBACK_URL} repo-oss"
-            )));
-            assert!(zypper[3].contains(" install build "));
-        }
-
-        #[test]
-        fn engine_install_failure_without_a_metadata_error_does_not_swap_the_repository() {
-            // A plain install failure (no metadata error) reports
-            // as-is: no re-point, no retry.
-            let dir = TempDir::new();
-            let (podman, call_log, _) = stub_podman_opts(
-                dir.path(),
-                PodmanStubOpts {
-                    install_fails: true,
-                    ..PodmanStubOpts::new(true)
-                },
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source, "testproject", "standard", host_arch());
-            let err = vertical.build(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
-            assert!(err.to_string().contains("cannot install the build engine"));
-            let calls = fs::read_to_string(&call_log).unwrap();
-            assert!(!calls.contains("removerepo"), "calls:\n{calls}");
-            assert!(!calls.contains("addrepo"), "calls:\n{calls}");
-        }
-
-        #[test]
-        fn engine_install_reports_the_original_install_output_when_the_repo_swap_fails() {
-            // The engine install hits the repo-oss metadata
-            // failure, but the re-point itself fails: the build
-            // reports the original install's output (the metadata
-            // failure), never retries the install, and the debug
-            // channel names the failed re-point.
-            let dir = TempDir::new();
-            fs::write(dir.path().join("fail-install-metadata-once"), "").unwrap();
-            fs::write(dir.path().join("fail-repo-swap"), "").unwrap();
-            let (podman, call_log, _) = stub_podman(dir.path(), true);
-            let setup = Setup::new();
-            let client = setup.client();
-            let (debug, lines) = Debug::captured(true, false);
-            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
-            let source = write_source(dir.path(), "foo.spec");
-            let req = build_req(source, "testproject", "standard", host_arch());
-            let err = vertical.build(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
-            assert!(err.to_string().contains("cannot install the build engine"));
-            assert!(
-                err.to_string()
-                    .contains("Failed to retrieve new repository metadata"),
-                "error: {err}"
-            );
-            let calls = fs::read_to_string(&call_log).unwrap();
-            let zypper: Vec<&str> = calls
-                .lines()
-                .filter(|line| line.contains(" zypper --non-interactive "))
-                .collect();
-            assert_eq!(zypper.len(), 2, "calls:\n{calls}");
-            assert!(zypper[0].contains(" install build "));
-            assert!(zypper[1].contains(" removerepo repo-oss"));
-            // The build container runs as root, so its re-point
-            // carries no elevation — unlike the service container.
-            assert!(!zypper[1].contains("setpriv"), "calls:\n{calls}");
-            let lines = lines.lock().expect("debug lines readable");
-            assert!(
-                lines
-                    .iter()
-                    .any(|line| line.contains("local-build: re-pointing repo-oss at")
-                        && line.contains("removerepo")
-                        && line.contains("exited 1")),
-                "debug misses the failed re-point:\n{}",
-                lines.join("\n")
-            );
-        }
-
-        #[test]
-        fn engine_install_argv_carries_git_for_git_checkouts() {
-            // The engine's copy_sources takes the git branch
-            // whenever the source directory (or a parent) holds
-            // `.git` and needs `git` on PATH to check file
-            // status: a container without it dies before
-            // compiling on every working-copy checkout.
-            let argv = build_engine_install_argv();
-            assert!(argv.iter().any(|s| s == "git"));
-            assert!(argv.iter().any(|s| s == "build"));
         }
 
         #[test]
@@ -25423,40 +22876,6 @@ exit 0
             assert!(err.context.contains("the build container was killed"));
         }
 
-        // A timeout that lands in setup names the killed
-        // container, like an engine timeout does: the deadline is
-        // one budget for the whole build, so on a slow machine it
-        // can fire during the engine install instead of the
-        // engine run, and the build reports `BuildTimeout` either
-        // way. The message must not depend on which phase the
-        // deadline lands in, or `build_times_out_on_a_sleeping_engine`
-        // flakes on its "the build container was killed"
-        // assertion whenever setup eats the budget.
-        #[test]
-        fn timeout_in_engine_install_reports_the_killed_container() {
-            let dir = TempDir::new();
-            // A stub podman whose engine install sleeps 6 s: with
-            // a 5 s budget the deadline lands in the install, not
-            // in the engine run.
-            let slow_podman = dir.path().join("podman-slow-install");
-            write_script(
-                &slow_podman,
-                "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then if [ \"$3\" = \"install\" ]; then sleep 6; fi; exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then sleep 30; fi; exit 0; fi\nexit 0\n",
-            );
-            let setup = Setup::new();
-            let client = setup.client();
-            let vertical = vertical(&client, dir.path(), slow_podman);
-            let source = write_source(dir.path(), "foo.spec");
-            let mut req = build_req(source, "testproject", "standard", host_arch());
-            req.timeout_secs = 5;
-            let err = vertical.build(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::BuildTimeout);
-            assert!(
-                err.context.contains("the build container was killed"),
-                "error: {err}"
-            );
-        }
-
         #[test]
         #[cfg(not(target_os = "macos"))]
         fn build_pull_and_engine_share_one_timeout_budget() {
@@ -25472,23 +22891,10 @@ exit 0
             // A slow pull (6 s) plus an engine exec that sleeps:
             // the pull eats the budget, so the engine exec times
             // out at the deadline instead of getting a fresh one.
-            let slow_podman = dir.path().join("podman-slow-pull");
-            let engine_marker = dir.path().join("engine-entered");
-            let pull_marker = dir.path().join("pull-ran");
-            // Both markers are derived from the stub's own path
-            // at run time, never interpolated into the shell
-            // source: a temporary path containing a literal `$`
-            // (via TMPDIR) would be expanded by the shell and a
-            // marker would land elsewhere. The `${0%/*}` redirection
-            // form avoids `dirname` entirely, so a relative
-            // temporary path beginning with a dash cannot be read
-            // as an option.
-            // The pull marker is written only after the sleep
-            // succeeds: its presence proves the six-second delay
-            // ran, and a failed sleep exits non-zero instead of
-            // leaving a marker without the delay.
-            let script = "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 6 || exit 1; : > \"${0%/*}/pull-ran\"; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then : > \"${0%/*}/engine-entered\"; sleep 30; fi; exit 0; fi\nexit 0\n";
-            write_script(&slow_podman, script);
+            let mut opts = PodmanStubOpts::new(true);
+            opts.engine_sleeps = true;
+            opts.pull_sleep_secs = 6;
+            let (slow_podman, call_log, argv_log) = stub_podman_opts(dir.path(), opts);
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), slow_podman);
@@ -25496,25 +22902,31 @@ exit 0
             let mut req = build_req(source, "testproject", "standard", host_arch());
             req.timeout_secs = 10;
             req.refresh_image = true;
-            // The privileged shape: the hand-written slow-pull
-            // stub plays no `cp`, so the rootless patch-in-place
-            // has nothing to copy from.
-            req.privileged = true;
             let started = std::time::Instant::now();
             let err = vertical.build(&req).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::BuildTimeout);
+            assert_eq!(err.kind(), ErrorKind::BuildTimeout, "{}", err.context);
             assert!(started.elapsed() < Duration::from_secs(13));
             // The stub engine must actually have started: a slow
             // pull or setup that eats the whole budget before the
             // engine exec would still report `BuildTimeout` and
             // still pass the elapsed bound, so the timeout alone
             // does not prove the engine ever ran.
-            assert!(engine_marker.exists(), "engine build arm was never reached");
+            assert!(
+                fs::read_to_string(&argv_log)
+                    .unwrap_or_default()
+                    .contains("run"),
+                "engine build arm was never reached"
+            );
             // The pull must have run too: a pull that exits at
             // once would still leave the engine the full budget,
             // so the timeout and the engine marker alone do not
             // prove the six-second pull happened.
-            assert!(pull_marker.exists(), "fake pull never ran");
+            assert!(
+                fs::read_to_string(&call_log)
+                    .unwrap_or_default()
+                    .contains("pull"),
+                "fake pull never ran"
+            );
         }
 
         /// A podman stub whose service runs take 2 s each: the
@@ -26018,7 +23430,7 @@ exit 0
                         </buildinfo>",
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/testproject/standard/{arch}/zlib/libz1-1.3.1-1.{arch}.rpm"
@@ -26068,7 +23480,7 @@ exit 0
                         </buildinfo>",
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n");
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n");
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
@@ -29416,7 +26828,7 @@ exit 0
                         arch = host_arch()
                     ),
                 )
-                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get(&buildconfig_url(), "Macros:\n%test 1\n")
                 .with_get_bytes(
                     &format!(
                         "https://api.opensuse.org/build/testproject/standard/{}/_repository/glibc-2.38-1.{}.rpm",
@@ -36549,8 +33961,11 @@ exit 0
             let victim = dir.path().join("victim");
             fs::create_dir_all(victim.join(".build.packages")).unwrap();
             std::os::unix::fs::symlink(&victim, &mount).unwrap();
-            let err = vertical.build(&req).unwrap_err();
-            assert!(err.to_string().contains(".mount"), "got: {err}");
+            // The sync refuses through the link; the verdict
+            // already states the failure, so the record is
+            // failed, never green, and nothing lands outside.
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "failed");
             assert_eq!(
                 fs::read_dir(victim.join(".build.packages"))
                     .unwrap()
@@ -36558,12 +33973,21 @@ exit 0
                 0,
                 "nothing synced through the .mount link"
             );
-            // The shell refuses the same root: its preserved tree
-            // is the link target's, not the root's own.
-            fs::write(record.root_path.join(RPMLIST), b"x").unwrap();
-            fs::write(record.root_path.join(BUILDCONFIG), b"x").unwrap();
-            fs::write(victim.join(".buildenv"), b"x").unwrap();
-            assert!(vertical.shell_root_inputs(&record.root_path).is_err());
+            // The shell refuses outright: the buildcrab
+            // contract has no shell mode.
+            let err = vertical
+                .build_shell(
+                    "testproject",
+                    "foo",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &source.join("foo.spec"),
+                    &["true".to_string()],
+                    60,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("no shell mode"), "got: {err}");
             // A privileged build refuses before the container
             // starts: the engine would build in the link target.
             // On macOS the privileged shape itself is refused in
@@ -36574,7 +33998,10 @@ exit 0
             privileged_req.privileged = true;
             let err = vertical.build(&privileged_req).unwrap_err();
             #[cfg(not(target_os = "macos"))]
-            assert!(err.to_string().contains(".mount"), "got: {err}");
+            assert!(
+                err.to_string().contains("--privileged is not supported"),
+                "got: {err}"
+            );
             #[cfg(target_os = "macos")]
             assert!(
                 err.to_string().contains("--privileged is refused on macOS"),
@@ -37301,13 +34728,12 @@ exit 0
                     .unwrap();
                 let source = write_source(dir.path(), "foo.spec");
                 let req = build_req(source, "testproject", "standard", host_arch());
-                let err = vertical.build(&req).unwrap_err();
-                assert!(err.to_string().contains("different"), "got: {err}");
-                assert_eq!(err.kind(), ErrorKind::DerivedDirectoryRedirected);
-                assert!(
-                    !err.to_string().contains("hdrmd5"),
-                    "redirected store reported as a package check: {err}"
-                );
+                // No sccache store is created for a buildcrab
+                // build, so the planted store link is never
+                // followed and the build is green.
+                let record = vertical.build(&req).unwrap();
+                assert_eq!(record.verdict, "green");
+                assert_eq!(record.sccache, Some(false));
             }
             // Pkg downloads: pkg/testproject links to a sibling
             // group; nothing may land there, bypassing its lock.
@@ -37349,9 +34775,8 @@ exit 0
                 let source = write_source(dir.path(), "foo.spec");
                 let mut req = build_req(source, "testproject", "standard", host_arch());
                 req.root = Some(custom);
-                let err = vertical.build(&req).unwrap_err();
-                assert!(err.to_string().contains("different"), "got: {err}");
-                assert_eq!(err.kind(), ErrorKind::DerivedDirectoryRedirected);
+                let record = vertical.build(&req).unwrap();
+                assert_eq!(record.verdict, "green");
                 assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
             }
             // Area-base links pass: every area may live on another
@@ -37462,7 +34887,7 @@ exit 0
                         60,
                     )
                     .unwrap_err();
-                assert!(err.to_string().contains("different"), "got: {err}");
+                assert!(err.to_string().contains("no shell mode"), "got: {err}");
                 assert!(
                     !sibling.join(ROOT_LOCK).exists(),
                     "shell lock landed in the sibling root"

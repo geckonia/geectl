@@ -3,17 +3,18 @@
 ## The decision, up front
 
 Geectl has **exactly one building vertical: podman, for quick debug**.
-The engine is the openSUSE `build` script, run inside the build
-container. Geectl prepares the inputs and reads the result;
+The engine is buildcrab, the only local-build engine, run inside the
+build container. Geectl prepares the inputs and reads the verdict;
 container mechanics, dependency installation, and RPM creation stay
-with the engine.
+with the engine. There is no fallback engine: a missing or skewed
+buildcrab binary refuses before anything runs.
 
 One operation, `build`, taking a local source directory plus an explicit
-repo and arch — plus three small root-management operations
-(`build-shell`, `build-wipe`, `build-log`) on the same build root.
-Caching is part of the vertical: a shared pkg cache (hdrmd5-verified)
-and sccache (per-root storage), both under one geectl cache dir, both
-locked.
+repo and arch — plus small root-management operations
+(`build-wipe`, `build-log`) on the same build root. Caching is part
+of the vertical: a shared pkg cache (hdrmd5-verified) under one
+geectl cache dir, locked. Legacy sccache stores from earlier builds
+stay under the same eviction policy until they age out.
 
 ## Local scope
 
@@ -24,10 +25,9 @@ podman container, before anything goes to the server. The server stays the
 source of truth for service results; local is for iterating fast.
 
 Local-mode service execution (`manualrun`, `run NAME`, `precommit`-style
-runs) lives here, via `build-shell` + direct service binary. The
-server has three service commands (trigger, wait, merge). An agent
-debugging a service runs it in the build container with `build-shell` and
-inspects the result before committing. Tarball fetching is the same shape:
+runs) lives here, via direct service binaries in the service
+container. The server has three service commands (trigger, wait,
+merge). Tarball fetching is the same shape:
 the source-fetching services (`download_url`, `tar_scm`, `obs_scm`, …)
 run locally so the agent can inspect the fetched sources. Spec-cleaner
 runs in the container the same way.
@@ -44,7 +44,7 @@ packages); a plain Tumbleweed image lacks them.
 | Operation | What it does | New server calls |
 |---|---|---|
 | `build` | Build the package in `<dir>` for `<repo>` / `<arch>` in a podman container, on the host arch. Returns a typed result (verdict, exit code, log path, RPMs, rpmlint summary). | `buildinfo` (GET `/_buildinfo`, the resolved dep list — a prerequisite pure-API op from the `build` group) |
-| `build-shell` | Run a scripted command array as shell fragments inside the preserved build root (`chroot` equivalent). Headless, bounded timeout, stdout/stderr captured as data. The `local-build chroot` leaf is the CLI surface: it reads the fragments from stdin, one per line. | None |
+| `build-shell` / `chroot` | Refuses by name: the buildcrab contract has no shell mode, and geectl does not fall back to another engine to enter the root. | None |
 | `build-wipe` | Delete a build root. Refuses when a build holds the root's lock, and refuses when the directory is not a geectl root (marker file). | None |
 | `build-log` | Read the last build's log (`<root>/.build.log`) — tail, or the whole log up to the 4 MiB read cap by default, uncapped on request — plus the recorded verdict. | None |
 | `build-prune` | Print the eviction plan (what would be evicted, in order, with bytes); delete only with `--apply`. Same policy and safeguards as automatic eviction. | None |
@@ -55,21 +55,119 @@ packages); a plain Tumbleweed image lacks them.
 `build` inputs: source directory (spec + sources — a working-copy checkout,
 a git clone, or any dir with a spec), `repo` (explicit name, e.g.
 `standard`), `arch` (defaults to the host arch; an explicit value must equal it).
-Options: `--clean`, `--flavor` (multibuild), `--release N`,
-`--trust-all-projects` (see trust), `--refresh-image`, `--timeout-secs`,
-`--alternative-project` (fetch project), `--root` (build root),
-`--no-init`, `--preinstall-image`, `--keep-rpms <dir>` (`-k`), `--prefer-packages <dir>` (`-p`).
+Options: `--clean`, `--flavor` (multibuild, carried as the contract
+variant), `--release N`, `--define`, `--with`, `--without`,
+`--checks`/`--no-checks`, `--jobs`, `--trust-all-projects` (see
+trust), `--refresh-image`, `--timeout-secs`, `--alternative-project`
+(fetch project), `--root` (build root), `--keep-rpms <dir>` (`-k`),
+`--prefer-packages <dir>` (`-p`), and the engine inputs
+`--buildcrab-binary`, `--buildcrab-distro`,
+`--buildcrab-distro-release`. `--no-init`, `--preinstall-image`, and
+`--privileged` refuse by name: geectl cannot honour them yet, and
+dropping them silently would build the wrong thing.
 
-## Engine: the `build` script
+## Engine: buildcrab
 
-The engine invocation:
+Buildcrab is the default and only engine. `--engine` accepts only
+`buildcrab`; any other value, `stock` included, refuses by name.
+The engine is linked as a normal crate dependency
+(`buildcrab-backends`, rpm feature only). On a Linux host of
+the target arch, geectl delivers its own executable into the
+build container at `/usr/local/bin/buildcrab` and self-executes
+the linked engine through its hidden token, probed with `info`
+against the linked version. A host that cannot self-execute
+(macOS, cross-arch) delivers a caller-supplied pinned binary
+instead (`--buildcrab-binary` or config `build.buildcrab_binary`,
+the archive path), probed against the pin `src/buildcrab.rs`
+carries (`BUILDCRAB_PINNED_SHA`, its version, and the
+contract version). A missing supplied binary,
+an unrunnable copy, or a version skew refuses before the
+build, with no fallback. The pinned version is a buildcrab
+release version and the pinned SHA is that release's commit;
+the dependency version, the pinned version, and the pinned
+SHA move together in one change. Binary acquisition for
+the archive path is the caller's: geectl does not download
+the engine.
 
-`build --root=<root> --rpmlist=<file> --dist=<buildconfig> --arch=<buildarch> --logfile=<root>/.build.log <spec>` plus buildargs (`--statistics`, `--norootforbuild`, `--clean`, `--ccache` / `--sccache-uri=...`, only when sccache was resolved from the repos the build's deps resolve from). No VM options: the engine already runs inside the container.
-The container: geectl starts it from the Tumbleweed image (`podman run -d --rm`, the cache dir and the source dir bind-mounted at their host paths; SELinux relabeling of those mounts follows config `build.selinux_relabel` when set, else the host enforcing state — when on, the mounts carry `relabel=shared` (`--mount` form) or `:z` (`-v` form) so the container domain can read host paths an SELinux-enforcing host labels otherwise, and relabeling mutates the host paths' labels), installs the `build` package, `git`, and the perl modules its scripts use in it (`zypper --non-interactive install build git …`), patches the installed engine scripts in place for the rootless mounts, reads the engine version from `rpm -q build`, and runs the engine as `podman exec` in the container. The container runs as root; the host needs only podman. A `build-shell` run uses a rootless container with the source dir as its workdir: the preserved root is copied into a fresh in-container root, the engine enters the copy with the spec as the recipe positional, and the shell fragments arrive on stdin to `/bin/sh`. The container runs with `SYS_ADMIN` and `MKNOD`: the engine mounts dev, proc, and sys inside the build root, and the default cap set denies those mounts. The default shape is rootless: the build root lives inside the disposable container (`/tmp/geectl-build-root-<pid>-<n>`, container-local native fs), the rpmlist and buildconfig are copied in before the engine runs, and the log and the built RPMs are copied out after it; the in-container root is then preserved on the host (a tar stream out, excluding the live mounts `proc`/`sys`/`dev` and the `.build.packages` symlink, swapped into place as the host root's `.mount`), so the host root holds the record and the preserved tree the shell enters. Preserved roots are ordinary root contents: they count toward the root's size for eviction and are evicted as whole roots by the existing policy. `--privileged` selects the privileged shape (the engine's own privileged podman mode, like upstream's `VM_TYPE_PRIVILEGED` opt-in): the container runs privileged and the root is bind-mounted (plus the root when it sits outside the cache dir), so the root persists on the host.
+The distro target resolves flag over config over the project
+name's own proof: `openSUSE:Factory` is the Factory distro with no
+release, `openSUSE:Leap:<release>` is Leap at that release. Any
+other project proves nothing about its target, so the caller names
+it with `--buildcrab-distro` / `--buildcrab-distro-release` or the
+config keys; geectl refuses rather than guessing a wrong package.
+Buildcrab claims Factory (x86_64, aarch64, ppc64le, s390x, riscv64,
+i586) and Leap 16.0 (x86_64); an unclaimed target surfaces the
+engine's refusal verdict as the build failure.
+
+The request is the typed JSON contract (`buildcrab run
+<request.json> <verdict.json>`): backend `rpm`, the spec as recipe,
+the bind-mounted source dir, the resolved deps with their pkg-cache
+locations and buildinfo flags, the distro target with its settings,
+the multibuild flavor as variant, caller defines and
+with/without features, checks, jobs, the release, package and
+host-arch metadata, and the `changelog` capability. The distro
+settings are the fetched `_buildconfig` converted (macros,
+optflags, release, buildflags) through the conversion API in
+`buildcrab-backends`, the same code the engine's own OBS surface
+applies, linked rather than reimplemented; the `.changes` beside
+the spec converts the same way to the changelog text and
+`SOURCE_DATE_EPOCH` stamped together. A conversion refusal — an
+unmodelled buildconfig directive, a malformed `.changes` — fails
+the build before the engine runs, naming the construct. No
+`.changes`, or an empty one, builds without a stamp and logs the
+warning. The root layout's topdir sits under `.build.packages`,
+and the log path is the root's `.build.log`, so collection, sync,
+and `build-log` read the same files as before. The request,
+verdict, and info documents land in the host root
+(`.buildcrab-request.json`, `.buildcrab-verdict.json`,
+`.buildcrab-info.json`); the build record carries `engine` and the
+typed `buildcrab_verdict`, which is the surface other consumers
+read. The verdict identity is bound to the pin and the request
+(exact pinned engine version, backend `rpm` on success; a stable
+refusal that precedes backend dispatch may name no backend, and no
+other backend is accepted), and the readers refuse
+contract-invalid shapes instead of relaying them. A missing or
+invalid verdict synthesizes a failure verdict from geectl's own
+observation, written to the host verdict file. Green is a success
+verdict with a complete manifest, exit code 0, and the manifest
+reconciled against the delivered artifacts by name, size, and
+sha256, with no unclaimed extras. A success verdict whose manifest
+does not reconcile, or that the engine exit code contradicts, is
+replaced by a synthesized failure naming the detail — in the
+record, the render, and the host verdict file — never surfaced as
+success.
+
+The container: geectl starts it from the Tumbleweed image
+(`podman run -d --rm`, the cache dir and the source dir bind-mounted
+at their host paths; SELinux relabeling of those mounts follows
+config `build.selinux_relabel` when set, else the host enforcing
+state). No engine package is installed in the build container; the
+engine copy is delivered into it. The container runs as root
+with `SYS_ADMIN` and `MKNOD`: the engine mounts dev, proc, and sys
+inside the build root, and the default cap set denies those
+mounts. The shape is rootless: the build root lives inside the
+disposable container (`/tmp/geectl-build-root-<pid>-<n>`,
+container-local native fs), the request is copied in before the
+engine runs, and the log and the built RPMs are copied out after
+it; the in-container root is then preserved on the host (a tar
+stream out, excluding the live mounts `proc`/`sys`/`dev` and the
+`.build.packages` symlink, swapped into place as the host root's
+`.mount`). Preserved roots are ordinary root contents: they count
+toward the root's size for eviction and are evicted as whole roots
+by the existing policy. There is no shell into the preserved root:
+the contract has no shell mode, and `build-shell`/`chroot` refuse
+by name instead of entering it with another engine.
 
 A comma in the source path mounts through a stable symlink on macOS/Linux only: on Windows a comma path is refused, because every Windows path carries a drive colon and neither mount form carries both `,` and `:`. Both the build and the service container mount through `bind_mount_args`, so a source path carrying both `,` and `:` is refused with `InvalidInput`.
 
-Preparation: fetch `_buildinfo` / `_buildconfig` from the OBS API and cache them in the store, download the resolved deps into a package cache, verify every cached package by hdrmd5, write the dep list to an `rpmlist` file, then run the engine. sccache is resolved from the repositories the build's deps resolve from (binary-versions view) and downloaded into the pkg cache like a dep, named in the rpmlist; when no repo the build resolves from carries a sccache package the build runs without it. The library transport caps response bodies at 100 MiB; a dep RPM over the cap streams to disk.
+Preparation: fetch `_buildinfo` / `_buildconfig` from the OBS API,
+convert the buildconfig and `.changes`, download the resolved deps
+into a package cache, verify every cached package by hdrmd5, write
+the dep list to an `rpmlist` file for the record, then run the
+engine. sccache is not resolved: the request carries no sccache
+store yet, and the record states the build ran without it. The
+library transport caps response bodies at 100 MiB; a dep RPM over
+the cap streams to disk.
 Dep downloads are mirror-first: the buildinfo's `<path url>` values are the mirror base URLs for their (project, repository); a dep whose repo has one is fetched from `<url>/<arch>/<filename>`, credential-free, before the API is tried. Any mirror failure — network error, 404, hdrmd5 mismatch — falls back to the API download, which keeps its own retry and name-warming behaviour. A repo lacking a `<path url>` (unpublished, or a local instance) is API-only. The mirror rules:
 **Scheme and host.** Only public `https` mirror URLs are used (the scheme is lowercased first, so `HTTPS://` counts). Plain `http`, userinfo, query, and fragment are excluded, as are loopback, link-local, and private hosts — including `localhost.`, `*.localhost`, and the legacy numeric spellings the system resolver still reads as addresses (`127.1`, `2130706433`, `0x7f.0.0.1`). The check runs twice — at buildinfo parse (a rejected URL is dropped and counted in `skipped_paths`, logged on the debug channel) and at use.
 **Digest required.** The mirror is tried only when the buildinfo carries a usable hdrmd5 for the dep. A missing digest, or the download-on-demand placeholder, uses the API, which warms the binary and verifies against the server-computed digest.
@@ -81,68 +179,20 @@ Dep downloads are mirror-first: the buildinfo's `<path url>` values are the mirr
 **Malformed `<path>`.** A `<path>` lacking a project or repository is skipped and counted: mirror data is only an optimisation, and the dep fetch falls back to the API for that repo.
 Dep file names resolve from the buildinfo's `<bdep>` attributes: the scheduler sends no `binary` attribute, so the file name is computed locally as `name-version-release.arch.rpm` from `version`/`release`/`arch` (the epoch is outside file names); when any of the three is missing, the binary list of the dep's source package (`package` attribute) resolves it. List and download URLs key on the source package: a subpackage binary (`libz1`) lives under its source package (`zlib`), and the binary name as the package segment 404s both the list and the download. With the source package omitted and any of version, release or arch missing, the build fails loudly, naming what the `<bdep>` must carry instead (version, release and arch, or a `package` attribute); the whole repository is never listed. A dep whose file name is already known still downloads through the `_repository` package segment when no source package was sent — that is a direct file GET, not a listing.
 Built files are collected from `<root>/.build.packages` (RPMS/SRPMS). On failure geectl returns the exit code, the log path and tail, and writes the build record with the `failed` verdict — the next build in that root forces `--clean`. On an SELinux-enforcing host, when the log shows the container could not read a mounted host path, the failure also names the relabel remedy (`container_file_t`).
-The preinstall image, when the buildinfo carries one and `--preinstall-image` is set, seeds a fresh root: the image downloads into the pkg cache (streamed, magic-checked — the buildinfo digest is a synthetic image id, outside content digests), and its `.info` file downloads alongside it. Downloads and `<name> <file>` lines omit the covered dependencies, but they keep their place in the install lists, and the rpmlist carries the image lines for the engine. Any image failure drops the image and the build proceeds from plain deps. The image is fetched with a single GET, so a download-on-demand repository serves no image. A root whose init already ran skips image selection. With the flag unset, the offer is parsed and unused: the engine extracts it with bsdtar `--chroot` plus device nodes, which need root. The engine always runs as container root, so the image is always selectable.
-The engine arrives with the container: geectl installs the `build` package, `git`, and the perl modules its scripts use in the build container at the start of the operation, so the host needs only podman — no `build` script on any platform. The engine version (`rpm -q build` in the container) is recorded in every build record, so a skew is diagnosable. A failed install fails the build with `ImageUnavailable`. When the install fails because the container's repository metadata cannot be retrieved, the install re-points the image's `repo-oss` at the official openSUSE CDN base URL (`https://cdn.opensuse.org/tumbleweed/repo/oss/`) and retries once. That base URL is not one mirror: zypp derives its mirror selection from an official `opensuse.org` base URL, with the base as the authoritative source for security-critical metadata. `build.repo_oss_fallback_url` in the config file replaces the default with another validated repository base URL. An install failure with no metadata error reports as-is, with no re-point and no retry; a re-point that itself fails reports the original install's output. Only a command the exec cannot run at all propagates as a transport error. The same retry covers the service container's package installs and the spec-cleaner and curl installs. In the rootless shape the installed scripts are patched in place for the mounts bind-fallback (proc, sys, and devpts bind when the fresh mount fails), so the engine mounts inside a rootless container; a patch that does not apply fails the build before the engine runs.
-
-## Engine: buildcrab (opt-in)
-
-`--engine buildcrab` on `local-build build` (hidden flags
-`--buildcrab-binary`, `--buildcrab-distro`,
-`--buildcrab-distro-release`; config keys `build.buildcrab_binary`,
-`build.buildcrab_distro`, `build.buildcrab_distro_release`) selects
-the buildcrab engine instead of the stock `build` script. The stock
-engine stays the default; there is no config default for the engine.
-
-Delivery is an explicit pinned binary, not a linked dependency:
-`src/buildcrab.rs` pins the buildcrab commit
-(`BUILDCRAB_PINNED_SHA`), its version, and the contract version. The
-named binary is copied into the build container at
-`/usr/local/bin/buildcrab` and probed with `buildcrab info`; a
-missing, unrunnable, or version-skewed binary refuses before the
-build, never falling back to the stock engine. The pin moves by
-building the binary from the new pinned commit and bumping the SHA
-and version together.
-
-The request is the typed JSON contract (`buildcrab run
-<request.json> <verdict.json>`): backend `rpm`, the spec as recipe,
-the bind-mounted source dir, the resolved deps with their pkg-cache
-locations and buildinfo flags, the distro target as named, and the
-`changelog` capability the stock invocation always requires. The
-root layout's topdir sits under `.build.packages`, and the log path
-is the root's `.build.log`, so collection, sync, and `build-log`
-read the same files for either engine. The request, verdict, and
-info documents land in the host root (`.buildcrab-request.json`,
-`.buildcrab-verdict.json`, `.buildcrab-info.json`); the build record
-carries `engine` and the typed `buildcrab_verdict`, which is the
-surface other consumers read. The verdict identity is bound to the
-pin and the request (exact pinned engine version, backend `rpm`
-on success; a stable refusal that precedes backend dispatch may
-name no backend, and no other backend is accepted), and the
-readers refuse contract-invalid shapes instead of relaying them.
-A missing or invalid verdict synthesizes a failure verdict from
-geectl's own observation, written to the host verdict file; a
-reused root's stale audit files are cleared when an engine
-starts, so the files always belong to the last build that ran.
-Green is a success verdict with a complete manifest, exit code 0,
-and the manifest reconciled against the delivered artifacts by
-name, size, and sha256, with no unclaimed extras. A success
-verdict whose manifest does not reconcile, or that the engine
-exit code contradicts, is replaced by a synthesized failure
-naming the detail — in the record, the render, and the host
-verdict file — never surfaced as success.
-
-Buildcrab claims no target: selecting the engine surfaces its
-refusal (an `unsupported` verdict naming the unclaimed distro) as
-the build failure. `--no-init`, `--preinstall-image`,
-`--privileged`, and a multibuild flavor refuse with the engine
-instead of being dropped; sccache is not resolved for it. The
-request carries no distro settings: the fetched buildconfig text
-has no contract field, and converting it to settings is the
-engine's distro-config parsing.
+Built files are collected from `<root>/.build.packages` (RPMS/SRPMS). On failure geectl returns the exit code, the log path and tail, and writes the build record with the `failed` verdict — the next build in that root forces `--clean`. On an SELinux-enforcing host, when the log shows the container could not read a mounted host path, the failure also names the relabel remedy (`container_file_t`).
+The preinstall image offer in the buildinfo is parsed and unused:
+`--preinstall-image` refuses by name until the contract field is
+wired to the offered image, and a build without the flag proceeds
+from plain deps. The service and spec-cleaner containers are
+separate: they install only their service binaries, spec-cleaner,
+or curl, with the same repository-metadata retry (re-pointing
+`repo-oss` at `build.repo_oss_fallback_url`, default the official
+openSUSE CDN base URL) the build container's installs used. The
+build container installs nothing.
 
 ## Image
 
-**Default: `registry.opensuse.org/opensuse/tumbleweed:latest`.** The default target is Factory/Tumbleweed; the image is the plain Tumbleweed base; the `build` package, `git`, and the perl modules its scripts use are installed in the container at the start of the operation.
+**Default: `registry.opensuse.org/opensuse/tumbleweed:latest`.** The default target is Factory/Tumbleweed; the image is the plain Tumbleweed base and the pinned buildcrab binary is delivered into the container at the start of the operation.
 The image digest actually used is resolved at the start of every build and recorded in the build record, so a build is reproducible from the record. The image is pulled when missing from the local store; `--refresh-image` forces a pull; otherwise a local image older than 7 days is refreshed.
 One image, one target. A Leap pool build stays OBS-ONLY.
 
@@ -158,7 +208,7 @@ overridable by config `build.cache_dir`):
 Locking (R15 — the failure mode is two builds sharing one root):
 
 The pkg cache is shared across builds and serializes only the per-file download/write path, briefly, on `<project>/<repo>/<arch>.lock` (`flock`); readers use the atomically renamed files, lock-free.
-The build root and the root's sccache store are exclusive: one build per root at a time, guarded by `flock` on the root's lock file — and the store is per-root, so the same lock guards the tar too. A second invocation for the same derived root mints a per-invocation root next to it, `<repo>-<arch>[-<flavor>]-<pid>-<counter>/`, with its own store, and builds there. A custom `--root` is the caller's named root and `--no-init` needs the derived root's files, so both still refuse with `BuildInProgress`, naming the holder. A lock that frees within ~100 ms is retried: a `Command::spawn` in another thread forks the process, and the forked child holds the lock file's open file description until exec closes it, so a just-released lock can read as held for a few milliseconds — a real build holds it far longer, so the second invocation still allocates a fresh root promptly instead of waiting. A destructive op (`--clean`, `build-wipe`) refuses while the lock is held — except `--clean` under contention, where the build runs in a fresh per-invocation root that is clean by construction: the build announces which root the clean applies to and that the derived root was not cleaned.
+The build root and the root's sccache store are exclusive: one build per root at a time, guarded by `flock` on the root's lock file — and the store is per-root, so the same lock guards the tar too. A second invocation for the same derived root mints a per-invocation root next to it, `<repo>-<arch>[-<flavor>]-<pid>-<counter>/`, with its own store, and builds there. A custom `--root` is the caller's named root, so it still refuses with `BuildInProgress`, naming the holder. A lock that frees within ~100 ms is retried: a `Command::spawn` in another thread forks the process, and the forked child holds the lock file's open file description until exec closes it, so a just-released lock can read as held for a few milliseconds — a real build holds it far longer, so the second invocation still allocates a fresh root promptly instead of waiting. A destructive op (`--clean`, `build-wipe`) refuses while the lock is held — except `--clean` under contention, where the build runs in a fresh per-invocation root that is clean by construction: the build announces which root the clean applies to and that the derived root was not cleaned.
 Missing cache is a normal state: an absent pkg file is downloaded, an absent sccache store starts empty (cold first build, warm after). A stale cache is detected by hdrmd5 (pkg) or by the sccache store's own versioning; eviction follows the Eviction policy below and every deletion is recorded in the build record.
 
 ## Eviction
@@ -283,11 +333,11 @@ policy and safeguards as automatic eviction.
 **Single host arch.** `arch` equals the host arch (`uname -m`); any other value returns `UnsupportedArch` naming the server route: `geectl build rebuild-package`, `wait-for-results`, `build-log`, `build-status`, `results`, `download-binary`, `list-binaries`, `build-history`. The submit proceeds without the build result — the result is visible on the submission and checked at the accepting step. Foreign arches route to the server. On an arm64 host, x86_64-only packages build on the server.
 **Repo is explicit.** Repo names differ per devel project; the caller resolves one first (the `repos` read) and passes it. Default recommendation in docs: `--alternative-project` Factory, `standard` (`Factory:ARM` on aarch64). The operation itself takes whatever repo it is given.
 **Multibuild: every flavor, explicitly.** If the source dir carries a `_multibuild` file and `--flavor` is absent, the op refuses with `MultibuildFlavorRequired` naming the flavors: a flavorless build reports a fake "Architecture is not included" error. One invocation builds one flavor; the caller loops over flavors.
-**Debug flags.** `--alternative-project` fetches the buildinfo, the buildconfig, and the deps from another project; the root stays keyed by the package's own project. `--root` builds in a given directory instead of the derived cache-dir root; the sccache store lives inside the root, so two roots hold separate tars. `--no-init` starts the build immediately in the existing root and refuses on a fresh one; it conflicts with `--clean`. `--keep-rpms <dir>` saves the built RPMs there on a green build. `--prefer-packages <dir>` uses a dep file from the dir instead of downloading it, hdrmd5-verified, failing closed on a mismatch; an explicit prefer file wins over the pkg cache too, so a rebuilt RPM is picked up on the next run. `--no-init` is incompatible with `--prefer-packages` (nothing is installed); with `--alternative-project` it changes the trust check only, leaving the installed dep set and buildconfig untouched. A `--root` build uses its own directory, outside the cache dir. `--clean` on a custom root refuses unless the root carries the geectl marker or is empty.
-**Verdict contract.** Success is exit code 0 **and** the log's `<host> finished "build <spec>"` line **and** the RPMs present — a build result is stated only after it has been read. The result is typed JSON: `verdict` (green/failed), `exit_code`, `log_path`, `rpms` (paths), `kept_rpms` (paths copied to the keep dir), `rpmlint` (errors/warnings/badness, read from the end of the log — badness over the project threshold is reported, because the server build aborts on it), `checks` (%check/ctest pass counts when parseable), `image_digest`, `engine_version`, `root_path`, `root_reused` (bool), `clean_forced` (bool, true when the rerun-after-failure rule forced the wipe), `sccache` (whether sccache was resolved and the engine used it), cache stats (pkg cache hits/misses/preferred, sccache hits). Stdout carries only this payload (R11); the full log stays on disk at `log_path` — `build-log` re-reads it.
+**Debug flags.** `--alternative-project` fetches the buildinfo, the buildconfig, and the deps from another project; the root stays keyed by the package's own project. `--root` builds in a given directory instead of the derived cache-dir root. `--keep-rpms <dir>` saves the built RPMs there on a green build. `--prefer-packages <dir>` uses a dep file from the dir instead of downloading it, hdrmd5-verified, failing closed on a mismatch; an explicit prefer file wins over the pkg cache too, so a rebuilt RPM is picked up on the next run. `--define`, `--with`, `--without`, `--checks`/`--no-checks`, and `--jobs` travel in the contract request. A `--root` build uses its own directory, outside the cache dir. `--clean` on a custom root refuses unless the root carries the geectl marker or is empty.
+**Verdict contract.** Success is a buildcrab success verdict with a complete manifest, exit code 0, the manifest reconciled against the delivered artifacts, and the RPMs present — a build result is stated only after it has been read. The result is typed JSON: `verdict` (green/failed), `exit_code`, `log_path`, `rpms` (paths), `kept_rpms` (paths copied to the keep dir), `rpmlint` (errors/warnings/badness, read from the end of the log — badness over the project threshold is reported, because the server build aborts on it), `checks` (%check/ctest pass counts when parseable), `image_digest`, `engine_version`, `root_path`, `root_reused` (bool), `clean_forced` (bool, true when the rerun-after-failure rule forced the wipe), `sccache` (false: no store is resolved yet), cache stats (pkg cache hits/misses/preferred, sccache hits), `engine`, and `buildcrab_verdict`. Stdout carries only this payload (R11); the full log stays on disk at `log_path` — `build-log` re-reads it.
 **Trust: prompt-free (R1).** The op enumerates the `<bdep project="…">` set from the buildinfo and refuses with `UntrustedProject`, naming the foreign `home:` projects, unless the set contains only non-`home:` projects and the caller's own `home:`. The build project itself is excluded from the set (`check_trusted_projects(... if not i == prj)`, exact match only): a dep resolving from the project being built is the build's own output. `--trust-all-projects` overrides the refusal for the dep set the buildinfo enumerates; the accepted foreign projects are recorded in the build record.
 **`--release N`** is supported (passes through to the engine; sets `BUILD_RELEASE` → `SOURCE_DATE_EPOCH`, which removes the local-only `python-bytecode-inconsistent-mtime` artifact for new packages).
-**`--clean` is explicit, default off — and forced on a rerun after a failure.** The first build in a session may reuse the root; after a failure the next build in the same root wipes it first, whether or not the caller passes `--clean`: a failed root is dirty and reusing it masks the fix. The result reports `clean_forced` alongside `root_reused`, so the caller can see the wipe was forced. `--no-init` is exempt: it builds in the existing root by definition, and a wipe would delete the rpmlist/buildconfig it needs.
+**`--clean` is explicit, default off — and forced on a rerun after a failure.** The first build in a session may reuse the root; after a failure the next build in the same root wipes it first, whether or not the caller passes `--clean`: a failed root is dirty and reusing it masks the fix. The result reports `clean_forced` alongside `root_reused`, so the caller can see the wipe was forced.
 **Timeout and abort.** The library op is synchronous with a configurable timeout (default 3600 s), one budget for the whole op: the image pull and the engine share it — the engine gets what is left after the pull — so a `--timeout-secs 3600` build runs at most ~3600 s for pull+engine. The capped probes sit outside it, at most a minute each — and the probe count varies: a build runs the image-digest, image-size and image-listing probes, plus up to two size probes per stored image digest (the listing is taken once for the evict pre-check and again for the apply re-read) and one delete per evicted image during eviction, so the time outside the budget grows with the stored images, outside the timeout's bound. The container start and stop are one-shot probes too, outside the budget; the install, version, and engine execs run inside it, in the container. On timeout or abort it kills the build container by name (`podman kill`), which ends the exec'd engine with it, and returns `BuildTimeout` with the log path; the partial log is preserved. The drain of the engine's output is bounded too: whatever descendants do, the captured output is best-effort past a short join timeout.
 **DryRun:** prints the plan (image digest or `latest`, root path, repo/arch/flavor, the engine invocation as data) and touches nothing — same convention as the rest of the library, guard before the credentials check.
 
@@ -320,8 +370,8 @@ with the remediation in the message; exit codes per kind, one exit path.
 
 ## Test story
 
-**PR-level (gating):** fixtures, with a stub podman instead of a real build (a script that plays the build container: run, exec, install, version, and the engine exec with a canned log and a `finished` line and fake RPMs). It proves the invocation shape, the verdict parsing, the trust-set computation, the flavor refusal, the timeout kill, and the cache layout (hdrmd5 verify, atomic rename, flock behaviour). The stub is what makes the vertical testable in CI.
-**Live (gating):** one trivial package, native arch, on every pull request, weekly, and on demand — proves the real engine + image + cache end to end.
+**PR-level (gating):** fixtures, with a stub podman instead of a real build (a script that plays the build container: run, exec, the buildcrab info probe, and the engine run with a canned verdict, log, and fake RPMs). It covers the invocation, the verdict parsing, the trust-set computation, the timeout kill, and the cache layout (hdrmd5 verify, atomic rename, flock behaviour). The stub is what makes the vertical testable in CI.
+**Live (gating):** one trivial package, native arch, on every pull request, weekly, and on demand, exercising the real engine, image, and cache end to end.
 
 ## Risks
 

@@ -87,6 +87,7 @@ pub fn git_token_header(cmd: &mut Command, base: &str, header: &str) {
 /// keeps its own temp dir — those never drifted — and the runner
 /// takes any path, so the working-copy tests pass a plain `&Path`
 /// and the live tests pass their live temp dir's path.
+#[allow(dead_code)]
 pub fn geectl_isolated(dir: impl AsRef<Path>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_geectl"));
     let dir = dir.as_ref();
@@ -129,4 +130,34 @@ pub fn geectl_isolated(dir: impl AsRef<Path>) -> Command {
         }
     }
     cmd
+}
+
+/// The pinned buildcrab binary the workflow fetched, from
+/// `GEECTL_BUILDCRAB_BINARY`: buildcrab is the only engine, so a
+/// missing binary fails fast instead of skipping the build. The
+/// distro target comes from `GEECTL_BUILDCRAB_DISTRO` (plus the
+/// optional release), else the project name's own proof.
+#[allow(dead_code)]
+pub fn buildcrab_options(project: &str) -> geectl::buildcrab::BuildcrabOptions {
+    let binary = std::env::var("GEECTL_BUILDCRAB_BINARY").unwrap_or_else(|_| {
+        panic!("GEECTL_BUILDCRAB_BINARY is not set: the workflow must fetch the pinned buildcrab release")
+    });
+    let (distro, release) = match std::env::var("GEECTL_BUILDCRAB_DISTRO") {
+        Ok(distro) if !distro.trim().is_empty() => (
+            distro,
+            std::env::var("GEECTL_BUILDCRAB_DISTRO_RELEASE")
+                .ok()
+                .filter(|release| !release.trim().is_empty()),
+        ),
+        _ => geectl::buildcrab::derive_distro(project).unwrap_or_else(|| {
+            panic!(
+                "GEECTL_BUILDCRAB_DISTRO is not set and project {project} proves no distro target"
+            )
+        }),
+    };
+    geectl::buildcrab::BuildcrabOptions {
+        binary: Some(std::path::PathBuf::from(binary)),
+        distro,
+        distro_release: release,
+    }
 }

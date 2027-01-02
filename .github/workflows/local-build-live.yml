@@ -110,7 +110,7 @@ jobs:
         # A filter matches zero tests if its tests are renamed or
         # removed — cargo test exits 0 with 0 passed either way,
         # so fail the job unless exactly the eight named live
-        # tests are listed: the two chroot tests and three
+        # tests are listed: the two preserved-root tests and three
         # no-file-server service tests this job runs, plus the
         # three file-server service tests on the manual runner.
         # Update the list when a live test is added or removed.
@@ -118,8 +118,8 @@ jobs:
           set -euo pipefail
           cargo test --locked --test local_build_live -- --list > "${RUNNER_TEMP:-/tmp}/live-tests.txt"
           for name in \
-              live_chroot_after_rootless_build \
-              live_chroot_after_failed_build \
+              live_preserved_root_after_rootless_build \
+              live_preserved_root_after_failed_build \
               live_set_version_recompress \
               live_source_validator \
               live_format_spec_file_and_spec_cleaner \
@@ -136,6 +136,35 @@ jobs:
             echo "expected 8 live tests, found $count; update the guard list" >&2
             exit 1
           fi
+      - name: Fetch the pinned buildcrab binary
+        # Buildcrab is the only local-build engine: the test
+        # delivers this binary into the build container and
+        # geectl probes it against its pin. The version is
+        # read from BUILDCRAB_PINNED_VERSION in
+        # src/buildcrab.rs, the one pin source, and the
+        # release signature verifies against the org key
+        # before the checksum is trusted.
+        env:
+          GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/.*BUILDCRAB_PINNED_VERSION: &str = "\([^"]*\)".*/\1/p' src/buildcrab.rs)
+          test -n "$version"
+          asset="buildcrab-v${version}-x86_64-unknown-linux-gnu.tar.gz"
+          base="https://github.com/geckonia/buildcrab/releases/download/v${version}"
+          curl -fsSLO "${base}/${asset}"
+          curl -fsSLO "${base}/${asset}.asc"
+          curl -fsSLO "${base}/${asset}.sha256"
+          test -n "$GPG_PUBLIC_KEY"
+          printf '%s' "$GPG_PUBLIC_KEY" | gpg --batch --import
+          gpg --batch --verify "${asset}.asc" "${asset}"
+          sha256sum -c "${asset}.sha256"
+          mkdir -p "${RUNNER_TEMP:-/tmp}/buildcrab"
+          tar -xzf "${asset}" -C "${RUNNER_TEMP:-/tmp}/buildcrab"
+          binary=$(find "${RUNNER_TEMP:-/tmp}/buildcrab" -name buildcrab -type f | head -n 1)
+          test -n "$binary"
+          chmod +x "$binary"
+          echo "GEECTL_BUILDCRAB_BINARY=$binary" >> "$GITHUB_ENV"
       - name: Write the CI OBS SSH key
         env:
           GEECTL_OBS_SSH_KEY_CONTENT: ${{ secrets.GEECTL_OBS_SSH_KEY }}
@@ -143,7 +172,7 @@ jobs:
           set -euo pipefail
           umask 077
           printf '%s\n' "$GEECTL_OBS_SSH_KEY_CONTENT" > "${RUNNER_TEMP:-/tmp}/geectl-obs-ssh-key"
-      - name: Run the live chroot and service tests
+      - name: Run the live preserved-root and service tests
         env:
           # The tests skip without this marker: a missing marker here
           # would silently pass the job with no build run, so the
@@ -154,12 +183,12 @@ jobs:
           GEECTL_LOCAL_BUILD_LIVE_REQUIRED: "true"
           GEECTL_OBS_USERNAME: ${{ secrets.GEECTL_OBS_USERNAME }}
           GEECTL_OBS_SSH_KEY: ${{ runner.temp }}/geectl-obs-ssh-key
-        # The chroot tests plus the three service tests that need
+        # The preserved-root tests plus the three service tests that need
         # no host file server; the three file-server service
         # tests stay on the manual geectl-gate runner (see header).
         run: >-
           cargo test --locked --test local_build_live --
-          live_chroot
+          live_preserved_root
           live_set_version_recompress
           live_source_validator
           live_format_spec_file_and_spec_cleaner

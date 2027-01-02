@@ -91,11 +91,10 @@
 //!   quick debug, with the shared pkg cache, per-root sccache,
 //!   and the size-capped eviction policy. The server stays the source
 //!   of truth; local is for iterating fast.
-//! - [`buildcrab`]: the buildcrab engine surface — typed engine
-//!   selection for local builds, the pinned engine identity, and
-//!   the JSON request/info/verdict contract. Stock is the default;
-//!   buildcrab is opt-in and fails closed on a missing or skewed
-//!   binary.
+//! - [`buildcrab`]: the buildcrab engine surface — the pinned
+//!   engine identity and the JSON request/info/verdict contract.
+//!   Buildcrab is the default and only local-build engine and
+//!   fails closed on a missing or skewed binary.
 //! - [`version`]: the one RPM version ordering and the typed
 //!   EVR (`[epoch:]version[-release]`) parsed fail-closed over
 //!   it, for consumers comparing EVRs.

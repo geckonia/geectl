@@ -3383,9 +3383,13 @@ _arguments "${_arguments_options[@]}" : \
 '--keep-rpms=[Save the built RPMs into this directory (created when missing) on a green build]:KEEP_RPMS:_files' \
 '-p+[Prefer RPMs from this directory when installing the build root\: a dep whose file is there is used instead of the cached or downloaded copy]:PREFER_PACKAGES:_files' \
 '--prefer-packages=[Prefer RPMs from this directory when installing the build root\: a dep whose file is there is used instead of the cached or downloaded copy]:PREFER_PACKAGES:_files' \
+'*--define=[Caller macro define, \`name value\`, repeatable]:DEFINES:_default' \
+'*--with=[Build-condition feature to enable, repeatable]:WITH_FEATURES:_default' \
+'*--without=[Build-condition feature to disable, repeatable]:WITHOUT_FEATURES:_default' \
+'--jobs=[Parallel job count for the engine; absent leaves the backend default]:JOBS:_default' \
 '--timeout-secs=[Timeout in seconds for the whole run (1 to 604800)]:TIMEOUT_SECS:_default' \
-'--engine=[The build engine\: \`stock\` (the \`build\` package in the container, the default) or \`buildcrab\` (the pinned buildcrab binary delivered into the container)]:ENGINE:(stock buildcrab)' \
-'--buildcrab-binary=[The pinned buildcrab binary to deliver into the container. Defaults to \`build.buildcrab_binary\` in the config; a missing binary refuses, never falls back to the stock engine]:BUILDCRAB_BINARY:_files' \
+'--engine=[The build engine\: \`buildcrab\`, the default and only local-build engine (linked; self-executed on Linux matching-arch hosts, a supplied pinned binary elsewhere). Any other value refuses]:ENGINE:_default' \
+'--buildcrab-binary=[The pinned buildcrab binary to deliver into the container, for hosts that cannot self-execute the linked engine (macOS, cross-arch). Defaults to \`build.buildcrab_binary\` in the config; absent on such a host refuses, with no fallback engine]:BUILDCRAB_BINARY:_files' \
 '--buildcrab-distro=[The distro the buildcrab request names (e.g. \`openSUSE\:Factory\`). Defaults to \`build.buildcrab_distro\` in the config]:BUILDCRAB_DISTRO:_default' \
 '--buildcrab-distro-release=[The distro release the buildcrab request names. Defaults to \`build.buildcrab_distro_release\` in the config]:BUILDCRAB_DISTRO_RELEASE:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -3393,9 +3397,11 @@ _arguments "${_arguments_options[@]}" : \
 '--clean[Wipe the root before building. Forced on a rerun after a failed build in the same root, unless \`--no-init\` is set]' \
 '--trust-all-projects[Allow build dependencies from other users'\'' \`home\:\` projects (their packages run code in the build root). Without this such builds are refused]' \
 '--refresh-image[Force an image pull even when the local image is fresh]' \
-'--no-init[Skip the root initialization\: start the build immediately in the existing root. Needs an initialized root (a previous build wrote the rpmlist and buildconfig there)]' \
-'--preinstall-image[Use the preinstall image when the buildinfo offers one. Off by default\: extracting the image needs root. The engine always runs as container root, so the image is always selectable]' \
-'--privileged[Run the build container privileged. The default is rootless podman, but still container root with \`SYS_ADMIN\` and \`MKNOD\` added, the cache and source directories bind-mounted read-write at their host paths, and the network open; only the build root sits inside the disposable container. See \`docs/local-build-design.md\` for the container shape]' \
+'--no-init[Skip the root initialization. Refuses by name\: the buildcrab request carries no reused-root form yet]' \
+'--preinstall-image[Use the preinstall image when the buildinfo offers one. Refuses by name\: the contract field is not wired to the offered image yet]' \
+'--privileged[Run the build container privileged. Refuses by name\: the build container runs rootless]' \
+'(--no-checks)--checks[Run \`%check\` (the backend default when neither \`--checks\` nor \`--no-checks\` is given)]' \
+'--no-checks[Skip \`%check\`]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations. A leaf'\''s own confirmation flag performs that leaf'\''s mutation without \`--live\` where its help says so (for example \`local-build prune --apply\`)]' \
@@ -8285,7 +8291,7 @@ _geectl__subcmd__help__subcmd__local-build_commands() {
 'periodic-install:Install the daily periodic cleanup for this platform\: write the scheduler entry and enable it. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the install' \
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
-'chroot:Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with \`&&\` into one shell command. A mutation\: dry-run is the default (only the plan is printed); \`--live\` runs the commands in the root. A terminal on stdin is refused instead of blocking on a read that never arrives. A failing repro still exits 0\: the exit code is data, in \`exit\:\` and in \`record.result.exit_code\`' \
+'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode, and geectl does not fall back to another engine to enter the root' \
 'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
     )
     _describe -t commands 'geectl help local-build commands' commands "$@"
@@ -9351,7 +9357,7 @@ _geectl__subcmd__local-build_commands() {
 'periodic-install:Install the daily periodic cleanup for this platform\: write the scheduler entry and enable it. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the install' \
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
-'chroot:Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with \`&&\` into one shell command. A mutation\: dry-run is the default (only the plan is printed); \`--live\` runs the commands in the root. A terminal on stdin is refused instead of blocking on a read that never arrives. A failing repro still exits 0\: the exit code is data, in \`exit\:\` and in \`record.result.exit_code\`' \
+'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode, and geectl does not fall back to another engine to enter the root' \
 'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -9379,7 +9385,7 @@ _geectl__subcmd__local-build__subcmd__help_commands() {
 'periodic-install:Install the daily periodic cleanup for this platform\: write the scheduler entry and enable it. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the install' \
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
-'chroot:Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with \`&&\` into one shell command. A mutation\: dry-run is the default (only the plan is printed); \`--live\` runs the commands in the root. A terminal on stdin is refused instead of blocking on a read that never arrives. A failing repro still exits 0\: the exit code is data, in \`exit\:\` and in \`record.result.exit_code\`' \
+'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode, and geectl does not fall back to another engine to enter the root' \
 'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
 'help:Print this message or the help of the given subcommand(s)' \
     )

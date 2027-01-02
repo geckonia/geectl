@@ -17583,6 +17583,8 @@ fn local_build_dry_run_build_with_absent_instance_alias_fails_closed() {
         "home:alice",
         "--repository",
         "standard",
+        "--buildcrab-distro",
+        "openSUSE:Factory",
     ];
     let out = geectl_isolated(&dir)
         .args(args)
@@ -17652,11 +17654,10 @@ fn local_build_live_invalid_project_fails_fast_without_credentials() {
 }
 
 #[test]
-fn local_build_chroot_dry_run_reads_commands_from_stdin() {
-    // The dry run prints the plan — the resolved root plus the
-    // piped commands — and touches nothing: no server call, no
-    // root, no credentials. The blank line in the piped input is
-    // dropped, not run.
+fn local_build_chroot_refuses_by_name() {
+    // The buildcrab contract has no shell mode: chroot refuses
+    // by name, dry-run included, instead of entering the root
+    // with another engine.
     use std::io::Write;
     let dir = TempDir::new();
     let source = dir.0.join("source");
@@ -17680,24 +17681,16 @@ fn local_build_chroot_dry_run_reads_commands_from_stdin() {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(b"echo hi\n\nrpm -qa\n").unwrap();
+    stdin.write_all(b"echo hi\n").unwrap();
     drop(stdin);
     let out = child.wait_with_output().unwrap();
     assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        !out.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
     );
-    let text = String::from_utf8_lossy(&out.stdout);
-    // The root prints with the platform-native separator, so
-    // normalize before matching a forward-slash path fragment.
-    let slashes = text.replace('\\', "/");
-    assert!(
-        slashes.contains("build-roots/testproject/foo/standard-"),
-        "stdout: {text}"
-    );
-    assert!(text.contains("run: echo hi"), "stdout: {text}");
-    assert!(text.contains("run: rpm -qa"), "stdout: {text}");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("no shell mode"), "stderr: {text}");
 }
 
 #[test]
@@ -22835,6 +22828,8 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
                 "home:alice",
                 "--repo",
                 "standard",
+                "--buildcrab-distro",
+                "openSUSE:Factory",
             ],
             // Auth precedes validation: the dry run resolves
             // its client first, so with no credentials it fails

@@ -114,16 +114,18 @@ pub struct Config {
     /// base URL, from which zypp derives its mirror selection;
     /// a configured value replaces that default wholesale.
     pub build_repo_oss_fallback_url: Option<String>,
-    /// The host buildcrab binary a `--engine buildcrab` local
-    /// build delivers into the container, built from the pinned
-    /// commit (see `buildcrab::BUILDCRAB_PINNED_SHA`). `None`
-    /// leaves the selection without a binary, which refuses
-    /// fail-closed instead of falling back to the stock engine.
+    /// The supplied buildcrab binary a local build delivers
+    /// into the container where self-exec cannot run (macOS,
+    /// cross-arch), built from the pinned commit (see
+    /// `buildcrab::BUILDCRAB_PINNED_SHA`). `None` self-executes
+    /// the linked engine on Linux matching-arch hosts and
+    /// refuses by name elsewhere.
     pub build_buildcrab_binary: Option<String>,
-    /// The canonical distro id a `--engine buildcrab` local build
-    /// names in its request (e.g. `openSUSE:Factory`). The build
-    /// coordinates do not name a distro, so the selection refuses
-    /// without one rather than guessing from the project.
+    /// The canonical distro id a local build
+    /// names in its request (e.g. `openSUSE:Factory`). Without
+    /// one the distro derives from an `openSUSE:Factory` or
+    /// `openSUSE:Leap:<release>` project; a project proving
+    /// neither refuses rather than guessing.
     pub build_buildcrab_distro: Option<String>,
     /// The canonical distro release (e.g. `16.0` for
     /// `openSUSE:Leap`), when the distro carries one separately.
@@ -1400,9 +1402,9 @@ gitea_url = "https://src.opensuse.org"
 # cache_dir = "/srv/geectl-cache"
 # cache_cap_gib = 20
 # repo_oss_fallback_url = "https://cdn.opensuse.org/tumbleweed/repo/oss/"
-# The buildcrab engine is opt-in per build (--engine buildcrab);
-# these name the pinned binary to deliver into the container and
-# the canonical distro target its request carries:
+# Buildcrab is the only local-build engine; these name the
+# pinned binary to deliver into the container and the canonical
+# distro target its request carries:
 # buildcrab_binary = "/usr/local/bin/buildcrab"
 # buildcrab_distro = "openSUSE:Factory"
 # buildcrab_distro_release = "16.0"

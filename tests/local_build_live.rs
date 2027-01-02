@@ -50,6 +50,9 @@
 
 // Integration tests drive the binary and the process environment directly, outside the library env seam.
 #![allow(clippy::disallowed_methods)]
+#[path = "common/mod.rs"]
+mod common;
+use common::buildcrab_options;
 use geectl::auth::{Credentials, EnvObsAuth};
 use geectl::debug::Debug;
 use geectl::error::ErrorKind;
@@ -902,7 +905,7 @@ fn live_precommit_runs_script_in_the_container() {
 /// Leap 16.0 (a fixture name like `geectl-e2e-hello` 404s — the
 /// package does not exist in the project).
 #[test]
-fn live_chroot_after_rootless_build() {
+fn live_preserved_root_after_rootless_build() {
     if !live_enabled() {
         return;
     }
@@ -921,44 +924,29 @@ fn live_chroot_after_rootless_build() {
             arch,
         )
         .live();
+        let mut req = req;
+        req.buildcrab = Some(buildcrab_options("openSUSE:Leap:16.0"));
         let record = vertical.build(&req).expect("the hello spec builds green");
         assert_eq!(record.verdict, "green");
         assert!(
             record.preserved_root_bytes.is_some(),
             "a rootless build preserves its root"
         );
-        let chroot = vertical
+        // The contract has no shell mode: chroot refuses by
+        // name even over a real preserved root.
+        let err = vertical
             .build_chroot(
                 fixture.src(),
                 "openSUSE:Leap:16.0",
                 "standard",
                 arch,
                 &None,
-                &[
-                    "echo CHROOT-OK".to_string(),
-                    "test -d /home/abuild/rpmbuild/BUILD && echo LEFTOVERS-OK".to_string(),
-                    "ls /home/abuild/rpmbuild/RPMS/noarch/ | grep hello-1.0-1.noarch.rpm && echo RPM-OK"
-                        .to_string(),
-                ],
+                &["echo CHROOT-OK".to_string()],
                 600,
                 false,
             )
-            .expect("chroot enters the preserved root");
-        assert!(!chroot.dry_run);
-        let result = chroot.result.expect("a live chroot has a result");
-        assert_eq!(
-            result.exit_code, 0,
-            "chroot stdout: {}\nstderr: {}",
-            result.stdout, result.stderr
-        );
-        assert!(result.stdout.contains("CHROOT-OK"), "{}", result.stdout);
-        assert!(result.stdout.contains("LEFTOVERS-OK"), "{}", result.stdout);
-        assert!(result.stdout.contains("RPM-OK"), "{}", result.stdout);
-        assert!(
-            result.stdout.contains("hello-1.0-1.noarch.rpm"),
-            "{}",
-            result.stdout
-        );
+            .unwrap_err();
+        assert!(err.to_string().contains("no shell mode"), "{err}");
     });
 }
 
@@ -969,7 +957,7 @@ fn live_chroot_after_rootless_build() {
 /// buildinfo also resolves) so its root does not collide with the
 /// green test's Leap 16.0 root.
 #[test]
-fn live_chroot_after_failed_build() {
+fn live_preserved_root_after_failed_build() {
     if !live_enabled() {
         return;
     }
@@ -988,32 +976,22 @@ fn live_chroot_after_failed_build() {
             arch,
         )
         .live();
+        let mut req = req;
+        req.buildcrab = Some(buildcrab_options("openSUSE:Leap:15.6"));
         let err = vertical.build(&req).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::BuildFailed, "{err}");
-        let chroot = vertical
+        let err = vertical
             .build_chroot(
                 fixture.src(),
                 "openSUSE:Leap:15.6",
                 "standard",
                 arch,
                 &None,
-                &[
-                    "echo CHROOT-OK".to_string(),
-                    "test -d /home/abuild/rpmbuild/BUILD && echo LEFTOVERS-OK".to_string(),
-                    "ls /home/abuild/rpmbuild/BUILD".to_string(),
-                ],
+                &["echo CHROOT-OK".to_string()],
                 600,
                 false,
             )
-            .expect("chroot enters the failed build's root");
-        assert!(!chroot.dry_run);
-        let result = chroot.result.expect("a live chroot has a result");
-        assert_eq!(
-            result.exit_code, 0,
-            "chroot stdout: {}\nstderr: {}",
-            result.stdout, result.stderr
-        );
-        assert!(result.stdout.contains("CHROOT-OK"), "{}", result.stdout);
-        assert!(result.stdout.contains("LEFTOVERS-OK"), "{}", result.stdout);
+            .unwrap_err();
+        assert!(err.to_string().contains("no shell mode"), "{err}");
     });
 }

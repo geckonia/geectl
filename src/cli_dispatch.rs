@@ -1233,6 +1233,19 @@ remediation: {}",
 }
 
 pub(crate) fn real_main() -> ExitCode {
+    // The linked buildcrab engine: a delivered copy of this
+    // binary self-executes through its hidden token, and
+    // the engine's helper/shim re-executions route here too.
+    // Bare `info`/`run` stays geectl's own surface.
+    {
+        let mut argv = std::env::args_os();
+        let program = argv.next().unwrap_or_default();
+        let args: Vec<std::ffi::OsString> = argv.collect();
+        if let Some(code) = buildcrab_backends::dispatch::run_embedder_dispatch_os(&program, &args)
+        {
+            return ExitCode::from(u8::try_from(code).unwrap_or(1));
+        }
+    }
     // The osc compatibility shim: argv[0] naming `osc` parses a
     // separate tree and runs the translated geectl steps instead.
     // A non-UTF-8 argv[0] never shims (stem match fails closed).

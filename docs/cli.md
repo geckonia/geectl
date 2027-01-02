@@ -461,7 +461,7 @@ or a not-installed flag). Text output renders each dependency as
 - `geectl local-build periodic-install` — Install the daily periodic cleanup for this platform: write the scheduler entry and enable it.
 - `geectl local-build periodic-uninstall` — Remove the daily periodic cleanup for this platform: disable the scheduler entry, then remove its files.
 - `geectl local-build periodic-status` — Show whether the daily periodic cleanup is installed and enabled on this platform.
-- `geectl local-build chroot --project <PROJECT> --repository <REPOSITORY> <DIRECTORY>` — Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with `&&` into one shell command; key flags: --arch <ARCH>, --flavor <FLAVOR>, --timeout-secs <TIMEOUT_SECS>
+- `geectl local-build chroot --project <PROJECT> --repository <REPOSITORY> <DIRECTORY>` — Refuses by name: the buildcrab contract has no shell mode; key flags: --arch <ARCH>, --flavor <FLAVOR>, --timeout-secs <TIMEOUT_SECS>
 - `geectl local-build log <SPEC> --project <PROJECT>` — Read the log of the last local build: the `<root>/.build.log` the build's coordinates name, or the newest log across the package's build roots when no coordinates are given; key flags: --repository <REPOSITORY>, --arch <ARCH>, --flavor <FLAVOR>, --tail <TAIL>, --full
 
 `local-build build --trust-all-projects` allows build dependencies from
@@ -474,19 +474,27 @@ The accepted foreign `home:` projects are recorded in the build record
 (`trusted_foreign_projects`). A dry run records the flag in the plan
 without evaluating trust.
 
-`local-build build` runs the stock `build` engine by default. The
-hidden `--engine buildcrab` selects the buildcrab engine instead: the
-pinned buildcrab binary (`build.buildcrab_binary` in the config, or
-`--buildcrab-binary`) is delivered into the build container, probed
-against the pin geectl carries, and run with a typed JSON request
-naming the distro target (`build.buildcrab_distro`, or
-`--buildcrab-distro`, plus the optional release). The typed verdict
-rides in the build record (`record.engine`, `record.buildcrab_verdict`).
-Buildcrab claims no target yet, so selecting it surfaces the engine's
-refusal; a missing or skewed binary refuses before the build and never
-falls back to the stock engine. `--no-init`, `--preinstall-image`,
-`--privileged`, and a multibuild flavor refuse with the buildcrab
-engine.
+`local-build build` runs buildcrab, the only local-build engine,
+linked into geectl: on Linux matching-arch hosts geectl delivers
+its own executable into the build container and self-executes
+the engine; elsewhere a supplied pinned binary
+(`build.buildcrab_binary` in the config, or `--buildcrab-binary`)
+is delivered and probed against the pin geectl carries. Either
+copy runs with a typed JSON
+request naming the distro target (`build.buildcrab_distro`, or
+`--buildcrab-distro`, plus the optional release; an
+`openSUSE:Factory` or `openSUSE:Leap:<release>` project derives
+it). The request carries the converted buildconfig settings, the
+converted `.changes` changelog and `SOURCE_DATE_EPOCH`, the
+multibuild flavor as variant, and any `--define`, `--with`,
+`--without`, `--checks`/`--no-checks`, and `--jobs`. The typed
+verdict rides in the build record (`record.engine`,
+`record.buildcrab_verdict`). Buildcrab claims Factory and Leap
+16.0; an unclaimed target surfaces the engine's refusal, and a
+missing or skewed binary refuses before the build with no
+fallback. `--engine` accepts only `buildcrab`. `--no-init`,
+`--preinstall-image`, and `--privileged` refuse by name, as does
+`local-build chroot`: the contract has no shell mode.
 
 ## `maintenance` — maintained instances, branching, incident creation + submission
 
