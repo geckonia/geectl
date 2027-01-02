@@ -7168,57 +7168,37 @@ impl<'a> GiteaClient<'a> {
         })
     }
 
-    /// Give the agent a place to work on a git-backed package (or
-    /// project): Gitea fork + OBS `cmd=fork` wired to the fork's
-    /// scmsync URL, in one call. The user-facing verb `branch` —
-    /// on OBS-native the same verb is `branch_package`; on
-    /// git-backed it is this composite. No local clone is made.
+    /// Give the agent a place to work on a git-backed package (or project):
+    /// Gitea fork plus OBS `cmd=fork` wired to the fork's scmsync URL, in one
+    /// call — the git-backed arm of the `branch` verb (`branch_package` is the
+    /// OBS-native arm). No local clone.
     ///
-    /// Steps: read the OBS package (or project, for package
-    /// `"_project"`) meta and refuse with `InvalidInput` when it
-    /// carries no `<scmsync>` — a package with none falls back to
-    /// its `_scmsync.obsinfo` (`url` + `revision`), since Factory
-    /// packages carry no `<scmsync>` in meta; resolve the devel
-    /// project unless
-    /// `no_devel_project` — fork from the devel source, never
-    /// silently from the named project when a devel exists; parse
-    /// the scmsync URL and resolve the branch (the explicit
-    /// `fork_branch`, else the source branch — unless it pins a
-    /// commit, in which case the tracking branch when one is
-    /// named, else the source repo's default branch, matching
-    /// forward resolution — else the source repo's default branch
-    /// via `repo_get`); Gitea fork (reuse
-    /// when it already exists); ensure the target project exists —
-    /// the explicit target, or the server default
-    /// `home:<user>:branches:<source project>` when the acting
-    /// OBS username is known — generating a missing one with
-    /// `create_project` and reporting the creation on the debug
-    /// channel (a Bearer token carries no username, so the default
-    /// cannot be named client-side and the server's branch path
-    /// generates it); OBS fork with the full scmsync URL
-    /// `{base}/{fork-owner}/{fork-repo}#{branch}`; then copy all of
-    /// the source project's repositories into the fork's target
-    /// project (the server-resolved name), skipping any the target
-    /// already carries — the server adds no repositories on
-    /// `cmd=fork`; then wait for the first build of the forked
-    /// package in the test project and report it — a package branch
-    /// with repositories only: a project fork has no single first
-    /// build, a source with no repositories builds nothing, and a
-    /// deadline of zero skips the wait; the branch stands when the
-    /// deadline passes with the build still running. The fork's
-    /// scmsync URL is built from the
-    /// configured Gitea base, and a source repo on another host
-    /// fails with `ConfigError` naming the configured host (one
-    /// instance per client).
+    /// Steps: read the OBS package (or project, for `"_project"`) meta,
+    /// refusing `InvalidInput` with no `<scmsync>` — a package falls back to
+    /// `_scmsync.obsinfo` (`url` + `revision`), since Factory metas carry none.
+    /// Resolve the devel project unless `no_devel_project`: fork from the devel
+    /// source, never silently the named project. Resolve the branch: explicit
+    /// `fork_branch`, else the source branch — a commit-pinning source branch
+    /// falls to its tracking branch, else the repo default, matching forward
+    /// resolution. Fork on Gitea (reuse if existing). Ensure the target project
+    /// (explicit, or default `home:<user>:branches:<source project>`; a Bearer
+    /// token names no username, so the server generates it), creating a missing
+    /// one and reporting it on the debug channel. OBS-fork with
+    /// `{base}/{fork-owner}/{fork-repo}#{branch}`. Copy the source project's
+    /// repositories into the target, skipping ones already carried (the server
+    /// adds none on `cmd=fork`). Wait for the forked package's first build and
+    /// report it: package branches with repositories only, zero deadline skips,
+    /// and the branch stands if the deadline passes mid-build. The scmsync URL
+    /// builds from the configured Gitea base; a source repo on another host
+    /// fails `ConfigError` naming the configured host.
     ///
-    /// In dry-run the fork is recorded in the plan and nothing is
-    /// created — the guard refuses up front, before the plan (see
-    /// [`refuse_maintained_product_target`]) — and the result is
-    /// `None`. The plan names what is known without a read; the
-    /// rest is the server default.
+    /// Dry-run records the plan, creates nothing, returns `None`; the guard
+    /// refuses before the plan ([`refuse_maintained_product_target`]). The plan
+    /// names what is known without a read.
+    ///
     /// The fork clone URL is server data: require it to name the verified fork,
-    /// since the scmsync URL is built from it; when built verbatim, also reject
-    /// `?`/`#` and pin the URL to this client's Gitea host.
+    /// since the scmsync URL builds from it; built verbatim, also reject
+    /// `?`/`#` and pin it to this client's Gitea host.
     fn validate_fork_clone_url(
         &self,
         fork: &GiteaRepository,
@@ -7703,46 +7683,30 @@ impl<'a> GiteaClient<'a> {
         }))
     }
 
-    /// Set up a git-backed maintenance branch for a Leap release:
-    /// fork the pool repo and create the OBS maintenance branch
-    /// package tracking the fork via scmsync, in one call. The
-    /// Gitea arm of `maintenance maintenance-branch` — the OBS arm
-    /// branches a maintained package server-side, which OBS refuses
-    /// for a scmsync-managed package; this arm forks the git side
-    /// instead. No local clone is made, and no maintenance incident
-    /// is filed: the branch is the setup the maintenance flow then
-    /// works from.
+    /// Set up a git-backed maintenance branch for a Leap release: fork the pool
+    /// repo and create the OBS maintenance branch package tracking the fork via
+    /// scmsync, in one call — the Gitea arm of `maintenance maintenance-branch`
+    /// (the OBS arm branches server-side, which OBS refuses for scmsync-managed
+    /// packages). No local clone, no maintenance incident: the branch is the
+    /// setup the flow then works from.
     ///
-    /// Steps: resolve the package + release to the pool repo and
-    /// its maintained branch (`pool_resolve` — the branch list is
-    /// the source of truth, so a release with no branch on this
-    /// repo is a `NotFound` naming the branches it does carry);
-    /// Gitea fork of the pool repo (reused when it already exists);
-    /// ensure the maintenance branch project exists — the explicit
-    /// target, or the default
-    /// `home:<user>:branches:OBS_Maintained:<package>` when the
-    /// acting OBS username is known (a Bearer <redacted> carries no
-    /// username, so the default cannot be named client-side and the
-    /// call fails naming `--target-project`); create the package
-    /// in that project wired to the fork's scmsync URL
-    /// `{base}/{fork-owner}/{fork-repo}#{branch}` — or the
-    /// `--scmsync-base` base when one is set, so the backend
-    /// fetches the fork by the name it reaches. An existing
-    /// package in the branch project is refused, never overwritten:
-    /// re-running the setup must not destroy the branch's work.
-    /// The branch project carries no branch marker: it is a
-    /// maintenance branch project, not a `branch create` test
-    /// project, so `cleanup-forks` must not treat it as one. No
-    /// repositories are copied and no first build is waited for:
-    /// the branch project is the maintenance setup, not a test
-    /// project — the build runs when the maintenance flow files
-    /// from it.
+    /// Steps: resolve package + release to the pool repo and its maintained
+    /// branch (`pool_resolve`; the branch list is the source of truth, so a
+    /// release with no branch here is `NotFound` naming the branches carried).
+    /// Fork the pool repo (reuse if existing). Ensure the branch project
+    /// (explicit target, or default
+    /// `home:<user>:branches:OBS_Maintained:<package>`; a Bearer token names no
+    /// username, so that call fails naming `--target-project`). Create the
+    /// package wired to `{base}/{fork-owner}/{fork-repo}#{branch}`, or the
+    /// `--scmsync-base` base when set, so the backend fetches the fork by the
+    /// name it reaches. An existing package there is refused, never
+    /// overwritten: re-running must not destroy the branch's work. The project
+    /// carries no branch marker, so `cleanup-forks` must not treat it as a test
+    /// project. No repositories copied, no first build waited for: the build
+    /// runs when the maintenance flow files from it.
     ///
-    /// In dry-run the setup is recorded in the plan and nothing is
-    /// created — the guard refuses up front, before the plan (see
-    /// [`refuse_maintained_product_target`]) — and the result is
-    /// `None`. The plan names what is known without a read; the
-    /// rest is the server default.
+    /// Dry-run records the plan, creates nothing, returns `None`; the guard
+    /// refuses before the plan ([`refuse_maintained_product_target`]).
     pub fn maintenance_branch(
         &self,
         obs: &ObsClient,
@@ -8046,53 +8010,31 @@ impl<'a> GiteaClient<'a> {
         }
     }
 
-    /// Ensure the branch target project `target` exists, generating
-    /// it with [`ObsClient::create_project`] when it does not:
-    /// branching a git-backed package to a test project that does
-    /// not exist yet generates the project as part of the branch
-    /// operation, through the existing project-creation path the
-    /// branch flows use — no git-special leaf, and the git/OBS
-    /// distinction stays hidden from the user. The creation is
-    /// reported on the debug channel. An existing project is left
-    /// alone; any other read error fails loudly, never silently.
+    /// Ensure branch target project `target` exists, generating it with
+    /// [`ObsClient::create_project`] when it does not, through the existing
+    /// creation path — no git-special leaf, the git/OBS distinction stays
+    /// hidden. Creation is reported on the debug channel; an existing project
+    /// is left alone; any other read error fails loudly.
     ///
-    /// The public existence read 404s for a project that exists but
-    /// is hidden (access-disabled), so a 404 there is re-checked
-    /// with an authenticated read before anything is created: only
-    /// a 404 on both reads means the project is missing, and the
-    /// hidden project is reused untouched instead of being wiped by
-    /// a bare-meta PUT.
+    /// The public existence read 404s a hidden (access-disabled) project, so a
+    /// 404 is re-checked authenticated before creating: only 404 on both means
+    /// missing, and a hidden project is reused untouched instead of wiped by a
+    /// bare-meta PUT. Two concurrent branches to the same missing target race
+    /// (both 404, second PUT overwrites title/description and can wipe
+    /// repositories); accepted, no conditional-create exists.
     ///
-    /// Two concurrent branches to the same missing target race:
-    /// both read 404 before either PUTs, so the second PUT
-    /// overwrites the first's title/description and can wipe
-    /// repositories the concurrent creation added. The race is
-    /// accepted, not guarded — no conditional-create mechanism
-    /// exists.
-    ///
-    /// Returns whether the project was created by this call: the
-    /// caller deletes it again when the fork that follows fails,
-    /// so a failed branch leaves no orphaned empty project behind.
-    ///
-    /// A just-created project is not usable at once: the server's
-    /// API answers the creation before its backend has registered
-    /// the project, so the fork POST that follows would hit the
-    /// window and fail on a parent that is about to exist — and a
-    /// POST is unretryable. The creation is therefore followed by
-    /// a bounded poll of the public project-meta read until the
-    /// project is visible, the same registration race
+    /// Returns whether this call created it: the caller deletes it again if the
+    /// following fork fails, leaving no orphan. A just-created project is not
+    /// usable at once — the API answers before the backend registers it, and
+    /// the fork POST is unretryable — so creation is followed by a bounded poll
+    /// of the public meta read until visible, the registration race
     /// [`ObsClient::create_package`] handles with
-    /// `put_with_registration_retry`, before the caller forks into
-    /// it. In dry-run nothing is created, so there is nothing to
-    /// wait for. The budget bounds the registration wait; a wait
-    /// that times out deletes the just-created project again,
-    /// through the shared orphan cleanup, instead of orphaning it.
-    /// The budget is a parameter so tests can pass a zero budget
-    /// for the never-registers case instead of waiting out the
-    /// 30 s the branch passes. `kind` names the project being
-    /// ensured (`test project`, `maintenance branch project`) for
-    /// the creation report and the orphan-delete error, so each
-    /// caller names its own project.
+    /// `put_with_registration_retry`. Dry-run creates nothing and waits for
+    /// nothing. A timed-out wait deletes the project via the shared orphan
+    /// cleanup. The budget is a parameter so tests pass zero instead of waiting
+    /// the branch's 30 s. `kind` names the project (`test project`,
+    /// `maintenance branch project`) for the creation report and orphan-delete
+    /// error.
     #[allow(clippy::too_many_arguments)]
     fn ensure_branch_target_project(
         &self,
@@ -8356,64 +8298,33 @@ impl<'a> GiteaClient<'a> {
         Ok(resolves)
     }
 
-    /// Copy the source project's repositories into the branch's
-    /// test project: the OBS server adds no repositories on
-    /// `cmd=fork`, so the composite copies them itself — all of
-    /// them, from the source project the branch forked from (the
-    /// PR's target-branch codestream): name, architectures,
-    /// rebuild sources, rebuild/block/linkedbuild flags,
-    /// downloads, release targets, host system. The copy is
-    /// buildable, not verbatim: a repository with no rebuild
-    /// source gains a path to the same-named repository of the
-    /// source project — a path-less copy builds against nothing
-    /// in the test project (it carries only the forked package),
-    /// so it never builds, and `add_repository` refuses a
-    /// path-less repository outright. That repair also covers a
-    /// download-only repository, which has no `<path>` either.
-    /// A path that does not resolve — its project is missing or
-    /// invisible to this caller, or carries no repository of
-    /// that name — is dropped from the copy, and a repository
-    /// left with no resolving rebuild source is dropped too: a
-    /// repository that cannot build is not copied, and a reused
-    /// target that still carries it has it removed. A repository
-    /// already in the target is skipped when it matches the
-    /// copy's end state, not an error — a reused target project
-    /// (or a retried branch) already carries it, and the copy's
-    /// end state is the same. A repository already there but
-    /// differing from that end state (an older arch set, paths,
-    /// or block mode) is replaced — remove, then add. A source
-    /// project with no repositories copies nothing and does not
-    /// fail. Any other failure fails the branch loudly: a test
-    /// project without its repositories never builds, so a
-    /// silent skip would leave a branch that looks done and
-    /// builds nothing. Each copied, replaced, repaired,
-    /// dropped, or skipped dead repository is reported on the
-    /// debug channel, and each repository actually removed
-    /// from the target — a dead one, or a differing one being
-    /// replaced — is also reported as a user-visible notice,
-    /// not only on the debug channel.
+    /// Copy the source project's repositories into the branch's test project:
+    /// the server adds none on `cmd=fork`, so the composite copies all of them
+    /// from the project forked from (name, architectures, rebuild sources,
+    /// rebuild/block/linkedbuild flags, downloads, release targets, host
+    /// system). The copy is buildable, not verbatim: a repository with no
+    /// rebuild source gains a path to the same-named source-project repository
+    /// — path-less builds against nothing and `add_repository` refuses it
+    /// outright; this also repairs download-only repositories. An unresolving
+    /// path (missing/invisible project, no such repository) is dropped, and a
+    /// repository left with no resolving rebuild source is dropped too, removed
+    /// from a reused target that still carries it. One already in the target
+    /// matching the copy's end state is skipped; a differing one is replaced
+    /// (remove, then add). No source repositories copies nothing, no failure.
+    /// Any other failure fails the branch loudly: a silent skip leaves a branch
+    /// that looks done and builds nothing.
+    /// Copied/replaced/repaired/dropped/skipped-dead repositories report on the
+    /// debug channel; actual removals also as a user-visible notice.
     ///
-    /// The copy decides first, then mutates: every
-    /// repository's end state is computed before any target
-    /// mutation, so a path resolution never observes the
-    /// temporary removal a replacement performs — a later
-    /// repository whose rebuild source points at a repository
-    /// being replaced still resolves against the target as it
-    /// stands before the copy. The target list the apply step
-    /// compares against is read lazily, once, only when a skip
-    /// is actually in question.
+    /// Decide first, then mutate: every end state is computed before any target
+    /// mutation, so path resolution never observes a replacement's temporary
+    /// removal. The target list is read lazily, once, only when a skip is in
+    /// question. Reconciliation is source-driven: a target-only repository is
+    /// left alone and still builds after the branch.
     ///
-    /// Reconciliation is source-driven only: a repository the
-    /// target carries but the source does not is left alone —
-    /// the copy never removes a target-only repository, so one
-    /// still builds in the test project after the branch.
-    ///
-    /// Returns the repositories the test project now carries for
-    /// the branch: the copied repositories, whether this call
-    /// copied them or they were already there. An empty return
-    /// means the source project carries no repositories, or none
-    /// of them can build, so the branch has no first build to
-    /// wait for.
+    /// Returns the repositories the test project now carries for the branch,
+    /// copied now or already there; empty means the source has none, or none
+    /// can build, so there is no first build to wait for.
     fn copy_branch_repositories(
         &self,
         obs: &ObsClient,
@@ -9477,79 +9388,46 @@ mod tests {
     use crate::obs::test_support::basic_credentials;
     use crate::obs::{BuildResult, PackageBuildStatus};
 
-    /// Fixture layout: the real openSUSE Gitea instance and the
-    /// real OBS metas that point at it.
-    ///
-    /// Fetched from https://src.opensuse.org
-    /// (code.opensuse.org) and from the OBS API via osc — the
-    /// instance `DEFAULT_GITEA_URL` points at — and mirrored here
-    /// instead of invented repo/branch names. `FakeHttp` cans the
-    /// responses, so no network happens; the addresses are the
-    /// real ones.
-    /// - Source repos live in the `pool` org, named after the
-    ///   package: `pool/systemd` (default branch `factory`;
-    ///   branches `factory`, `slfo-main`, `slfo-1.0`, `slfo-1.1`,
-    ///   `slfo-1.2`, `slfo-1.3`) and `pool/libstrophe` (default
-    ///   `factory`). Clone
+    /// Fixture layout: the real openSUSE Gitea instance and OBS metas,
+    /// mirrored from https://src.opensuse.org and the OBS API instead of
+    /// invented names. `FakeHttp` cans responses; addresses are real.
+    /// - Source repos live in `pool`, named after the package: `pool/systemd`
+    ///   (default `factory`; branches `factory`, `slfo-main`,
+    ///   `slfo-1.0`–`slfo-1.3`), `pool/libstrophe` (default `factory`). Clone
     ///   `https://src.opensuse.org/pool/<repo>.git`, SSH
     ///   `gitea@src.opensuse.org:pool/<repo>.git`.
-    /// - Forks keep the source name under the forker: user fork
-    ///   `fbui/systemd` (parent `pool/systemd`, default
-    ///   `factory`), `lbsobolewski/systemd` (parent
-    ///   `pool/systemd`, default `slfo-main`), org fork
-    ///   `rpm/systemd` (parent `pool/systemd`, default
-    ///   `factory`).
-    /// - `xmpp/libstrophe` (parent `pool/libstrophe`, default
-    ///   `main`) is the repo `network:messaging:xmpp/libstrophe`
-    ///   syncs from (its `<scmsync>` pins a commit SHA).
-    /// - The `pool` org is a mirror, not a sync source:
-    ///   `pool/systemd` is fed by the OBS-to-Git bridge (commits
-    ///   authored by "Git OBS Bridge", `OBS-URL:` in the
-    ///   message); neither `openSUSE:Factory/systemd` nor
-    ///   `Base:System/systemd` carries `<scmsync>`, and the
-    ///   devel source's `_scmsync.obsinfo` answers 404, so
-    ///   `branch` on systemd correctly refuses. The `leap-16.0`
-    ///   branch
-    ///   does not exist on `pool/systemd` — it lives on
-    ///   `openSUSE/Leap` (branches `leap-16.0`, `leap-16.1`,
-    ///   `leap-16.2`, default `leap-16.1`).
-    /// - Per-package `<scmsync>` (the shape `branch` reads):
-    ///   `games/descent3` carries `jengelh/descent3#master`
-    ///   (repo default `master`, the only branch; no `<devel>`),
-    ///   and `science/gsl` carries `adamm/gsl.git#factory`
-    ///   (`adamm/gsl` branches `factory`, `slfo-1.2`,
-    ///   `slfo-main`, default `factory`, itself a fork of
-    ///   `pool/gsl`).
-    /// - A real devel pair: `openSUSE:Factory/gsl` has no
-    ///   `<scmsync>` of its own, only `<devel project="science"
-    ///   package="gsl"/>` — the fork resolves to `science/gsl`.
-    /// - Project-level `<scmsync>`: `network:messaging:xmpp`
-    ///   carries `xmpp/_ObsPrj.git#master` (`xmpp/_ObsPrj`
-    ///   default `master`), and `openSUSE:Leap:16.0` carries
-    ///   `openSUSE/Leap#leap-16.0`. Packages in those projects
-    ///   carry their own `<scmsync>` too (e.g. `xmpp/dino`
-    ///   names `trackingbranch=main` with a SHA fragment;
-    ///   `Leap:16.0/CoreFreq` names `trackingbranch=Leap-16.0`
-    ///   with a SHA fragment; `Leap:16.0/000release-packages`
-    ///   syncs via `?subdir=`).
-    /// - `openSUSE:Factory/libstrophe` carries neither
-    ///   `<scmsync>` nor `<devel>` — its git management lives
-    ///   only in `_scmsync.obsinfo` (`url` plus a `revision`
-    ///   that is a commit SHA), which `branch` reads as the
-    ///   fallback, so `branch` on it forks from the repo's
-    ///   default branch — the SHA fragment names no branch
-    ///   to fork.
+    /// - Forks keep the source name: `fbui/systemd` (default `factory`),
+    ///   `lbsobolewski/systemd` (default `slfo-main`), org fork `rpm/systemd`
+    ///   (default `factory`), all parent `pool/systemd`.
+    /// - `xmpp/libstrophe` (parent `pool/libstrophe`, default `main`) is what
+    ///   `network:messaging:xmpp/libstrophe` syncs from; its `<scmsync>` pins a
+    ///   commit SHA.
+    /// - `pool` is a mirror, not a sync source: `pool/systemd` is fed by the
+    ///   OBS-to-Git bridge, neither Factory nor `Base:System` systemd carries
+    ///   `<scmsync>`, and the devel `_scmsync.obsinfo` 404s, so `branch` on
+    ///   systemd correctly refuses. `leap-16.0` lives on `openSUSE/Leap`
+    ///   (branches `leap-16.0`–`leap-16.2`, default `leap-16.1`), not
+    ///   `pool/systemd`.
+    /// - Per-package `<scmsync>`: `games/descent3` carries
+    ///   `jengelh/descent3#master` (only branch, no `<devel>`); `science/gsl`
+    ///   carries `adamm/gsl.git#factory` (branches `factory`, `slfo-1.2`,
+    ///   `slfo-main`; itself a fork of `pool/gsl`). `openSUSE:Factory/gsl` has
+    ///   only `<devel project="science" package="gsl"/>`, so the fork resolves
+    ///   to `science/gsl`.
+    /// - Project-level `<scmsync>`: `network:messaging:xmpp` carries
+    ///   `xmpp/_ObsPrj.git#master`, `openSUSE:Leap:16.0` carries
+    ///   `openSUSE/Leap#leap-16.0`; their packages carry their own too
+    ///   (`xmpp/dino` trackingbranch + SHA, `Leap:16.0/CoreFreq` likewise,
+    ///   `Leap:16.0/000release-packages` via `?subdir=`).
+    /// - `openSUSE:Factory/libstrophe` has neither `<scmsync>` nor `<devel>`,
+    ///   only `_scmsync.obsinfo` with a SHA revision: `branch` forks from the
+    ///   repo default branch.
     ///
-    /// Constructed cases (no live equivalent found): the renamed
-    /// fork `systemd-slfo` (no renamed fork exists on the
-    /// instance); the no-devel test, which combines
-    /// `Factory/gsl`'s real `<devel>` with `science/gsl`'s real
-    /// scmsync value in one synthetic meta — no real package
-    /// carries both `<devel>` and `<scmsync>` (0 of the 9,046
-    /// packages with `<scmsync>`); and the project-alternative
-    /// hint, whose project scmsync is synthetic — every package
-    /// checked in a scmsync-managed project (`xmpp`, `Leap:16.0`)
-    /// carries its own `<scmsync>`.
+    /// Constructed cases (no live equivalent): renamed fork `systemd-slfo`; the
+    /// no-devel test combining Factory/gsl's `<devel>` with science/gsl's
+    /// scmsync (no real package carries both, 0 of 9,046 with `<scmsync>`); the
+    /// project-alternative hint (every checked package in a scmsync project
+    /// carries its own).
     const BASE: &str = "https://src.opensuse.org";
 
     fn bearer() -> Credentials {
