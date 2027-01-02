@@ -71,20 +71,23 @@ dropping them silently would build the wrong thing.
 Buildcrab is the default and only engine. `--engine` accepts only
 `buildcrab`; any other value, `stock` included, refuses by name.
 The engine is linked as a normal crate dependency
-(`buildcrab-backends`, rpm feature only). On a Linux host of
+(`buildcrab-backends`, rpm and deb features). On a Linux host of
 the target arch, geectl delivers its own executable into the
 build container at `/usr/local/bin/buildcrab` and self-executes
 the linked engine through its hidden token, probed with `info`
 against the linked version. A host that cannot self-execute
-(macOS, cross-arch) delivers a caller-supplied pinned binary
-instead (`--buildcrab-binary` or config `build.buildcrab_binary`,
-the archive path), probed against the pin `src/buildcrab.rs`
-carries (`BUILDCRAB_PINNED_SHA`, its version, and the
-contract version). A missing supplied binary,
-an unrunnable copy, or a version skew refuses before the
-build. Binary acquisition for
-the archive path is the caller's: geectl does not download
-the engine.
+(macOS, cross-arch) delivers the pinned release binary
+instead: geectl acquires the pinned release tarball for the
+target arch into the build cache, verifies the tarball and
+extracted binary checksums against the pin `src/buildcrab.rs`
+carries (`BUILDCRAB_PINNED_SHA`, its version, the contract
+version, and the asset checksums), and reuses the cached
+copy only while its checksum still matches. A supplied copy
+(`--buildcrab-binary` or config `build.buildcrab_binary`)
+wins over acquisition. A checksum mismatch, an unrunnable
+copy, or a version skew refuses before the build; an arch
+with no pinned release asset refuses naming the
+supplied-binary path.
 
 The distro target resolves flag over config over the project
 name's own proof: `openSUSE:Factory` is the Factory distro with no

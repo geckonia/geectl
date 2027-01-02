@@ -64,7 +64,7 @@ use std::path::{Path, PathBuf};
 pub struct EngineFlags {
     /// The build engine: `buildcrab`, the default and only
     /// local-build engine (linked; self-executed on Linux
-    /// matching-arch hosts, a supplied pinned binary
+    /// matching-arch hosts, the pinned release binary
     /// elsewhere). Any other value refuses.
     #[arg(long, default_value = "buildcrab")]
     engine: String,
@@ -72,7 +72,8 @@ pub struct EngineFlags {
     /// container, for hosts that cannot self-execute the
     /// linked engine (macOS, cross-arch). Defaults to
     /// `build.buildcrab_binary` in the config; absent on
-    /// such a host refuses.
+    /// such a host, the pinned release binary is acquired
+    /// into the build cache, checksum-verified.
     #[arg(long)]
     buildcrab_binary: Option<PathBuf>,
     /// The distro the buildcrab request names (e.g.

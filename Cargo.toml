@@ -94,6 +94,9 @@ clap_mangen = { version = "0.3", optional = true }
 cookie_store = { version = "0.22", default-features = false, features = ["preserve_order", "serde_json"] }
 encoding_rs = "0.8"
 flate2 = "1"
+# Extracting the acquired pinned buildcrab binary from its
+# release tarball (see `ensure_acquired_binary`).
+tar = "0.4"
 fs2 = "0.4"
 gix-url = "0.41.0"
 # Renders `_service` comments as plain text: the stored file's

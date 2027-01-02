@@ -91,8 +91,9 @@ use crate::buildcrab::{
     BUILDCRAB_REQUIRED_CAPABILITIES, BuildEngine, BuildcrabDependency, BuildcrabDistro,
     BuildcrabInfo, BuildcrabMetadata, BuildcrabOptions, BuildcrabPin, BuildcrabRequest,
     BuildcrabRootLayout, BuildcrabVerdict, EngineDelivery, EngineDeliveryKind,
-    check_info_against_expected, parse_info, parse_verdict_expected, select_engine_delivery,
-    synthesized_failure_verdict_expected, validate_buildcrab_options, verify_manifest,
+    acquired_binary_path, check_info_against_expected, ensure_acquired_binary, parse_info,
+    parse_verdict_expected, select_engine_delivery, synthesized_failure_verdict_expected,
+    validate_buildcrab_options, verify_manifest,
 };
 use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
@@ -1961,17 +1962,17 @@ fn validate_engine_selection(req: &BuildRequest) -> Result<(), GeectlError> {
     let Some(options) = &req.buildcrab else {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
-            "buildcrab is the only local-build engine and needs a distro target: set build.buildcrab_distro in the config file, or pass --buildcrab-distro (the distro derives from an openSUSE:Factory or openSUSE:Leap:<release> project); a supplied binary is only needed where self-exec cannot run",
+            "buildcrab is the only local-build engine and needs a distro target: set build.buildcrab_distro in the config file, or pass --buildcrab-distro (the distro derives from an openSUSE:Factory or openSUSE:Leap:<release> project); the pinned engine binary is acquired where self-exec cannot run",
         ));
     };
     if options.distro.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
-            "buildcrab is the only local-build engine and needs a distro target: set build.buildcrab_distro in the config file, or pass --buildcrab-distro (the distro derives from an openSUSE:Factory or openSUSE:Leap:<release> project); a supplied binary is only needed where self-exec cannot run",
+            "buildcrab is the only local-build engine and needs a distro target: set build.buildcrab_distro in the config file, or pass --buildcrab-distro (the distro derives from an openSUSE:Factory or openSUSE:Leap:<release> project); the pinned engine binary is acquired where self-exec cannot run",
         ));
     }
     validate_buildcrab_options(options)?;
-    resolve_delivery(req)?;
+    resolve_delivery(req, None, false)?;
     for (flag, set) in [
         ("--no-init", req.noinit),
         ("--preinstall-image", req.preinstall_image),
@@ -2004,22 +2005,42 @@ fn buildcrab_argv(engine_root: &Path, delivery: &EngineDelivery) -> Vec<String> 
 
 /// The engine delivery this host resolves for the request:
 /// self-exec of the linked engine on Linux matching-arch,
-/// the supplied pinned binary where one is named, a named
-/// refusal elsewhere.
-fn resolve_delivery(req: &BuildRequest) -> Result<EngineDelivery, GeectlError> {
+/// the supplied pinned binary where one is named, the
+/// acquired pinned binary elsewhere. With `acquire` set
+/// (the build path, never validation or a dry-run plan)
+/// the acquired binary is fetched into `cache_dir` and
+/// verified against the pin before it is delivered;
+/// without it the delivery names the cache path the build
+/// will acquire into. A missing cache directory (request
+/// validation, which judges selection only) names the
+/// cache-relative path.
+fn resolve_delivery(
+    req: &BuildRequest,
+    cache_dir: Option<&Path>,
+    acquire: bool,
+) -> Result<EngineDelivery, GeectlError> {
     let options = req.buildcrab.as_ref().ok_or_else(|| {
         GeectlError::new(
             ErrorKind::ConfigError,
             "buildcrab is the only local-build engine and needs a distro target",
         )
     })?;
-    select_engine_delivery(
+    let acquired = acquired_binary_path(cache_dir.unwrap_or(Path::new("")), &req.arch);
+    let delivery = select_engine_delivery(
         std::env::consts::OS,
         std::env::consts::ARCH,
         &req.arch,
         options.binary.clone(),
         std::env::current_exe().ok(),
-    )
+        acquired,
+    )?;
+    if acquire
+        && matches!(delivery, EngineDelivery::Acquired { .. })
+        && let Some(cache_dir) = cache_dir
+    {
+        ensure_acquired_binary(cache_dir, &req.arch)?;
+    }
+    Ok(delivery)
 }
 
 /// Remove a previous build's buildcrab audit files from a reused
@@ -2046,9 +2067,9 @@ fn clear_buildcrab_audit_files(root: &Path) -> Result<(), GeectlError> {
 }
 
 /// The buildcrab half of a plan, when the request selects it.
-fn buildcrab_plan(req: &BuildRequest) -> Option<BuildcrabPlan> {
+fn buildcrab_plan(req: &BuildRequest, cache_dir: &Path) -> Option<BuildcrabPlan> {
     let options = req.buildcrab.as_ref()?;
-    let delivery = resolve_delivery(req).ok()?;
+    let delivery = resolve_delivery(req, Some(cache_dir), false).ok()?;
     Some(BuildcrabPlan {
         pin: BuildcrabPin::current(),
         delivery: delivery.kind(),
@@ -2377,7 +2398,7 @@ impl<'a> LocalBuild<'a> {
             };
             // A dry run resolves no sccache: the plan carries the
             // invocation, and sccache is resolved at build time.
-            let delivery = resolve_delivery(&req)?;
+            let delivery = resolve_delivery(&req, Some(&self.cache_dir), false)?;
             let argv = buildcrab_argv(&engine_root, &delivery);
             if clean_forced {
                 self.debug.emit(&format!(
@@ -2432,7 +2453,7 @@ impl<'a> LocalBuild<'a> {
                     prefer_packages,
                     argv,
                     engine: req.engine,
-                    buildcrab: buildcrab_plan(&req),
+                    buildcrab: buildcrab_plan(&req, &self.cache_dir),
                 }),
             });
         }
@@ -2611,7 +2632,7 @@ impl<'a> LocalBuild<'a> {
                 .buildcrab
                 .as_ref()
                 .expect("validated buildcrab selection carries options");
-            let delivery = resolve_delivery(req)?;
+            let delivery = resolve_delivery(req, Some(&self.cache_dir), true)?;
             let info = container.deliver_buildcrab(&delivery, &root, &engine_root, deadline)?;
             self.debug.emit(&format!(
                 "local-build buildcrab: version {} distro {} claimed {}",
@@ -2836,7 +2857,7 @@ impl<'a> LocalBuild<'a> {
                 &engine_root.join(BUILDCRAB_REQUEST),
                 deadline,
             )?;
-            let delivery = resolve_delivery(req)?;
+            let delivery = resolve_delivery(req, Some(&self.cache_dir), false)?;
             buildcrab_argv(&engine_root, &delivery)
         };
         self.debug
@@ -2849,7 +2870,7 @@ impl<'a> LocalBuild<'a> {
         // out engine's container is killed, so there is no verdict
         // to copy and the timeout is the result.
         let buildcrab_verdict = if !outcome.timed_out {
-            let delivery = resolve_delivery(req)?;
+            let delivery = resolve_delivery(req, Some(&self.cache_dir), false)?;
             Some(container.read_buildcrab_verdict(
                 &root,
                 &engine_root,

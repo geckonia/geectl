@@ -477,9 +477,11 @@ without evaluating trust.
 `local-build build` runs buildcrab, the only local-build engine,
 linked into geectl: on Linux matching-arch hosts geectl delivers
 its own executable into the build container and self-executes
-the engine; elsewhere a supplied pinned binary
-(`build.buildcrab_binary` in the config, or `--buildcrab-binary`)
-is delivered and probed against the pin geectl carries. Either
+the engine; elsewhere the pinned release binary is acquired
+into the build cache, its checksum verified against the pin
+geectl carries (a supplied copy named by
+`build.buildcrab_binary` or `--buildcrab-binary` wins), and
+probed against the pin. Either
 copy runs with a typed JSON
 request naming the distro target (`build.buildcrab_distro`, or
 `--buildcrab-distro`, plus the optional release; an

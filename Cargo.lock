@@ -1334,6 +1334,7 @@ dependencies = [
  "sha2 0.11.3",
  "signal-hook",
  "syn 3.0.12",
+ "tar",
  "tempfile",
  "time",
  "toml",

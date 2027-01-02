@@ -119,7 +119,7 @@ pub struct Config {
     /// cross-arch), built from the pinned commit (see
     /// `buildcrab::BUILDCRAB_PINNED_SHA`). `None` self-executes
     /// the linked engine on Linux matching-arch hosts and
-    /// refuses by name elsewhere.
+    /// acquires the pinned release binary elsewhere.
     pub build_buildcrab_binary: Option<String>,
     /// The canonical distro id a local build
     /// names in its request (e.g. `openSUSE:Factory`). Without

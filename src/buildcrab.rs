@@ -8,10 +8,13 @@
 //! and deb features). On a Linux host of the target arch geectl
 //! delivers its own executable into the build container and
 //! self-executes the linked engine through its hidden token;
-//! a host that cannot do that (macOS, cross-arch) delivers a
-//! caller-supplied pinned binary instead (config
-//! `build.buildcrab_binary` or `--buildcrab-binary`, the
-//! archive path). Either copy is probed with `info` and
+//! a host that cannot do that (macOS, cross-arch) delivers
+//! the pinned release binary instead: acquired from the
+//! pinned release into the build cache with its checksum
+//! verified against the pin in this file, or a
+//! caller-supplied copy of the same pin (config
+//! `build.buildcrab_binary` or `--buildcrab-binary`).
+//! Either copy is probed with `info` and
 //! refused when the reported engine version or contract range
 //! does not match the expected version for its delivery kind.
 //! For an unclaimed target, the caller receives the engine's
@@ -61,7 +64,7 @@ pub const BUILDCRAB_REQUIRED_CAPABILITIES: &[&str] = &["changelog"];
 pub enum BuildEngine {
     /// The buildcrab engine, linked into geectl: delivered
     /// into the container by self-exec on Linux matching-arch
-    /// hosts, as a caller-supplied pinned binary elsewhere.
+    /// hosts, as the pinned release binary elsewhere.
     #[default]
     Buildcrab,
 }
@@ -103,10 +106,9 @@ impl BuildEngine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildcrabOptions {
     /// The caller-supplied buildcrab binary, built from
-    /// [`BUILDCRAB_PINNED_SHA`]: the archive delivery for
-    /// hosts that cannot self-execute. `None` self-executes
-    /// the linked engine on Linux matching-arch hosts and
-    /// refuses by name elsewhere.
+    /// [`BUILDCRAB_PINNED_SHA`]. `None` self-executes the
+    /// linked engine on Linux matching-arch hosts and
+    /// acquires the pinned release binary elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<PathBuf>,
     /// The canonical distro id (e.g. `openSUSE:Factory`).
@@ -217,6 +219,9 @@ pub enum EngineDeliveryKind {
     SelfExec,
     /// A caller-supplied pinned buildcrab binary.
     Supplied,
+    /// The pinned release binary, acquired into the build
+    /// cache with its checksum verified against the pin.
+    Acquired,
 }
 
 /// The resolved engine delivery for one build.
@@ -224,6 +229,7 @@ pub enum EngineDeliveryKind {
 pub enum EngineDelivery {
     SelfExec { exe: PathBuf },
     Supplied { binary: PathBuf },
+    Acquired { binary: PathBuf },
 }
 
 impl EngineDelivery {
@@ -231,6 +237,7 @@ impl EngineDelivery {
         match self {
             EngineDelivery::SelfExec { .. } => EngineDeliveryKind::SelfExec,
             EngineDelivery::Supplied { .. } => EngineDeliveryKind::Supplied,
+            EngineDelivery::Acquired { .. } => EngineDeliveryKind::Acquired,
         }
     }
 
@@ -239,6 +246,7 @@ impl EngineDelivery {
         match self {
             EngineDelivery::SelfExec { exe } => exe,
             EngineDelivery::Supplied { binary } => binary,
+            EngineDelivery::Acquired { binary } => binary,
         }
     }
 
@@ -248,7 +256,9 @@ impl EngineDelivery {
     pub fn expected_version(&self) -> &'static str {
         match self {
             EngineDelivery::SelfExec { .. } => BUILDCRAB_LINKED_VERSION,
-            EngineDelivery::Supplied { .. } => BUILDCRAB_PINNED_VERSION,
+            EngineDelivery::Supplied { .. } | EngineDelivery::Acquired { .. } => {
+                BUILDCRAB_PINNED_VERSION
+            }
         }
     }
 
@@ -261,7 +271,7 @@ impl EngineDelivery {
                 BUILDCRAB_CONTAINER_BINARY.to_string(),
                 BUILDCRAB_SELF_EXEC_TOKEN.to_string(),
             ],
-            EngineDelivery::Supplied { .. } => {
+            EngineDelivery::Supplied { .. } | EngineDelivery::Acquired { .. } => {
                 vec![BUILDCRAB_CONTAINER_BINARY.to_string()]
             }
         }
@@ -269,16 +279,20 @@ impl EngineDelivery {
 }
 
 /// Resolve the engine delivery for a host/target pair. A
-/// supplied binary is the archive path and wins on any host
-/// of the target arch. Without one, only a Linux host of the
-/// target arch can self-execute; every other shape refuses
-/// by name.
+/// supplied binary wins on any host of the target arch.
+/// Without one, a Linux host of the target arch
+/// self-executes; a host that cannot self-execute delivers
+/// the acquired pinned binary when `acquired` names its
+/// cache path (see [`acquired_binary_path`]), and refuses
+/// by name when no pinned release asset exists for the
+/// target arch.
 pub fn select_engine_delivery(
     host_os: &str,
     host_arch: &str,
     target_arch: &str,
     supplied: Option<PathBuf>,
     current_exe: Option<PathBuf>,
+    acquired: Option<PathBuf>,
 ) -> Result<EngineDelivery, GeectlError> {
     if host_arch != target_arch {
         return Err(GeectlError::new(
@@ -291,21 +305,280 @@ pub fn select_engine_delivery(
     if let Some(binary) = supplied {
         return Ok(EngineDelivery::Supplied { binary });
     }
-    if host_os != "linux" {
+    if host_os == "linux"
+        && let Some(exe) = current_exe
+    {
+        return Ok(EngineDelivery::SelfExec { exe });
+    }
+    match acquired {
+        Some(binary) => Ok(EngineDelivery::Acquired { binary }),
+        None => Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "no pinned buildcrab {BUILDCRAB_PINNED_VERSION} release asset for {target_arch}: supply the pinned binary with --buildcrab-binary or build.buildcrab_binary"
+            ),
+        )),
+    }
+}
+
+/// One pinned release asset: the Linux tarball for a target
+/// arch, with the SHA-256 of the tarball and of the
+/// `buildcrab` binary inside it. The checksums are the pin:
+/// an acquired copy is trusted because it matches them,
+/// never because the download location said so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedAsset {
+    /// The target arch the binary runs on.
+    pub arch: &'static str,
+    /// SHA-256 of the release tarball, hex.
+    pub tarball_sha256: &'static str,
+    /// SHA-256 of the extracted binary, hex.
+    pub binary_sha256: &'static str,
+}
+
+/// The pinned release assets, one per target arch the
+/// release publishes a Linux tarball for.
+const PINNED_ASSETS: &[PinnedAsset] = &[
+    PinnedAsset {
+        arch: "aarch64",
+        tarball_sha256: "440f00e73b414cf63a55c24192b9eb81144fcf79d839ceed892db5b103fd0997",
+        binary_sha256: "35f02f87ac3319bddb1b7123000c53b3ad352885da6a7cae61c176f2147cb423",
+    },
+    PinnedAsset {
+        arch: "x86_64",
+        tarball_sha256: "3ddb18f32368d055c678331910c94f7b0966dbad633370c797834cb07c2a4f5b",
+        binary_sha256: "9d3bf034e873403d67b661bf56e66e1011332fec610afd23fe7c2738b75c97b3",
+    },
+];
+
+/// The pinned release asset for a target arch, when the
+/// pinned release publishes one.
+pub fn pinned_asset(target_arch: &str) -> Option<PinnedAsset> {
+    PINNED_ASSETS
+        .iter()
+        .find(|asset| asset.arch == target_arch)
+        .copied()
+}
+
+impl PinnedAsset {
+    /// The release tarball's file name.
+    pub fn file_name(&self) -> String {
+        format!(
+            "buildcrab-v{BUILDCRAB_PINNED_VERSION}-{}-unknown-linux-gnu.tar.gz",
+            self.arch
+        )
+    }
+
+    /// Where the pinned release publishes the tarball.
+    pub fn url(&self) -> String {
+        format!(
+            "https://github.com/geckonia/buildcrab/releases/download/v{BUILDCRAB_PINNED_VERSION}/{}",
+            self.file_name()
+        )
+    }
+}
+
+/// Where the acquired pinned binary for a target arch lives
+/// in the build cache, when a pinned asset exists for it.
+/// The path is pure: naming it downloads nothing, so a plan
+/// can carry it before the build acquires the binary.
+pub fn acquired_binary_path(cache_dir: &std::path::Path, target_arch: &str) -> Option<PathBuf> {
+    pinned_asset(target_arch)?;
+    Some(
+        cache_dir
+            .join("buildcrab")
+            .join(format!("v{BUILDCRAB_PINNED_VERSION}-{target_arch}"))
+            .join("buildcrab"),
+    )
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The most bytes an acquired tarball may carry; the
+/// pinned tarballs are a few MiB, so this only refuses a
+/// download that is not the pinned asset at all.
+const ACQUIRE_MAX_TARBALL_BYTES: u64 = 256 * 1024 * 1024;
+/// The most bytes the extracted binary may carry.
+const ACQUIRE_MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Download the pinned tarball: one bounded GET, the same
+/// bound and redirect judgement every geectl download
+/// carries.
+fn fetch_pinned_tarball(asset: &PinnedAsset) -> Result<Vec<u8>, GeectlError> {
+    use crate::bounded_get::{
+        BoundedGetBytesError, BoundedGetEgress, BoundedGetOptions, fetch_bytes,
+    };
+    let options = BoundedGetOptions {
+        max_bytes: ACQUIRE_MAX_TARBALL_BYTES,
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
+        max_redirects: 5,
+        egress: BoundedGetEgress::Unrestricted {
+            proxy_from_env: true,
+        },
+        user_agent: Some(format!("geectl/{}", env!("CARGO_PKG_VERSION"))),
+        connect_timeout: Some(std::time::Duration::from_secs(30)),
+        read_timeout: Some(std::time::Duration::from_secs(60)),
+    };
+    fetch_bytes(&asset.url(), &options).map_err(|error| {
+        let detail = match error {
+            BoundedGetBytesError::TooLarge => {
+                format!("the download passed {ACQUIRE_MAX_TARBALL_BYTES} bytes")
+            }
+            BoundedGetBytesError::Failure(failure) => format!("{failure:?}"),
+        };
+        GeectlError::new(
+            ErrorKind::NetworkError,
+            format!(
+                "cannot acquire the pinned buildcrab {BUILDCRAB_PINNED_VERSION} binary from {}: {detail}; supply it with --buildcrab-binary or build.buildcrab_binary instead",
+                asset.url()
+            ),
+        )
+    })
+}
+
+/// The `buildcrab` binary inside a verified tarball: the
+/// one regular-file entry of that name, bounded. Every
+/// other entry is ignored; a tarball without exactly that
+/// entry refuses.
+fn extract_pinned_binary(tarball: &[u8]) -> Result<Vec<u8>, GeectlError> {
+    use std::io::Read;
+    let refuse = |detail: String| {
+        GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "the pinned buildcrab {BUILDCRAB_PINNED_VERSION} tarball {detail}; refusing the acquired binary"
+            ),
+        )
+    };
+    let decoder = flate2::read::GzDecoder::new(tarball);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|e| refuse(format!("cannot be read: {e}")))?;
+    let mut binary: Option<Vec<u8>> = None;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| refuse(format!("cannot be read: {e}")))?;
+        let path = entry
+            .path()
+            .map_err(|e| refuse(format!("carries an unreadable entry path: {e}")))?;
+        if path.as_ref() != std::path::Path::new("buildcrab") {
+            continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err(refuse("carries a non-file buildcrab entry".to_string()));
+        }
+        if binary.is_some() {
+            return Err(refuse("carries two buildcrab entries".to_string()));
+        }
+        let mut bytes = Vec::new();
+        entry
+            .by_ref()
+            .take(ACQUIRE_MAX_BINARY_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| refuse(format!("buildcrab entry cannot be read: {e}")))?;
+        if bytes.len() as u64 > ACQUIRE_MAX_BINARY_BYTES {
+            return Err(refuse(format!(
+                "buildcrab entry passed {ACQUIRE_MAX_BINARY_BYTES} bytes"
+            )));
+        }
+        binary = Some(bytes);
+    }
+    binary.ok_or_else(|| refuse("carries no buildcrab entry".to_string()))
+}
+
+/// Ensure the acquired pinned binary for a target arch is
+/// in the build cache, verified against the pin, and
+/// return its path. A cached copy is reused only when its
+/// checksum still matches the pin; anything else
+/// re-acquires. The tarball checksum and the extracted
+/// binary checksum both verify before the binary lands,
+/// by rename from a sibling temporary, so a partial or
+/// unverified copy never sits at the cache path.
+pub fn ensure_acquired_binary(
+    cache_dir: &std::path::Path,
+    target_arch: &str,
+) -> Result<PathBuf, GeectlError> {
+    let asset = pinned_asset(target_arch).ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "no pinned buildcrab {BUILDCRAB_PINNED_VERSION} release asset for {target_arch}: supply the pinned binary with --buildcrab-binary or build.buildcrab_binary"
+            ),
+        )
+    })?;
+    ensure_acquired_asset(cache_dir, &asset, &fetch_pinned_tarball)
+}
+
+fn ensure_acquired_asset(
+    cache_dir: &std::path::Path,
+    asset: &PinnedAsset,
+    fetch: &dyn Fn(&PinnedAsset) -> Result<Vec<u8>, GeectlError>,
+) -> Result<PathBuf, GeectlError> {
+    let path = cache_dir
+        .join("buildcrab")
+        .join(format!("v{BUILDCRAB_PINNED_VERSION}-{}", asset.arch))
+        .join("buildcrab");
+    if let Ok(cached) = std::fs::read(&path)
+        && sha256_hex(&cached) == asset.binary_sha256
+    {
+        return Ok(path);
+    }
+    let tarball = fetch(asset)?;
+    if sha256_hex(&tarball) != asset.tarball_sha256 {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "buildcrab self-exec needs a Linux host, this host is {host_os}: supply the pinned archive binary with --buildcrab-binary or build.buildcrab_binary"
+                "the acquired buildcrab {} tarball checksum does not match the pin {}; refusing it",
+                asset.file_name(),
+                asset.tarball_sha256
             ),
         ));
     }
-    match current_exe {
-        Some(exe) => Ok(EngineDelivery::SelfExec { exe }),
-        None => Err(GeectlError::new(
+    let binary = extract_pinned_binary(&tarball)?;
+    if sha256_hex(&binary) != asset.binary_sha256 {
+        return Err(GeectlError::new(
             ErrorKind::ConfigError,
-            "buildcrab self-exec cannot name the current executable; supply the pinned archive binary with --buildcrab-binary or build.buildcrab_binary",
-        )),
+            format!(
+                "the buildcrab binary inside {} does not match the pinned checksum {}; refusing it",
+                asset.file_name(),
+                asset.binary_sha256
+            ),
+        ));
     }
+    let dir = path.parent().expect("the cache path has a parent");
+    std::fs::create_dir_all(dir).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("cannot create the buildcrab cache {}: {e}", dir.display()),
+        )
+    })?;
+    let temporary = dir.join(format!(".buildcrab-{}-tmp", std::process::id()));
+    let install = (|| -> std::io::Result<()> {
+        std::fs::write(&temporary, &binary)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&temporary, &path)
+    })();
+    if let Err(e) = install {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "cannot install the acquired buildcrab binary at {}: {e}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(path)
 }
 
 /// One resolved dependency in the request: the name, the
@@ -1356,7 +1629,8 @@ mod tests {
     fn delivery_linux_matching_arch_self_execs_current_exe() {
         let exe = PathBuf::from("/usr/bin/geectl");
         let delivery =
-            select_engine_delivery("linux", "x86_64", "x86_64", None, Some(exe.clone())).unwrap();
+            select_engine_delivery("linux", "x86_64", "x86_64", None, Some(exe.clone()), None)
+                .unwrap();
         assert_eq!(delivery, EngineDelivery::SelfExec { exe });
         assert_eq!(delivery.kind(), EngineDeliveryKind::SelfExec);
         assert_eq!(delivery.expected_version(), BUILDCRAB_LINKED_VERSION);
@@ -1370,21 +1644,44 @@ mod tests {
     }
 
     #[test]
-    fn delivery_macos_without_supplied_binary_refuses_named() {
-        // A macOS geectl binary is Mach-O: it cannot run in the
-        // Linux build container, so self-exec is not an option
-        // and no archive is fetched implicitly. The refusal
-        // names the supplied-binary path.
-        let err = select_engine_delivery(
+    fn delivery_macos_acquires_the_pinned_binary() {
+        // A macOS geectl binary is Mach-O: it cannot run in
+        // the Linux build container, so delivery is the
+        // acquired pinned binary at its cache path, probed
+        // against the pin.
+        let cache = PathBuf::from("/cache");
+        let acquired = acquired_binary_path(&cache, "aarch64").unwrap();
+        let delivery = select_engine_delivery(
             "macos",
             "aarch64",
             "aarch64",
             None,
             Some(PathBuf::from("/opt/homebrew/bin/geectl")),
+            Some(acquired.clone()),
+        )
+        .unwrap();
+        assert_eq!(delivery, EngineDelivery::Acquired { binary: acquired });
+        assert_eq!(delivery.kind(), EngineDeliveryKind::Acquired);
+        assert_eq!(delivery.expected_version(), BUILDCRAB_PINNED_VERSION);
+    }
+
+    #[test]
+    fn delivery_without_pinned_asset_refuses_named() {
+        // No pinned release asset for the arch and no
+        // supplied binary: the refusal names the
+        // supplied-binary path.
+        assert!(pinned_asset("riscv64").is_none());
+        let err = select_engine_delivery(
+            "macos",
+            "riscv64",
+            "riscv64",
+            None,
+            Some(PathBuf::from("/opt/homebrew/bin/geectl")),
+            acquired_binary_path(&PathBuf::from("/cache"), "riscv64"),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(err.context.contains("macos"), "{}", err.context);
+        assert!(err.context.contains("riscv64"), "{}", err.context);
         assert!(
             err.context.contains("--buildcrab-binary"),
             "{}",
@@ -1393,9 +1690,8 @@ mod tests {
     }
 
     #[test]
-    fn delivery_supplied_binary_is_the_archive_path_on_any_host() {
-        // The explicit binary (the archive path macOS and
-        // cross-arch hosts use) wins even on Linux, and it is
+    fn delivery_supplied_binary_wins_on_any_host() {
+        // The explicit binary wins even on Linux, and it is
         // probed against the pin, not the linked version.
         for os in ["linux", "macos"] {
             let binary = PathBuf::from("/opt/buildcrab/buildcrab");
@@ -1405,6 +1701,7 @@ mod tests {
                 "aarch64",
                 Some(binary.clone()),
                 Some(PathBuf::from("/usr/bin/geectl")),
+                acquired_binary_path(&PathBuf::from("/cache"), "aarch64"),
             )
             .unwrap();
             assert_eq!(delivery, EngineDelivery::Supplied { binary });
@@ -1419,39 +1716,110 @@ mod tests {
 
     #[test]
     fn delivery_arch_mismatch_refuses_named() {
-        // Cross-arch with no supplied binary: the current
-        // executable cannot run as the target-arch engine.
-        let err = select_engine_delivery(
-            "linux",
-            "x86_64",
-            "aarch64",
-            None,
-            Some(PathBuf::from("/usr/bin/geectl")),
-        )
-        .unwrap_err();
-        assert!(err.context.contains("x86_64"), "{}", err.context);
-        assert!(err.context.contains("aarch64"), "{}", err.context);
-        // A supplied binary does not rescue an arch mismatch
-        // either: the container arch is the target arch.
-        let err = select_engine_delivery(
-            "linux",
-            "x86_64",
-            "aarch64",
-            Some(PathBuf::from("/opt/buildcrab/buildcrab")),
-            Some(PathBuf::from("/usr/bin/geectl")),
-        )
-        .unwrap_err();
-        assert!(err.context.contains("aarch64"), "{}", err.context);
+        // Cross-arch: neither the current executable nor an
+        // acquired binary runs as the target-arch engine on
+        // this host; the container arch is the target arch.
+        for supplied in [None, Some(PathBuf::from("/opt/buildcrab/buildcrab"))] {
+            let err = select_engine_delivery(
+                "linux",
+                "x86_64",
+                "aarch64",
+                supplied,
+                Some(PathBuf::from("/usr/bin/geectl")),
+                acquired_binary_path(&PathBuf::from("/cache"), "aarch64"),
+            )
+            .unwrap_err();
+            assert!(err.context.contains("x86_64"), "{}", err.context);
+            assert!(err.context.contains("aarch64"), "{}", err.context);
+        }
     }
 
     #[test]
-    fn delivery_linux_without_current_exe_refuses_named() {
-        let err = select_engine_delivery("linux", "x86_64", "x86_64", None, None).unwrap_err();
+    fn delivery_linux_without_current_exe_acquires() {
+        let acquired = acquired_binary_path(&PathBuf::from("/cache"), "x86_64").unwrap();
+        let delivery = select_engine_delivery(
+            "linux",
+            "x86_64",
+            "x86_64",
+            None,
+            None,
+            Some(acquired.clone()),
+        )
+        .unwrap();
+        assert_eq!(delivery, EngineDelivery::Acquired { binary: acquired });
+    }
+
+    fn fixture_tarball(binary: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(binary.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "buildcrab", binary)
+            .unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        use std::io::Write;
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn acquire_verifies_checksums_and_reuses_the_cache() {
+        let dir = crate::env::temp_dir().join(format!(
+            "geectl-acquire-test-{}-verified",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let binary = b"pinned-engine-bytes";
+        let tarball = fixture_tarball(binary);
+        // The fixture asset carries the fixture checksums:
+        // the same verification the shipped pin runs.
+        let tarball_sha = sha256_hex(&tarball);
+        let binary_sha = sha256_hex(binary);
+        let asset = PinnedAsset {
+            arch: "aarch64",
+            tarball_sha256: Box::leak(tarball_sha.into_boxed_str()),
+            binary_sha256: Box::leak(binary_sha.into_boxed_str()),
+        };
+        let fetched = std::cell::Cell::new(0);
+        let fetch = |_: &PinnedAsset| {
+            fetched.set(fetched.get() + 1);
+            Ok(tarball.clone())
+        };
+        let path = ensure_acquired_asset(&dir, &asset, &fetch).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), binary);
+        assert_eq!(fetched.get(), 1);
+        // A verified cache copy is reused without fetching.
+        let again = ensure_acquired_asset(&dir, &asset, &fetch).unwrap();
+        assert_eq!(again, path);
+        assert_eq!(fetched.get(), 1);
+        // A tampered cache copy re-acquires instead of
+        // being delivered.
+        std::fs::write(&path, b"tampered").unwrap();
+        ensure_acquired_asset(&dir, &asset, &fetch).unwrap();
+        assert_eq!(fetched.get(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), binary);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acquire_refuses_a_checksum_mismatch() {
+        let dir = crate::env::temp_dir().join(format!(
+            "geectl-acquire-test-{}-mismatch",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let asset = pinned_asset("aarch64").unwrap();
+        let fetch = |_: &PinnedAsset| Ok(fixture_tarball(b"not-the-pin"));
+        let err = ensure_acquired_asset(&dir, &asset, &fetch).unwrap_err();
+        assert!(err.context.contains("checksum"), "{}", err.context);
         assert!(
-            err.context.contains("current executable"),
-            "{}",
-            err.context
+            !acquired_binary_path(&dir, "aarch64").unwrap().exists(),
+            "an unverified binary never lands at the cache path"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
