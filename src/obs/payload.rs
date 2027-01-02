@@ -5283,50 +5283,36 @@ impl<'a> SrFiling<'a> {
         )
     }
 
-    /// File `payload` and supersede the open submit requests for
-    /// the payload's hop from the authenticated user, plus `extra`
-    /// (the named request a refile supersedes), the named request
-    /// first. The open-request search is scoped to the hop —
-    /// `hop_source` with the payload's target in one action — so a
-    /// filing supersedes an earlier request for the same hop, never
-    /// an open request for the same package aimed elsewhere. The
-    /// named requests are validated against the target before
-    /// anything is filed (see [`SrFiling::validate_refile_old_id`]).
-    /// Returns the filed request in live mode, or None in dry-run.
-    /// In dry-run nothing is filed: the plan records the supersede
-    /// as `dry_run_supersede` lines against the package, not as ids.
-    /// Every target's devel record is verified on the dry-run
-    /// path too, when the check applies: the authenticated read
-    /// runs before the plan prints, a refusal errors out, and the
-    /// plan records the outcome — or the skip, for a home/branch
-    /// source to a non-Factory target. A non-Factory target that
-    /// could be a devel project is also verified against the
-    /// Factory record, which must name the target as the
-    /// package's devel when it records one; a target that can
-    /// never be a devel project skips that check. A forward
-    /// skips the Factory-record check: the forward path already
-    /// verifies the source against the link parent's recorded
-    /// devel when it resolves the hop.
-    /// A scmsync-fed target is refused on the live path only:
-    /// after the dry-run branch, the target project meta is read
-    /// authenticated, and a `<scmsync>` on it refuses the filing,
-    /// naming the target — a dry-run plan still prints "would
-    /// file", like the freshness check below.
-    /// In live mode the order is the guarantee: the new
-    /// request is filed FIRST, and only then is each open one
-    /// superseded pointing at it, so `superseded_by` always names a
-    /// request that exists. (The API does not verify the replacement
-    /// exists — it only checks the number is positive — so filing
-    /// first is what makes the link real. osc files first too, in
-    /// `submitreq --supersede`.)
+    /// File `payload` and supersede the open submit requests for the payload's
+    /// hop from the authenticated user, plus `extra` (the named request a
+    /// refile supersedes), the named request first. The search is scoped to the
+    /// hop (`hop_source` with the payload's target in one action), so a filing
+    /// supersedes an earlier request for the same hop, never one aimed
+    /// elsewhere. Named requests are validated against the target before filing
+    /// ([`SrFiling::validate_refile_old_id`]). Returns the filed request live,
+    /// None in dry-run, where the plan records `dry_run_supersede` lines
+    /// against the package, not ids.
     ///
-    /// If superseding fails after the new request is filed, the error
-    /// names the new id: the requests not yet superseded are still
-    /// open and the new one unlinked, and the caller finishes the
-    /// supersede manually. That is a deliberate divergence from osc,
-    /// which supersedes with `can_fail=True` and only warns — a
-    /// half-done refile passing silently is a failed refile that
-    /// reads as a success.
+    /// Every target's devel record is verified on the dry-run path too, when
+    /// the check applies: the authenticated read runs before the plan prints, a
+    /// refusal errors out, and the plan records the outcome or the skip
+    /// (home/branch source to a non-Factory target). A non-Factory target that
+    /// could be a devel project is also verified against the Factory record; a
+    /// target that can never be one skips that check, and a forward skips it
+    /// too (its hop resolution already verified the source against the link
+    /// parent's recorded devel).
+    ///
+    /// A scmsync-fed target is refused live only: after the dry-run branch, the
+    /// target project meta is read authenticated and a `<scmsync>` on it
+    /// refuses, naming the target; a dry-run plan still prints "would file",
+    /// like the freshness check.
+    ///
+    /// Live order is the guarantee: the new request is filed FIRST, then each
+    /// open one superseded pointing at it, so `superseded_by` names a request
+    /// that exists (the API only checks the number is positive; osc files first
+    /// too). If superseding then fails, the error names the new id and the
+    /// caller finishes manually: a deliberate divergence from osc's warn-only
+    /// `can_fail=True`, since a half-done refile must not read as success.
     fn file_with_supersede(
         &self,
         action: DedupAction,
@@ -5761,44 +5747,28 @@ impl<'a> SrFiling<'a> {
         }))
     }
 
-    /// Verify the source is current before filing from a git-backed
-    /// package: the OBS side must carry the git head, or the filing
-    /// would submit a stale source. The source package meta decides
-    /// git-backed-ness: no `<scmsync>` means an OBS-native source
-    /// and the check passes after that one read. With one, the
-    /// expected head comes from the SCM side
-    /// ([`ScmHead::expected_head_for_scmsync`]) and the OBS side
-    /// from the source `_scmsync.obsinfo` `commit:` — the same
-    /// comparison the commit path polls on, read here once instead
-    /// of polled. A mismatch, a missing obsinfo, or an obsinfo with
-    /// no `commit:` refuses the filing with the rule named, both
-    /// SHAs, and the remedy (wait for the git→OBS sync and retry).
-    /// The meta and obsinfo reads are the authenticated ones: the
-    /// public endpoint answers 404 for a package that exists but is
-    /// hidden. Trusting that 404 on the meta read as "no scmsync"
-    /// would file a git-backed source unverified, and trusting it
-    /// on the obsinfo read as "not synced" would refuse a
-    /// hidden-but-current source — the same hidden-404 trap the
-    /// target check's authenticated meta read closes.
+    /// Verify the source is current before filing from a git-backed package:
+    /// the OBS side must carry the git head, or the filing submits a stale
+    /// source. The source meta decides git-backed-ness: no `<scmsync>` is
+    /// OBS-native and passes after that one read. With one, the expected head
+    /// comes from the SCM side ([`ScmHead::expected_head_for_scmsync`]) and the
+    /// OBS side from the source `_scmsync.obsinfo` `commit:`, the comparison
+    /// the commit path polls on, read once here. Mismatch, missing obsinfo, or
+    /// no `commit:` refuses with the rule named, both SHAs, and the remedy
+    /// (wait for the git→OBS sync, retry). Reads are authenticated: the public
+    /// endpoint 404s a hidden package, and trusting that as "no scmsync" would
+    /// file unverified, or as "not synced" would refuse a hidden-but-current
+    /// source.
     ///
-    /// The check runs on the live path only: dry-run reads nothing,
-    /// so a dry-run plan prints "would file" for a filing the live
-    /// check would refuse. The expected head resolves lazily, only
-    /// after the source is found git-backed (meta `<scmsync>` or
-    /// `_scmsync.obsinfo` fallback): an explicit reader
-    /// wired in ([`SrFiling::with_scm_head`]) is used as-is, otherwise
-    /// the resolver wired in ([`SrFiling::with_scm_head_resolver`])
-    /// resolves it. A
-    /// malformed `gitea_url`/instance config therefore fails only a
-    /// git-backed filing, never an OBS-native one. Without any reader
-    /// wired in the check is off before any read — the meta read only
-    /// decides whether a wired reader resolves — and the filing
-    /// proceeds exactly as before, like `refuse_when_remote_ahead`
-    /// skipping a checkout with no upstream: the comparison cannot
-    /// be made, so it is not made. The outcome — checked, not
-    /// git-backed, or skipped for want of a client or a token —
-    /// rides into the filing result, so a skip is visible there,
-    /// not only on the debug channel.
+    /// Live path only: dry-run reads nothing and prints "would file" for a
+    /// filing this would refuse. The expected head resolves lazily, only once
+    /// the source is git-backed: a wired reader ([`SrFiling::with_scm_head`])
+    /// as-is, else the wired resolver ([`SrFiling::with_scm_head_resolver`]),
+    /// so malformed `gitea_url`/instance config fails only git-backed filings.
+    /// With no reader wired the check is off before any read and the filing
+    /// proceeds, like `refuse_when_remote_ahead` skipping a checkout with no
+    /// upstream. The outcome (checked, not git-backed, skipped) rides into the
+    /// filing result, visible there, not only on the debug channel.
     fn check_source_freshness(&self, payload: &SrPayload) -> Result<FreshnessOutcome, GeectlError> {
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
@@ -5887,53 +5857,32 @@ impl<'a> SrFiling<'a> {
         }
     }
 
-    /// Verify the target: the source must be the recorded
-    /// devel project and package of the target package, as the
-    /// target package meta records them. The read is the
-    /// authenticated package-meta read of that one package — no
-    /// project listing — so a wrong target is refused without
-    /// downloading a full project list: the public endpoint
-    /// answers 404 for a target that exists but is hidden, and a
-    /// caller that trusted that 404 as "no record yet" would file
-    /// without verifying the recorded devel — exactly what this
-    /// rule exists to prevent. A 404 on the authenticated read
-    /// probes the target project: an unknown project refuses with
-    /// the target named, a present project means the package
-    /// really is missing for this caller, so the first submission
-    /// proceeds. A recorded devel that names another project or
-    /// package carries the refusal with the rule named as a
-    /// mismatch outcome: the target check refuses it, the
-    /// Factory-record check resolves a renamed target first.
-    /// No devel
-    /// at all allows the filing instead: with nothing recorded
-    /// there is nothing to contradict the source, so the submit
-    /// proceeds — a Factory target names the change-devel command
-    /// that records the source as the devel, any other target
-    /// proceeds with nothing to record. For a Factory target the
-    /// git index answers when the meta records no devel: a
-    /// git-backed devel package carries no `<devel>` in its meta,
-    /// only a line in the file. A home/branch source proposes no
-    /// devel — the command names a placeholder and leaves the
-    /// choice to the submitter.
+    /// Verify the target: the source must be the recorded devel project and
+    /// package of the target package, as its meta records them. One
+    /// authenticated package-meta read, no project listing: the public endpoint
+    /// 404s a hidden target, and trusting that as "no record yet" would file
+    /// unverified, exactly what this rule prevents. A 404 on the authenticated
+    /// read probes the target project: unknown project refuses naming the
+    /// target; present project means the package is really missing, so a first
+    /// submission proceeds. A recorded devel naming another project or package
+    /// is a mismatch outcome carrying the refusal: the target check refuses it,
+    /// the Factory-record check resolves a renamed target first. No devel
+    /// recorded allows the filing (nothing contradicts the source): a Factory
+    /// target names the change-devel command recording the source as devel,
+    /// other targets proceed with nothing to record. For a Factory target the
+    /// git index answers when the meta records no devel (a git-backed devel
+    /// package has no `<devel>`, only an index line). A home/branch source
+    /// proposes no devel: the command names a placeholder for the submitter.
     ///
-    /// The check is scoped: a Factory target is always verified, and so
-    /// is any other target filed from a devel project — but a
-    /// home/branch source filing to a non-Factory target is never the
-    /// recorded devel, so the check is skipped and the filing proceeds,
-    /// with the skip recorded in the dry-run plan. The check runs on
-    /// the filing path, live and dry-run alike: a dry-run plan never
-    /// prints "would file" for a submission the check refuses, and the
-    /// plan records the check outcome. The read is only meaningful
-    /// authenticated: an anonymous 404 would read as "no record yet"
-    /// for a target that exists but is hidden. Read one package meta
-    /// and compare its recorded devel against the expected coordinates:
-    /// the match / mismatch / no-record arms both devel-record checks
-    /// share. `missing_package` runs when the meta read 404s: the
-    /// target check probes the project (a typo'd target project must
-    /// fail fast), the Factory check reads the missing package as a
-    /// first submission. A missing record falls back to the git index
-    /// when the check consults it: a git-backed devel package carries
-    /// no `<devel>` in its meta, only a line in the file.
+    /// Scope: a Factory target is always verified, as is any target filed from
+    /// a devel project; a home/branch source to a non-Factory target is never
+    /// the recorded devel, so the check is skipped, the skip recorded in the
+    /// dry-run plan. It runs live and dry-run alike, so a plan never prints
+    /// "would file" for a refused submission, and records the outcome.
+    /// `missing_package` runs on a meta 404: the target check probes the
+    /// project (a typo'd project fails fast), the Factory check reads missing
+    /// as a first submission. A missing record falls back to the git index when
+    /// consulted.
     fn verify_recorded_devel(
         &self,
         check: RecordedDevelCheck<'_>,
@@ -6463,41 +6412,26 @@ impl<'a> SrFiling<'a> {
         )
     }
 
-    /// Verify a non-Factory target against the Factory record: the
-    /// Factory package must record the target as its devel project and
-    /// package when it records one — the same devel-record check the
-    /// target-meta arm carries, with the Factory record in place of the
-    /// target's own. A recorded devel naming another project or package
-    /// refuses the filing with the rule named, and the remediation
-    /// names the change-devel command that records the target as the
-    /// devel. No devel at all allows the filing instead: with nothing
-    /// recorded there is nothing to contradict the target, and the
-    /// change-devel coordinates are recorded for the caller. The git
-    /// index answers when the meta records no devel: a git-backed devel
-    /// package carries no `<devel>` in its meta, only a line in the
-    /// file. The check runs only for targets that could be a devel
-    /// project: a home or branch project, a staging project, a
-    /// release or maintenance project, or the Factory ARM port can
-    /// never be a devel, so the Factory record cannot name it —
-    /// the check is skipped and the filing proceeds without it.
-    /// The read is the authenticated package-meta read, for the
-    /// same hidden-404 reason as the
-    /// target-meta check. A 404 on the authenticated read means the
-    /// package really is missing for this caller, so the first
-    /// submission to the target proceeds. A renamed devel
-    /// target resolves through the reverse lookup
-    /// ([`ObsClient::factory_packages_developed_in`]) when the
-    /// by-name read does not verify it: verified Factory
-    /// dependents match. A git-backed renamed target, whose
-    /// Factory meta records no devel, resolves through the
-    /// recorded submit hop verified against the current
-    /// index line
-    /// ([`ObsClient::factory_candidates_from_request_history`]):
-    /// a verified candidate matches, a candidate recording
-    /// another devel refuses, and a candidate no current
-    /// record verifies proceeds unresolved, never as a
-    /// proven first submission. No candidate leaves the
-    /// by-name outcome — the mismatch refusal included —
+    /// Verify a non-Factory target against the Factory record: the Factory
+    /// package must record the target as its devel when it records one, the
+    /// same check as the target-meta arm with the Factory record in place of
+    /// the target's own. Another recorded devel refuses with the rule named and
+    /// the change-devel remediation; no devel recorded allows the filing,
+    /// recording the change-devel coordinates for the caller. The git index
+    /// answers when the meta records no devel. Only targets that could be a
+    /// devel project are checked: home/branch, staging, release/maintenance and
+    /// the Factory ARM port never can, so they skip and proceed.
+    ///
+    /// The read is authenticated, for the same hidden-404 reason as the
+    /// target-meta check; a 404 there means the package is really missing and a
+    /// first submission proceeds. A renamed devel target resolves through the
+    /// reverse lookup ([`ObsClient::factory_packages_developed_in`]) when the
+    /// by-name read does not verify it. A git-backed renamed target resolves
+    /// through the recorded submit hop verified against the current index line
+    /// ([`ObsClient::factory_candidates_from_request_history`]): a verified
+    /// candidate matches, one recording another devel refuses, one no current
+    /// record verifies proceeds unresolved, never as a proven first submission.
+    /// No candidate leaves the by-name outcome, mismatch refusal included,
     /// standing.
     fn check_factory_record(&self, payload: &SrPayload) -> Result<TargetDevelCheck, GeectlError> {
         if !is_plausible_devel_target(&payload.target_project)
@@ -7210,41 +7144,30 @@ impl<'a> SrFiling<'a> {
         Ok(())
     }
 
-    /// The effective package of a package: the resolved view over every
-    /// entry in the listing. Content rides only for `.spec` and
-    /// `.changes` files — matched case-insensitively, like the reads
-    /// that decode them, so a `FOO.SPEC`-only package is read, not
-    /// skipped — read on the authenticated route, expanded when the
-    /// listing is one and pinned to the listing's revision; every other
-    /// file maps to `""` — present by name only, which is all the
-    /// file-reference checks need, and an unsigned source tarball is
-    /// never read over the API. A listed spec/changes or byte-judged
-    /// file that cannot be read fails the check — a file that
-    /// disappears between listing and read must not silently skip it.
+    /// The effective package of a package: the resolved view over every listing
+    /// entry. Content rides only for `.spec` and `.changes` files, matched
+    /// case-insensitively like the reads that decode them (a `FOO.SPEC`-only
+    /// package is read, not skipped), on the authenticated route, expanded when
+    /// the listing is and pinned to its revision. Every other file maps to
+    /// `""`, present by name only, all the file-reference checks need; an
+    /// unsigned source tarball is never read over the API. A listed
+    /// spec/changes or byte-judged file that cannot be read fails the check: a
+    /// file disappearing between listing and read must not silently skip it.
     ///
-    /// With `carry_bytes` the byte-judged files (patches, zips,
-    /// signatures, keyrings) also carry their raw bytes beside
-    /// the view, and so does every listed file a detached
-    /// signature signs, so signature verification judges the
-    /// signed bytes instead of reporting them skipped. The
-    /// reads carry the local byte load's per-file bound
-    /// (`MAX_VALIDATOR_FILE_BYTES`) and the shared remote-view
-    /// budget (`MAX_REMOTE_BYTE_FILES` / `MAX_REMOTE_BYTE_BYTES`,
-    /// like the pull-request tree view): the advertised sizes
-    /// refuse a byte-judged file past the bound, a judged set
-    /// past the count or total budget, before any read, naming
-    /// the file, and the capped read plus the fetched-length
-    /// charge refuse a file that grew past either — an
-    /// oversized byte-judged file fails the check, never passes
-    /// unjudged. A signed payload only verification reads never
-    /// fails the check: one past the bound, past the remaining
-    /// budget, or unreadable is omitted and verification
-    /// reports it skipped, like the local byte load omits a
-    /// payload it cannot read under the bound. Only the source
-    /// view carries bytes: the byte-content check judges the
-    /// new side, and base bytes nobody judges must not fail the
-    /// filing — an oversized patch that exists only in the
-    /// target is present by name, never read.
+    /// With `carry_bytes`, byte-judged files (patches, zips, signatures,
+    /// keyrings) and every file a detached signature signs also carry raw
+    /// bytes, so signature verification judges the signed bytes instead of
+    /// reporting them skipped. Reads carry the per-file bound
+    /// (`MAX_VALIDATOR_FILE_BYTES`) and the shared remote-view budget
+    /// (`MAX_REMOTE_BYTE_FILES`/`MAX_REMOTE_BYTE_BYTES`): advertised sizes
+    /// refuse an oversized file or judged set before any read, naming the file,
+    /// and the capped read plus fetched-length charge refuse a file that grew
+    /// past either; an oversized byte-judged file fails, never passes unjudged.
+    /// A signed payload only verification reads never fails the check:
+    /// oversized, over-budget or unreadable is omitted and verification reports
+    /// it skipped. Only the source view carries bytes: base bytes nobody judges
+    /// must not fail the filing, so an oversized target-only patch is present
+    /// by name, never read.
     fn package_files(
         &self,
         project: &str,
