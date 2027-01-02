@@ -505,8 +505,8 @@ impl<'a> Iterator for PreambleScanner<'a> {
             let section = std::str::from_utf8(directive)
                 .ok()
                 .and_then(crate::spec::SectionKind::classify);
-            match raw_directive {
-                _ if is_conditional_open(raw_directive, self.section) => {
+            match conditional_kind(raw_directive, self.section) {
+                Some(kind) if kind.is_opener() => {
                     self.conditional_depth += 1;
                     if (directive == b"%if" && line.trim_ascii_start()[3..].trim_ascii() == b"0"
                         || raw_directive == b"%if0")
@@ -515,21 +515,20 @@ impl<'a> Iterator for PreambleScanner<'a> {
                         self.inactive_depth = Some(self.conditional_depth);
                     }
                 }
-                _ if conditional_kind(raw_directive, self.section)
-                    .is_some_and(|kind| kind.is_branch() || kind.is_closer()) =>
-                {
+                Some(kind) if kind.is_branch() || kind.is_closer() => {
                     if self.inactive_depth == Some(self.conditional_depth) {
                         self.inactive_depth = None;
                     }
-                    if conditional_kind(raw_directive, self.section)
-                        .is_some_and(|kind| kind.is_closer())
-                    {
+                    if kind.is_closer() {
                         self.conditional_depth = self.conditional_depth.saturating_sub(1);
                     }
                 }
                 _ => {}
             }
-            if section.is_some() {
+            // A section header on a dead line opens no section:
+            // recording it would misclassify later conditional
+            // openers (a dead `%post` hides `%ifcustom`).
+            if section.is_some() && self.inactive_depth.is_none() {
                 self.section = section;
             }
         }
@@ -650,10 +649,6 @@ fn conditional_kind(
                 .map(|opener| opener.kind)
         })
         .or_else(|| crate::spec::conditional_branch(token))
-}
-
-fn is_conditional_open(directive: &[u8], section: Option<crate::spec::SectionKind>) -> bool {
-    conditional_kind(directive, section).is_some_and(|kind| kind.is_opener())
 }
 
 /// Whether a directive token opens a spec section.
@@ -871,6 +866,16 @@ mod tests {
             "{}",
             release_value_range(spec.as_bytes()).unwrap_err()
         );
+    }
+
+    #[test]
+    fn inactive_section_header_does_not_hide_macro_conditional() {
+        // The dead `%post` must not become the current section:
+        // `%ifcustom` after the inactive block is a macro-defined
+        // conditional opener in the preamble, so its Release is
+        // guarded and the scan refuses it.
+        let spec = "%if 0\n%post\n%endif\n%ifcustom\nRelease: 1\n%endif\n";
+        assert!(release_value_range(spec.as_bytes()).is_err());
     }
 
     #[test]
