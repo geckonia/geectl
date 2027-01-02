@@ -1,73 +1,36 @@
-//! XML document editing and scanning for the small documents geectl
-//! rewrites in place — a package `_meta`, a project `_meta`, and a
-//! `_link` — and for OBS response parsing.
+//! XML editing and scanning for the small documents geectl rewrites in place
+//! (package/project `_meta`, `_link`) and OBS response parsing. Tokenizing is
+//! `quick-xml`'s; policy here is raw-span preservation (unknown elements
+//! survive verbatim, attribute order and quoting included), the blank-attribute
+//! rule, the modeled-child stray-text gate, and fail-closed refusal of
+//! malformed input.
 //!
-//! Tokenizing is `quick-xml`'s job: its event reader scans tags,
-//! attributes, comments, processing instructions, CDATA sections,
-//! and entity references. What stays here is the domain policy over
-//! those events: raw-span preservation (an edit never drops or
-//! reformats a part of the document it does not understand, so
-//! unknown elements survive verbatim, attribute order and quoting
-//! included), the blank-attribute rule, the modeled-child stray-text
-//! gate, and fail-closed refusal of malformed input.
+//! The reader keeps OBS leniency: bare `&` is text, an unmatched close tag is
+//! an event policy judges, end names match by the stack here. A bare `<` in
+//! text is text too: scanned as a tag, refused by the name check, scanning
+//! resumes past it as character data. The shared walk classifies every `<`
+//! once; consumers judge the class in their own terms. A terminated `<!...>`
+//! that is neither comment, CDATA nor DOCTYPE is opaque markup: searches skip
+//! it without dropping what follows, the stray-text gate rejects only a modeled
+//! tag hidden inside, declaration/DOCTYPE are stricter. Inside a raw span,
+//! markup and bare-`<` fragments are preserved character data; a direct root
+//! child is judged strictly. A close tag's name is its first token, junk to `>`
+//! ignored; a last unquoted slash token makes an empty element however
+//! spaced/repeated. A name abutting a non-ASCII character is a longer invalid
+//! name, never the ASCII prefix. The descendant search fails on a malformed tag
+//! naming the searched element, matching child search, gate and parser;
+//! malformed content naming another element is skipped. A `<!...>` span with
+//! unclosed bracket/quote is still markup when its `>` precedes its own `<`; a
+//! nested terminating construct makes it markup whole or truncated there; a
+//! never-terminating construct is a bare fragment everywhere.
 //!
-//! The reader is configured for the leniency OBS responses have
-//! always been read with: a bare `&` is text, an unmatched close tag
-//! is an event the policy judges, and end-tag names are matched by
-//! the stack policy here, not the reader. A bare `<` in element text
-//! (a `_service` parameter value, a title) is text too: the library
-//! scans it as a tag, the name check refuses the name, and the scan
-//! resumes past the `<` as character data.
-//!
-//! The shared walk classifies every `<` once, and each consumer
-//! judges the class in its own terms — the policy split the
-//! hand-rolled scanner had. A terminated `<!...>` construct that is
-//! neither a comment, a CDATA section, nor a DOCTYPE is opaque
-//! markup: the descendant and child searches skip it and keep
-//! scanning, so an element after it is never silently dropped; the
-//! stray-text gate rejects only a modeled tag hidden inside it; a
-//! declaration or DOCTYPE is stricter (the gate and the document
-//! parser refuse it). Inside an element's raw span, markup and
-//! bare-`<` fragments (`</ b`, `<!-`, `<![CDATA` with no bracket)
-//! are character data the span preserves verbatim, while a direct
-//! child of the root is judged strictly. A close tag's name is its
-//! first name token and junk after it up to `>` is ignored
-//! (`</b junk>` closes `b`), and a tag whose last unquoted token
-//! is a slash is an empty element however the slash is spaced or
-//! repeated (`<b / >`, `<b//>`): one rule for every scan, instead
-//! of one shape erroring and the next silently vanishing. A name
-//! token abutting a non-ASCII character is a longer, invalid name
-//! (`<titleé/>`, `</päcke>`), never the ASCII prefix
-//! element, in the empty and close-tag shapes exactly as in the
-//! non-empty shape. The descendant search fails on a malformed
-//! tag that names the searched element (a construct, element, or
-//! close tag inside its tag, a non-XML-whitespace separator, junk
-//! abutting its name) instead of silently dropping it, matching
-//! the child search, the gate, and the document parser; malformed
-//! content naming some other element is still skipped, so the
-//! element interrupting another element's tag is still found. A
-//! `<!...>` span whose bracket or quote section never closes
-//! properly is still markup when its `>` comes before any `<` of
-//! its own (`<!FOO don't>`, `<!FOO [x>`), and a span carrying a
-//! nested construct that terminates as one is markup whole or
-//! truncated at that construct (`<![INCLUDE[ <!FOO [x ]]>`), so
-//! the classification does not flip between consumers; a
-//! construct that never terminates as markup at all is a bare
-//! fragment everywhere.
-//!
-//! Attribute recovery is bounded to the malformations OBS output
-//! plausibly carries: duplicate attributes, non-XML whitespace
-//! separators, whitespace around `=`, unquoted or missing values,
-//! bare names, nameless `=name` and orphan values, stray
-//! punctuation or quoted tokens, a quoted token dangling off a
-//! bare or malformed occurrence, an assignment abutting the
-//! previous occurrence, and an unclosed or crossing quote ending
-//! the scan. Arbitrary hostile shapes beyond those are not
-//! recovered: any attribute-region token no occurrence span
-//! covers is listed as unrecovered for the gate, a document whose
-//! root carries one refuses to parse, and root attribute edits
-//! refuse rather than append a duplicate, promote an unseen
-//! remainder, or delete around it. Fail closed, never silently
+//! Attribute recovery is bounded to plausible OBS malformations: duplicates,
+//! non-XML separators, whitespace around `=`, unquoted/missing values, bare
+//! names, nameless `=name`, orphan values, stray punctuation/quoted tokens,
+//! dangling quoted tokens, abutting assignments, unclosed/crossing quotes.
+//! Beyond those, any uncovered attribute-region token lists as unrecovered for
+//! the gate; a root carrying one refuses to parse, and root edits refuse rather
+//! than duplicate, promote or delete around it. Fail closed, never a silently
 //! wrong edit.
 
 use std::borrow::Cow;
@@ -1482,49 +1445,31 @@ fn bare_attr_bound(tag: &str) -> usize {
     bare_lt_index(tag, 0).unwrap_or(tag.len())
 }
 
-/// Scan the attribute occurrences of a tag's text: the text may be
-/// a whole element, an open tag with or without its brackets, or
-/// bare attribute text (`name="foo" project="bar"`, optionally
-/// preceded by the element name). The library tokenizes; the
-/// policy here is recovery. A malformed occurrence (an unquoted or
-/// missing value, a bare name) is recorded with its name — so the
-/// unmodeled-content gate sees it and an edit of that name can
-/// remove it — and never stops the scan: a later well-formed
-/// occurrence of the same name is still found, including when the
-/// malformed value position is itself the next attribute
-/// (`name= name='good'`), which the library iterator consumes and
-/// this scan retries from. An unclosed quote is repaired for the
-/// scan so the attributes before it survive; the unclosed
-/// occurrence itself reads as malformed, never as a value running
-/// to the repair, and a quote closed only by a following
-/// construct's quote ends the scan the same way, so recovery
-/// never crosses into a child. A stray token between attributes
-/// — slash/`=` punctuation alone or a quoted token of any
-/// content, in any sequence or mixture — is a malformed
-/// occurrence of its own, listed verbatim for the gate, and
-/// removing either neighbor takes the whole consecutive run
-/// along so no stray token survives unlisted. A quoted token
-/// whose content ends in `=` with garbage abutting its closing
-/// quote (`"a="junk`), dangling off a bare or malformed
-/// occurrence, or carrying garbage after an assignment value,
-/// shifts the iterator's pairing the same way, as do garbage
-/// carrying a `="` sequence or an `=assignment` tail and an
-/// in-word quote before `=`; the scan segments at the first
-/// stray run or hostile occurrence and rescans the rest, so a
-/// following attribute stays readable however the library
-/// iterator would have paired the quotes or consumed the
-/// punctuation. A crossing value carrying `<` that starts no
-/// construct resyncs the same way; one carrying a construct
-/// start still ends the scan, so a following construct's
-/// attributes never leak. A construct inside the tag, outside
-/// a quoted value — a comment, a processing instruction, a
-/// CDATA section, other `<!...>` markup, or a bare `<` —
-/// segments the scan the same
-/// way: the construct is listed verbatim for the gate, attributes
-/// inside it are never read, and attributes after it still are,
-/// instead of every later attribute vanishing silently. A child
-/// element or a closing tag ends the tag's attributes: it is
-/// listed, and nothing after it is read as this tag's attribute.
+/// Scan attribute occurrences of a tag's text: a whole element, an open tag
+/// with or without brackets, or bare attribute text, optionally preceded by the
+/// element name. The library tokenizes; policy is recovery. A malformed
+/// occurrence (unquoted/missing value, bare name) records with its name — the
+/// gate sees it, an edit can remove it — and never stops the scan: a later
+/// well-formed same-name occurrence is found, including when the malformed
+/// value position is itself the next attribute (`name= name='good'`), which the
+/// iterator consumes and this scan retries from. An unclosed quote is repaired
+/// so earlier attributes survive; the unclosed occurrence reads malformed,
+/// never a value to the repair, and a quote closed only by a following
+/// construct ends the scan, so recovery never crosses into a child.
+///
+/// A stray token between attributes (slash/`=` punctuation, quoted token, any
+/// mixture) is its own malformed occurrence, listed verbatim; removing either
+/// neighbor takes the whole run. Quote-pairing shifts — a quoted token ending
+/// in `=` with abutting garbage, dangling off a bare/malformed occurrence,
+/// garbage after a value, `="` or `=assignment` tails, in-word quote before `=`
+/// — segment the scan at the first stray/hostile occurrence and rescan the
+/// rest, keeping following attributes readable. A crossing value with
+/// construct-less `<` resyncs likewise; one with a construct start ends the
+/// scan, so construct attributes never leak. A construct inside the tag outside
+/// quotes (comment, PI, CDATA, `<!...>` markup, bare `<`) segments the same
+/// way: listed verbatim, its attributes never read, following attributes still
+/// read. A child element or closing tag ends the attributes: listed, nothing
+/// after read as this tag's.
 fn scan_attributes(tag: &str) -> Vec<AttrOccurrence> {
     // A leading BOM is not attribute text: scan past it and shift
     // the spans back into the caller's coordinates.

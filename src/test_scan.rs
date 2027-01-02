@@ -995,53 +995,31 @@ const ENV_BANNED_FNS: &[&str] = &[
 /// even when nothing in the file types or builds them as one.
 const COMMAND_RECEIVER_NAMES: &[&str] = &["cmd", "command", "git_cmd"];
 
-/// The lines of one library source file that bypass
-/// `crate::env`, as (1-based line, shape) pairs: a direct
-/// process-environment or temporary-directory read, a process
-/// command built outside `crate::env::command`, or a thread
-/// spawned outside the `crate::env` spawn wrappers. The file
-/// is parsed with `syn` and the scan runs over the syntax
-/// tree, so grouped, nested and renamed imports, type
-/// aliases, function pointers, UFCS calls and parenthesized
-/// receivers read the same as the plain shapes; macro bodies
-/// are scanned as token streams for the same shapes.
+/// Lines of one library source file bypassing `crate::env`, as (1-based line,
+/// shape): direct environment/temp-dir reads, commands built outside
+/// `crate::env::command`, threads spawned outside its wrappers. Parsed with
+/// `syn` over the syntax tree, so grouped/nested/renamed imports, aliases,
+/// function pointers, UFCS and parenthesized receivers read as plain shapes;
+/// macro bodies scan as token streams.
 ///
-/// The scan is the early check under `cargo test`, not the
-/// enforcement: a syntax scan cannot resolve every alias,
-/// binding form, or macro fragment to its definition.
-/// Enforcement is clippy's `disallowed_methods`
-/// (`clippy.toml`), which resolves compiled code to the
-/// banned definitions through aliases, associated types,
-/// re-exports, macro expansion, and included files; the CI
-/// clippy legs compile the library for Linux, macOS, and
-/// Windows with all targets, and code under one of those
-/// platforms' `cfg`s is checked by the leg that compiles
-/// it. The scan itself is cfg-blind: it flags the plain
-/// shapes, macro fragments composing the seam path, and
-/// silencing allows under any `cfg`, including one no leg
-/// compiles. A macro defined outside the scanned file and
-/// invoked with a seam fragment under such a `cfg`, and a
-/// dependency reading the environment inside its own code,
-/// are outside both checks. An allow or expect covering
-/// the lint (`disallowed_*`, `clippy::all`, `warnings`) in
-/// library code — outer, inner, behind a `cfg_attr`, or
-/// macro-generated — is itself a bypass here, so the lint
-/// cannot be silenced outside `src/env.rs`; `include!` and
-/// `#[path]` / `cfg_attr(path)` redirections count too,
-/// since the files they pull in sit outside the scanned
+/// The scan is the early `cargo test` check, not enforcement: syntax cannot
+/// resolve every alias or macro fragment. Enforcement is clippy
+/// `disallowed_methods` (`clippy.toml`) over compiled code, all targets on
+/// Linux/macOS/Windows legs, each `cfg` checked by its leg. The scan is
+/// cfg-blind, flagging plain shapes, seam-path macro fragments and silencing
+/// allows under any `cfg`. A macro defined elsewhere invoked with a seam
+/// fragment under an uncompiled `cfg`, and a dependency reading the environment
+/// internally, are outside both. An allow/expect covering the lint in library
+/// code — outer, inner, `cfg_attr`, macro-generated — is itself a bypass, as
+/// are `include!` and `#[path]` redirections pulling files outside the scanned
 /// tree.
 ///
-/// A `.spawn(` receiver counts as a child command only when
-/// it provably is one: a `crate::env::command` chain, a
-/// binding or field typed or built as a process command, or a
-/// receiver named exactly `cmd`, `command` or `git_cmd` (a
-/// thread builder reaching one of those exact names as an
-/// untyped parameter is the recorded limit of the name rule).
-/// Renaming `env`, `thread`, `Command`, `Builder` or `Scope`
-/// on import counts as a bypass: the renamed uses are not
-/// recognisable as the seam. `super::` and `self::` do not
-/// prove the seam either — a parent module can re-export
-/// `std::env` — so only `crate::env` (or `geectl::env`)
+/// A `.spawn(` receiver counts as a child command only when provably one: a
+/// `crate::env::command` chain, a binding/field typed or built as a command, or
+/// a receiver named exactly `cmd`, `command` or `git_cmd` (an untyped
+/// thread-builder parameter of that name is the recorded limit). Renaming
+/// `env`, `thread`, `Command`, `Builder` or `Scope` on import is a bypass.
+/// `super::`/`self::` do not prove the seam; only `crate::env`/`geectl::env`
 /// reads as wrapped.
 pub fn env_bypass_offenders(text: &str) -> Result<Vec<(usize, String)>, syn::Error> {
     use syn::visit::Visit;

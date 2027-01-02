@@ -1,44 +1,33 @@
 //! Project configuration (`_config`, prjconf): read, validate, clean. The
-//! scheduler file deciding what a build installs (`Preinstall`, `Support`),
-//! prefers (`Prefer`), replaces (`Substitute`) and ignores (`Ignore`): plain
-//! text with RPM macros and `%if`, inherited along the repository path — the
-//! effective config concatenates every config on the path, deepest dependency
-//! first, own project last.
+//! scheduler file deciding what a build installs, prefers, replaces and
+//! ignores: plain text with RPM macros and `%if`, inherited along the
+//! repository path, effective config concatenating the path deepest-first, own
+//! project last.
 //!
-//! The parser models the scheduler's view, pinned against OBS server sources:
-//! grammar is `Build::read_config` (obs-build `Build.pm` master `0f76cc9`) —
-//! list directives accumulate (`!*` clears, `!X` removes), `Substitute:`
-//! last-wins per key, `%if`/macros evaluated by `Build::Rpm::parse`
-//! (`%if`/`%ifarch`/`%ifnarch`/`%ifos`/`%ifnos`,
-//! `%elif`/`%elifarch`/`%elifos`), `Macros:` verbatim blobs, unknown keyword
-//! warns, `FromScratch:` not first is a parse error. A trailing `#...` comment
-//! is skipped by checks (tokenized by `read_config` but not a target: not
-//! resolution-checked, not a duplicate, preserved by cleanup). Standard macros
-//! plus `_target_cpu` (repository arch) and `_target_os` (`linux`) seed before
-//! parsing. Inheritance is `BSSched::ProjPacks::getconfig` (`ProjPacks.pm`
-//! master `e963bb5`): reverse path concatenation with `%define
-//! _project`/`_repository`/`_is_this_project`/`_is_in_project` headers,
-//! `FromScratch:` reset, `Macros:` stripped from the scheduler view. The
-//! buildconfig endpoint returns the server concatenation with `### from
-//! <project>` markers, still containing `%if`/macros, evaluated here. Raw
-//! endpoints: `GET /source/<project>/_config` (absent is empty) and `PUT` (raw
-//! body, empty deletes, scmsync projects refuse).
+//! The parser models the scheduler's view, pinned to OBS sources: grammar
+//! `Build::read_config` (obs-build `Build.pm` `0f76cc9`) — lists accumulate
+//! (`!*` clears, `!X` removes), `Substitute:` last-wins, `%if`/macros via
+//! `Build::Rpm::parse`, `Macros:` verbatim, unknown keyword warns,
+//! `FromScratch:` not first errors. Trailing `#...` comments are skipped by
+//! checks and preserved by cleanup. Standard macros plus
+//! `_target_cpu`/`_target_os` seed first. Inheritance is
+//! `BSSched::ProjPacks::getconfig` (`e963bb5`): reverse concatenation with
+//! `_project`/`_repository`/`_is_this_project`/`_is_in_project` headers,
+//! `FromScratch:` reset, `Macros:` stripped. Buildconfig returns the server
+//! concatenation with provenance markers, `%if`/macros evaluated here. Raw
+//! `GET`/`PUT /source/<project>/_config`: absent is empty, empty upload
+//! deletes, scmsync projects refuse.
 //!
-//! A multi-line `Prefer` accumulates into one list. Flagged dead forms: `!X`
-//! removing a never-added token, `!*` clearing an empty list, overridden
-//! `Substitute`, duplicate token, a `%if` branch false in an evaluation
-//! (cleanup removes only when false in every evaluation). Cleanup removes only
-//! lines proven dead in every evaluation — by default only
-//! path/architecture-independent proofs, since downstream inheritors differ:
-//! same-line duplicates and unconditionally overridden `Substitute` lines;
+//! Multi-line `Prefer` accumulates. Dead forms flagged: `!X` on a never-added
+//! token, `!*` on an empty list, overridden `Substitute`, duplicate token,
+//! false `%if` branch. Cleanup removes only lines proven dead in every
+//! evaluation, by default only path/architecture-independent proofs (same-line
+//! duplicates, unconditionally overridden `Substitute`);
 //! `--include-path-dependent` adds lines dead in every evaluation of this
-//! project. Unevaluatable constructs poison only lists they could touch; those
-//! lines stay. A parse error refuses cleanup. Evaluation is bounded (expansion
-//! depth/length/step/byte caps, `%if` nesting/token caps); past any cap,
-//! unevaluatable, never guessed. A trailing `\` joins lines before parsing. The
-//! literal grammar is `opensuse_spec_model::prjconf`, shared with buildcrab;
-//! OBS policy (findings, solver state, dead proofs, clean/set/inject, owner
-//! lookup) stays here.
+//! project. Unevaluatable constructs poison only lists they could touch. A
+//! parse error refuses cleanup. Evaluation is bounded (expansion and `%if`
+//! caps); past any cap, unevaluatable. Trailing `\` joins lines. Grammar is
+//! `opensuse_spec_model::prjconf`; OBS policy stays here.
 
 use super::DryRun;
 use super::ObsClient;

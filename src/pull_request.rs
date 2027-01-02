@@ -2183,52 +2183,34 @@ impl<'a> PullRequestClient<'a> {
     /// worst case to 1000 sequential reads.
     const GITEA_SEARCH_READ_BACK_CAP: usize = 1000;
 
-    /// Search pull requests as the list shape. With no backend
-    /// both arms run, OBS first then Gitea; a backend scopes the
-    /// search to that arm. An arm without credentials is skipped:
-    /// the search runs on the configured arm(s), and only a
-    /// search with no arm at all fails closed naming the missing
-    /// credentials. The state filter is validated against the arms
-    /// that run, so an unscoped `--state closed` runs on Gitea
-    /// alone when OBS has no credentials, instead of failing
-    /// before arm selection — and still refuses when OBS is
-    /// runnable, since OBS cannot produce closed. Both arms filter
-    /// server-side (the state mapping, the creator, and the
-    /// reviewer: `review_requested` on Gitea, token owner only;
-    /// an open review addressed to the login on OBS). A
-    /// reviewer-scoped search runs the global search even with
-    /// a repo given, since the repo-scoped list has no reviewer
-    /// filter. An unscoped reviewer naming anyone but the
-    /// token owner fails fast, naming the OBS-only spelling,
-    /// before either arm runs, when a Gitea client is present.
-    /// The Gitea arm filters client-side to the exact
-    /// states, creator, and repo as a backstop, since the
-    /// repo-scoped list has no author filter, the search
-    /// endpoint has no repo scope, and the wire states do not
-    /// map one-to-one to the unified states. The global
-    /// search reads each surviving pull request back for its
-    /// endpoints, since the search answer carries no head/base.
-    /// A read-back that fails as not-found skips that item and
-    /// reports it in the answer's `skipped_items`; any other
-    /// read-back failure aborts the search. Read-backs are
-    /// bounded: past [`Self::GITEA_SEARCH_READ_BACK_CAP`] the
-    /// search fails naming the search to narrow, and the
-    /// search-endpoint read is bounded the same way — past 100
-    /// full pages it fails as `SearchTooBroad` instead of reading
-    /// unboundedly; a search of exactly 100 full pages is
-    /// returned, since the read fetches one more page to prove
-    /// it is longer. A repo-scoped
-    /// search needs the Gitea backend; without it the search
-    /// fails as invalid input instead of returning unscoped OBS
-    /// hits. The result names the arms searched and skipped, so
-    /// a partial result is never silent about the arm it did
-    /// not read.
-    /// Answer "what is open to and from this package": the open
-    /// OBS submit requests naming the package as target or source,
-    /// plus the open pull requests on the repo its scmsync names
-    /// (the package meta's, else the project's), each marked as
-    /// the caller's or someone else's. A backend that could not be
-    /// read fails the answer; it never reads as "none".
+    /// Search pull requests as the list shape. No backend runs both arms, OBS
+    /// first; a backend scopes to that arm. An arm without credentials is
+    /// skipped; only no arm at all fails closed naming the missing credentials.
+    /// State validates against the arms that run: unscoped `--state closed`
+    /// runs Gitea alone without OBS credentials, and refuses when OBS is
+    /// runnable. Both arms filter server-side (state, creator, reviewer:
+    /// `review_requested` token-owner-only on Gitea, open review to the login
+    /// on OBS). A reviewer search runs globally even with a repo (the repo list
+    /// has no reviewer filter); an unscoped reviewer other than the token owner
+    /// fails fast naming the OBS-only spelling, before either arm, when a Gitea
+    /// client is present.
+    ///
+    /// The Gitea arm backstop-filters client-side to exact states, creator and
+    /// repo (no author filter on the repo list, no repo scope on search, wire
+    /// states not one-to-one). Global search reads survivors back for
+    /// endpoints; a not-found read-back skips into `skipped_items`, any other
+    /// failure aborts. Read-backs are bounded by
+    /// [`Self::GITEA_SEARCH_READ_BACK_CAP`], failing naming the search to
+    /// narrow; the search read fails `SearchTooBroad` past 100 full pages
+    /// (exactly 100 returns, fetching one more to prove longer). A repo-scoped
+    /// search needs the Gitea backend, else invalid input, never unscoped OBS
+    /// hits. The result names arms searched and skipped: partial is never
+    /// silent.
+    ///
+    /// Answer "what is open to and from this package": open OBS requests naming
+    /// it target or source, plus open PRs on its scmsync repo (package meta's,
+    /// else project's), each marked caller's or another's. An unreadable
+    /// backend fails the answer, never reads as "none".
     pub fn open_submissions(
         &self,
         project: &str,
@@ -5085,47 +5067,27 @@ struct GiteaMergeHeadInputs {
     repo_url: String,
 }
 
-/// The OBS packages synced from a Gitea repo and branch, verified:
-/// search OBS packages by the scmsync repo URL, then verify each
-/// hit against its own scmsync — the scmsync arm is a
-/// case-insensitive `contains` search, so the repo URL can match
-/// anywhere inside a longer stored value (a repo name inside
-/// another, a URL embedded in a longer one), and only a hit
-/// whose parsed scmsync names this repo and branch is the package.
-/// A second search by package name discovers Factory packages,
-/// whose meta carries no `<scmsync>` for the scmsync search to
-/// see; a hit the scmsync search already found is verified once,
-/// not twice. The scmsync read falls back to the package's
-/// `_scmsync.obsinfo` when the meta carries none, so a Factory
-/// package still verifies. The name arm searches by package name
-/// alone, so its hits verify by owner/repo only — the same
-/// owner/repo on another Gitea host would match and forward to
-/// the wrong project, so the host must match the repo URL's host
-/// too, case-insensitively: DNS names do not differ by case.
-/// `scmsync_base` names a second accepted host: the base the OBS
-/// backend fetches the repo from, when the backend reaches Gitea
-/// by another name than the clone URL carries — a test instance
-/// wires the Gitea container by name while the clone URL names
-/// loopback, so a package tracked by the container URL is the
-/// same repo on the same instance, not another host. A hit
-/// with no branch named tracks the repo's default
-/// branch; a hit whose fragment pins a commit still tracks the
-/// branch its `trackingbranch` names, or the default branch when
-/// no tracking branch is named. Every verified hit is returned,
-/// in first-seen order: the caller decides what more than one
-/// means, and the forward wrapper refuses to guess. A hit
-/// whose scmsync does not parse is skipped, not an error: it
-/// cannot be verified as this repo, and the substring match alone
-/// does not prove it is. A hit whose `_scmsync.obsinfo` is present
-/// but unusable is skipped the same way: it cannot be verified as
-/// this repo either, and one malformed record must not abort the
-/// forward for the other hits. Any other read error aborts the
-/// forward.
-/// The verified forward candidates: each package whose
-/// scmsync names this repo and branch, with the normalized
-/// subdir carried out of the same verified read — the match and
-/// its path come from one metadata read, so a concurrent mapping
-/// change cannot move the tree after the match.
+/// The OBS packages synced from a Gitea repo and branch, verified: search by
+/// scmsync repo URL, then verify each hit against its own scmsync — the arm is
+/// a case-insensitive `contains`, so only a hit whose parsed scmsync names this
+/// repo and branch is the package. A second search by package name discovers
+/// Factory packages (no `<scmsync>` in meta); an already-found hit verifies
+/// once. The read falls back to `_scmsync.obsinfo`, so Factory packages verify.
+/// Name-arm hits verify by owner/repo plus host, case-insensitively: the same
+/// owner/repo on another host would forward to the wrong project.
+/// `scmsync_base` names a second accepted host, the backend's fetch name for
+/// the same instance (container name vs loopback clone URL).
+///
+/// No branch named tracks the default branch; a commit-pinning fragment tracks
+/// its `trackingbranch`, else the default. Every verified hit returns in
+/// first-seen order; the caller decides what more than one means, the forward
+/// wrapper refuses to guess. An unparsable scmsync, or present-but-unusable
+/// obsinfo, skips the hit — unverifiable, and one malformed record must not
+/// abort the others. Any other read error aborts.
+///
+/// The verified forward candidates: each package whose scmsync names this repo
+/// and branch, normalized subdir carried from the same verified read, so a
+/// concurrent mapping change cannot move the tree after the match.
 fn resolve_forward_candidates(
     obs: &ObsClient,
     repo_url: &str,
