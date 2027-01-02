@@ -1,77 +1,37 @@
-//! The maintained Leap package set: every package maintained
-//! for one git-maintained Leap release, with the component
-//! project each package lives in.
+//! The maintained Leap package set: every package maintained for one
+//! git-maintained Leap release, with its component project. No OBS attribute
+//! records it (`maintained_instances` returns none for Leap; listing a
+//! git-backed component project returns empty while packages read fine
+//! individually). The set is the composition the server stores:
+//! - the Leap project meta names its scmsync repo/branch
+//!   (`openSUSE/Leap#leap-16.0`) and, in `standard` repository paths, its
+//!   component projects (`openSUSE:Backports:SLE-16.0`, `SUSE:SLFO:1.2`);
+//! - each component meta names its scmsync repo and maintained branch;
+//! - each component repo tree at that branch holds one submodule entry per
+//!   package, beside meta entries (`patchinfo.*`, `00*`/`_*`, `.gitea`,
+//!   `0Backports`) and proven config blobs.
 //!
-//! No OBS attribute records this set: `maintained_instances`
-//! returns no instance for a Leap package — no project
-//! carrying `OBS:Maintained` holds one, and the Leap/SLE
-//! update projects carry no such attribute — and listing a
-//! git-backed component project (`openSUSE:Leap:16.0`,
-//! `openSUSE:Backports:SLE-16.0`, `SUSE:SLFO:1.2`) returns an
-//! empty package list while the packages read fine one by
-//! one. What records the set is the composition the server
-//! itself stores:
+//! The SLFO component is the SLE-maintained part; whether the community route
+//! may file is the separate `sle_membership` verdict. The NonFree addon is not
+//! in `standard` paths and not in the set.
 //!
-//! - the Leap project's meta names its own scmsync repo and
-//!   branch (`openSUSE/Leap#leap-16.0`) and, in the `standard`
-//!   repository's paths, the component projects the release
-//!   is composed from (`openSUSE:Backports:SLE-16.0`,
-//!   `SUSE:SLFO:1.2`);
-//! - each component project's meta names its scmsync repo
-//!   and maintained branch (`products/PackageHub#leap-16.0`,
-//!   `products/SLFO#slfo-1.2`);
-//! - each component repo's tree at that branch holds one
-//!   submodule (`commit`) entry per package, beside meta
-//!   entries (`patchinfo.*`, `00*`/`_*` meta packages,
-//!   `.gitea`, `0Backports`) and the proven config blobs.
+//! Fail-closed: no scmsync on the Leap project (OBS-incident releases, e.g.
+//! 15.6) is an error, never a guessed composition. Likewise a
+//! missing/duplicated `standard` repository, a composition path naming another
+//! repository, a component scmsync with no maintained branch or
+//! credentialed/foreign-host URL, an empty component, an unrecognized tree kind
+//! or kind/mode mismatch, a package-shaped tree/blob entry, or a submodule name
+//! that is not a package name: error, never a partial set. One meta shape
+//! classifies every kind: meta names are excluded as submodules and exempt as
+//! directories/blobs; package names are rows as submodules, errors otherwise.
+//! Proven config names are exempt only as blobs, errors as submodule/directory,
+//! so a package taking such a name fails loudly. Bare `patchinfo` is exempt in
+//! no kind.
 //!
-//! The SLFO component is the SLE-maintained part of the
-//! release: a row there is maintained for the release, and
-//! whether the community route may file for it is the
-//! separate `sle_membership` verdict, not this read. The
-//! NonFree addon project is not in the `standard` paths and
-//! is not part of this set.
-//!
-//! Fail-closed throughout: a release whose Leap project
-//! records no scmsync (the OBS-incident releases, e.g.
-//! 15.6 — no longer in the maintenance project's maintained
-//! list either) has no proven maintained set here and is an
-//! error, never a guessed composition. A missing or
-//! duplicated `standard` repository, a composition path
-//! naming another repository, a component whose scmsync
-//! names no maintained branch (a commit pin with no
-//! `trackingbranch`), a credentialed scmsync URL, a
-//! scmsync URL on another Gitea host, an empty component,
-//! a tree entry of an unrecognized kind or with a mode
-//! that does not match its kind, a package-shaped tree or
-//! blob entry (a package stored as a directory or file
-//! would be silently missed), or a submodule entry whose
-//! name is not a package name is likewise an error, never
-//! a partial set. One meta shape classifies every entry
-//! kind, so a meta name is excluded as a submodule and
-//! exempt as a directory or blob, and a package name is a
-//! row as a submodule and an error in any other kind. The
-//! proven config names are narrower: exempt as the blobs
-//! the live trees carry, an error as a submodule or
-//! directory — never a package row, and never silently
-//! excluded either, so a package that ever took such a
-//! name fails loudly instead of vanishing from the set. A
-//! bare `patchinfo` is exempt in no kind, blob included:
-//! the meta shape is `patchinfo.*`, and the dotless name
-//! is unproven as submodule, directory, and blob alike.
-//! The tree read is the strict paged read
-//! ([`GiteaClient::repo_tree_complete`]): a truncated or
-//! short listing errors instead of returning the entries
-//! so far. Components are read one by one, so the set is
-//! no atomic snapshot: once every tree is in, the Leap
-//! composition meta, every component meta, and every
-//! component branch head are re-read, and any of them
-//! moving during the read discards the whole set instead
-//! of returning a mix of two states as one. The read
-//! retries from scratch at most
-//! [`MAX_SNAPSHOT_ATTEMPTS`] attempts in total and
-//! refuses when the record moves on every attempt; a
-//! caller wanting another try re-runs the read.
+//! Trees use the strict paged read ([`GiteaClient::repo_tree_complete`]);
+//! truncation errors. Components read one by one, so afterwards the composition
+//! meta, component metas and branch heads are re-read; any movement discards
+//! the set. At most [`MAX_SNAPSHOT_ATTEMPTS`] attempts, then refusal.
 
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaClient, ScmsyncRef, parse_scmsync_url, scmsync_ref};

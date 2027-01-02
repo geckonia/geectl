@@ -1,68 +1,29 @@
-//! Memberships by person: the OBS projects and packages and the
-//! Gitea repositories naming a login, each with the login's roles
-//! — one unified list.
+//! Memberships by person: OBS projects/packages and Gitea repositories naming a
+//! login, each with its roles, one unified list. OBS search
+//! ([`ObsClient::search_projects_by_person`],
+//! [`ObsClient::search_packages_by_person`]) names matches without roles, so
+//! every match's meta is read for the login's roles; searches first, so no
+//! matches costs two requests. Search matches direct `<person>` entries only,
+//! so the login's groups resolve first (`GET /group?login=...`) and searches
+//! match person or groups; meta group entries resolve through the same set,
+//! deduplicated with direct roles.
 //!
-//! The OBS search endpoints ([`ObsClient::search_projects_by_person`]
-//! and [`ObsClient::search_packages_by_person`]) name the matches
-//! but carry no roles: the role lives only in each item's meta, so
-//! the list reads the meta of every match and keeps the login's
-//! roles from it. The two searches run first, then the meta reads,
-//! so a login with no matches costs two requests and nothing more.
-//! The search matches direct `<person>` entries only, so the
-//! login's groups are resolved first — one per-login group-list
-//! read (`GET /group?login=...`) — and the searches
-//! match the person or any of those groups, so a login who holds a
-//! role only through a group still appears. The meta's group
-//! entries resolve through the same group set: a group the login
-//! belongs to contributes its role, deduplicated with the direct
-//! roles.
+//! The Gitea arm lists owned repositories (`owner`) and org-team repositories
+//! (grant `admin`/`write`/`read`). Direct collaborator access outside a team is
+//! not enumerable via the API and is not listed; the arm names its scope. For
+//! another login, only public repositories/memberships show; unseen private
+//! access is omitted, not reported skipped.
 //!
-//! The Gitea arm lists the login's own repositories (role
-//! `owner`) and the repositories of the org teams the login
-//! belongs to (the team's repo grant: `admin`, `write`, or
-//! `read`). Direct collaborator access on a repository outside
-//! any team is not enumerable through the Gitea API, so those
-//! repositories are not listed — the arm names its scope instead
-//! of pretending otherwise. The same holds for a login other than
-//! the caller's own: Gitea shows only that login's public
-//! repositories and public org memberships, so private access the
-//! caller cannot see is omitted, not reported as skipped.
-//!
-//! A meta read that 404s means the item is missing for this
-//! caller — deleted, or hidden from this caller (OBS answers 404
-//! for access-hidden items too) — so that row is skipped, not
-//! failed: the skip is reported, in the answer's `skipped_items`
-//! and one `skipped: <reference>: <error>` stderr line each, like
-//! the pull-request search reports its skipped read-backs. Any
-//! other meta failure fails the whole list, like the searches do
-//! — an unexpected response is an error, never a silently partial
-//! list. A team or org that vanishes or refuses the caller
-//! mid-list is skipped the same way, with its reference.
-//!
-//! Ordering is projects first, then packages, then repositories,
-//! each group sorted by name (packages by project, then name;
-//! repositories by full name): the search order is the server's
-//! and not stable, so the list sorts for a deterministic record.
-//! Roles keep meta document order, deduplicated.
-//!
-//! Filters: `--role` keeps rows where any of the login's roles
-//! matches any requested role, case-insensitively (a caller
-//! filtering to maintainer-only gets exactly that); `--kind`
-//! keeps one kind; `--backend` scopes the arms. A row whose meta
-//! no longer names the login keeps its empty roles and stays in
-//! the unfiltered list — the search matched it — and drops out
-//! under any role filter. The login itself matches exactly and
-//! case-sensitively on both backends: the OBS search is an exact
-//! XPath match and Gitea logins are exact.
-//!
-//! The need driving this list is OBS: freshcrab #119 needs the
-//! projects where the authenticated user is a project-level
-//! maintainer, which the role-less search cannot answer. The
-//! Gitea arm answers the same question for repositories.
-//!
-//! OBS rows carry the meta already read for role resolution
-//! ([`Membership::meta`]), so a consumer needing the full meta
-//! does not read it a second time.
+//! A meta 404 (deleted, or hidden — OBS 404s access-hidden items) skips that
+//! row, reported in `skipped_items` and one stderr line each; any other meta
+//! failure fails the whole list, never a silently partial one. A
+//! vanishing/refusing team or org skips likewise. Ordering: projects, packages,
+//! repositories, each sorted by name, for a deterministic record; roles keep
+//! meta order, deduplicated. Filters: `--role` (any role matches any requested,
+//! case-insensitive), `--kind`, `--backend`. A row whose meta no longer names
+//! the login keeps empty roles unfiltered and drops under any role filter.
+//! Login matching is exact and case-sensitive on both backends. OBS rows carry
+//! the meta already read ([`Membership::meta`]) so consumers do not re-read it.
 
 use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::backend::Arm;
