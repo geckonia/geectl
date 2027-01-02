@@ -1,92 +1,34 @@
-//! Source-vs-base validators: checks that compare a new file set
-//! against a base file set, one finding per problem, each with a
-//! severity. The precommit gate and the SR filing check both run
-//! the registry, so a check written once is enforced at
-//! submission time. A registry run names its
-//! [`ValidationPurpose`] ([`ValidatorRegistry::with_purpose`]):
-//! a local build judges the tree as it stands and skips the
-//! submission-delta rules, a submission runs every rule.
-//!
-//! A new validator is one implementation of [`SourceValidator`]
-//! plus one registration line in [`ValidatorRegistry::new`]: no
-//! new plumbing, no new call sites. In registration order: the
-//! copyright-holder warning, the changelog validation over the new
-//! and base `.changes` files, the source-files cross-check (the
-//! `check source-files` both-directions check, plus the invalid
-//! filename rule), the byte-content check (empty/non-validating
-//! patch, encrypted zip, signature verification over the bytes
-//! the view carries), the baselibs check (a `baselibs.conf`
-//! package reference the spec does not build refuses), the
-//! stale-changes check (a `.changes` file naming no built
-//! (sub)package refuses), the rust-service check (a rust
-//! build requirement with no
-//! `_service`, or a `cargo_vendor` service whose `update`
-//! param is set to something other than `true`, warns), the
-//! service-mode check (a `_service` mode outside the run
-//! context's allowlist — an absent mode runs server-side —
-//! and a stray generated `_service:*` file refuse, judged
-//! by the listing kind the context names), the
-//! patches-applied check (every defined patch
-//! applied, every applied patch defined), the spec-shape check
-//! (`Name:`/`Version:` shape and the deprecated `rust-packaging`
-//! build requirement), the forbidden `%files` paths check
-//! (`/usr/man`, `/usr/info`, and `/usr/bin/X11` entries), the
-//! name-target check (the stem spec and the stem
-//! spec's `Name:` against the filing package the run context
-//! names; none named reports skipped, never a pass), the
-//! version-downgrade guard (a filed EVR older than the
-//! target's refuses on every target kind, Factory included),
-//! and the source-URL check. The
-//! source-URL check downloads every URL `Source:` in the new file
-//! set and compares it with the committed file, and warns on
-//! `http:` URLs from the pure scan whether or not a download runs.
-//! It is the one validator that fetches: its downloader and
-//! committed side arrive through the run context, never through
-//! the view.
-
+//! Source-vs-base validators: checks comparing a new file set against a base,
+//! one finding per problem with a severity. Precommit gate and SR filing both
+//! run the registry. A run names its [`ValidationPurpose`]: a local build skips
+//! submission-delta rules, a submission runs every rule. A new validator is one
+//! [`SourceValidator`] implementation plus one registration line in
+//! [`ValidatorRegistry::new`]: copyright-holder, changelog, source-files,
+//! byte-content, baselibs, stale-changes, rust-service, service-mode,
+//! patches-applied, spec-shape, forbidden `%files` paths, name-target,
+//! version-downgrade, source-URL (the one fetcher; its downloader arrives via
+//! run context, never the view).
 //!
 //! # Example
 //!
-//! Run the built-in registry over an in-memory file set. Content
-//! rides only for `.spec` and `.changes` files; other files are
-//! present by name. Findings carry a severity and a rule; rules
-//! that could not run report through `skipped`, never as a pass:
+//! Content rides only for `.spec`/`.changes`; other files are present by name.
+//! Rules that could not run report through `skipped`, never as a pass:
 //!
 //! ```
 //! use opensuse_source_validator::validators::{
-//!     EffectivePackage, Severity, ValidationCtx, ValidatorRegistry,
-//! };
-//!
+//!     EffectivePackage, Severity, ValidationCtx, ValidatorRegistry};
+//! let spec = "Name: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n\n%changelog\n";
+//! let changes = format!("{}\n{} - Jane Packager <jane@example.com>\n\n- Initial\n",
+//!     "-".repeat(67), "Wed May 27 16:31:48 UTC 2026");
 //! let package = EffectivePackage::new(vec![
-//!     (
-//!         "foo.spec".to_string(),
-//!         "Name: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n\n%changelog\n"
-//!             .to_string(),
-//!     ),
-//!     (
-//!         "foo.changes".to_string(),
-//!         format!(
-//!             "{}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n",
-//!             "-".repeat(67)
-//!         ),
-//!     ),
-//! ]);
+//!     ("foo.spec".into(), spec.into()), ("foo.changes".into(), changes)]);
 //! let registry = ValidatorRegistry::new();
 //! let findings = registry.run(&package, None, ValidationCtx::default());
-//! for finding in &findings {
-//!     println!("{}", finding.render());
-//! }
-//! let skipped = registry.skipped(&package, None, ValidationCtx::default());
-//! for line in &skipped {
-//!     println!("{line}");
-//! }
-//! // foo-1.0.tar.gz is not in the file set: the sole finding.
 //! assert_eq!(findings.len(), 1);
 //! assert_eq!(findings[0].severity, Severity::Error);
 //! assert_eq!(findings[0].rule, "source-entry-unresolved");
-//! assert!(findings[0].render().contains("source-entry-unresolved"));
-//! // No base to compare against, so that rule reports skipped.
-//! assert!(skipped.iter().any(|line| line.contains("version-downgrade")));
+//! let skipped = registry.skipped(&package, None, ValidationCtx::default());
+//! assert!(skipped.iter().any(|l| l.contains("version-downgrade")));
 //! ```
 
 use crate::changelog::files::needs_no_source_line;
@@ -1477,68 +1419,39 @@ fn is_signature_file(name: &str) -> bool {
         .any(|suffix| has_suffix_ci(name, suffix))
 }
 
-/// The byte-content check: the upstream source validator's
-/// byte-judging rules (`20-files-present-and-referenced` empty /
-/// non-validating patch and encrypted zip, `25-keyring-validate`
-/// signature verification) as typed checks over the bytes the
-/// view carries. Every finding is an error, matching upstream
-/// severity, except a signature verified by a key already
-/// expired at signing, which warns. A patch must carry a
-/// plausible diff (unified, context, normal, or git
-/// binary/mode/rename form) and a zip's central directory must
-/// show no encrypted entry. Signatures verify in full against
-/// the package keyring: more than one `.keyring` file refuses,
-/// a detached OpenPGP (`.sig`/`.sign`/`.asc`) or minisign
-/// (`.minisig`) signature must verify against a key in the
-/// keyring over the signed file's bytes, a clearsigned `.asc`
-/// must verify over its embedded text, and a signature or
-/// keyring that does not parse, or a signature that does not
-/// verify, refuses — never a silent pass. Half a pair
-/// refuses too: a signature with no keyring to verify
-/// against and a keyring with no signature file verify
-/// nothing, where stock only warns about the first and
-/// says nothing about the second; neither half present is
-/// an unsigned package and is not judged here. The missing
-/// half is a listing fact: it refuses even when the
-/// present half's bytes are unread or its shape is
-/// unclassified, while a half already refusing on its own
-/// shape reports that refusal alone. A parsed keyring of
-/// the other kind refuses too: an OpenPGP signature beside
-/// a minisign keyring (or the reverse) cannot verify
-/// against it, and a bare-suffix signature naming no
-/// signed file verifies nothing; only an unread or
-/// unparsable keyring leaves the signature unjudged. A
-/// legacy (non-prehashed) minisign signature verifies
-/// like stock accepts it. The signing
-/// component must also be valid at the signature's creation
-/// time on the shallow expected surface: not revoked
-/// (any revocation packet at or before signing refuses,
-/// foreign or corrupt alike — an exotic spliced packet
-/// fails closed rather than being evaluated), and
-/// carrying the sign key flag in a verified self-signature
-/// or subkey binding — or, on an old key whose self-signature
-/// carries no key-flags subpacket at all, a signing
-/// algorithm, the shape `gpg --verify` accepts. A component
-/// already expired at signing still verifies, like stock,
-/// and warns instead of refusing. Anything outside that
-/// surface refuses instead of being evaluated further. A
-/// detached signature whose signed file is absent verifies
-/// against the decompressed stream of a compressed form of
-/// it (`.gz`/`.bz2`/`.xz`/`.zst`), the kernel.org
-/// convention stock follows, and plain text around a
-/// keyring's armored blocks — the `gpg --list-keys` listing
-/// documenting the key — is skipped like `gpg --import`
-/// skips it.
-/// Private key material in a signature or keyring file
-/// refuses. Verification is
-/// local only: no network, no keyserver, no trust database;
-/// the keyring in the package is the whole trust root, exactly
-/// as upstream `25-keyring-validate` runs gpg against it. A
-/// byte-judged file whose bytes the view does not carry, a
-/// signed file whose bytes the view does not carry, a zip
-/// whose central directory cannot be read, and a signature
-/// shape this check cannot classify report through
-/// [`SourceValidator::skipped`], never as a silent pass.
+/// The byte-content check: upstream's byte-judging rules
+/// (`20-files-present-and-referenced`, `25-keyring-validate`) over the bytes
+/// the view carries. Every finding is an error, except a signature verified by
+/// a key expired at signing, which warns. A patch must carry a plausible diff
+/// (unified, context, normal, git binary/mode/rename); a zip's central
+/// directory must show no encrypted entry.
+///
+/// Signatures verify in full against the package keyring: more than one
+/// `.keyring` refuses; detached OpenPGP (`.sig`/`.sign`/`.asc`) or minisign
+/// (`.minisig`) must verify over the signed bytes, clearsigned `.asc` over its
+/// embedded text; unparsable/unverifying refuses, never a silent pass. Half a
+/// pair refuses too (signature without keyring, keyring without signature);
+/// neither present is unsigned and unjudged. The missing half is a listing
+/// fact, refusing even when the present half is unread/unclassified; a half
+/// refusing on its own shape reports that alone. A keyring of the other kind
+/// refuses; a bare-suffix signature naming no signed file verifies nothing;
+/// only an unread/unparsable keyring leaves the signature unjudged. Legacy
+/// non-prehashed minisign verifies, as stock accepts.
+///
+/// The signing component must be valid at creation on the shallow expected
+/// surface: not revoked (any revocation packet at/before signing refuses,
+/// foreign or corrupt — exotic packets fail closed), carrying the sign flag in
+/// a verified self-signature/subkey binding, or on an old key without key-flags
+/// a signing algorithm, as `gpg --verify` accepts. Expired at signing verifies
+/// and warns. Anything outside that surface refuses. A detached signature with
+/// absent signed file verifies against a compressed form's stream
+/// (`.gz`/`.bz2`/`.xz`/`.zst`), the kernel.org convention; plain text around
+/// armored blocks is skipped, as `gpg --import` does.
+///
+/// Private key material refuses. Verification is local only — no network,
+/// keyserver or trust database; the package keyring is the whole trust root.
+/// Missing bytes, an unreadable zip directory, and an unclassifiable signature
+/// report through [`SourceValidator::skipped`], never a silent pass.
 pub struct ByteContentValidator;
 
 /// One byte-judged file's outcome: findings, or the reason the
@@ -11670,73 +11583,34 @@ fn evr_spelling(spec: &SpecIdentity, epoch: u64) -> String {
     crate::support::strip_terminal_controls(&evr.to_string())
 }
 
-/// Judge the submitted specs against the base specs by full EVR
-/// (`Epoch:`/`Version:`/`Release:`, RPM ordering), on every
-/// target kind — Factory included, and with no target kind named
-/// when a base exists: a filed EVR older than the target's is a
-/// downgrade wherever it files, and an intentional one is the
-/// consumer's recorded policy over [`EvrDowngrade`], never a
-/// silent pass here.
+/// Judge submitted specs against base specs by full EVR
+/// (`Epoch:`/`Version:`/`Release:`, RPM ordering), every target kind, Factory
+/// included, and unnamed when a base exists. An older filed EVR is a downgrade
+/// wherever it files; an intentional one is the consumer's recorded policy over
+/// [`EvrDowngrade`], never a silent pass.
 ///
-/// Semantics: every submitted spec is matched against its base
-/// counterpart by file name first, then by the spec's own
-/// `Name:` tag, so a renamed spec still compares; a file match
-/// whose `Name:` matches a different base spec is ambiguous
-/// identity, never the file match alone, and two submitted
-/// specs claiming the same base spec is ambiguous the same way:
-/// no claimant judges. An unmatched submitted spec is genuinely
-/// new only when its own identity reads and every base identity
-/// reads — otherwise it can be a renamed base spec carrying a
-/// downgrade beside a matched spec, and reads unjudgeable. The
-/// mirror holds for a disappearing base spec. An ambiguous
-/// deciding tag (`Version:` / `Epoch:` for the ordering,
-/// `Release:` on an epoch+version tie) — guarded,
-/// duplicated, or read (or absent) in unreliable context
-/// after a broken conditional or an inexact span — is
-/// unjudgeable the same way, with the actual cause named:
-/// the first occurrence may be the branch that does not
-/// build, so no ordering is guessed from it. A deciding tag
-/// ambiguous only through unreliable context is the
-/// exception: nothing proves a downgrade, so that
-/// comparison records a named skip instead of refusing —
-/// unless both epochs read exact and unequal, where the
-/// epoch ordering alone proves the verdict whatever the
-/// unreliable reading says. An ambiguous
-/// `Name:` is no identity for matching or the genuinely-new /
-/// simply-removed judgement, but a spec matched to its
-/// base by file name still judges its EVR: the file
-/// establishes the counterpart, and the name spelling
-/// decides nothing in the ordering. When no submitted
-/// spec matches any base spec at all, the comparison never ran
-/// and records a skip — a rename must never hide a downgrade
-/// behind a silent pass. A malformed or missing deciding input
-/// (epoch, version, or the release on an epoch+version tie) is
-/// unjudgeable, never a pass. No base at all is a first
-/// submission, and a spec-less base is a first spec over an
-/// existing package: both record a skip. Epoch and version
-/// decide first — an epoch drop is a downgrade even when the
-/// version rises, and an epoch bump covers a version drop. On
-/// an epoch+version tie the release decides: identical literal
-/// spellings tie (the standard `0%{?dist}` on both sides),
-/// spellings sharing one macro/counter skeleton compare
-/// their dotted-numeric literal components (so `1%{?dist}` to
-/// `0%{?dist}` and a PTF `<CI_CNT>.<base-build>.PTF.<bug>.<seq>`
-/// sequence drop are the downgrades they spell, and the bump
-/// back is newer), the OBS build-counter placeholder ties, a
-/// counter-bearing release orders against a concrete one
-/// where its zero lower bound already decides it (the PTF
-/// shape over `Release: 0` is newer; that `0` filed back is a
-/// proven downgrade), the same
-/// absent `Release:` on both sides ties equal, and a
-/// present-but-empty `Release:`, or one absent on one side
-/// only, refuses — against a concrete release, no release
-/// named is as unreadable as an empty one. A
-/// differing release spelling with no such ordering — differing
-/// macro/counter skeletons, macro against concrete or counter,
-/// a concrete release a counter may or may not reach,
-/// malformed — refuses
-/// unjudgeable, like a macro `Version:`: macro expansion is not
-/// guessed here.
+/// Matching by file name, then `Name:`, so renames compare. A file match whose
+/// `Name:` matches another base spec, or two submitted specs claiming one base,
+/// is ambiguous identity: no claimant judges. An unmatched submitted spec is
+/// genuinely new only when its identity and every base identity read; otherwise
+/// it may be a renamed downgrade and is unjudgeable, mirrored for a
+/// disappearing base spec. An ambiguous deciding tag (`Version:`/`Epoch:`,
+/// `Release:` on a tie) — guarded, duplicated, or unreliable-context — is
+/// unjudgeable with the cause named. Ambiguity only through unreliable context
+/// records a named skip, unless both epochs read exact and unequal. An
+/// ambiguous `Name:` is no identity, but a file-matched spec still judges EVR.
+/// No match at all records a skip: a rename must never hide a downgrade.
+/// Malformed/missing deciding input is unjudgeable. No base, or a spec-less
+/// base, records a skip.
+///
+/// Epoch/version decide first: an epoch drop downgrades even if version rises;
+/// a bump covers a version drop. On a tie, release decides: identical spellings
+/// tie; one macro/counter skeleton compares dotted-numeric components (PTF
+/// sequence drops included); the OBS counter placeholder ties; a
+/// counter-bearing release orders against a concrete one where its zero bound
+/// decides; absent both sides ties; present-but-empty or absent one side
+/// refuses. Any other differing spelling refuses unjudgeable, like a macro
+/// `Version:`: expansion is not guessed.
 pub fn judge_evr_downgrade(
     new_files: &EffectivePackage,
     base_files: Option<&EffectivePackage>,

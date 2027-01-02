@@ -1,57 +1,38 @@
-//! The line-indexed spec document model: every line of a spec
-//! classified by shape, with its 1-based line number, byte span,
-//! enclosing section, conditional context, comment block, and
-//! macro-continuation depth, plus the macro spans of the whole
-//! text.
+//! The line-indexed spec document model: every line classified by shape, with
+//! 1-based number, byte span, enclosing section, conditional context, comment
+//! block and macro-continuation depth, plus the whole text's macro spans.
 //!
-//! This is the stable consumer surface over the scanner seam in
-//! [`crate::spec`]: lint-shaped consumers (rpmcrab's `SpecCheck`)
-//! read tags, numbered `Source:`/`Patch:` definitions, comment
-//! blocks, and conditional guards with line numbers from here
-//! instead of re-scanning lines, and scanner-shaped consumers
-//! (buildcrab) classify sections and macro spans through the
-//! same model the validator judges by, so the three cannot drift
-//! apart on what a line is.
+//! The stable consumer surface over the scanner seam in [`crate::spec`]: lint
+//! consumers (rpmcrab's `SpecCheck`) read tags, numbered `Source:`/`Patch:`
+//! definitions, comment blocks and guards with line numbers instead of
+//! re-scanning; scanner consumers (buildcrab) classify sections and spans
+//! through the same model the validator judges by, so the three cannot drift on
+//! what a line is.
 //!
-//! Classification is by line *shape*, in context: a tag-shaped
-//! line in `%description` prose or a script section is still
-//! [`LineKind::Tag`], and [`SpecLine::section`] /
-//! [`SpecLine::in_preamble`] say whether it stands where tags
-//! live. The one semantic stop is `%changelog`: after it, lines
-//! classify only as blank, comment, or body, because changelog
-//! prose is not spec and a `Version:` or `%if` spelled there
-//! must not leak into tag or conditional reads — the same stop
-//! [`crate::spec::parse_spec`] reads by. Macro bodies are not
-//! evaluated and conditions are not evaluated either: a line
-//! inside a multiline macro span carries
-//! [`SpecLine::macro_depth`] above zero, keeps its shape kind,
-//! and mutates no section, conditional, changelog, or
-//! comment-block state, so the top-level lines after the body
-//! inherit the context from before it; a conditional frame
-//! records the guard as written, never its truth.
+//! Classification is by line *shape* in context: a tag-shaped line in
+//! `%description` or a script section is still [`LineKind::Tag`];
+//! [`SpecLine::section`]/[`SpecLine::in_preamble`] say whether it stands where
+//! tags live. The one semantic stop is `%changelog`: after it, lines are only
+//! blank, comment or body, so changelog prose (`Version:`, `%if`) never leaks
+//! into tag/conditional reads — the same stop [`crate::spec::parse_spec`] reads
+//! by. Macro bodies and conditions are not evaluated: a line inside a multiline
+//! macro span carries [`SpecLine::macro_depth`] above zero, keeps its shape
+//! kind, and mutates no section, conditional, changelog or comment-block state;
+//! a conditional frame records the guard as written, never its truth.
 //!
-//! The literal macro grammar lives here too:
-//! [`parse_macro_construct`] reads one `%` construct's
-//! interior (name, conditional marker, argument span,
-//! plain versus brace form, directive tail) for the
-//! plausible shapes and refuses constructed or exotic
-//! interiors as [`MacroConstructKind::Unsupported`],
-//! without evaluating anything; definition and `%dnl`
-//! backslash continuations classify as
-//! [`LineKind::Continuation`] carrying their opener, so a
-//! consumer's taint or refusal policy judges typed
-//! shapes instead of re-deriving the grammar. Whether a
-//! construct expands to nothing, and what that makes of
-//! a glued `%dnl`, is expansion judgement and stays in
-//! the consumer: the literal model does not consume a
+//! The literal macro grammar lives here too: [`parse_macro_construct`] reads
+//! one `%` construct's interior (name, conditional marker, argument span,
+//! plain/brace form, directive tail) for plausible shapes, refusing exotic
+//! interiors as [`MacroConstructKind::Unsupported`], evaluating nothing.
+//! Definition and `%dnl` continuations classify as [`LineKind::Continuation`]
+//! carrying their opener, so consumer taint/refusal policy judges typed shapes.
+//! Whether a construct expands to nothing, and what that makes of a glued
+//! `%dnl`, is consumer expansion judgement: the model does not consume a
 //! continuation whose standing depends on it.
 //!
-//! The single-line readers [`parse_tag_line`] and
-//! [`parse_directive_line`] parse one line into the same
-//! [`TagLine`] / [`DirectiveLine`] types the document carries,
-//! for a consumer judging a line where it stands without the
-//! whole document; [`crate::spec`] re-exports both readers and
-//! both types, so the two paths name one model, never two.
+//! [`parse_tag_line`] and [`parse_directive_line`] parse one line into the same
+//! [`TagLine`]/[`DirectiveLine`] types the document carries; [`crate::spec`]
+//! re-exports readers and types, so both paths name one model.
 use crate::spec::{
     ConditionalKind, MacroClosers, ParserDirectiveKind, ScanStep, ScannerState, SectionKind,
     TagNumber, conditional_branch, conditional_opener, consume_macro_number, is_rpm_whitespace,
@@ -84,49 +65,31 @@ impl MacroKind {
 
 /// One `%{...}` / `%(...)` macro span in a text.
 ///
-/// The span contract, shared with every scan in this crate
-/// through the one closer-stack model:
-///
-/// - Only the brace and paren forms are spans. A bare `%name`
-///   macro is not a span, `%%` is a literal percent and opens
-///   nothing, and a backslash escapes the next character in and
-///   out of a span, so `\%{name}` opens nothing and `\}` inside
-///   a span closes nothing.
-/// - Spans nest: a `%{`/`%(` inside a span is its own span,
-///   recorded with a greater [`MacroSpan::depth`], and the
-///   result is sorted by start offset. Plain delimiters follow
-///   the ancestor rule: a plain `{`/`(` inside a macro counts
+/// The span contract, shared with every scan in this crate through the one
+/// closer-stack model:
+/// - Only brace and paren forms are spans. Bare `%name` is not, `%%` is a
+///   literal percent, and backslash escapes the next character in and out of a
+///   span (`\%{name}` opens nothing, `\}` inside closes nothing).
+/// - Spans nest, recorded with greater [`MacroSpan::depth`], sorted by start
+///   offset. Plain delimiters follow the ancestor rule: a plain `{`/`(` counts
 ///   against the nearest enclosing macro frame of its type, so
-///   `%{?with_x:%(echo {)foo}%{P:0}}` is one outer span, not a
-///   span ending at the `}` after `foo`.
-/// - A quote inside a span follows the one quote judgement
-///   every scan in this crate shares: a balanced quote is
-///   inert, so `%{expand:echo '}'}` and `%{expand:echo '{'}`
-///   end at their final closer, while a quote pair straddling
-///   the closer or never closing on the line is plain macro
-///   text and the span ends at the quoted closer
-///   (`%{expand:echo '} ; echo '`). Text outside a span
-///   carries no shell or comment state: the spans of a whole
-///   document are raw textual spans — a macro spelled in a
-///   comment or in `%changelog` prose is recorded like any
-///   other, and the line model ([`SpecLine::kind`],
-///   [`SpecLine::section`], [`SpecLine::macro_depth`]) is what
-///   tells a consumer it is not live spec text.
+///   `%{?with_x:%(echo {)foo}%{P:0}}` is one outer span.
+/// - Quotes follow the one shared judgement: a balanced quote is inert
+///   (`%{expand:echo '}'}` ends at its final closer); a pair straddling the
+///   closer or never closing is plain macro text and the span ends at the
+///   quoted closer. Outside a span there is no shell/comment state: document
+///   spans are raw textual spans, recorded even in comments or `%changelog`
+///   prose; the line model ([`SpecLine::kind`], [`SpecLine::section`],
+///   [`SpecLine::macro_depth`]) tells a consumer it is not live spec text.
 /// - An unterminated span runs to the end of the text with
-///   [`MacroSpan::closed`] false: fail-closed and visible,
-///   never silently dropped or truncated at a guessed closer.
-/// - A span whose boundary was read under the scanner's
-///   exotic fallback — quote simulation past its work budget
-///   judging later quote pairs inert, or another exotic
-///   construct inside the span — carries
-///   [`MacroSpan::exact`] false: `span` and `closed` are the
-///   fallback reading (the span only reads longer), never an
-///   exact boundary a consumer may judge by. Every span open
-///   when the fallback starts, every span opened later on
-///   that line, and every span opened inside an inexact span
-///   on a later line is inexact; the uncertainty persists
-///   across the newline and to the end of the text, where a
-///   per-line scanner renewal would otherwise discard it.
+///   [`MacroSpan::closed`] false: fail-closed, never dropped or truncated at a
+///   guessed closer.
+/// - A boundary read under the exotic fallback (quote simulation past its work
+///   budget, another exotic construct inside) carries [`MacroSpan::exact`]
+///   false: the fallback reading only, never an exact boundary. Every span open
+///   when fallback starts, opened later on that line, or opened inside an
+///   inexact span later is inexact; uncertainty persists to the end of the
+///   text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MacroSpan {
@@ -1970,53 +1933,34 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
         .iter()
         .map(|range| &text[range.start..range.end])
         .collect();
-    // One left-to-right standing pass, every judgement
-    // keyed at its own offset: continuation standing,
-    // macro depth, context exactness, the `%changelog`
-    // stop, the comment and `%dnl`-discard suppressors,
-    // and each span's counted standing are one
-    // judgement, because each feeds the next. The pass
-    // walks each line's events in offset order — the
-    // `#` of a comment line, the `%changelog` token,
-    // each definition/`%dnl` candidate, and each span
-    // opening on the line — against the counted spans
-    // still covering that offset, so a spelling after a
-    // multiline span's closer stands where a line-start
-    // reading would refuse it, and a spelling a counted
-    // span still covers (before the closer, or after an
-    // inner closer the outer span covers) is inert body
-    // text that decides nothing: the next candidate
-    // after the closer may still stand. A standing
-    // `%dnl` candidate's kind is judged from its
-    // top-level segment — the line text since the last
-    // counted span that opened before the line released
-    // it — never from text that span covers, so one
-    // glued to the closer is expansion-dependent while
-    // literal text after the closer, or before a
-    // same-line construct, consumes. A span opening
-    // under a standing comment or discard tail, on a
-    // line a consuming `%dnl` swallows, or at or after
-    // the top-level `%changelog` is raw text, not a
-    // macro body covering later lines, while a span
-    // opening in a definition body counts — a `#` or
-    // `%dnl` spelling there is body text, not a comment
-    // or discard, and a multiline macro there covers
-    // the lines after the chain ends. A guarded opener
-    // consumes regardless of branch truth, which the
-    // model never evaluates. Counted span ends ride a
-    // min-heap popped as the event offset advances, so
-    // covering at any offset is the heap's size and the
-    // cost stays linearithmic in spans; from the first
-    // line an inexact counted span covers, the context
-    // is the fallback reading and stays inexact to the
-    // end of the document, because lines the fallback
-    // swallowed or released may have mutated state the
-    // exact boundary would not. `macro_depth` alone is
-    // the line-start reading its contract states: the
-    // line-kind classification below keys on it exactly,
-    // because a section, conditional, tag, or comment
-    // token stands at the line's indent and a closer
-    // before it would start the token instead.
+    // One left-to-right standing pass, every judgement keyed at its own offset:
+    // continuation standing, macro depth, context exactness, the `%changelog`
+    // stop, comment/`%dnl`-discard suppressors, and each span's counted
+    // standing are one judgement, each feeding the next. Each line's events
+    // walk in offset order — comment `#`, `%changelog` token, definition/`%dnl`
+    // candidates, span openings — against counted spans still covering that
+    // offset. A spelling after a multiline span's closer stands where a
+    // line-start reading would refuse it; a spelling a counted span still
+    // covers is inert body text deciding nothing, and the next candidate after
+    // the closer may still stand. // // A standing `%dnl` candidate's kind is
+    // judged from its top-level segment — line text since the last counted span
+    // that opened before the line released it — never covered text: glued to
+    // the closer is expansion-dependent, literal text after the closer or
+    // before a same-line construct consumes. A span opening under a standing
+    // comment/discard tail, on a line a consuming `%dnl` swallows, or at/after
+    // top-level `%changelog` is raw text, not a macro body covering later
+    // lines; a span opening in a definition body counts, its `#`/`%dnl`
+    // spellings body text, covering lines after the chain ends. A guarded
+    // opener consumes regardless of branch truth, never evaluated. // //
+    // Counted span ends ride a min-heap popped as the event offset advances:
+    // covering at any offset is the heap size, cost linearithmic in spans. From
+    // the first line an inexact counted span covers, context is the fallback
+    // reading and stays inexact to the end: lines the fallback
+    // swallowed/released may have mutated state the exact boundary would not.
+    // `macro_depth` alone is the line-start reading its contract states;
+    // classification keys on it exactly, since a
+    // section/conditional/tag/comment token stands at the line's indent and a
+    // closer before it would start the token instead.
     let mut continuations: Vec<Option<LineContinuation>> = Vec::with_capacity(raw.len());
     let mut depths: Vec<usize> = Vec::with_capacity(raw.len());
     let mut context_exact: Vec<bool> = Vec::with_capacity(raw.len());
