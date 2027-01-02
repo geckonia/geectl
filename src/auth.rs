@@ -1,88 +1,44 @@
-//! The auth seam and credential validation.
+//! The auth seam and credential validation: providers supplying credentials
+//! from environment variables or mounted secret files, and validation keeping a
+//! malformed credential from an Authorization header. Nothing is stored —
+//! except the OBS session cookie, persisted only on opt-in
+//! (`crate::session_cookie`) — and none is read from a config file, prompt or
+//! `/dev/tty`. An opt-in `.env` file ([`load_dotenv`]) is an environment source
+//! merging into the snapshot, not a config file. No plaintext fallback, no
+//! obfuscation; a credential-shaped config value is a refusal to run
+//! (`crate::config`).
 //!
-//! This module is the credential design: the providers that supply
-//! credentials from environment variables or mounted secret files,
-//! and the validation that keeps a malformed credential from
-//! reaching an Authorization header. It deliberately stores no
-//! credentials — the one stored session token is the OBS
-//! session cookie, persisted only on opt-in (see
-//! `crate::session_cookie`) — and reads
-//! none from a config file, a prompt, or
-//! `/dev/tty`: providers supply credentials from environment
-//! variables or mounted secret files, and the HTTP client applies
-//! them. A `.env` file in the working directory is an
-//! environment-variable source, not a config file: with explicit
-//! opt-in (see [`load_dotenv`]) it merges into the environment
-//! snapshot. There is no
-//! plaintext fallback and no obfuscation option, and a
-//! credential-shaped value in a config file is a refusal to run
-//! (see the design doc and `crate::config`).
+//! Credential types: OBS username + SSH key (Signature, preferred; for
+//! api.opensuse.org the public key registers in SUSE ID, not the OBS profile,
+//! and no password crosses the wire), username/password Basic as fallback only,
+//! Bearer token where supported (api.opensuse.org rejects it: OBS tokens are
+//! trigger-scoped). Gitea: Bearer token, plus SSH keys for git.
 //!
-//! Credential types covered:
-//! - OBS: username + SSH key (Signature auth, see
-//!   `crate::signature_auth`) — the preferred form. For
-//!   api.opensuse.org the public key registers in SUSE ID
-//!   (id.suse.com, Settings → Credentials → Keys), not on the
-//!   OBS profile; the server then challenges `Signature` and
-//!   no password crosses the wire. Username/password (Basic
-//!   auth) is a fallback only. An API token (Bearer) serves
-//!   instances supporting it: api.opensuse.org rejects Bearer,
-//!   because OBS tokens are trigger-scoped only, not a general
-//!   API credential.
-//! - Gitea: API token (Bearer), plus SSH keys for git operations.
+//! Precedence in one OBS scope: SSH key, then token, then username/password. A
+//! password source beside an SSH key is refused outright (`ConfigError` naming
+//! variables to unset), never preferred, ignored or fallen back to. A 401 on
+//! the winner fails closed, never a silent lower-precedence retry. Tokens are
+//! never printed or logged: [`Credentials`] redacts in `Debug`, no headers on
+//! the debug channel, errors name the variable, never the value.
 //!
-//! Precedence within one OBS scope: an SSH key first, then a
-//! configured token, then a username/password pair. A password
-//! source beside an SSH key in one scope is refused outright
-//! (a `ConfigError` naming the variables to unset), never
-//! silently preferred, ignored, or fallen back to: leaving a
-//! password configured beside the mandated SSH key is the
-//! lockout risk this ordering removes. A 401 on the winning
-//! credential fails closed — never a silent retry with a
-//! lower-precedence one — and a token is never printed or
-//! logged: [`Credentials`] redacts it in `Debug`, the debug
-//! channel prints no headers, and error messages name the
-//! variable, never the value.
+//! Lifetime: resolution is a snapshot. Each `Env*Auth` call re-snapshots the
+//! environment, so fresh resolution sees rotation; the opt-in `.env` loads once
+//! and caches per process. A constructed client keeps its credentials, proxy
+//! and cookie configuration; a daemon picks up rotation only by rebuilding
+//! (re-resolve, new HTTP client, new client), and a changed `.env` needs a
+//! restart. Exceptions: devel-packages Gitea credentials (resolved at first
+//! index consult unless injected) and the devel write-guard opt-in (per call).
 //!
-//! Lifetime contract: resolution is a snapshot, clients are snapshots.
-//! Each `Env*Auth` call re-snapshots the process environment (see
-//! `snapshot_env`), so a fresh resolution sees rotated variables; the
-//! opt-in `.env` file is the exception — loaded once and cached for the
-//! process (see [`load_dotenv`]), so editing it under a running process
-//! changes nothing. A constructed client keeps the credentials it was
-//! built with ([`ObsCredentials`] for OBS), and the HTTP client froze
-//! its proxy and session-cookie configuration at its own construction.
-//! A long-lived (daemon) consumer picks up rotated OBS credentials
-//! or a changed proxy only by rebuilding: re-resolve, build a new HTTP
-//! client, construct a new client. A changed `.env` file needs a
-//! restart: re-resolving in the same process still reads the cached
-//! snapshot. A live client's OBS credentials, proxy, and cookies
-//! never re-read the environment; the devel-packages Gitea
-//! credentials (resolved at first index consult unless injected)
-//! and the devel write-guard opt-in (per guard call) are the
-//! exceptions. A refused credential never falls back to a
-//! lower-precedence one.
+//! A consumer selecting/passing through/mounting/fingerprinting exactly what
+//! resolution picks reads a [`ResolvedCredential`] descriptor (scope, winning
+//! form, source variables with origins, file path, key kind, agent dependency,
+//! no secrets) from the `*_descriptor` entry points, built in the same pass so
+//! they cannot diverge. A read-back descriptor is untrusted: a
+//! report/fingerprint, not an authorization.
 //!
-//! A consumer that must select, pass through, mount, or
-//! fingerprint exactly the credential resolution picks reads
-//! a [`ResolvedCredential`] descriptor — effective scope,
-//! winning form, source variable(s) with their origins
-//! (process environment vs the opt-in `.env` file), file
-//! path, SSH key kind and agent dependency, no secret
-//! values — from the `*_descriptor` entry points below,
-//! instead of mirroring the precedence rules. The descriptor
-//! is built in the same pass that resolves the credential,
-//! so the two cannot diverge. A descriptor read back from
-//! storage is untrusted — a report/fingerprint, not an
-//! authorization to pass through or mount: see
-//! [`ResolvedCredential`].
-//!
-//! [`NoAuth`] is the only provider that supplies no credentials.
-//! It exists for the HTTP client's unauthenticated sub-reads
-//! (published-repo mirrors) and test harnesses; no OBS or
-//! Gitea operation resolves through it — the operation-level
-//! resolvers below refuse a missing credential with
-//! `MissingCredentials`, reads included.
+//! [`NoAuth`] supplies no credentials, for unauthenticated sub-reads and test
+//! harnesses only; no OBS/Gitea operation resolves through it — missing
+//! credentials refuse `MissingCredentials`, reads included.
 
 use crate::error::{ErrorKind, GeectlError};
 use serde::{Deserialize, Serialize};
@@ -669,65 +625,42 @@ impl SshKeyKind {
 /// reinterpreted.
 const RESOLVED_CREDENTIAL_VERSION: u32 = 1;
 
-/// A resolved credential described without its secret: the
-/// effective scope, the winning form, and the variable(s)
-/// that supplied it, each with its origin. A consumer that
-/// must select, pass through, mount, or fingerprint exactly
-/// the credential geectl resolves — and no shadowed scope's
-/// or losing form's — reads this instead of mirroring the
-/// precedence rules.
+/// A resolved credential described without its secret: effective scope, winning
+/// form, supplying variable(s) with origins. A consumer that must select, pass
+/// through, mount or fingerprint exactly the resolved credential — no shadowed
+/// scope or losing form — reads this instead of mirroring precedence.
 ///
-/// No field carries a secret value, and none carries the
-/// username value: `Debug` and the serialized form are safe
-/// to log and to fingerprint. Resolution validates the
-/// winning credential exactly as the credential resolvers
-/// do (a set-but-blank or malformed winning value fails
-/// closed, a missing one is `MissingCredentials` on the
-/// strict entry points), so a descriptor never describes a
-/// credential the resolver would refuse.
-///
-/// The fields are private and read-back is validating,
-/// but only for shape: a stored descriptor whose form,
-/// scope, source variables, file path, fingerprint, or
-/// key kind are inconsistent with each other — a
-/// combination no resolver produces — is refused by
-/// `Deserialize`. Shape validation cannot tell a genuine
-/// descriptor from a consistent forgery: another instance
-/// alias's variables, or an arbitrary absolute file path
-/// in place of the secret file, are exactly the shape a
-/// resolver produces for that alias or file, so they read
-/// back accepted. The serialized field and variant names
-/// are pinned, and a `version` field versions the format.
+/// No field carries a secret or the username: `Debug` and serialized form are
+/// safe to log and fingerprint. Resolution validates the winner exactly as the
+/// resolvers do (blank/malformed fails closed, missing is `MissingCredentials`
+/// on strict entry points), so a descriptor never describes a refused
+/// credential. Fields are private; read-back validates shape only — an
+/// inconsistent combination no resolver produces is refused by `Deserialize`,
+/// but a consistent forgery (another alias's variables, an arbitrary absolute
+/// path) reads back accepted. Serialized names are pinned; a `version` field
+/// versions the format.
 ///
 /// # Trust boundary
 ///
-/// A descriptor from a live resolution — returned by a
-/// `*_descriptor` / `*_with_descriptor` entry point in
-/// this process — describes the credential that resolution
-/// just validated, and its passthrough set and file path
-/// are the ones to expose or mount. A descriptor read
-/// back from storage (deserialized, however it was stored)
-/// is **untrusted**: it is a report and a fingerprint,
-/// not an authorization. Never pass through or mount what
-/// a read-back descriptor names. Before exposing or
-/// mounting anything, re-resolve live for the same
-/// destination and act on the fresh descriptor; compare
-/// the stored one against it only to detect that the
-/// supply changed:
+/// A live descriptor (from a `*_descriptor`/`*_with_descriptor` entry point in
+/// this process) describes the just-validated credential; its passthrough set
+/// and file path are the ones to expose or mount. A read-back descriptor is
+/// **untrusted**: a report and fingerprint, not an authorization. Never pass
+/// through or mount what it names; re-resolve live for the same destination,
+/// act on the fresh descriptor, compare the stored one only to detect supply
+/// change:
 ///
 /// ```text
 /// // stored: read back from disk — report/fingerprint only
-/// let live =
-///     EnvObsAuth::descriptor_for_url(url, default_url, instances)?;
+/// let live = EnvObsAuth::descriptor_for_url(url, default_url, instances)?;
 /// if live != stored { /* the credential supply changed */ }
 /// expose(live.passthrough_vars()); // never stored's
 /// mount(live.file_path());         // never stored's
 /// ```
 ///
-/// The same boundary covers a standalone
-/// [`CredentialSourceVar`] read back on its own: any
-/// credential-shaped name passes its read-back check, so a
-/// stored passthrough list authorizes nothing either.
+/// The same boundary covers a standalone [`CredentialSourceVar`] read back
+/// alone: any credential-shaped name passes, so a stored passthrough list
+/// authorizes nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct ResolvedCredential {
     #[serde(rename = "version")]

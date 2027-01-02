@@ -1,49 +1,30 @@
-//! One bounded HTTP GET, shared by the source-URL
-//! downloaders: the byte bound, the redirect policy, the
-//! egress judgement and the failure classification have
-//! one definition here, so geectl's in-process downloader
-//! and freshcrab's gate downloader cannot drift apart.
+//! One bounded HTTP GET shared by the source-URL downloaders: byte bound,
+//! redirect policy, egress judgement and failure classification defined once,
+//! so geectl's downloader and freshcrab's gate downloader cannot drift.
 //!
-//! Ownership split: this leaf owns one fetch — deadline,
-//! byte cap, manual redirects judged hop by hop, identity
-//! encoding, md5 of the decoded bytes. The consumer owns
-//! everything around it: aggregate bounds over many URLs,
-//! retry policy, error-body diagnosis, and auth. There is
-//! deliberately no auth or header-bag input: the only
-//! headers sent are `Accept-Encoding: identity` and the
-//! caller's `User-Agent`, redirect auth forwarding is off,
-//! and a consumer's credentials cannot leak into a fetch
-//! of a spec-named URL through this seam. Userinfo inside
-//! the URL itself is the caller's URL, judged for egress
-//! like any other part of it; a redirect carries it only
-//! where the `Location` (or a relative join on the same
-//! authority) carries it.
+//! This leaf owns one fetch: deadline, byte cap, manual redirects judged hop by
+//! hop, identity encoding, md5 of decoded bytes. The consumer owns aggregate
+//! bounds, retry policy, error-body diagnosis and auth. Deliberately no
+//! auth/header-bag input: only `Accept-Encoding: identity` and the caller's
+//! `User-Agent` are sent, redirect auth forwarding is off, and credentials
+//! cannot leak into a spec-named URL fetch. URL userinfo is the caller's,
+//! egress-judged like any part; a redirect carries it only where `Location` (or
+//! a same-authority relative join) does.
 //!
-//! Egress is the caller's policy choice, made explicit:
-//! [`BoundedGetEgress::PublicOnly`] for a daemon fetching
-//! spec-named URLs (literal internal hosts and internal
-//! naming refused, a public name resolved here and the
-//! whole answer refused when any address is internal,
-//! connection only to the judged addresses on every hop,
-//! no environment proxy, resolution failure fails
-//! closed), and [`BoundedGetEgress::Unrestricted`] for a
-//! local CLI fetching what its user named, where an
-//! internal mirror and the environment proxy are
-//! legitimate. The bound, redirect and classification
-//! semantics are the same under both; only the egress
-//! judgement differs, and neither weakens the other.
+//! Egress is explicit caller policy: [`BoundedGetEgress::PublicOnly`] for a
+//! daemon fetching spec-named URLs (internal hosts/naming refused, public names
+//! resolved here with the whole answer refused if any address is internal,
+//! connection only to judged addresses per hop, no environment proxy,
+//! resolution failure closed); [`BoundedGetEgress::Unrestricted`] for a local
+//! CLI fetching what its user named, internal mirror and proxy legitimate.
+//! Bound, redirect and classification semantics are identical; neither weakens
+//! the other.
 //!
-//! Error bodies are never read: classification is by
-//! status and transport kind alone, so an error answer
-//! cannot grow the caller or smuggle a diagnosis past a
-//! cap. A 429 classifies as rate-limited carrying its
-//! `Retry-After` signal whole — absent, a named wait
-//! saturated at a week, or present but unusable — so a
-//! caller never retries sooner than the server asked by
-//! reading an unreadable header as no header; the richer
-//! rate-limit signals of an authenticated API client
-//! (corroborated 403s, body phrases) stay with that
-//! client, not this leaf.
+//! Error bodies are never read: classification is status and transport kind
+//! alone. A 429 carries its `Retry-After` signal whole — absent, named wait
+//! saturated at a week, or present-but-unusable — so no caller retries sooner
+//! by reading an unreadable header as none. Richer authenticated-client signals
+//! (corroborated 403s, body phrases) stay with that client.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

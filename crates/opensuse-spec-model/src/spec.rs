@@ -3054,36 +3054,35 @@ pub enum ScanStep {
 /// The one scanner-state model every macro-span scan routes through, so scans
 /// cannot drift on where a span ends. Audit by state —
 /// body/joiner/shell/brace/heredoc, then conditional/numbered:
-/// - quote: span-scoped `QuoteState`; a word-text-expansion quote opens
-///   word-quote state protecting the closer, a command opener in double quotes
-///   a command frame. Conditional: same inside a span (balanced inert,
-///   straddling/unclosed macro text); outside, macro text.
+/// - quote: span-scoped `QuoteState`; a word-text quote opens word-quote state
+///   protecting the closer, a command opener in double quotes a command frame.
+///   Conditional: same inside a span (balanced inert, straddling/unclosed macro
+///   text); outside, macro text.
 /// - plain segment: inert until the closing quote; delimiters feed the closer
 ///   stack, `%{`/`%(` opens a live macro frame feeding state as expanded text.
 ///   Conditional: same.
 /// - escape: backslash escapes the next character in/out of a span.
 ///   Conditional: same inside.
-/// - comment: `#` at word start outside a span runs to line end; inside a
-///   span/expansion, macro text. Conditional: blind.
+/// - comment: `#` at word start outside a span runs to line end; inside, macro
+///   text. Conditional: blind.
 /// - word start: whitespace/separator/redirection, `(`/`)` outside a span;
-///   `{`/`}` token text, adjacency preserved (`${x}#` is token text).
-///   Conditional: n/a.
+///   `{`/`}` token text, adjacency preserved. Conditional: n/a.
 /// - macro span: `MacroClosers` ancestor rule. Conditional: same.
-/// - shell opener: typed `ShellKind` frame everywhere; body scan carries kinds
-///   on the closer stack, others on the shell stack; plain groups inherit.
+/// - shell opener: typed `ShellKind` frame everywhere; body scan kinds on the
+///   closer stack, others on the shell stack; plain groups inherit.
 ///   Conditional: plain delimiter.
-/// - percent: `%%` one literal segment everywhere; only unescaped `%{`/`%(`
-///   opens. Conditional: same.
+/// - percent: `%%` one literal segment; only unescaped `%{`/`%(` opens.
+///   Conditional: same.
 /// - heredoc delimiter: one segment composition — escape/quote segments name
-///   the word, braces are word characters, quoted-empty is empty, `%%` literal,
+///   the word, braces word characters, quoted-empty empty, `%%` literal,
 ///   literal `%{expand:}` expands in place, `$'...'`/`$"..."` decodes escapes;
 ///   other macro/`$` segments unjudgeable. Conditional: n/a.
 ///
-/// A heredoc operator in a span/plain segment is macro/quoted text, never a
-/// certain heredoc; escaped/commented closers close nothing. Plausible shapes
-/// judge exactly; exotic composition (patch construct in arithmetic, shell
+/// A heredoc operator in a span/plain segment is macro/quoted text, never
+/// certain; escaped/commented closers close nothing. Plausible shapes judge
+/// exactly; exotic composition (patch construct in arithmetic, shell
 /// frame/comment in a macro nested in a plain-quote segment) fails closed
-/// unjudgeable, reported skipped, never a silently wrong verdict. Named limits:
+/// unjudgeable, reported skipped, never a wrong verdict. Named limits:
 /// backtick nesting untracked; a macro opener in a shell quote/comment or
 /// behind a backslash outside a plain segment/heredoc word is not judged as a
 /// macro command; a vanishing conditional expansion still makes attached `#`
