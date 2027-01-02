@@ -4393,54 +4393,28 @@ impl<'a> ObsClient<'a> {
         }))
     }
 
-    /// The default submit target for a source package: the
-    /// recorded devel project and package of the Factory
-    /// package in openSUSE:Factory (the `remote devel-project`
-    /// read). The Factory package is the target package when
-    /// the caller names one explicitly (`factory_package` is
-    /// `Some`), else the source package — a rename keeps its
-    /// Factory name, so the record must be read for the name
-    /// the target carries, never assumed to be the source
-    /// name. When the source IS the recorded devel project
-    /// and package, the target is Factory itself — a devel
-    /// filing goes to Factory, never to itself.
+    /// The default submit target for a source package: the recorded devel
+    /// project/package of the Factory package (`remote devel-project`). The
+    /// Factory package is the explicit `factory_package` when named, else the
+    /// source package — a rename keeps its Factory name, so the record is read
+    /// for the target's name, never assumed the source's. When the source IS
+    /// the recorded devel, the target is Factory itself, never itself.
     ///
-    /// A renamed devel package carries a name no Factory
-    /// package carries, so the by-name record misses it: when
-    /// the caller named no target package, the record is
-    /// missing or names another devel, and the source could
-    /// be a devel project, the reverse lookup
-    /// ([`ObsClient::factory_packages_developed_in`]) resolves
-    /// the source pair. One Factory dependent is the target —
-    /// a devel filing goes to Factory under the Factory name,
-    /// never to a new package under the devel name, and never
-    /// to a same-named Factory package's devel. Several
-    /// dependents prove no single target and refuse naming
-    /// them, with `explicit_target_hint` — the caller form's
-    /// explicit target, project and package both — as the
-    /// way out. An explicit Factory package is the lookup
-    /// key the caller chose, even when it equals the source
-    /// name: the reverse lookup never runs for it, so a
-    /// dependent under another name leaves the by-name
-    /// record standing and an explicit name with no record
-    /// resolves to none, never silently to a new Factory
-    /// package under that name. A git-backed renamed devel
-    /// package, whose Factory meta records no devel and
-    /// whose index line names no devel package, resolves
-    /// through the recorded submit hop verified against
-    /// the current index line
-    /// ([`ObsClient::factory_candidates_from_request_history`]);
-    /// a hop candidate no current record verifies refuses
-    /// naming it. The hop candidates are consulted also
-    /// when a single meta dependent or the exact by-name
-    /// record would be chosen, and the verified sets merge:
-    /// several verified across both sources refuse naming
-    /// them, never a silent win for the meta or exact
-    /// package. An explicit target package is the caller's
-    /// choice and is never second-guessed this way. None
-    /// when no record
-    /// resolves: the caller names the target explicitly
-    /// instead.
+    /// A renamed devel package matches no Factory name, so when no target
+    /// package was named, the record is missing or names another devel, and the
+    /// source could be a devel project, the reverse lookup
+    /// ([`ObsClient::factory_packages_developed_in`]) resolves the source pair.
+    /// One dependent is the target, under its Factory name; several refuse
+    /// naming them, with `explicit_target_hint` as the way out. An explicit
+    /// Factory package is the caller's lookup key: no reverse lookup, no
+    /// second-guessing, and no record resolves to none, never a new Factory
+    /// package under that name. A git-backed renamed devel package resolves
+    /// through the recorded submit hop verified against the current index line
+    /// ([`ObsClient::factory_candidates_from_request_history`]); an unverified
+    /// hop candidate refuses naming it. Hop candidates are consulted even
+    /// beside a single meta dependent or exact record, and the verified sets
+    /// merge: several verified across both refuse, never a silent meta/exact
+    /// win. None when nothing resolves: the caller names the target explicitly.
     pub fn default_submit_target(
         &self,
         source_project: &str,
@@ -4691,80 +4665,38 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Delete `project`/`package` from OBS (`DELETE
-    /// /source/<project>/<package>`): the manual branch cleanup.
-    /// Requests filed through this library clean up on accept by
-    /// default (see [`SrPayload`]), so this is for the branches the
-    /// server-side cleanup never reaches: a superseded request's
-    /// branch, a declined request's branch, and any branch whose
-    /// request was filed without the cleanup attribute. Requires
-    /// credentials (validated at client construction). Takes the
-    /// caller's [`DryRun`]: in dry-run the delete is recorded in the
-    /// plan and nothing is deleted, so a dry-run caller cannot mutate
-    /// the server by invoking this directly.
+    /// /source/<project>/<package>`): manual branch cleanup for branches
+    /// server-side cleanup never reaches (superseded/declined requests, no
+    /// cleanup attribute; filed requests clean up on accept by default, see
+    /// [`SrPayload`]). Requires credentials. Dry-run records the plan and
+    /// deletes nothing.
     ///
-    /// The delete is refused while requests in `new`, `review`, or
-    /// `declined` state involve the package as a submit source or
-    /// target — unless `force` is set. That refusal is the library's
-    /// own guard, and it exists because the API does NOT refuse: a
-    /// package delete revokes the requests that have it as source and
-    /// declines the ones that have it as target
-    /// (`Package#revoke_requests_with_self_as_source` /
-    /// `#decline_requests_with_self_as_target`), with the comment
-    /// "The package 'X/Y' has been removed". Deleting a branch with a
-    /// live submit request would silently kill that request, so the
-    /// guard names the blocking requests and refuses instead. The
-    /// state set is exactly the set the API touches — osc's
-    /// `delete_package` pre-check covers the same set, so here osc and
-    /// the API agree; they differ only in mechanism (osc refuses, the
-    /// API closes).
+    /// Refused while requests in `new`/`review`/`declined` involve the package
+    /// as submit source or target, unless `force`: the API does not refuse — it
+    /// revokes source requests and declines target ones — so this guard names
+    /// the blocking requests instead of silently killing them. The state set is
+    /// exactly what the API touches, as in osc's pre-check. A review by the
+    /// package on an open request is not covered: delete only obsoletes that
+    /// review.
     ///
-    /// `force` bypasses the open-requests guard AND is forwarded
-    /// as `force=1` to the API, which also bypasses the server's
-    /// weak-dependency guard (`check_weak_dependencies!`: refuse
-    /// when other packages use this one as their devel package).
-    /// That is osc's `force` semantics, and it is the only way a
-    /// delete with blocking requests proceeds — the caller has
-    /// verified the requests are abandonable. A review by the
-    /// package on an open request is NOT covered by the guard: the
-    /// delete only obsoletes that review (`obsolete_reviews_for_self`)
-    /// without changing the request's state.
+    /// `force` bypasses that guard and forwards `force=1`, also bypassing the
+    /// server's weak-dependency guard — osc's semantics, for requests verified
+    /// abandonable. It does not bypass the dependents guard: refused while any
+    /// package records this as its devel, naming dependents (move the link
+    /// first with change_devel), since `force=1` disarms the server's version.
+    /// Nor the opt-in devel-write guard (`GEECTL_GUARD_DEVEL_WRITES=1`):
+    /// deleting from its own devel project needs the separate bypass
+    /// (`--bypass-devel-guard`); both flags together force a guarded delete.
     ///
-    /// `force` does not bypass the devel guard: the delete is
-    /// refused while any package records this package as its devel
-    /// package, naming the dependents — the server's weak-dependency
-    /// guard is bypassed by `force=1`, so this guard is what stands
-    /// between a forced delete and a broken dependent link. The way
-    /// out is to move the devel link first with change_devel
-    /// (source = the new devel project, target = the package).
-    ///
-    /// `force` does NOT bypass the opt-in devel-project write
-    /// guard (`GEECTL_GUARD_DEVEL_WRITES=1`): deleting a package
-    /// from its own devel project is refused unless the caller
-    /// passes the separate bypass — the CLI derives it from
-    /// `--bypass-devel-guard`, so a guarded delete that must also
-    /// force the server passes both flags. That guard is about the
-    /// target project;
-    /// the dependents guard above is about other packages
-    /// recording this one as their devel package, and `force`
-    /// does not bypass that one either.
-    ///
-    /// `message` is forwarded as `comment` to the API, recorded on
-    /// the delete like osc's `-m` — the same parameter
-    /// `delete_project` sends. An unset message means the server's
-    /// default. A set message is validated before the dry-run
-    /// guard: empty, longer than 2048 bytes, or containing control
-    /// characters is refused.
-    ///
-    /// Success is the `<status code="ok"/>` body: any other body is
-    /// a server error, never success. The DELETE retries a server
-    /// error, a timeout, or a network error for a bounded 60 s,
-    /// probe-confirming against the package meta: the server moves
-    /// a deleted package to the deleted area after replying, so a
-    /// forced delete can answer a transient 500 after it landed,
-    /// and a package present before the first DELETE whose meta
-    /// then answers 404 is gone, not a failure to re-issue into.
-    /// A plain 404, a 410, bad credentials, and a rate limit fail
-    /// fast; see [`ObsClient::delete_with_retry`].
+    /// `message` forwards as `comment`, like osc's `-m`; unset is the server
+    /// default. A set message is validated before the dry-run guard: empty,
+    /// over 2048 bytes, or control characters refuse. Success is `<status
+    /// code="ok"/>`; any other body is a server error. The DELETE retries
+    /// server error/timeout/network for 60 s, probe-confirming on the meta: the
+    /// server moves the package to the deleted area after replying, so a
+    /// present-before package whose meta then 404s is gone, not a failure.
+    /// Plain 404, 410, bad credentials and rate limit fail fast
+    /// ([`ObsClient::delete_with_retry`]).
     pub fn delete_package(
         &self,
         project: &str,
@@ -9531,74 +9463,37 @@ impl<'a> ObsClient<'a> {
         meta.map(|_| true)
     }
 
-    /// POST an undelete command at `url`, retrying while `budget`
-    /// lasts: the server replies to a delete before it has moved
-    /// the deleted tree to the deleted area, so the restore that
-    /// follows can race the move and answer 404 or a server error
-    /// until the move finishes. Only a 404, a server error, a
-    /// timeout, or a network error retries — a 410 is gone for
-    /// good and will not become restorable, and a deterministic
-    /// refusal (bad credentials, a restore the server refuses
-    /// outright) fails fast instead of burning the budget. A
-    /// target that was never deleted, or was deleted long ago and
-    /// purged, answers 404, so it takes up to the budget to fail:
-    /// the same tradeoff as `create_package`'s genuinely-missing
-    /// project. The retry sleeps 2 s between attempts (floored by
-    /// any named `Retry-After` wait on either leg; an unusable or
-    /// past-cap header on either leg refuses the retry), admitted
-    /// by the shared [`crate::obs::client::admit_retry_delay`]
-    /// decision on the client's retry clock, so no POST starts
-    /// past the deadline.
+    /// POST an undelete command at `url`, retrying while `budget` lasts: the
+    /// server replies to a delete before moving the tree to the deleted area,
+    /// so the restore can race the move and answer 404 or a server error until
+    /// it finishes. Only 404, server error, timeout or network error retries;
+    /// 410 is gone for good, deterministic refusals fail fast. A never-deleted
+    /// or purged target 404s for the whole budget, the `create_package`
+    /// missing-project tradeoff. Sleeps 2 s (floored by `Retry-After` on either
+    /// leg; unusable/past-cap refuses the retry), admitted by
+    /// [`crate::obs::client::admit_retry_delay`] on the retry clock; no POST
+    /// starts past the deadline.
     ///
-    /// A server error, timeout, or network error can also answer
-    /// after the restore landed, so before any re-issue after
-    /// such an ambiguous POST the target is probed — but only
-    /// when it was absent before the first POST
-    /// (`absent_before`): then a probe that now reads it back
-    /// returns success without posting again. When absence was
-    /// never established before the first POST — the target
-    /// already existed, or the meta read proved nothing — an
-    /// ambiguous failure stops the loop instead of re-issuing
-    /// by name: a target another actor deletes during the wait
-    /// would be restored by the re-POST. The returned error
-    /// carries the may-have-applied signal and any named retry
-    /// wait, so a caller-level retry re-reads absence first.
-    /// After a plain 404,
-    /// which definitively restored nothing, a target that reads
-    /// back was restored or recreated by another actor, so no
-    /// probe runs and the re-issued POST meets the server's own
-    /// refusal. Confirmation is end-state-based, not
-    /// attribution-based: a probe success proves the target
-    /// exists, not that this call's POST restored it or that its
-    /// contents are the deleted ones — another actor restoring
-    /// or recreating it inside the window reads the same. There
-    /// is a narrow window between the probe and the re-POST: if
-    /// another actor restores the target in between, the re-POST
-    /// can fail fast even though the target is back; the window
-    /// is one sleep wide and the caller's flow is sequential, so
-    /// the retry documents it rather than closing it.
+    /// An ambiguous POST (server error/timeout/network) may have landed, so
+    /// before re-issue the target is probed — only when absent before the first
+    /// POST (`absent_before`): reading it back then succeeds without
+    /// re-posting. Absence unestablished stops the loop instead of re-issuing
+    /// by name (another actor's delete would be restored by the re-POST); the
+    /// error carries may-have-applied and any retry wait, so a caller retry
+    /// re-reads absence first. After a plain 404 nothing was restored, so no
+    /// probe: the re-POST meets the server's refusal. Confirmation is
+    /// end-state, not attribution: another actor restoring/recreating in the
+    /// window reads the same, and a restore between probe and re-POST can fail
+    /// the re-POST fast; one sleep wide, documented, not closed.
     ///
-    /// A probe error is judged like the changestate read-back: a
-    /// rate limit or a credential failure (no status, or a
-    /// 401/407) stops the loop and returns that error, so the
-    /// re-POST never hammers the throttle or the identity
-    /// provider; a 410 probe is gone for good and stops likewise.
-    /// When the POST and the probe both fail with a network
-    /// error the server reads as unreachable for this attempt and
-    /// the POST error returns at once instead of burning the
-    /// budget — not proof the restore did not land, since a
-    /// response lost mid-transfer reads the same as a refused
-    /// connection, so the worst case is a loud false failure,
-    /// never a duplicate and never a false success. Any other
-    /// probe error is "state unknown" and the retry keeps going,
-    /// floored by the combined `Retry-After` signal of both
-    /// legs. Every error leaving the loop after an ambiguous
-    /// POST carries the may-have-applied signal: that POST's
-    /// response may have been lost after the restore landed. A
-    /// 200 with a non-ok body keeps the fail-fast: the retry
-    /// covers transport-level transient failures, and a non-ok
-    /// body is the server refusing the restore. Callers pass the
-    /// budget; both undelete operations pass 60 s.
+    /// Probe errors judge like the changestate read-back: rate limit,
+    /// credential failure (no status, 401/407) or 410 stops and returns that
+    /// error. POST and probe both network-erroring returns the POST error at
+    /// once as unreachable — not proof the restore missed, worst case a loud
+    /// false failure. Other probe errors are "state unknown" and retry, floored
+    /// by both legs' `Retry-After`. Every error after an ambiguous POST carries
+    /// may-have-applied. A 200 non-ok body fails fast: the server refused. Both
+    /// undelete operations pass 60 s.
     fn post_undelete_with_retry(
         &self,
         url: &str,
@@ -9836,66 +9731,34 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// DELETE `url`, retrying while `budget` lasts: the server
-    /// moves a deleted package or project tree to the deleted
-    /// area after replying, so a forced delete can answer a
-    /// server error, a timeout, or a network error after the
-    /// delete landed — or before it did. Only those ambiguous
-    /// failures retry; a deterministic refusal (a plain 404, a
-    /// 410 gone for good, bad credentials, a rate limit, any
-    /// other refusal the server answered) fails fast instead
-    /// of burning the budget. The retry sleeps 2 s between
-    /// attempts (floored by any named `Retry-After` wait on
-    /// either leg; an unusable or past-cap header on either
-    /// leg refuses the retry), admitted by the shared
-    /// [`crate::obs::client::admit_retry_delay`] decision on
-    /// the client's retry clock, so no DELETE starts past the
-    /// deadline.
+    /// DELETE `url`, retrying while `budget` lasts: the server moves the
+    /// deleted tree to the deleted area after replying, so a forced delete can
+    /// answer server error, timeout or network error after landing — or before.
+    /// Only those ambiguous failures retry; deterministic refusals (plain 404,
+    /// 410, bad credentials, rate limit, any answered refusal) fail fast.
+    /// Sleeps 2 s (floored by `Retry-After` on either leg; unusable/past-cap
+    /// refuses), admitted by [`crate::obs::client::admit_retry_delay`] on the
+    /// retry clock; no DELETE starts past the deadline.
     ///
-    /// Before any re-issue after an ambiguous DELETE the
-    /// target is probed — but only when it was present before
-    /// the first DELETE (`present_before`): then a probe
-    /// answering 404 returns success without deleting again,
-    /// and a probe still reading it back re-issues. When the
-    /// target was absent or unproven before the first DELETE
-    /// its presence was never established, so an ambiguous
-    /// failure stops the loop instead of re-issuing by name:
-    /// a target created under that name during the wait is
-    /// not the caller's target, and a forced re-DELETE would
-    /// destroy it. The returned error carries the
-    /// may-have-applied signal and any named retry wait, so a
-    /// caller-level retry re-reads presence first.
-    /// Confirmation is end-state-based, not
-    /// attribution-based: a probe success proves the target is
-    /// gone, not that this call's DELETE removed it — another
-    /// actor deleting it inside the window reads the same.
-    /// There is a narrow window between the probe and the
-    /// re-DELETE: if the async move finishes in between, the
-    /// re-DELETE answers 404, so that one shape probes once
-    /// more and succeeds only on a 404 probe; a first-attempt
-    /// 404 never probes and fails fast.
+    /// Before re-issue after an ambiguous DELETE the target is probed — only
+    /// when present before the first (`present_before`): a 404 probe succeeds
+    /// without deleting again, still reading back re-issues. Absent/unproven
+    /// presence stops the loop instead of re-issuing by name: a target created
+    /// under that name during the wait is not the caller's, and a forced
+    /// re-DELETE would destroy it. The error carries may-have-applied and any
+    /// retry wait, so a caller retry re-reads presence first. Confirmation is
+    /// end-state, not attribution. If the async move finishes between probe and
+    /// re-DELETE, that 404 probes once more and succeeds only on a 404 probe; a
+    /// first-attempt 404 never probes.
     ///
-    /// A probe error is judged like the undelete read-back: a
-    /// rate limit or a credential failure (no status, or a
-    /// 401/407) stops the loop and returns that error, so the
-    /// re-DELETE never hammers the throttle or the identity
-    /// provider; a 410 probe is gone for good and stops
-    /// likewise, never as a probe success. When the DELETE and
-    /// the probe both fail with a network error the server
-    /// reads as unreachable for this attempt and the DELETE
-    /// error returns at once instead of burning the budget.
-    /// Any other probe error is "state unknown" and the retry
-    /// keeps going, floored by the combined `Retry-After`
-    /// signal of both legs. Every error leaving the loop after
-    /// an ambiguous DELETE carries the may-have-applied
-    /// signal: that DELETE's response may have been lost after
-    /// the delete landed, and a signal the transport already
-    /// attached is preserved. A 200 with a non-ok body keeps
-    /// the fail-fast: the retry covers transport-level
-    /// transient failures, and a non-ok body is the server
-    /// refusing the delete. Callers pass the budget; both
-    /// delete operations pass 60 s. The inverted twin of
-    /// [`ObsClient::post_undelete_with_retry`].
+    /// Probe errors judge like the undelete read-back: rate limit, credential
+    /// failure (no status, 401/407) or 410 stops and returns that error, never
+    /// as probe success. DELETE and probe both network-erroring returns the
+    /// DELETE error at once. Other probe errors are "state unknown" and retry,
+    /// floored by both legs' `Retry-After`. Every error after an ambiguous
+    /// DELETE carries may-have-applied, preserving a transport-attached signal.
+    /// A 200 non-ok body fails fast. Both delete operations pass 60 s. The
+    /// inverted twin of [`ObsClient::post_undelete_with_retry`].
     fn delete_with_retry(
         &self,
         url: &str,

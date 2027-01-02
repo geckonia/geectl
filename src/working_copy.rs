@@ -1055,42 +1055,24 @@ type SplitUrl = (String, Option<Vec<u8>>, String, Vec<u8>);
 
 /// Whether a token issued for `token_url` (the Gitea instance base)
 /// authenticates requests to `origin_url`: git scopes the
-/// `http.<url>.extraHeader` carrying the token to the configured
-/// URL by prefix (see `token_env`), so the header reaches the
-/// origin only when the instance URL is a prefix of the origin URL
-/// at a path boundary. A forge under a subpath
-/// (`https://forge.example/gitea`) covers origins under `/gitea/`
-/// but not `/other/` on the same host — the host alone is not the
-/// scope. Userinfo matches the way git matches it: a config URL
-/// carrying userinfo matches only a request URL carrying the same
-/// userinfo, while a bare config URL matches regardless of request
-/// userinfo; userinfo escapes normalize the same way the path
-/// does, so `user%67` matches `userg`. The scheme and authority
-/// compare the way git matches them (lowercased scheme, the
-/// scheme's default port stripped); a query or fragment names a
-/// branch, not the instance, and is ignored; a single trailing
-/// slash on the token URL is ignored, but an empty path component
-/// is not: a scope of `/team//` covers paths under the empty
-/// component, and the bare `/team` and `/team/` destinations — the
-/// scope minus exactly one trailing separator — the way git matches
-/// them. The paths compare the way git matches them too: each path
-/// is byte-normalized — escapes for
-/// reserved bytes stay escaped with uppercase hex, every other
-/// escape decodes to its byte, and no lossy UTF-8 conversion
-/// ever merges distinct bytes — then `.` and `..` segments are
-/// resolved away, the token URL included: git decodes the
-/// configured URL before matching, so a `%67itea` token URL
-/// matches a plain `/gitea` origin, while a token for
-/// `foo%252Fbar` (a literal `%2F` in the name) never covers an
-/// origin at `foo%2Fbar`, and `%2f` matches `%2F`. A `..` that
-/// would traverse above the root makes the URL unmatchable,
-/// never clamped to the root — git 2.56 rejects such a URL
-/// outright (older git clamped it; the refusal is fail-closed
-/// on either version). `/gitea/../other` and its `%2e%2e`
-/// spelling are both outside a `/gitea` token, while
-/// `/gitea/foo/../gitea` still matches.
-/// Non-http(s) URLs never match: the caller only applies this to
-/// http(s) origins.
+/// `http.<url>.extraHeader` token by URL prefix (see `token_env`), so it
+/// reaches the origin only when the instance URL prefixes the origin URL at a
+/// path boundary. A forge under `/gitea` covers `/gitea/` origins, not
+/// `/other/` on the same host.
+///
+/// Matching follows git: config userinfo must match request userinfo exactly,
+/// bare config matches any, escapes normalize (`user%67` = `userg`);
+/// scheme/authority lowercase with default port stripped; query/fragment
+/// ignored; one trailing slash on the token URL ignored, an empty path
+/// component is not (`/team//` covers under the empty component, plus bare
+/// `/team` and `/team/`). Paths byte-normalize — reserved-byte escapes stay
+/// escaped uppercase, other escapes decode, no lossy UTF-8 merges distinct
+/// bytes — then `.`/`..` resolve, token URL included: `%67itea` matches
+/// `/gitea`, `foo%252Fbar` never covers `foo%2Fbar`, `%2f` matches `%2F`. A
+/// `..` above the root is unmatchable, never clamped (git 2.56 rejects it;
+/// fail-closed either way): `/gitea/../other` and `%2e%2e` spelling are outside
+/// a `/gitea` token, `/gitea/foo/../gitea` still matches. Non-http(s) never
+/// matches.
 fn token_url_covers_origin(token_url: &str, origin_url: &str) -> bool {
     /// Split an http(s) URL into (scheme, userinfo, authority,
     /// path), normalizing the way git matches config URLs. The
@@ -1510,57 +1492,28 @@ fn network_git_env<'a>(
     env
 }
 
-// SSH connection sharing for the network git operations of one
-// invocation.
-//
-// One command runs several network operations against the same
-// remote — a git-backed commit fetches, then pushes — and each
-// operation spawns a fresh ssh. A key that asks for its PIN on
-// every use, with no agent caching it, asks once per operation.
-// The operations of one invocation share one ssh connection
-// instead, so the PIN is asked at most once per command.
-//
-// The sharing is ssh's own connection multiplexing: the first
-// operation opens the connection and becomes the master, later
-// operations reuse it through the control socket. The control
-// directory is per-process (`gssh-<pid>` under the temp
-// directory), so concurrent geectl runs never share a master. It
-// is created exclusively: a path that already exists — a leftover,
-// or a link another local user planted at the predictable name in
-// a shared temp directory — is never followed, chmodded, or
-// removed; sharing is skipped instead. The
-// socket path is `<dir>/%C`, where `%C` expands to a 40-character
-// hash — when that path would exceed the socket limit the sharing
-// is skipped and the git operation runs exactly as before, never
-// failed by the sharing setup.
-//
-// The master lingers at most `PRECOMMIT_TIMEOUT_SECS` after the
-// last operation goes idle: that is the precommit gate budget,
-// the longest gap between two network operations of one command
-// (the fetch, then the gate, then the push of a commit). The
-// normal path closes the master when the command ends
-// (`close_ssh_control_masters`); the persist is only the backstop
-// for a crash or a kill.
-//
-// Unix only: the Windows ssh has no multiplexing, so there the
-// network operations run with a plain ssh command instead —
-// which still provisions the forge host key (below).
-//
-// Host key provisioning for the first SSH use.
-//
-// Every network git operation runs ssh with
-// `StrictHostKeyChecking=accept-new`: the first connection to the
-// forge stores its host key in the user's known hosts, and a later
-// connection refuses a changed key and fails the operation. The
-// `.ssh` directory is created first when it is missing: ssh does
-// not create it, and without it the key is accepted for the
-// current connection only. The `-o` on geectl's own command line
-// wins over the user's ssh config for these operations.
-
-/// The control directory leaf: short, because the socket path must
-/// fit the unix socket limit — 104 characters on macOS, 108 on
-/// Linux. A longer leaf would push a macOS temp directory over the
-/// limit and switch the sharing off there.
+// SSH connection sharing for one invocation's network git operations: a commit
+// fetches, then pushes, each spawning ssh, and a PIN-per-use key with no agent
+// would ask per operation. Sharing one connection asks at most once per
+// command. //
+// ssh multiplexing: the first operation is the master, later ones reuse its
+// control socket. The control directory is per-process (`gssh-<pid>` in temp),
+// created exclusively — an existing path, leftover or planted link, is never
+// followed, chmodded or removed; sharing is skipped instead. Socket `<dir>/%C`
+// (40-char hash); over the socket limit, sharing is skipped and git runs as
+// before, never failed by setup. //
+// The master lingers at most `PRECOMMIT_TIMEOUT_SECS` idle, the longest gap
+// between operations (fetch, gate, push). Normal close is
+// `close_ssh_control_masters` at command end; persist is the crash/kill
+// backstop. Unix only: Windows ssh has no multiplexing and runs plain, still
+// provisioning the host key. //
+// Host keys: ssh runs `StrictHostKeyChecking=accept-new`, storing the forge key
+// on first connection and refusing a changed key later. `.ssh` is created first
+// when missing (ssh does not, and without it the key lasts one connection). The
+// `-o` here wins over user ssh config.
+/// The control directory leaf: short, because the socket path must fit the unix
+/// socket limit (104 macOS, 108 Linux); a longer leaf switches sharing off on
+/// macOS temp dirs.
 #[cfg(unix)]
 const SSH_CONTROL_DIR_LEAF_PREFIX: &str = "gssh-";
 
@@ -8695,39 +8648,26 @@ fn run_service_gate(
     Ok(())
 }
 
-/// The changelog gate: validate the `.changes` entries the commit
-/// sends, before a commit files anything. The snapshot is the index
-/// state — the tree the commit sends, never the worktree — with
-/// `.spec` and `.changes` content read from the index blobs and
-/// every other top-level file present by name only. Only findings
-/// in a `.changes` file the commit sends refuse the commit: a
-/// violation in a file the commit does not touch is pre-existing
-/// state, not this commit's entry, and the target-relative rules
-/// are skipped (local-only mode) — the gate validates what this
-/// commit sends, it does not require an entry. entry-sequence and
-/// future-entry-date are file-global in validate, so the gate
-/// scopes both to the entries the commit adds:
-/// the staged file's newest entries with no matching entry in the
-/// base file, matched from the end, so a deleted or edited old
-/// entry never hides an added one. An entry-sequence or
-/// future-entry-date finding in an older entry is frozen
-/// history — old entries change only through the
-/// whole-file normalization, which already ran on the snapshot —
-/// so it does not refuse the commit. A descending-order entry-sequence is the
-/// exception: check_sequence attributes it to the lower entry's
-/// header line, so when the added entry is the upper one of the
-/// pair the finding lands on the old entry's line — the finding
-/// carries the upper entry's line, and the finding refuses when
-/// that line is added. Every other finding keeps
-/// the file scope: changes-file-format format already lints only the newest
-/// entries, and the file-ending check belongs to the file as a
-/// whole. A deletion carries
-/// no content to validate. The gate runs after the service gate,
-/// on the candidate's captured index state, on both commit paths; a violation
-/// fails the commit with the findings, naming the entries. The
-/// sent set is the index state against the base, so on the
-/// git-backed path a violating `.changes` in a local commit ahead
-/// of the base refuses the commit too, not only a staged file.
+/// The changelog gate: validate the `.changes` entries the commit sends, before
+/// anything files. The snapshot is the index state — the tree the commit sends,
+/// never the worktree — with `.spec`/`.changes` content from index blobs, other
+/// top-level files by name only. Only findings in a sent `.changes` refuse: an
+/// untouched file's violation is pre-existing, target-relative rules are
+/// skipped (local-only), and no entry is required.
+///
+/// entry-sequence and future-entry-date are file-global in validate, so the
+/// gate scopes both to added entries: the staged file's newest entries with no
+/// match in the base file, matched from the end, so a deleted/edited old entry
+/// never hides an added one. Such a finding in an older entry is frozen history
+/// (old entries change only via whole-file normalization, already run) and does
+/// not refuse — except descending entry-sequence, attributed to the lower
+/// entry's header: the finding carries the upper entry's line and refuses when
+/// that line is added. Other findings keep file scope: changes-file-format
+/// already lints only the newest entries, the file-ending check is whole-file.
+/// A deletion carries no content. The gate runs after the service gate, on the
+/// captured index state, both commit paths; a violation fails naming the
+/// entries. The sent set is index against base, so a violating `.changes` in a
+/// local commit ahead of base refuses too, not only a staged file.
 fn run_changelog_gate(
     wc: &WorkingCopy,
     index: &std::collections::HashMap<String, (String, String)>,
@@ -12104,38 +12044,27 @@ pub(crate) fn update_needs_obs_client(wc: &WorkingCopy) -> bool {
     matches!(wc.backend, Backend::Obs) || scmsync_pinned_sha(wc).is_some()
 }
 
-/// The local preflight shared by the live update and the dry-run
-/// plan: the checks that need no network and no server read, in
-/// the order both modes refuse them. It runs in `update` before
-/// `DryRun::allow`, so a refused update records no plan line and
-/// returns the same error live and dry — and in `update_git` and
-/// `record_update_plan` before the pending cleanup and the plan
-/// notes, so each path refuses the same way on its own. The order
-/// is the live order. When a credential is configured, its
-/// gate runs first — before the revision parses — so a key-only
-/// credential against an http(s) origin fails as
-/// MissingCredentials, not InvalidInput, when the revision is
-/// malformed too. The revision shape is validated next, so a
-/// checkout mid-rebase reports the bad revision, not the rebase.
-/// A rebase in progress refuses next; then unmerged files — a
-/// parked target with unmerged files is not
-/// stale, so the refusal runs before any clearing, and the parked
-/// target survives. A pinned checkout reads its pinned revision
-/// from the server, so the matched client is proven next: a
-/// missing or mismatched client is a ConfigError, and it comes
-/// before the transport credential, so a pinned checkout with a
-/// mismatched OBS client and no Git credentials refuses
-/// ConfigError in both modes instead of ConfigError live and
-/// MissingCredentials dry. The transport credential is last when
-/// none is configured: the
-/// origin fetch needs it, like the commit and push fetches, and a
-/// refused update leaves the pending state and the refs intact.
-/// Because the preflight runs before the plan's recorded-PR
-/// branch, a recorded pull request never returns a plan before
-/// the client is checked. The checks are pure local reads, so
-/// running the preflight twice — once in `update`, once in the
-/// path — is harmless. Returns the credential the fetch
-/// authenticates with, for the live path's token env and key.
+/// The local preflight shared by live update and the dry-run plan: no-network,
+/// no-server-read checks, in the order both modes refuse them. It runs in
+/// `update` before `DryRun::allow` (a refused update records no plan line, same
+/// error live and dry) and in `update_git`/`record_update_plan` before pending
+/// cleanup and plan notes. The order is the live order.
+///
+/// A configured credential's gate runs first, before the revision parses: a
+/// key-only credential against an http(s) origin fails MissingCredentials, not
+/// InvalidInput, even with a malformed revision. Revision shape next, so a
+/// mid-rebase checkout reports the bad revision. Then rebase-in-progress, then
+/// unmerged files — a parked target with unmerged files is not stale, so
+/// refusal precedes any clearing and the target survives. A pinned checkout
+/// reads its revision from the server, so the matched client is proven next
+/// (missing/mismatched is ConfigError), before the transport credential:
+/// mismatched client plus no Git credentials refuses ConfigError in both modes,
+/// not MissingCredentials dry. Transport credential last when none is
+/// configured; refusal leaves pending state and refs intact. Running before the
+/// recorded-PR branch means a recorded PR never returns a plan before the
+/// client check. Pure local reads, so running twice (`update`, then the path)
+/// is harmless. Returns the fetch credential for the live path's token env and
+/// key.
 fn preflight_git_update<'a, 'b>(
     wc: &WorkingCopy,
     client: Option<&'a ObsClient<'b>>,
