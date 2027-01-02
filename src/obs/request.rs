@@ -4477,45 +4477,32 @@ impl IncomingRequests {
     }
 }
 
-/// A typed request search: the filters for `GET /search/request`,
-/// built into the `match=` expression the server evaluates. Every
-/// filter is a list, and a list matches when any of its values
-/// matches; the filters themselves are `and`-joined. The clause order
-/// is fixed (ids, projects, packages, source, target, creators, who,
-/// reviewers, states, since, types, exclusions), so the same search always
-/// builds the same expression.
+/// A typed request search: the filters for `GET /search/request`, built into
+/// the `match=` expression the server evaluates. Every filter is a list
+/// matching when any value matches; filters are `and`-joined in fixed clause
+/// order (ids, projects, packages, source, target, creators, who, reviewers,
+/// states, since, types, exclusions), so the same search builds the same
+/// expression.
 ///
-/// The states default to the open states — `new`, `review`,
-/// `declined` — the set a tool triaging open work wants. With a
-/// reviewer or reviewer-group filter the default narrows to `new`
-/// and `review`: a declined or accepted request keeps its open
-/// reviews, so it is not awaiting review. Pass an explicit
-/// (possibly empty) state list to override: an empty list means no
-/// state filter at all.
+/// States default to the open states (`new`, `review`, `declined`), narrowing
+/// to `new`/`review` with a reviewer or reviewer-group filter: a declined or
+/// accepted request keeps its open reviews, so it is not awaiting review. An
+/// explicit state list overrides; an empty list means no state filter.
 ///
-/// The `source_packages` / `target_packages` filters use the
-/// singular attribute (`source[@package='…']`): the search engine's
-/// whitelist has `source/@package` and `target/@package` and no
-/// plural form, so the plural is refused by the server with 400.
+/// `source_packages`/`target_packages` use the singular attribute
+/// (`source[@package='…']`): the search whitelist has no plural form, which the
+/// server refuses with 400.
 ///
-/// History: `with_history` adds the creation entry and the request
-/// history to each result; `with_full_history` adds all history
-/// elements. When both are set the server prefers the full history.
+/// `with_history` adds the creation entry and request history;
+/// `with_full_history` adds all history elements and wins when both are set.
 ///
-/// `since` matches requests with a history entry at or after the
-/// date, or a last update at or after it: the
-/// `history[@when >= ...] or state[@when >= ...]` predicate. The
-/// history branch alone never matches a request that has no
-/// request-history rows — filing one creates none (there is no
-/// creation history element; the creation entry in rendered output
-/// is synthesised from the filing time) — so any `--since` would
-/// hide a freshly filed request. The state branch covers that
-/// case: `state/@when` is the request row's last-update timestamp,
-/// which is the filing time for an untouched request, and every
-/// history-creating event also saves the row. The converse does not
-/// hold: the timestamp also moves on touches that create no
-/// request-history row (approver, review changes), so `--since` is
-/// a superset of history activity.
+/// `since` matches a history entry or a last update at or after the date
+/// (`history[@when >= ...] or state[@when >= ...]`). The history branch alone
+/// misses a freshly filed request (filing creates no history row; the rendered
+/// creation entry is synthesised), so the state branch covers it: `state/@when`
+/// is the last-update timestamp, the filing time when untouched. It also moves
+/// on touches creating no history row, so `--since` is a superset of history
+/// activity.
 #[derive(Debug, Clone, Default)]
 pub struct RequestSearch {
     /// Match requests with one of these numbers.
@@ -5992,52 +5979,36 @@ impl<'a> ObsClient<'a> {
         Ok(())
     }
 
-    /// Forward an accepted submit request to the next project of
-    /// each submit action's target package: its link parent, or
-    /// openSUSE:Factory when the target has no link and the
-    /// Factory package records it as its devel. The devel-to-Factory
-    /// step, following osc `forward_request`. One new submit request
-    /// per forwardable action, filed from the action's target to
-    /// its link parent with description `Forwarded request
-    /// #<id> from <creator>` plus the original description, and
-    /// without cleanup (accept must not delete the devel package).
-    /// The `.changes` entry is the original description, or
-    /// `changes_entry` when the caller passes an override — an
-    /// explicit override is used as given; when both are empty it
-    /// falls back to `Forwarded request #{id} from {creator}`. A
-    /// re-forward supersedes
-    /// an earlier still-open forward: filing goes through
-    /// [`SrFiling::file`].
+    /// Forward an accepted submit request to the next project of each submit
+    /// action's target package: its link parent, or openSUSE:Factory when the
+    /// target has no link and the Factory package records it as its devel. The
+    /// devel-to-Factory step, following osc `forward_request`. One new submit
+    /// request per forwardable action, from the action's target to its link
+    /// parent, described `Forwarded request #<id> from <creator>` plus the
+    /// original description, without cleanup (accept must not delete the devel
+    /// package). The `.changes` entry is the original description, or
+    /// `changes_entry` when passed; when both are empty it falls back to
+    /// `Forwarded request #{id} from {creator}`. A re-forward supersedes an
+    /// earlier still-open forward via [`SrFiling::file`].
     ///
-    /// Only an accepted request may be forwarded; any other state
-    /// is refused. An action whose target has no link resolves its
-    /// hop from the Factory package's recorded devel instead, and
-    /// is skipped and reported when that names no forward target;
-    /// an action whose link is broken refuses the
-    /// whole forward — the hops, link parent and maintenance
-    /// decision alike, are resolved before anything is filed, so a
-    /// refusal files nothing. The source must be the package's devel
-    /// project and package as OBS records them in the link parent's
-    /// package meta: a different recorded devel, or none, refuses
-    /// the forward; a link-parent package that does not exist yet
-    /// has no record to verify the source against, so the forward is
-    /// refused fail-closed. A hop whose target
-    /// is a maintained
-    /// project files a maintenance incident instead (release
-    /// project: the hop target). The forwarded description is
-    /// refused when it breaks the guide's message lengths, on the
-    /// incident arm as on the submit arm. Non-submit actions are
-    /// ignored; a request with no submit actions forwards nothing.
+    /// Only an accepted request may be forwarded. An action whose target has no
+    /// link resolves its hop from the Factory package's recorded devel, and is
+    /// skipped and reported when that names no forward target; a broken link
+    /// refuses the whole forward. Hops, link parent and maintenance decision
+    /// resolve before anything is filed, so a refusal files nothing. The source
+    /// must be the devel project and package OBS records in the link parent's
+    /// package meta; a different or absent record refuses, as does a
+    /// link-parent package that does not exist yet (nothing to verify against,
+    /// fail-closed). A hop to a maintained project files a maintenance incident
+    /// instead (release project: the hop target). A forwarded description
+    /// breaking the guide's message lengths is refused on both arms. Non-submit
+    /// actions are ignored; no submit actions forwards nothing.
     ///
-    /// In dry-run the hops are resolved and the plan printed, but
-    /// nothing is filed; the filed ids read None. The reads (the
-    /// request, the linkinfo listings, the maintenance lookups on the
-    /// link path) run in dry-run too — the plan cannot name the hops
-    /// without them — so a forward dry-run reads authenticated, unlike
-    /// a filing dry-run that plans from flags alone. The source-vs-base
-    /// validator registry rides `validators`: the forwarded filing runs
-    /// the same check as a direct filing — a forward without one
-    /// refuses live, like [`SrFiling::check_source_validators`].
+    /// Dry-run resolves the hops and prints the plan but files nothing (filed
+    /// ids read None); its reads run authenticated, unlike a filing dry-run
+    /// planning from flags alone. The forwarded filing runs the `validators`
+    /// source-vs-base check like a direct filing; a live forward without one
+    /// refuses, like [`SrFiling::check_source_validators`].
     pub fn forward_request(
         &self,
         id: &str,
@@ -7201,81 +7172,36 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// POST the changestate command at `url` with `comment` as the
-    /// body, retrying transient failures while `budget` lasts and
-    /// checking the request's state before any re-issue: the
-    /// server's API replies before its backend has registered a
-    /// just-filed request, so the changestate POST that follows a
-    /// filing can fail while the request is about to exist (the
-    /// accept POST can return 500 for a request the backend has
-    /// not registered yet). Only transient
-    /// failures retry — a 5xx, a timeout, a network error, or a
-    /// not-found (the just-filed request is not visible yet while
-    /// the backend registers it, the same race as the package-create
-    /// retry). A deterministic failure fails fast instead of
-    /// burning the budget — bad credentials, or a malformed id
-    /// refused client-side. A well-formed id that does not exist is
-    /// different: it 404s, which is in the retry set, so it takes
-    /// up to 60 s to fail, the same tradeoff as `create_package`'s
-    /// genuinely-missing project — except a wipe (`deleted`
-    /// target), whose missing read-back stops the loop instead of
-    /// replaying against a gone request. A failed state read is just
-    /// "state unknown" —
-    /// the same backend that 500s the POST can 500 the follow-up
-    /// GET — and the retry keeps going until the deadline, which
-    /// still fails loudly. One pair fails fast instead: when the
-    /// POST fails with a network error and the read-back fails with
-    /// a network error too, so treat the server as unreachable for
-    /// this attempt — waiting would burn the budget to return the
-    /// same error. That is not proof the request is not in the
-    /// target state: a network error covers the whole request, so a
-    /// response lost mid-transfer reads the same as a refused
-    /// connection, and the request may already be there. The worst
-    /// case is a loud false failure, never a duplicate (this path
-    /// never re-issues) and never a false success. Waiting out
-    /// the 60 s budget could still succeed if the network recovered;
-    /// the fail-fast trades that recovery window for a loud failure
-    /// instead. The retry sleeps 500 ms between attempts
-    /// (floored by any named `Retry-After` wait), so a request
-    /// that never changes state still fails
-    /// loudly once the budget runs out instead of hanging.
+    /// POST the changestate command at `url` with `comment` as the body,
+    /// retrying transient failures while `budget` lasts and checking the
+    /// request's state before any re-issue. The API replies before its backend
+    /// registers a just-filed request, so the following changestate POST can
+    /// fail (500, or not-found) while the request is about to exist. Only
+    /// transient failures retry: 5xx, timeout, network error, not-found.
+    /// Deterministic failures (bad credentials, malformed id) fail fast; a
+    /// well-formed missing id 404s into the retry set and takes up to the
+    /// budget to fail, except a wipe (`deleted` target), whose missing
+    /// read-back stops the loop instead of replaying against a gone request.
     ///
-    /// The state check is what makes this retry safe where the
-    /// HTTP layer's POST policy is not: a POST is never retried
-    /// there, because a retried mutation can duplicate — but here
-    /// a read-back that succeeds shows whether the request is already
-    /// in the target state, so a request the read-back finds there is
-    /// never re-issued. When the read-back itself fails, the
-    /// outcome is unknown and the retry may re-issue — except when
-    /// the POST and the read-back both fail with a network error
-    /// (`NetworkError`), which fails fast instead. A timeout on
-    /// either leg does not meet that guard; a POST timeout
-    /// followed by read-back confirming the target state returns
-    /// success without another POST, and an inconclusive
-    /// read-back can lead to another POST only if the budget
-    /// check passes. The delay (500 ms, floored by any named
-    /// `Retry-After` wait) must fit strictly inside the
-    /// remaining budget, and the deadline is checked again on wake.
-    /// The delay is admitted by the shared [`super::client::admit_retry_delay`]
-    /// decision, which reads and sleeps on the client's retry clock
-    /// ([`super::client::RetryClock`]): production uses the system clock, and a
-    /// test injects a controllable one so the wake check is
-    /// deterministic instead of depending on OS sleep overshoot.
-    /// In-flight requests and read-back can finish later. Confirmation is
-    /// end-state-based, not attribution-based: it proves the request
-    /// is in the target state, not that this call's POST put it
-    /// there — if another actor moved it first, this call's comment
-    /// is never posted, and the request is already where the caller
-    /// wanted it. There is a narrow window between the state read
-    /// and the re-POST: if another actor moves the request in
-    /// between, the re-POST can fail fast (a 403 on an
-    /// already-accepted request, for example) even though the request
-    /// is in the target state; the window is one sleep wide and the
-    /// caller's flow is sequential, so the retry documents it rather
-    /// than closing it. A 200 with a non-ok body keeps the
-    /// pre-existing fail-fast: the retry covers transport-level
-    /// transient failures, and a non-ok body is read as the server
-    /// refusing the change. Callers pass the budget;
+    /// A failed state read is "state unknown" and the retry continues to the
+    /// deadline — except POST and read-back both failing
+    /// with a network error, which fails fast as unreachable. That is not proof
+    /// the request is not in the target state (a lost response reads like a
+    /// refused connection); the worst case is a loud false failure, never a
+    /// duplicate or a false success. The 500 ms delay (floored by any
+    /// `Retry-After`) must fit strictly inside the remaining budget, admitted
+    /// by [`super::client::admit_retry_delay`] on the client's
+    /// [`super::client::RetryClock`], and the deadline is rechecked on wake;
+    /// in-flight requests can finish later.
+    ///
+    /// The read-back is what makes retrying this POST safe where the HTTP layer
+    /// never retries POSTs: a request found in the target state is never
+    /// re-issued. Confirmation is end-state-based, not attribution-based:
+    /// another actor may have moved it, and this call's comment is then never
+    /// posted. Between read and re-POST another actor can still move it, so the
+    /// re-POST can fail fast (403 on an already-accepted request); the window
+    /// is one sleep wide, not closed. A 200 with a non-ok body
+    /// fails fast: the server refused the change. Callers pass the budget;
     /// [`ObsClient::change_state`] passes 60 s.
     fn post_changestate_with_retry(
         &self,
@@ -7546,79 +7472,41 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Change submit request `id` to `state` (`POST
-    /// /request/:id?cmd=changestate&newstate=<state>`), with `comment`
-    /// as the message left with the change. Requires credentials
-    /// (validated at client construction). Takes the caller's
-    /// [`DryRun`]: in dry-run the change is recorded in the plan and
-    /// nothing changes, so a dry-run caller cannot mutate the server by
-    /// invoking this directly.
+    /// /request/:id?cmd=changestate&newstate=<state>`), with `comment` as the
+    /// message. Requires credentials (validated at construction). In dry-run
+    /// the change is recorded in the plan and nothing changes.
     ///
     /// Semantics, verified against the OBS API server
-    /// (`BsRequest#change_state` and
-    /// `BsRequestPermissionCheck#cmd_changestate_permissions`) and
-    /// the live API — not taken from anywhere else:
-    /// - The server does not pre-check here, and neither does the
-    ///   library: the server stays the authority on the transition,
-    ///   and its 403 is surfaced as-is. A request in `accepted`
-    ///   cannot change state at all, and `superseded` or `revoked`
-    ///   cannot move to another final state; a `declined` request
-    ///   can still be revoked or superseded by its creator.
-    /// - Accepting requires write permission on the target, and the
-    ///   server can forbid self-accept outright (the
-    ///   `OBS:CreatorCannotAcceptOwnRequests` attribute, set on the
-    ///   target package or project). An agent accepts its own
-    ///   request only when the target allows it; the server's 403
-    ///   says so when it does not.
-    /// - Accepting a request in `review` state requires `force`
-    ///   (`force=1`): without it the server refuses. `force` is only
-    ///   honoured for accept; it is ignored for the other
-    ///   transitions, so the wrappers for decline and revoke do not
-    ///   take one.
-    /// - `superseded` is refused here: superseding needs a
-    ///   replacement id, and [`ObsClient::supersede_request`] is the
-    ///   path that carries it. `deleted` is refused here as well:
-    ///   deleting a request is an admin-only server operation, and
-    ///   [`ObsClient::wipe_request`] is the guarded path that
-    ///   carries it.
-    /// - Re-opening a request to `new` or `review` resets its
-    ///   non-accepted reviews to `new` and forces the state to
-    ///   `review` when reviews are still open; that is the server's
-    ///   behaviour, not the library's.
-    /// - Success has two paths: a `<status code="ok"/>` POST response,
-    ///   or a read-back finding the request already in the target
-    ///   state. The read-back path only confirms the current state —
-    ///   another actor may have moved the request there, not this
-    ///   call's POST — so it proves where the request is, not who
-    ///   put it there. Any other POST body is a server error, never
-    ///   success.
-    /// - The POST retries transient failures for a bounded 60 s:
-    ///   the server's API replies before its backend has
-    ///   registered a just-filed request, so the changestate POST
-    ///   that follows a filing can fail while the request is about
-    ///   to exist (the accept POST can return 500 for a request
-    ///   the backend has not registered yet). Before any re-issue
-    ///   the retry reads the
-    ///   request back, so a request the read-back finds already
-    ///   in the target state is never posted again; when the read-back fails
-    ///   the outcome is unknown and the retry may re-issue —
-    ///   except when the POST and the read-back both fail with a
-    ///   network error (`NetworkError`), which fails fast instead.
-    ///   A timeout on either leg does not meet that guard; a POST
-    ///   timeout followed by read-back confirming the target state
-    ///   returns success without another POST, and an inconclusive
-    ///   read-back can lead to another POST only if the budget
-    ///   check passes before and after the retry delay (500 ms,
-    ///   floored by any named `Retry-After` wait).
-    ///   No retry is admitted at or after the deadline. The budget
-    ///   does not interrupt an in-flight POST or its read-back.
-    ///   Only transient
-    ///   failures retry — anything else fails fast, except a
-    ///   well-formed id that does not exist, which 404s and retries
-    ///   for up to 60 s (the same tradeoff as a genuinely-missing
-    ///   project for `create_package`).
-    ///   The wipe path is the exception: a missing read-back after
-    ///   a delete POST stops instead of replaying, preserving the
-    ///   uncertain outcome (see [`ObsClient::wipe_request`]).
+    /// (`BsRequest#change_state`,
+    /// `BsRequestPermissionCheck#cmd_changestate_permissions`) and the live
+    /// API:
+    /// - No pre-check here: the server is the authority and its 403 surfaces
+    ///   as-is. `accepted` cannot change state; `superseded`/`revoked` cannot
+    ///   move to another final state; `declined` can still be revoked or
+    ///   superseded by its creator.
+    /// - Accepting needs write permission on the target and can be forbidden
+    ///   for the creator (`OBS:CreatorCannotAcceptOwnRequests` on the target
+    ///   package or project); the server's 403 says so.
+    /// - Accepting from `review` requires `force` (`force=1`), honoured only
+    ///   for accept; the decline/revoke wrappers take none.
+    /// - `superseded` is refused here (needs a replacement id:
+    ///   [`ObsClient::supersede_request`]); `deleted` too (admin-only:
+    ///   [`ObsClient::wipe_request`]).
+    /// - Re-opening to `new`/`review` resets non-accepted reviews to `new`,
+    ///   forcing `review` while reviews are open: server behaviour.
+    /// - Success is a `<status code="ok"/>` body, or a read-back finding the
+    ///   request already in the target state (proving where it is, not who put
+    ///   it there). Any other body is a server error.
+    /// - The POST retries transient failures for a bounded 60 s (the backend
+    ///   may not have registered a just-filed request yet), reading back before
+    ///   any re-issue so a request already in the target state is never posted
+    ///   again; a failed read-back may re-issue, except POST and read-back both
+    ///   failing with `NetworkError`, which fails fast. The 500 ms delay
+    ///   (floored by `Retry-After`) must fit the budget, checked before and
+    ///   after; no retry starts at or after the deadline, and the budget does
+    ///   not interrupt an in-flight POST or read-back. A missing id 404s and
+    ///   retries the full 60 s; a wipe's missing read-back stops instead (see
+    ///   [`ObsClient::wipe_request`]).
     pub fn change_state(
         &self,
         id: &str,
@@ -8038,38 +7926,25 @@ impl<'a> ObsClient<'a> {
         Ok(outcomes)
     }
 
-    /// Best-effort [`ObsClient::change_state`]: try the state change,
-    /// and return whether it happened. A request-side or transport
-    /// failure — the request is already closed or does not exist, the
-    /// server is unreachable or errored — reports the failure on the
-    /// debug channel (gated on `--debug`) and propagates the error, so
-    /// the decline reason reaches the payload instead of hiding behind
-    /// a bare `false`. An authentication failure does not get
-    /// swallowed: it almost always means misconfiguration (wrong or
-    /// expired credentials), not a missing request, so it propagates —
-    /// a batch with bad credentials fails loudly instead of reporting
-    /// all-false. The one exception is a request already in the target
-    /// state: the server answers a changestate on such a request with
-    /// the same 403 as a genuine auth failure, so the status alone
-    /// cannot tell them apart and this reads the request back — already
-    /// in the target state reports `false` (the change is a no-op),
-    /// while a request in another state, or a read that fails itself
-    /// (bad credentials fail the read too), propagates the auth
-    /// failure. A caller bug does not get swallowed either: a malformed
-    /// id or state, and missing credentials
-    /// ([`ErrorKind::MissingCredentials`]), still return an error. In
-    /// dry-run no POST happens, so nothing validates the request: this
-    /// reads it back first, as [`ObsClient::show_request`] does. A
-    /// request that does not exist is `NotFound`; a request already in
-    /// the target state is a no-op that reports `false` (and notes the
-    /// skip in the plan); only a request in another state has its
-    /// change recorded in the plan and reports `true`. The read is
-    /// authenticated — a dry run that cannot read the request cannot
-    /// say what would happen. What the dry-run does not check is
-    /// whether the server accepts the move: a request in `accepted`
-    /// cannot change state at all, and accepting a request in `review`
-    /// needs `force` — that stays the server's call, as in the live
-    /// run.
+    /// Best-effort [`ObsClient::change_state`]: try the state change and return
+    /// whether it happened. A request-side or transport failure (already
+    /// closed, missing, unreachable, server error) is reported on the debug
+    /// channel and propagates, so the decline reason reaches the payload
+    /// instead of hiding behind a bare `false`. An authentication failure
+    /// propagates too — misconfiguration must fail a batch loudly, not report
+    /// all-false — with one exception: the server answers a changestate on a
+    /// request already in the target state with the same 403, so this reads the
+    /// request back; already in the target state reports `false` (a no-op),
+    /// while another state, or a failed read, propagates the auth failure.
+    /// Caller bugs (malformed id or state, [`ErrorKind::MissingCredentials`])
+    /// also error.
+    ///
+    /// Dry-run reads the request back first, as [`ObsClient::show_request`]
+    /// does, authenticated: missing is `NotFound`, already in the target state
+    /// is a no-op reporting `false` (skip noted in the plan), otherwise the
+    /// change is planned and reports `true`. Whether the server accepts the
+    /// move (`accepted` is final, accept from `review` needs `force`) stays the
+    /// server's call, as live.
     pub fn try_change_state(
         &self,
         id: &str,
@@ -8221,44 +8096,30 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Change the state of one review on submit request `id` (`POST
-    /// /request/:id?cmd=changereviewstate&newstate=<state>` with the
-    /// `by_*` target), with `comment` as the message left with the
-    /// change. An agent changes a review's state to answer a review it
-    /// was asked for — accepting it or declining it — or to reopen it
-    /// to `new`. Requires credentials (validated at client
-    /// construction). Takes the caller's [`DryRun`]: in dry-run the
-    /// change is recorded in the plan and nothing changes, so a dry-run
-    /// caller cannot mutate the server by invoking this directly.
+    /// /request/:id?cmd=changereviewstate&newstate=<state>` with the `by_*`
+    /// target), with `comment` as the message: accepting or declining a review
+    /// asked for, or reopening it to `new`. Requires credentials (validated at
+    /// construction). In dry-run the change is recorded in the plan and nothing
+    /// changes.
     ///
     /// Semantics, verified against the OBS API server
     /// (`BsRequest#change_review_state`,
-    /// `RequestController#request_command_changereviewstate`) and the
-    /// live API — not taken from anywhere else:
-    /// - The server accepts `new`, `accepted`, `declined` and
-    ///   `superseded` as the new state. `obsoleted` is refused by
-    ///   the server, so it is refused here: a review is obsoleted
-    ///   by removing its reviewer, not by changing its state.
-    ///   `superseded` is refused here as well: superseding a submit
-    ///   request needs a replacement id, and
-    ///   [`ObsClient::supersede_request`] is the path that carries
-    ///   it.
-    /// - The server does not pre-check here, and neither does the
-    ///   library: the server stays the authority on the transition.
-    ///   A permission refusal is 403; a state-precondition refusal
-    ///   is 404 (`request_not_modifiable`). The request must be in
-    ///   `review`, or in `new`/`declined` moving the review back to
-    ///   `new`; anything else is refused by the server. Moving a
-    ///   review back to `new` from `declined` is admin-only: the
-    ///   permission check gates other actors to `review`/`new`.
-    /// - The comment travels as the request body, as plain text: the
-    ///   server sets the review's reason to the comment verbatim,
-    ///   empty included — an approval without a message is still an
-    ///   approval.
-    /// - Re-issuing the identical change — same state, same acting
-    ///   user, same reason — is a server no-op success, so a change
-    ///   that already landed is never an error.
-    /// - Success is the `<status code="ok"/>` body: any other body
-    ///   is a server error, never success.
+    /// `RequestController#request_command_changereviewstate`) and the live API:
+    /// - The server accepts `new`, `accepted`, `declined`, `superseded`.
+    ///   `obsoleted` is refused here as there: a review is obsoleted by
+    ///   removing its reviewer. `superseded` is refused here too (needs a
+    ///   replacement id: [`ObsClient::supersede_request`]).
+    /// - No pre-check: the server is the authority. Permission refusal is 403;
+    ///   state-precondition refusal is 404 (`request_not_modifiable`). The
+    ///   request must be in `review`, or in `new`/`declined` moving the review
+    ///   back to `new`. That move from `declined` is admin-only; other actors
+    ///   are gated to `review`/`new`.
+    /// - The comment is the request body, plain text, set as the review's
+    ///   reason verbatim, empty included.
+    /// - Re-issuing the identical change (state, user, reason) is a server
+    ///   no-op success.
+    /// - Success is the `<status code="ok"/>` body; any other body is a server
+    ///   error.
     pub fn change_review_state(
         &self,
         id: &str,
@@ -8353,45 +8214,28 @@ impl<'a> ObsClient<'a> {
         Ok(comments)
     }
 
-    /// Comment on submit request `id` (`POST /comments/request/:id`),
-    /// with `parent_id` naming the comment being replied to, when this
-    /// is a reply, or `anchor` selecting the request action the
-    /// comment is created on and the diff position it is anchored
-    /// to, when it is a new comment on an action or a diff. The two
-    /// are refused together: a reply threads onto its parent's
-    /// action and anchor, so an anchor beside a parent names two
-    /// landings. The anchor parameters (`target_project`,
-    /// `target_package`, `action_id`, `diff_file_index`,
-    /// `filename`, `diff_line_number`, `source_rev`, `target_rev`)
-    /// are the server's diff-comment create parameters
-    /// (openSUSE/open-build-service#20687, still open); a server
-    /// without them ignores the parameters and creates a plain
-    /// request comment. A diff anchor is therefore checked: the
-    /// comment list is read before the post (failing closed, so
-    /// the new comment can be told from an older duplicate) and
-    /// re-read after it, and success requires a new comment
-    /// carrying the rendered target, file, and line — a plain
-    /// landing is a server error naming that the comment
-    /// exists, never an anchored success. The list renders
-    /// those three only, so an anchor it cannot fully render
-    /// (index-named file, revision pins, action-id selection,
-    /// target without its package, or no target) is checked
-    /// only in part: see
-    /// [`CommentAnchor::diff_anchor_fully_verifiable`], and the
-    /// caller reports such a landing unverified. An
-    /// action-only anchor (target or action id, no diff
-    /// position) cannot be verified at all, because the list
-    /// carries no action placement; it posts unverified and
-    /// the caller reports the landing so. An agent comments to
-    /// discuss a
-    /// request — asking a question, leaving a note for the reviewer —
-    /// without changing its state. The comment text travels as the
-    /// request body, as plain text; an empty comment is refused, since
-    /// a comment that says nothing is not a comment. Requires
-    /// credentials (validated at client construction). Takes the
-    /// caller's [`DryRun`]: in dry-run the comment is recorded in the
-    /// plan and nothing is posted. Success is the `<status code="ok"/>`
-    /// body: any other body is a server error, never success.
+    /// Comment on submit request `id` (`POST /comments/request/:id`), replying
+    /// to `parent_id`, or anchored by `anchor` to an action and diff position.
+    /// The two are refused together: a reply threads onto its parent's action
+    /// and anchor. The anchor parameters (`target_project`, `target_package`,
+    /// `action_id`, `diff_file_index`, `filename`, `diff_line_number`,
+    /// `source_rev`, `target_rev`) are the server's diff-comment create
+    /// parameters (openSUSE/open-build-service#20687, still open); a server
+    /// without them ignores them and creates a plain comment. A diff anchor is
+    /// therefore checked: the comment list is read before the post (failing
+    /// closed, so the new comment can be told from an older duplicate) and
+    /// after it, and success requires a new comment carrying the rendered
+    /// target, file and line; a plain landing is a server error naming that the
+    /// comment exists. The list renders only those three, so an anchor it
+    /// cannot fully render is checked in part (see
+    /// [`CommentAnchor::diff_anchor_fully_verifiable`]) and reported
+    /// unverified; an action-only anchor cannot be verified at all and also
+    /// posts unverified.
+    ///
+    /// The comment text is the request body, plain text; an empty comment is
+    /// refused. Requires credentials (validated at construction). In dry-run
+    /// the comment is recorded in the plan and nothing is posted. Success is
+    /// the `<status code="ok"/>` body; any other body is a server error.
     pub fn add_comment(
         &self,
         id: &str,

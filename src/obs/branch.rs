@@ -1116,47 +1116,33 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// Resolve the source a branch of `package` in `project`
-    /// would link, once: the recorded devel package when one
-    /// is registered and `no_devel_project` is false, else
-    /// the named package itself. The Factory guard and the
-    /// live branch judge this same resolution, so a route
-    /// the guard would refuse can never be observed by a
-    /// second, independent meta read and still POST to
-    /// Factory, and no meta or obsinfo GET repeats.
+    /// Resolve the source a branch of `package` in `project` would link, once:
+    /// the recorded devel package when registered and `no_devel_project` is
+    /// false, else the named package itself. The Factory guard and the live
+    /// branch judge this same resolution, so no second meta read can observe a
+    /// route the guard refused and still POST to Factory, and no meta or
+    /// obsinfo GET repeats.
     ///
-    /// The scmsync URL is the resolved source meta's
-    /// `<scmsync>` text, or its `_scmsync.obsinfo` `url` +
-    /// `revision` when the meta carries none — Factory
-    /// packages carry no `<scmsync>` in meta; a blank value
-    /// counts as none. Both metas are read authenticated: a
-    /// package that exists but is hidden from the public
-    /// read is still refused here, where a public read would
-    /// have answered NotFound and let the branch freeze a
-    /// snapshot. No scmsync source when neither the meta nor
-    /// the `_scmsync.obsinfo` carries one, and none when an
-    /// authenticated read answers 404 — a genuinely missing
-    /// source is not refused here; the branch POST produces
-    /// the authoritative error. A 410 is gone for good, not
-    /// missing, and propagates like any other meta-read
-    /// error. A project-level scmsync with no per-package
-    /// `<scmsync>` marker is deliberately not detected: only
-    /// the resolved source's own meta or its
-    /// `_scmsync.obsinfo` decides.
+    /// The scmsync URL is the resolved source meta's `<scmsync>` text, or its
+    /// `_scmsync.obsinfo` `url` + `revision` when the meta carries none
+    /// (Factory packages carry none in meta; blank counts as none). Both metas
+    /// are read authenticated: a hidden package is still refused here, where a
+    /// public read would answer NotFound and let the branch freeze a snapshot.
+    /// No scmsync source when neither carries one, and none on an authenticated
+    /// 404: a genuinely missing source is not refused here, the branch POST
+    /// gives the authoritative error. A 410 propagates like any other meta-read
+    /// error. Project-level scmsync with no per-package marker is deliberately
+    /// not detected.
     ///
-    /// A missing Factory package can still carry a
-    /// devel-packages index entry naming its devel: the
-    /// index is consulted on a meta 404 too, so a dropped
-    /// package steers like a present one. No meta and no
-    /// index entry is the new-package shape.
+    /// A missing Factory package can still carry a devel-packages index entry
+    /// naming its devel; the index is consulted on a meta 404 too, so a dropped
+    /// package steers like a present one. No meta and no index entry is the
+    /// new-package shape.
     ///
-    /// The resolution also carries every source the branch
-    /// link may legitimately name — the package itself, the
-    /// project its meta lives in when inherited through a
-    /// project link, its devel package, and the project that
-    /// devel package's meta lives in when it is inherited —
-    /// for verifying a landed branch target's linkinfo after
-    /// a 5xx.
+    /// The resolution also carries every source the branch link may
+    /// legitimately name (the package, its inherited-from project, its devel
+    /// package, that package's inherited-from project) for verifying a landed
+    /// branch target's linkinfo after a 5xx.
     fn resolve_branch_source(
         &self,
         project: &str,
@@ -1424,99 +1410,46 @@ impl<'a> ObsClient<'a> {
         ))
     }
 
-    /// Branch package `package` in project `project` on OBS (`POST
-    /// /source/<project>/<package>?cmd=branch`) and return where the
-    /// branch landed. Requires credentials (validated at client
-    /// construction). In dry-run the branch is recorded in the plan and
-    /// nothing is branched — the guard refuses up front, before the
-    /// plan (see [`refuse_maintained_product_target`]) — and the result
-    /// is `None`, like `upload_file` in dry-run.
+    /// Branch `package` in `project` on OBS (`POST
+    /// /source/<project>/<package>?cmd=branch`), returning where it landed.
+    /// Requires credentials. Dry-run records the plan and returns `None`; the
+    /// maintained-product guard refuses before the plan
+    /// ([`refuse_maintained_product_target`]).
     ///
-    /// An agent branches the package it is about to change, so that
-    /// the change is a package like any other: the branch is where the
-    /// spec and `.changes` edits land before a submit request is
-    /// filed from it. The link source resolves through the package's
-    /// devel project when one is registered, unless
-    /// `no_devel_project` is set; a package inherited through a
-    /// project link branches from the project it is inherited from.
+    /// The link source resolves through the recorded devel project unless
+    /// `no_devel_project` is set; a package inherited through a project link
+    /// branches from its inherited-from project. Direct `openSUSE:Factory`
+    /// branching is refused when a devel project is recorded, and when an
+    /// existing package has none recorded, unless `no_devel_project` forces it
+    /// ([`Self::refuse_factory_direct_branch`]).
     ///
-    /// `new_package` is the server's two-step for a package that does
-    /// not exist yet (or only exists through a project link): when the
-    /// source does not exist yet the call sends `missingok`, when it
-    /// already exists it sends `newinstance`. A `newinstance` branch
-    /// also copies the source's devel package sources in when the
-    /// source has a devel project. The two cases are told
-    /// apart by reading the source first, because the transport
-    /// reports a failed call by status only and the server's
-    /// `not_missing` error code does not survive it.
+    /// `new_package` is the two-step for a package not existing yet (or only
+    /// via project link): `missingok` when the source is absent, `newinstance`
+    /// when present (copying its devel sources in). A source read tells them
+    /// apart (status-only transport loses `not_missing`).
     ///
-    /// A scmsync-managed source is refused before any POST: the
-    /// source meta is read authenticated first (and the devel source's
-    /// meta when a devel project is registered and `no_devel_project`
-    /// is not set), and a non-empty scmsync on the resolved source —
-    /// its `<scmsync>`, or its `_scmsync.obsinfo` when the meta
-    /// carries none — fails with `InvalidInput` naming the source,
-    /// the scmsync URL, and the fork route. The obsinfo fallback
-    /// reads only the resolved source, not both source and devel.
-    /// A source whose authenticated meta read answers NotFound
-    /// proceeds to the branch POST, which produces the authoritative
-    /// error. A plain branch of a non-SCM source is one meta GET,
-    /// one obsinfo GET, one branch-target probe GET, and one POST;
-    /// a devel branch adds the devel source's meta read (and its
-    /// obsinfo read when its meta carries no scmsync). The
-    /// Factory guard reads the same resolution, so a Factory
-    /// branch — override included — adds no second meta or
-    /// obsinfo GET; a Factory package whose meta records no
-    /// devel adds the one devel-packages index GET.
+    /// A scmsync-managed source is refused before any POST, judged on the
+    /// resolved source's authenticated meta and, absent `<scmsync>` there, its
+    /// `_scmsync.obsinfo`; `InvalidInput` names source, URL and fork route. A
+    /// NotFound meta proceeds to the POST for the authoritative error. The
+    /// Factory guard shares this resolution, adding no second meta/obsinfo GET
+    /// (no recorded devel adds the one index GET).
     ///
-    /// A server 5xx (or an ambiguous may-have-applied error)
-    /// from the branch POST retries for a bounded 30 s when
-    /// the target is determinable and proven absent first:
-    /// the explicit target, or the server default
-    /// `home:<user>:branches:<project>` when the credentials
-    /// name a user. The pre-probe is the extra target GET
-    /// above; a target already present, a probe that cannot
-    /// prove absence, and `force` all keep the single-POST
-    /// behaviour — as do `extend_package_names` (the server
-    /// renames the target package with the source project, so
-    /// the unextended name is the wrong probe target),
-    /// `maintenance` (the server names per-instance target
-    /// packages, or creates the incident project), and
-    /// `new_package` (the landed shape is not a plain link
-    /// to verify). After each retryable error the target is
-    /// probed again: a listing whose linkinfo names the
-    /// resolved source synthesizes the result (the rpmcrab
-    /// inject still runs), a target standing without that
-    /// link stops as partially landed, and absent or unknown
-    /// re-POSTs on a 5 s cadence honouring `Retry-After`.
+    /// A 5xx or ambiguous POST error retries 30 s when the target is
+    /// determinable and proven absent first (explicit, or default
+    /// `home:<user>:branches:<project>`); a present target, unprovable probe,
+    /// `force`, `extend_package_names`, `maintenance` or `new_package` keeps
+    /// single-POST. Re-probing after each error: linkinfo naming the resolved
+    /// source synthesizes the result (inject still runs), a target without that
+    /// link stops partially landed, absent/unknown re-POSTs every 5 s honouring
+    /// `Retry-After`.
     ///
-    /// With `with_rpmcrab`, the rpmcrab stanza is injected into the
-    /// branch project's prjconf after the branch lands, so rpmcrab
-    /// is the default linter for every package build in it. The
-    /// target is the server-resolved one: a fresh branch project
-    /// gets the stanza added, an existing project gets it only when
-    /// it is missing, and a partially-present stanza is completed
-    /// rather than duplicated. The branch stands even when the
-    /// inject fails — the error names the target and the failure.
-    ///
-    /// Success is the server's `<status code="ok"/>` carrying the
-    /// branch target as `<data>` elements; any other body is a server
-    /// error, never success.
-    /// Branching `openSUSE:Factory` directly is refused when
-    /// the package has a recorded devel project (meta or
-    /// devel-packages index) and when an existing package has
-    /// no recorded devel at all, in dry-run and live, unless
-    /// `no_devel_project` forces the Factory source; see
-    /// [`Self::refuse_factory_direct_branch`].
-    ///
-    /// `bypass` bypasses the opt-in devel-project write guard
-    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
-    /// guard refuses branching into the package's devel project
-    /// — with an explicit target only; the server default is a
-    /// home branch project, never a devel project.
-    /// `options.force` only overwrites an existing target package
-    /// on the server; it never bypasses the guard.
-    ///
+    /// `with_rpmcrab` injects the rpmcrab stanza into the branch prjconf after
+    /// landing (added/completed, never duplicated); the branch stands if the
+    /// inject fails. Success is `<status code="ok"/>` with the target as
+    /// `<data>`; any other body is a server error. `bypass` bypasses the
+    /// devel-write guard (`GEECTL_GUARD_DEVEL_WRITES=1`) for an explicit devel
+    /// target; `force` only overwrites an existing target package.
     pub fn branch_package(
         &self,
         project: &str,
@@ -2129,87 +2062,41 @@ impl<'a> ObsClient<'a> {
         )
     }
 
-    /// Copy package `source_package` in project `source_project` to
-    /// package `target_package` in project `target_project` on
-    /// ANOTHER OBS instance (`target`): the cross-instance copy
-    /// (`osc copypac --to-apiurl`). A server-side copy cannot span
-    /// instances, so the transfer is client-side: the source's
-    /// expanded file listing is read, each file is streamed
-    /// through a temp file from the source and uploaded to the
-    /// target from that file, so no file is buffered in memory
-    /// and a source tarball past the transport's in-memory body
-    /// cap copies whole. The copy is
-    /// always expanded: a link package copies as its resolved
-    /// files, never as a link — a kept link would point at the
-    /// source instance. The source is read through the authenticated
-    /// client, so a source the credentials cannot see fails closed
-    /// here.
+    /// Copy `source_package` in `source_project` to `target_package` in
+    /// `target_project` on ANOTHER OBS instance (`target`): the cross-instance
+    /// copy (`osc copypac --to-apiurl`). Each file streams through a temp file
+    /// from the source's expanded listing, so nothing is buffered in memory and
+    /// a link copies as resolved files, never as a link into the source
+    /// instance. The source is read authenticated (invisible fails closed); the
+    /// caller builds the target client with the target's own credentials, never
+    /// forwarded, and target failures name the target instance.
     ///
-    /// The target client is built by the caller with the target
-    /// instance's base URL and its own credentials: the CLI
-    /// resolves the matching instance alias's credentials and
-    /// never forwards the source instance's to the target; a
-    /// failure on the target names the target instance.
+    /// Server-side options are refused with the reason, not dropped:
+    /// `keep_link`, `noservice`, `dont_update_source`, `with_vrev`. `expand` is
+    /// accepted and ignored; `revision` pins the source revision.
     ///
-    /// Server-side copy options have no meaning here and are refused
-    /// with the reason instead of silently dropped: `keep_link`,
-    /// `noservice`, `dont_update_source`, and `with_vrev`.
-    /// `expand` is accepted and ignored: the copy is always
-    /// expanded. `revision` pins the source revision copied.
+    /// A `comment` stages files without a revision (`rev=repository`) and
+    /// commits ONE revision carrying it (`commitfilelist`), over the target's
+    /// existing files so target-only files survive; a target `_link` is kept
+    /// (`keeplink`), `_service:` files omitted as in every commit. The target
+    /// listing identity (`rev`/`srcmd5`) is re-read after staging: a target
+    /// changed meanwhile refuses for a re-run. Username-less target credentials
+    /// (Bearer) refuse a commented copy before any read. Nothing copied creates
+    /// no revision and records no comment; a pre-commit failure leaves no
+    /// partial revision (package/staged files may remain), re-run to finish.
     ///
-    /// A `comment` is recorded on the target instance: the copied
-    /// files are staged without a revision (`rev=repository`) and
-    /// committed as ONE revision carrying the comment
-    /// (`commitfilelist`), instead of one revision per uploaded
-    /// file. The commit's file list is the target's existing files
-    /// overridden by the copied ones, so a target-only file is
-    /// preserved, never dropped by the commit; a target `_link` is
-    /// kept (`keeplink`), and `_service:` files are omitted from
-    /// the list, as in every commit. The target listing's identity
-    /// (`rev`/`srcmd5`) is re-read after staging, before the
-    /// commit: a target that changed while the files staged
-    /// refuses the copy instead of being overwritten by the stale
-    /// list, and the caller re-runs it. The commit records a
-    /// username, so target credentials carrying none (a Bearer
-    /// token) refuse a commented copy before any read. When
-    /// nothing is copied — every file already identical, or an
-    /// empty source — no revision is created and the comment
-    /// is not recorded, exactly as an uncommented copy creates no
-    /// revision then. A failure before the commit lands leaves no
-    /// partial revision behind (the created package and the staged
-    /// files may remain); the caller re-runs the copy to finish it.
+    /// Identical files (name and md5) skip without download; a mid-copy failure
+    /// still leaves a partial target, like osc. `_service:` files never copy,
+    /// the `_service` definition does. An unresolved link fails the listing
+    /// read before target creation. Downloads pin to the listing `srcmd5`,
+    /// capped at its size when carried (`ContentTooLarge` mid-stream);
+    /// size-less streams whole. Temp files are removed on finish, failure too.
     ///
-    /// Files already identical on the target (same name and md5)
-    /// are skipped without a download, so a retry after a partial
-    /// copy is cheap — but a failure mid-copy still leaves a
-    /// partial target behind, exactly like osc: the caller re-runs
-    /// the copy to finish it. `_service:` files are never copied;
-    /// the `_service` definition itself is, so the target's
-    /// services regenerate them. A link that did not resolve
-    /// fails the expanded listing read, before the target package
-    /// is created.
-    ///
-    /// Downloads are pinned to the listing's `srcmd5`, so a file
-    /// that changes on the source between the listing and the
-    /// download cannot slip into the copy, and capped at the
-    /// listing's size when it carries one: a body larger than
-    /// its listing fails with `ContentTooLarge` during the
-    /// streamed read, leaving at most the listed size on disk.
-    /// A size-less listing has no trustworthy bound and streams
-    /// whole to the temp file. The temp file is removed when
-    /// the file's transfer finishes, on failure too.
-    ///
-    /// Returns the target revision after the copy, and how many
-    /// files were copied and skipped. The revision is None when
-    /// nothing was uploaded: in dry-run, or when every file was
-    /// already identical on the target. With a comment it is the
-    /// single commit's revision. The target package is
-    /// created (with the source's title and description) only when
-    /// it does not exist yet; an existing target's meta is never
-    /// overwritten. The target project must already exist.
-    // Eight arguments: `copy_package`'s seven, plus the target
-    // client. A coordinates struct would break the library's
-    // positional convention for exactly this one op.
+    /// Returns the target revision (None when nothing uploaded; the commit's
+    /// revision with a comment) and copied/skipped counts. The target package
+    /// is created with the source's title/description only when missing;
+    /// existing meta is never overwritten. The target project must exist.
+    // Eight arguments: `copy_package`'s seven plus the target client.
     #[allow(clippy::too_many_arguments)]
     pub fn copy_package_to_instance(
         &self,
@@ -3164,64 +3051,33 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// Link package `source_package` in project `source_project` into
-    /// `target_package` in project `target_project` on OBS: the target
-    /// package becomes a link at the source (a `PUT` of its `_meta` and
-    /// its `_link`). Requires credentials (validated at client
-    /// construction). In dry-run the link is recorded in the plan and
-    /// nothing is linked.
+    /// Link `source_package` in `source_project` into `target_package` in
+    /// `target_project`: the target becomes a link at the source (`PUT` of
+    /// `_meta` and `_link`). Requires credentials. Dry-run records the plan and
+    /// links nothing.
     ///
-    /// An agent links a package when it wants the target to track the
-    /// source (the link expands to the source's files on read) without
-    /// copying the content: a devel package linked into a test
-    /// project, a package linked under another name. The target meta
-    /// is built from the source meta when the target does not exist
-    /// yet (with the devel, person, group, lock, release name,
-    /// and scmsync entries stripped — a link never inherits those),
-    /// and edited in place when it does — the target keeps its own
-    /// scmsync there, so linking onto a git-backed package does not
-    /// drop its sync config. The `_link` always names
-    /// the source package explicitly, with the project attribute
-    /// omitted when the link stays in the same project.
+    /// A new target's meta is built from the source meta (devel, person, group,
+    /// lock, release name and scmsync stripped: a link never inherits those);
+    /// an existing target's meta is edited in place, keeping its own scmsync,
+    /// and PUT back only when changed. The `_link` names the source package
+    /// explicitly, omitting the project attribute within the same project.
     ///
-    /// The meta is PUT back only when the edit changes it, and the
-    /// link is refused when the target already has one unless `force`
-    /// is set — the refusal happens before anything is written, so a
-    /// refused link leaves no half-done meta behind. A scmsync-managed
-    /// source is refused the same way, before anything is written: the
-    /// server rejects the client-side link flow from such a source, so
-    /// the refusal names the source and its scmsync URL instead of
-    /// letting the meta PUT fail. The refusal is live-only: in dry-run
-    /// the link is recorded in the plan without reading the source,
-    /// like `copy_package_to_instance`. A target package
-    /// that only exists through a project link does not count as
-    /// having a link: the shadowed meta's project differs from the
-    /// target project, so the link is created explicitly (and the
-    /// meta is built from the source, not from the shadow).
+    /// Refusals precede any write, leaving no half-done meta: an existing link
+    /// unless `force`, and a scmsync-managed source (live-only; dry-run does
+    /// not read the source, like `copy_package_to_instance`). A target existing
+    /// only through a project link has no link of its own: the shadowed meta's
+    /// project differs, so the link is created explicitly and meta built from
+    /// the source, not the shadow.
     ///
-    /// Success is the `<status code="ok"/>` body on the meta PUT and
-    /// the backend's `<revision>` document on the `_link` PUT; any
-    /// other body is a server error, never success. A missing source
-    /// package reads as `NotFound` from the source meta GET, before
-    /// anything is written.
-    /// `bypass` bypasses the opt-in devel-project write guard
-    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
-    /// guard refuses linking into the package's devel project.
-    /// `options.force` only replaces an existing link in the
-    /// target package; it never bypasses the guard. A
-    /// maintained-product target is refused before the plan.
-    /// The disable options append a bare `<disable/>` after any
-    /// existing arch/repository flags, preserving them. The meta
-    /// PUT lands before the `_link` PUT, so a link failure after
-    /// a meta this call wrote reports the meta already created
-    /// or changed; an ambiguous link failure reports that the
-    /// link may have been established instead of claiming it
-    /// was not.
-    ///
-    // Eight arguments with the separate bypass: the source and
-    // target coordinates plus the options are the call's shape,
-    // and the bypass must stay a separate value (it is not the
-    // link replacement), so the count is allowed, as elsewhere.
+    /// Success is `<status code="ok"/>` on the meta PUT and `<revision>` on the
+    /// `_link` PUT; any other body is a server error. A missing source is
+    /// `NotFound` before any write. `bypass` bypasses the devel-write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`); `force` only replaces an existing link.
+    /// A maintained-product target is refused before the plan. Disable options
+    /// append a bare `<disable/>` after existing flags. Meta PUT lands first: a
+    /// later link failure reports the meta already written; an ambiguous
+    /// failure reports the link may exist.
+    // Eight arguments; the bypass stays a separate value.
     #[allow(clippy::too_many_arguments)]
     pub fn link_package(
         &self,
@@ -3536,51 +3392,30 @@ impl<'a> ObsClient<'a> {
         Ok(None)
     }
 
-    /// Repair a broken source link in `project`/`package` on OBS: strip
-    /// the apply/delete patches that fail to apply and pin the link at
-    /// a revision where it expands, by editing its `_link` and PUTting
-    /// it back. Requires credentials (validated at client
-    /// construction). In dry-run the repair is recorded in the plan and
-    /// nothing is repaired.
+    /// Repair a broken source link in `project`/`package` on OBS: strip the
+    /// apply/delete patches that fail to apply and pin the link at a revision
+    /// where it expands, editing its `_link` and PUTting it back. Requires
+    /// credentials (validated at construction). Dry-run records the repair in
+    /// the plan and repairs nothing. The patch is dropped rather than fixed;
+    /// patch files stay as inert files, deleting them is separate.
     ///
-    /// An agent repairs a link when a linked package stops
-    /// expanding — usually because the link target moved on and a
-    /// patch no longer applies — and the package must work again
-    /// without a merge: the patch is dropped rather than fixed,
-    /// and the link is pinned at the last revision where it
-    /// expanded. The patch files themselves stay in the package
-    /// as inert files; deleting them is a separate step.
+    /// Breakage is confirmed first from the directory listing's `<linkinfo>`
+    /// expansion error; a non-link or unbroken link is refused without writing.
+    /// The pin resolves as the server's own repair does: if the link still
+    /// expands at its base, the existing baserev stands. Otherwise the
+    /// last-working revision supplies it, through the target revision that
+    /// expansion resolved to (the linkinfo `srcmd5` at that revision, a target
+    /// revision, not the expanded one). With no last-working revision recorded
+    /// (breakage from the link itself), the link's own previous revisions are
+    /// walked back and the first that still expands supplies the pin. A link
+    /// with no apply/delete patch is not a patch failure and is refused with
+    /// the server's error.
     ///
-    /// The breakage is confirmed first from the directory
-    /// listing: its `<linkinfo>` carries the expansion error, and
-    /// a package that is not a link, or whose link is not broken,
-    /// is refused without writing anything. The pin revision is
-    /// then resolved the way the server's own repair does: when
-    /// the link still expands at its base, the existing baserev
-    /// stands — it already names the target revision the link was
-    /// based at. Otherwise the last revision where the link
-    /// worked supplies it, through the target revision that
-    /// expansion resolved to (the `srcmd5` of the linkinfo at the
-    /// last-working revision — a target revision, not the linked
-    /// package's expanded one). When the server records no
-    /// last-working revision — the breakage came from the link
-    /// itself, and the server only records workings of the
-    /// current `_link` — the link's own previous revisions are
-    /// walked back instead, and the first that still expands
-    /// supplies the pin. A link with no apply/delete patch
-    /// is not a patch failure and is refused: stripping cannot
-    /// fix it, and the server's error is reported instead.
-    ///
-    /// Success is the backend's `<revision>` document on the
-    /// `_link` PUT; any other body is a server error, never
-    /// success. A missing package reads as `NotFound` from the
-    /// directory GET, before anything is written.
-    /// `bypass` bypasses the opt-in devel-project write guard
-    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
-    /// guard refuses repairing the link of a package in the
-    /// package's devel project. A maintained-product project is
-    /// refused before the plan.
-    ///
+    /// Success is the backend's `<revision>` document on the `_link` PUT; any
+    /// other body is a server error. A missing package is `NotFound` from the
+    /// directory GET, before any write. `bypass` bypasses the opt-in
+    /// devel-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`). A
+    /// maintained-product project is refused before the plan.
     pub fn repair_link(
         &self,
         project: &str,
@@ -3722,46 +3557,32 @@ impl<'a> ObsClient<'a> {
         self.put_link_doc(&link_url, &doc.render(), project, package)
     }
 
-    /// Set the revision of the source link in `project`/`package` on
-    /// OBS: write the `rev` (and, for an md5 revision, the `vrev`) onto
-    /// its `_link` and PUT it back. Requires credentials (validated at
-    /// client construction). In dry-run the revision is recorded in the
-    /// plan and nothing is set.
+    /// Set the revision of the source link in `project`/`package` on OBS: write
+    /// the `rev` (and, for an md5 revision, the `vrev`) onto its `_link` and
+    /// PUT it back. Requires credentials (validated at construction). Dry-run
+    /// records the revision in the plan and sets nothing.
     ///
-    /// An agent sets a link revision when a linked package must
-    /// stop following its target: pinning it at the revision that
-    /// was reviewed, or unsetting it so it follows again. `Latest`
-    /// resolves the target's current revision, `Expanded` the
-    /// target's current expanded revision (the expanded srcmd5,
-    /// with its `vrev`), `Pinned` sets exactly the revision
-    /// given without fetching anything, and `Unset` strips the
-    /// revision (and the `vrev`) so the link follows its target.
-    /// The revision is always PUT back, even when it is unchanged:
-    /// the link revision is re-asserted, not deduplicated.
+    /// `Latest` resolves the target's current revision, `Expanded` its current
+    /// expanded revision (expanded srcmd5 with `vrev`), `Pinned` sets exactly
+    /// the given revision without fetching, and `Unset` strips revision and
+    /// `vrev` so the link follows its target again. The revision is always PUT
+    /// back, even unchanged: re-asserted, not deduplicated.
     ///
-    /// The `vrev` counts versions within an md5 revision, so it
-    /// is only ever set from a directory fetch, and only when the
-    /// new revision is an md5; a `vrev` left from another revision
-    /// is stale and is dropped. The PUT carries a comment
-    /// ("Set link revision to {rev}" / "Unset link revision") so
-    /// the package history says what changed.
+    /// The `vrev` counts versions within an md5 revision, so it is set only
+    /// from a directory fetch and only for an md5 revision; a stale `vrev` from
+    /// another revision is dropped. The PUT comment ("Set link revision to
+    /// {rev}" / "Unset link revision") records the change in the package
+    /// history.
     ///
-    /// Returns the revision now on the link, or None when it was
-    /// unset — and None in dry-run, where nothing is set. Success is
-    /// the backend's `<revision>` document on
-    /// the `_link` PUT; any other body is a server error, never
-    /// success — an ambiguous PUT failure may have set the
-    /// revision and carries that signal, a non-ok status
-    /// document definitively did not. A missing link reads
-    /// as `NotFound` from the
-    /// `_link` GET, before anything is written; expanding a
-    /// broken link reads as the server's 400, propagated.
-    /// `bypass` bypasses the opt-in devel-project write guard
-    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
-    /// guard refuses setting the link revision of a package in
-    /// the package's devel project. A maintained-product project
-    /// is refused before the plan.
-    ///
+    /// Returns the revision now on the link, or None when unset or in dry-run.
+    /// Success is the backend's `<revision>` document; any other body is a
+    /// server error. An ambiguous PUT failure may have set the revision and
+    /// carries that signal; a non-ok status document definitively did not. A
+    /// missing link is `NotFound` from the `_link` GET before any write;
+    /// expanding a broken link is the server's 400, propagated. `bypass`
+    /// bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`). A maintained-product project is refused
+    /// before the plan.
     pub fn set_link_rev(
         &self,
         project: &str,
