@@ -1,44 +1,31 @@
-//! The auth seam and credential validation: providers supplying credentials
-//! from environment variables or mounted secret files, and validation keeping a
-//! malformed credential from an Authorization header. Nothing is stored —
-//! except the OBS session cookie, persisted only on opt-in
-//! (`crate::session_cookie`) — and none is read from a config file, prompt or
-//! `/dev/tty`. An opt-in `.env` file ([`load_dotenv`]) is an environment source
-//! merging into the snapshot, not a config file. No plaintext fallback, no
-//! obfuscation; a credential-shaped config value is a refusal to run
-//! (`crate::config`).
+//! The auth seam: providers supplying credentials from environment variables or
+//! mounted secret files, and validation keeping a malformed credential from an
+//! Authorization header. Nothing is stored except the opt-in OBS session cookie
+//! (`crate::session_cookie`); none is read from a config file, prompt or
+//! `/dev/tty`. An opt-in `.env` ([`load_dotenv`]) is an environment source, not
+//! a config file. No plaintext fallback or obfuscation; a credential-shaped
+//! config value refuses to run (`crate::config`).
 //!
-//! Credential types: OBS username + SSH key (Signature, preferred; for
-//! api.opensuse.org the public key registers in SUSE ID, not the OBS profile,
-//! and no password crosses the wire), username/password Basic as fallback only,
-//! Bearer token where supported (api.opensuse.org rejects it: OBS tokens are
-//! trigger-scoped). Gitea: Bearer token, plus SSH keys for git.
+//! Types: OBS username + SSH key (Signature, preferred; the public key
+//! registers in SUSE ID, not the OBS profile, no password crosses the wire),
+//! Basic fallback only, Bearer where supported (api.opensuse.org rejects it:
+//! OBS tokens are trigger-scoped). Gitea: Bearer token, SSH keys for git.
+//! Precedence in one OBS scope: SSH key, token, username/password. A password
+//! beside an SSH key is refused outright (`ConfigError` naming variables to
+//! unset), never fallen back to. A winner's 401 fails closed. Tokens never
+//! print or log: [`Credentials`] redacts in `Debug`, errors name the variable,
+//! never the value.
 //!
-//! Precedence in one OBS scope: SSH key, then token, then username/password. A
-//! password source beside an SSH key is refused outright (`ConfigError` naming
-//! variables to unset), never preferred, ignored or fallen back to. A 401 on
-//! the winner fails closed, never a silent lower-precedence retry. Tokens are
-//! never printed or logged: [`Credentials`] redacts in `Debug`, no headers on
-//! the debug channel, errors name the variable, never the value.
-//!
-//! Lifetime: resolution is a snapshot. Each `Env*Auth` call re-snapshots the
-//! environment, so fresh resolution sees rotation; the opt-in `.env` loads once
-//! and caches per process. A constructed client keeps its credentials, proxy
-//! and cookie configuration; a daemon picks up rotation only by rebuilding
-//! (re-resolve, new HTTP client, new client), and a changed `.env` needs a
-//! restart. Exceptions: devel-packages Gitea credentials (resolved at first
-//! index consult unless injected) and the devel write-guard opt-in (per call).
-//!
-//! A consumer selecting/passing through/mounting/fingerprinting exactly what
-//! resolution picks reads a [`ResolvedCredential`] descriptor (scope, winning
-//! form, source variables with origins, file path, key kind, agent dependency,
-//! no secrets) from the `*_descriptor` entry points, built in the same pass so
-//! they cannot diverge. A read-back descriptor is untrusted: a
-//! report/fingerprint, not an authorization.
-//!
-//! [`NoAuth`] supplies no credentials, for unauthenticated sub-reads and test
-//! harnesses only; no OBS/Gitea operation resolves through it — missing
-//! credentials refuse `MissingCredentials`, reads included.
+//! Lifetime: resolution is a snapshot; each `Env*Auth` call re-snapshots,
+//! seeing rotation, while `.env` loads once per process. A constructed client
+//! keeps its credentials, proxy and cookies; a daemon rotates only by
+//! rebuilding, a changed `.env` needs a restart. Exceptions: devel-packages
+//! Gitea credentials (first index consult unless injected), devel write-guard
+//! opt-in (per call). A consumer fingerprinting exactly what resolution picks
+//! reads a [`ResolvedCredential`] descriptor from the `*_descriptor` entry
+//! points, built in the same pass; read-back is untrusted, not an
+//! authorization. [`NoAuth`] is for unauthenticated sub-reads and tests only;
+//! operations refuse missing credentials, reads included.
 
 use crate::error::{ErrorKind, GeectlError};
 use serde::{Deserialize, Serialize};

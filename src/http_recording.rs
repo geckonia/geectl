@@ -1,45 +1,25 @@
-//! The original content-coding of a response, captured on the wire
-//! before ureq's transparent decoding strips it.
+//! The original content-coding of a response, captured on the wire before
+//! ureq's transparent decoding strips it. Ureq decodes gzip/brotli and strips
+//! `Content-Encoding`/`Content-Length`, so a coded chunked response arrives
+//! with no encoding field, exactly like an unencoded one; the capped read
+//! cannot prove identity from seen headers, so the coding is captured at the
+//! transport and handed to the guard (`read_ranged_body` in `http.rs`).
 //!
-//! ureq decodes a gzip- or brotli-coded response and strips its
-//! `Content-Encoding` and `Content-Length` headers before the caller
-//! sees it, so a coded chunked response arrives with no encoding
-//! field at all — exactly like an ordinary unencoded one. The
-//! capped read cannot prove identity from the headers it sees, so
-//! the coding is captured here, at the transport, where the
-//! response head still carries it, and handed to the guard
-//! (`read_ranged_body` in `http.rs`).
+//! A wrapping connector (`RecordingConnector`) wraps each transport in a
+//! `RecordingTransport` pumping bytes between ureq and inner buffers, feeding
+//! the response head to a `ResponseHeadRecorder`. The recorder parses the head
+//! as it arrives, skips leading blank lines and interim `1xx` heads, and
+//! publishes the final head's `Content-Encoding` into a shared slot. The pump
+//! only copies: recorded bytes are the bytes ureq parses.
 //!
-//! The capture is a wrapping connector (`RecordingConnector`)
-//! around the client's connector chain. It wraps each transport
-//! in a `RecordingTransport` that pumps bytes between ureq's
-//! buffers and the inner transport's buffers and feeds the response
-//! head to a `ResponseHeadRecorder`. The recorder parses the head
-//! (status line plus headers) as it arrives, skips leading blank
-//! lines (as the pinned HTTP parser does) and interim `1xx` heads,
-//! and publishes the final head's `Content-Encoding`
-//! declaration into a shared slot. The pump never modifies,
-//! reorders, or drops a byte: it only copies — the recorded bytes
-//! are the bytes ureq parses.
-//!
-//! The slot is written once per response head and read once per
-//! capped read: the recording agent is built fresh for each capped
-//! read and never pools a connection (`max_idle_connections(0)`),
-//! so each transport sees exactly one response. The slot is reset
-//! whenever a transport is created, so a recording belongs to the
-//! response its transport carries and no other: an earlier retry
-//! attempt's coding is wiped when the next attempt connects — a
-//! response whose head never records leaves the slot empty rather
-//! than inheriting another response's coding. A CONNECT proxy's
-//! `200` never reaches the recorder at all: the inner connector
-//! consumes it during the CONNECT handshake, before the recording
-//! transport wraps the tunnel, so the slot can only ever hold the
-//! origin head's coding. A missing recording
-//! — the head never completed, the head was malformed, or the read
-//! did not go through a recording agent — means the guard falls
-//! back to the headers it sees, which refuse a chunked response
-//! with no identity declaration. The failure direction is always
-//! refusal.
+//! The slot is written once per head, read once per capped read: the recording
+//! agent is built fresh per read and never pools (`max_idle_connections(0)`),
+//! so each transport sees one response. Reset on transport creation, so a retry
+//! attempt's coding never inherits the previous attempt's; a head that never
+//! records leaves it empty. A CONNECT proxy's `200` never reaches the recorder
+//! (consumed in the handshake), so the slot holds only the origin coding. A
+//! missing recording falls back to seen headers, which refuse chunked without
+//! identity declaration: failure direction is always refusal.
 
 use std::sync::{Arc, Mutex};
 use ureq::unversioned::transport::{

@@ -1,46 +1,30 @@
-//! The cross-request 401 circuit breaker. A credential rejected with 401 is not
+//! The cross-request 401 circuit breaker. A rejected credential is not
 //! presented again — repeated failed logins lock the account — so the first 401
-//! trips a breaker for that credential at that origin and later requests refuse
-//! locally. The trip persists [`COOLDOWN`] across processes in one 0600 file
-//! per credential under `$XDG_STATE_HOME/geectl/auth-breaker/`, so a
-//! re-invoking loop probes at most once per cooldown. No reset command: fixing
-//! the credential changes its fingerprint and probes at once, cooldown expiry
-//! probes once, proven success clears the trip, deleting the file (named in the
-//! refusal) recovers.
+//! trips a breaker for that credential at that origin; later requests refuse
+//! locally. The trip persists [`COOLDOWN`] in one 0600 file per credential
+//! under `$XDG_STATE_HOME/geectl/auth-breaker/`, so a re-invoking loop probes
+//! at most once per cooldown. Recovery: a fixed credential probes at once (new
+//! fingerprint), expiry probes once, proven success clears, deleting the named
+//! file recovers.
 //!
-//! No credential value persists. The file name is an Argon2id fingerprint of
-//! origin, kind, login and secret, salted per-install in the same 0700
-//! directory, uncorrelatable across installs; the KDF is deliberately slow so a
-//! leaked directory is no fast offline oracle. The envelope names origin, kind,
-//! login — never the secret.
+//! No credential value persists: the file name is an Argon2id fingerprint of
+//! origin, kind, login and secret, salted per-install in the 0700 directory;
+//! the slow KDF denies a leaked directory a fast offline oracle. The envelope
+//! names origin, kind, login, never the secret. Only a 401 presenting the
+//! credential (Basic, Bearer, signed Signature) trips; 403, proxy 407, cookie
+//! 401 and the unsigned Signature attempt never count. A cookie 2xx marks the
+//! credential proven like any 2xx.
 //!
-//! Only a 401 on a request presenting the credential (Basic, Bearer, signed
-//! Signature) trips. 403 (permission, credentials accepted), proxy 407,
-//! session-cookie 401 (credential not presented; the credential retry decides)
-//! and the unsigned Signature attempt (its 401 is the challenge) never count. A
-//! cookie-request 2xx proves the session and marks the credential proven like
-//! any 2xx.
-//!
-//! A credential proven in this process (2xx) does not persist a trip on a later
-//! 401: that is resource-specific (a download-on-demand binary 401s valid
-//! credentials). Consecutive 401s after success are bounded in-process
-//! ([`MAX_CONSECUTIVE_401_AFTER_SUCCESS`]), unpersisted; the next process
-//! probes once and trips if still rejected. Designated recovery requests (the
-//! proving warm listing, the warmed download) are exempt from that bound —
-//! parallel workers can record the bound's worth of binary 401s before any
-//! listing returns — but a 401 past the bound closes the exemption until the
-//! next success, and the exemption never bypasses a trip.
-//!
-//! In-flight requests complete when a trip lands; the bound is on requests
-//! started after it. Generation revalidation orders paused writers in-process.
-//! Across processes a paused trip can land after another's success clear (no
-//! tombstone; creating state on every success is worse): the proving process
-//! runs on, its next success or the cooldown clears the recreated trip.
-//!
-//! A corrupt/unsafe persisted file (bad JSON, loose permissions, symlink,
-//! another credential's envelope) fails closed naming the path, before any
-//! request. With no state directory or an unwritable trip, the in-process
-//! breaker still applies; missing persistence never masks the tripping 401.
+//! A proven credential (2xx this process) does not persist a later 401 trip:
+//! that is resource-specific. Consecutive post-success 401s are bounded
+//! in-process ([`MAX_CONSECUTIVE_401_AFTER_SUCCESS`]), unpersisted. Designated
+//! recovery requests (warm listing, warmed download) are exempt from the bound,
+//! but a 401 past it closes the exemption until the next success, and exemption
+//! never bypasses a trip. In-flight requests complete; the bound covers
+//! requests started after the trip. A paused cross-process trip can land after
+//! another's clear (no tombstone); the next success or cooldown clears it. A
+//! corrupt/unsafe file fails closed naming the path before any request; without
+//! a state directory the in-process breaker still applies.
 
 use std::collections::HashMap;
 use std::io::Read;

@@ -1,60 +1,33 @@
-//! Reading built RPMs: the RPM header format, and the soname audit.
+//! Reading built RPMs: the header format and the soname audit. A versioned
+//! symlink whose name is not the SONAME is a cross-version file conflict: its
+//! path is stable between releases, so consecutive library packages both own it
+//! and conflict on install — invisible to rpmlint and the source validator with
+//! one version installed.
 //!
-//! The soname check: a versioned symlink whose name is
-//! not the SONAME is a cross-version file conflict — its path does
-//! not change between releases, so two consecutive library packages
-//! both own it and conflict on install. The build log's rpmlint and
-//! the source validator both pass such a package, because the defect
-//! is invisible with only one version installed.
+//! RPMs are read with the `rpm` crate (lead, signature and main headers: name,
+//! provides, file list with modes and link targets); the payload is never read
+//! and no `rpm` binary is required. The crate decodes the store; geectl keeps a
+//! structural pre-pass over lead, header intros and index
+//! (`read_header_bytes`), because the crate has no size caps, ignores reserved
+//! bytes, and indexes by signed offset — bounds, strictness, duplicate-tag and
+//! provides-degradation policy stay geectl's. Every crate parse runs on
+//! pre-pass-validated bytes: the audit read and `read_package` alike. Claim
+//! validation (per-entry counts, aggregate aliased size, payload-file count) is
+//! the shared bounded-reading leaf (`validate_rpm_header_claims`), with
+//! `validate_rpm_payload_claims_by_format` bounding cpio claims before the
+//! streaming reader allocates; bound numbers are consumer policy, validation
+//! runs once here.
 //!
-//! RPMs are read with the `rpm` crate: the lead plus the signature
-//! and main headers, which carry the package name, the provides
-//! (the SONAMEs rpm recorded), and the file list with modes and
-//! link targets. The payload is never read — the audit needs
-//! header data only. No `rpm` binary is required, so the check
-//! runs on every host geectl ships on.
-//!
-//! The crate decodes the header store; geectl keeps a structural
-//! pre-pass over the lead and both header intros and the index
-//! (see `read_header_bytes`): the crate has no size caps, ignores
-//! the reserved header bytes, and indexes the store with the
-//! entry's signed offset, so the bounds, the strictness, and the
-//! duplicate-tag and provides-degradation policies stay geectl's
-//! own. Every crate parse in geectl runs on bytes this pre-pass
-//! validated: the audit read below, and the whole-package read
-//! `read_package` the source-RPM import uses. The claim
-//! validation inside the pre-pass — per-entry counts fitting the
-//! store, the aggregate parsed size aliased entries claim, the
-//! payload-file count — is the shared bounded-reading leaf
-//! (`validate_rpm_header_claims`), exported for consumers that
-//! hold RPM bytes in memory, with the payload claim scan
-//! (`validate_rpm_payload_claims_by_format`) bounding cpio
-//! entry claims before the crate's streaming reader
-//! allocates from them. The
-//! bound numbers stay each consumer's policy; the validation
-//! runs once, here.
-//!
-//! The same module also carries the install-conflict join over the
-//! file lists `read_rpm` returns, following Factory installcheck
-//! (`findfileconflicts` in openSUSE-release-tools): a shared path
-//! conflicts unless both sides ship it as the same directory, the
-//! same symlink, or the same ghost. Two regular files with
-//! identical mode and flags still conflict — no checksums are
-//! compared, so identical content cannot be established. Ghosts
-//! are normalised the way installcheck does: a ghost directory
-//! loses the ghost flag, a ghost file's link target is ignored,
-//! and a ghost file recorded with no permission bits (mode 100000)
-//! reads as 100644. Paths under `/etc/uefi/certs/` whose rest
-//! contains `crt` are excluded, as installcheck excludes them;
-//! the match is anchored and normalised here, narrower than
-//! installcheck's unanchored regex.
-//!
-//! Known gaps against installcheck: directory/file overlaps (one
-//! side ships a file where the other ships a directory below it)
-//! are not reported; `/bin`, `/sbin`, `/lib`, `/lib64` are not
-//! merged into `/usr` on usrmerged systems; and pairs where one
-//! package Conflicts with or Obsoletes the other and `-32bit` pairs
-//! are not suppressed.
+//! The module also carries the install-conflict join over `read_rpm` file
+//! lists, following Factory installcheck: a shared path conflicts unless both
+//! sides ship the same directory, symlink or ghost. Identical regular files
+//! still conflict (no checksums compared). Ghosts normalise as installcheck
+//! does (ghost directory loses the flag, ghost file link target ignored, mode
+//! 100000 reads 100644). `/etc/uefi/certs/` paths whose rest contains `crt` are
+//! excluded, anchored and normalised, narrower than installcheck's regex. Known
+//! gaps: directory/file overlaps unreported; `/bin`, `/sbin`, `/lib`, `/lib64`
+//! not merged into `/usr`; Conflicts/Obsoletes and `-32bit` pairs not
+//! suppressed.
 
 use crate::error::{ErrorKind, GeectlError};
 use rpm::IndexTag;

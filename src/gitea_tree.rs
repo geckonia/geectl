@@ -1,35 +1,25 @@
-//! Git-tree views for the source-vs-base validator registry: the
-//! effective package of a Gitea pull request's head and base trees,
-//! so the registry runs over the pull request's own files instead
-//! of the OBS package synced from the base branch.
+//! Git-tree views for the source-vs-base validator registry: the effective
+//! package of a Gitea PR's head and base trees, so the registry runs over the
+//! PR's own files, not the OBS package synced from the base branch.
 //!
-//! A view is the package root's files: `.spec`/`.changes`
-//! contents ride, every other file is name-only — exactly the
-//! [`EffectivePackage`] shape the filing check and the precommit
-//! gate build from their own reads. The head view also carries
-//! the byte-judged files' raw bytes (patches, zips, signatures,
-//! keyrings) and every listed file a detached signature signs,
-//! so the byte-content check judges the pull request — signature
-//! verification included — instead of skipping for want of
-//! bytes; the base view carries none — the check judges the new
-//! side, and base bytes nobody judges must not fail the run. A
-//! symlinked byte file is never read (its blob is link text):
-//! its name stays in the view and the check reports it skipped,
-//! and a signed payload that cannot be carried under the bound
-//! is omitted the same way, like the local byte load. The tree
-//! read is one
-//! non-recursive `repo_tree_complete` of the package root per side — the
-//! commit tree, or the scmsync `?subdir=` walked down — plus one
-//! capped `repo_blob_capped` per spec/changes file
-//! (and per byte file on the head), read by blob ID under
-//! the view's remaining budget — except a listing the
-//! caller will skip, which reads no blob at all: the
-//! listing is classified first; a truncated
-//! listing refuses, never a partial view. A `_link` at the package
-//! root skips the check: a link expands only through an OBS read,
-//! and the sync path still covers it post-merge. A root with no
-//! `.spec` skips the check too: the package is not at that root,
-//! and a verdict over the wrong files would be worse than no verdict.
+//! A view is the package root's files: `.spec`/`.changes` contents ride, the
+//! rest name-only, the [`EffectivePackage`] shape the filing check and
+//! precommit gate build. The head view also carries byte-judged raw bytes
+//! (patches, zips, signatures, keyrings) and every file a detached signature
+//! signs, so byte-content judges the PR, signature verification included; the
+//! base carries none — base bytes nobody judges must not fail the run. A
+//! symlinked byte file is never read (its blob is link text): name stays, check
+//! reports skipped; an over-bound signed payload is omitted likewise, as in the
+//! local byte load.
+//!
+//! The read is one non-recursive `repo_tree_complete` of the package root per
+//! side (commit tree, or scmsync `?subdir=` walked down) plus one capped
+//! `repo_blob_capped` per spec/changes file, and per byte file on the head, by
+//! blob ID under the remaining budget. A listing the caller will skip reads no
+//! blob: classification first, and a truncated listing refuses, never a partial
+//! view. A root `_link` skips the check (it expands only through an OBS read;
+//! sync covers it post-merge), as does a root with no `.spec`: a verdict over
+//! the wrong files is worse than none.
 
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaClient, GiteaTree};

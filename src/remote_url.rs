@@ -1,47 +1,27 @@
-//! One parser for git remote URLs, on top of the libraries that
-//! already parse them: `gix-url` for the git transports (scp-like,
-//! `ssh://`, `git://`, `http(s)://`, `ext::`, file paths) and the
-//! `url` crate for `http(s)://` URLs, whose WHATWG parsing
-//! normalizes scheme, host, port, and dot segments.
+//! One parser for git remote URLs over the libraries that already parse them:
+//! `gix-url` for git transports (scp-like, `ssh://`, `git://`, `http(s)://`,
+//! `ext::`, file paths), the `url` crate for `http(s)://` WHATWG normalization.
+//! The hand-rolled parsers this replaces reimplemented slices (scp split,
+//! bracketed IPv6, default-port fold) and drew a CR round per edge case;
+//! libraries own parsing now, callers apply geectl's rules on parsed parts:
+//! forge schemes, local-path shapes, the `ssh://host` key format.
 //!
-//! The hand-rolled parsers this replaces each reimplemented one
-//! slice of this — the scp split, the bracketed-IPv6 host, the
-//! default-port fold — and each new edge case (a bracket in a path,
-//! a `::` transport, an escape spelling) drew another CR round.
-//! The libraries own the parsing now; the callers in this module
-//! only apply geectl's own rules on top of the parsed parts:
-//! which schemes name a forge, which shapes are local paths, and
-//! the `ssh://host` key format.
+//! Two library gaps, kept here and tested:
+//! - `gix-url` cannot parse scp-like with a bracketed IPv6 host and user
+//!   (`git@[::1]:owner/repo`): rewrite to `ssh://` form first, moving only
+//!   brackets. A bracket not opening the host right after the user separator is
+//!   a malformed authority, rejected, not rewritten to another host. A slash
+//!   before the separator is a path, skipping the rewrite (backslash counts as
+//!   separator on Windows, a filename character on Unix).
+//! - `C:\repo` is a Windows drive path, not a one-letter-host scp remote;
+//!   `gix-url` parses it as the latter, so it is rejected before parsing.
 //!
-//! Two gaps the libraries do not cover, kept here and covered by
-//! tests:
-//! * `gix-url` cannot parse an scp-like remote whose host is a
-//!   bracketed IPv6 literal with a user (`git@[::1]:owner/repo`);
-//!   the input is rewritten to its `ssh://` form first. The
-//!   rewrite only moves the brackets — the classification still
-//!   comes from the library. A bracket that does not open the host
-//!   immediately after the user separator is a malformed authority
-//!   and the remote is rejected, not rewritten to a different host.
-//!   A slash before the user separator (dir/git@[::1]:...) is a
-//!   path, not an authority, so the rewrite is skipped and the
-//!   library reads the input as a local path. On Windows a
-//!   backslash counts as that separator too
-//!   (dir\git@[::1]:...); on Unix it is a filename character.
-//! * A one-letter host with a backslash path (`C:\repo`) is a
-//!   Windows drive path, not an scp-like remote with a one-letter
-//!   host; `gix-url` parses it as the latter, so it is rejected
-//!   before parsing.
-//!
-//! What stays hand-rolled, deliberately: the git-urlmatch
-//! comparison (`token_url_covers_origin` and its escape/dot
-//! normalization) implements git's own matching semantics, and no
-//! crate provides `git config --get-urlmatch`. Its inputs come
-//! from this module; the comparison itself is git's rule, not
-//! generic URL parsing.
-
-/// The transport of a parsed remote URL: the three forge
-/// transports geectl speaks, anything else that names a helper
-/// program, and local paths.
+//! Hand-rolled deliberately: the git-urlmatch comparison
+//! (`token_url_covers_origin`) implements git's matching semantics; no crate
+//! provides `git config --get-urlmatch`. Inputs come from this module; the
+//! comparison is git's rule, not generic parsing.
+/// The transport of a parsed remote URL: the three forge transports geectl
+/// speaks, anything else naming a helper program, and local paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RemoteScheme {
     /// `ssh://`, `git+ssh://`, `ssh+git://`, or scp-like.
