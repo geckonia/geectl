@@ -354,55 +354,33 @@ pub(crate) fn parse_services(body: &str) -> Result<Vec<ServiceDef>, GeectlError>
     Ok(services)
 }
 
-/// Parse a `_service` file strictly, for a caller judging a
-/// submission before it is filed: the typed definitions, or an
-/// [`ErrorKind::InvalidInput`] naming the first construct that
-/// makes the file unjudgeable. Never a partial list.
+/// Parse a `_service` file strictly for a submission judge: typed definitions,
+/// or [`ErrorKind::InvalidInput`] naming the first unjudgeable construct. Never
+/// a partial list.
 ///
-/// Tokenizing is `quick-xml`'s, configured strict (end names
-/// checked, comments checked, no dangling `&`, no unmatched end
-/// tags); the policy over its events is this function's. The
-/// document is one unqualified `<services>` root whose element
-/// children are plain `<service>` elements, each holding only
-/// `<param>` elements, comments, processing instructions, and
-/// whitespace. Processing instructions are ignored wherever
-/// they stand — before, inside, or after the root — and an
-/// unknown attribute on the root, a `<service>`, or a `<param>`
-/// is accepted, validated like a judged one, and not carried:
-/// neither can hide a mode from the caller. Anything else
-/// is an error, never silently dropped: a `<link>` or other
-/// non-`<service>` element, a namespace-qualified element or
-/// attribute name (including an `xmlns` declaration, which
-/// qualifies the names under it), a `<service>` or `<param>`
-/// with a missing or empty `name`, a service name under three
-/// characters or carrying `/`, `:` or whitespace, a duplicate
-/// or unquoted attribute, an undefined entity, a DOCTYPE (its
-/// entities could spell a mode the file does not plainly
-/// carry), stray non-whitespace text outside a `<param>`, an
-/// element inside a `<param>`, a second root, or a character
-/// XML 1.0 does not carry, literal or entity-spelled in an
-/// attribute value or parameter text. An XML declaration, when
-/// present, names version 1.0 and UTF-8: the input is already
-/// text, so a declaration claiming another version or encoding
-/// misdescribes it.
+/// Tokenizing is `quick-xml` strict (end names and comments checked, no
+/// dangling `&`, no unmatched ends); policy over its events is here. One
+/// unqualified `<services>` root, plain `<service>` children holding only
+/// `<param>`, comments, processing instructions and whitespace. Processing
+/// instructions are ignored anywhere; an unknown attribute on root, `<service>`
+/// or `<param>` is accepted, validated like a judged one, and not carried —
+/// neither can hide a mode. Anything else errors, never silently dropped:
+/// non-`<service>` elements (`<link>` included), namespace-qualified names
+/// (`xmlns` included), missing/empty `name`, a service name under three
+/// characters or carrying `/`, `:` or whitespace, duplicate/unquoted
+/// attributes, undefined entities, DOCTYPE (its entities could spell a hidden
+/// mode), stray text outside `<param>`, an element inside `<param>`, a second
+/// root, a non-XML-1.0 character literal or entity-spelled. An XML declaration
+/// names version 1.0 and UTF-8; another claim misdescribes already-text input.
 ///
-/// The mode stays a plain string, unknown modes included, and
-/// an absent `mode` attribute is `None`, distinct from
-/// `mode=""`: which modes a submission may carry is the
-/// caller's policy, and the absent mode (the server-side
-/// default) must be visible to it. Attribute values and
-/// parameter text are entity-resolved and end-of-line
-/// normalized as XML defines; a value carrying terminal
-/// control or bidirectional-format characters is refused
-/// rather than stripped, so the typed view never silently
-/// differs from the file. Direct-child comments of a service
-/// are listed as in [`ObsClient::list_services`].
-///
-/// The stored-file read ([`ObsClient::list_services`]) keeps
-/// its lenient parse: a stored file the server accepted is
-/// reported as stored, `<link>` skipped. This parse is the
-/// submission judge's, where a construct the judge cannot see
-/// is a refusal, not a skip.
+/// Mode stays a plain string, unknown modes included; absent `mode` is `None`,
+/// distinct from `mode=""`, so the server-side default is visible to caller
+/// policy. Values and parameter text are entity-resolved and end-of-line
+/// normalized; terminal-control or bidirectional-format characters refuse
+/// rather than strip. Direct-child service comments list as in
+/// [`ObsClient::list_services`], whose stored-file parse stays lenient
+/// (`<link>` skipped): a stored file reports as stored, a submission construct
+/// the judge cannot see refuses.
 pub fn parse_service_defs(text: &str) -> Result<Vec<ServiceDef>, GeectlError> {
     fn malformed(reason: String) -> GeectlError {
         GeectlError::new(
@@ -1085,59 +1063,34 @@ impl ObsClient<'_> {
             .is_some())
     }
 
-    /// Trigger a server-side run of the services of package `package`
-    /// in project `project` (`POST
-    /// /source/<project>/<package>?cmd=runservice`) and return the
-    /// server's `<status code>`. The trigger only queues the run: the
-    /// server runs the services asynchronously, so success says the run
-    /// was queued, not that it finished; the outcome is read with
-    /// `service_state` — except on the scmsync path below, where the
-    /// re-sync records no service state and the outcome is the
-    /// `_scmsync.obsinfo` `commit:` line matching the pushed head.
-    /// Requires credentials (validated at client construction). In
-    /// dry-run the trigger is recorded in the plan and nothing is
-    /// triggered, and the result is `None`.
+    /// Trigger a server-side service run for `package` in `project` (`POST
+    /// /source/<project>/<package>?cmd=runservice`), returning the server's
+    /// `<status code>`. The trigger only queues: success means queued, not
+    /// finished; outcome reads via `service_state`, except the scmsync path,
+    /// where the obsinfo `commit:` matching the pushed head is the outcome.
+    /// Requires credentials. Dry-run records the plan, triggers nothing,
+    /// returns `None`.
     ///
-    /// The server runs the package's server-runnable services: there is
-    /// no per-service server-side run. `service`, when given, names the
-    /// service the trigger is for: the name must be defined in the
-    /// package's stored `_service` — a name that is not is a
-    /// fail-closed [`ErrorKind::NotFound`], before any POST — but it
-    /// does not narrow the run. Only the server-runnable modes run
-    /// (default, `trylocal`, `serveronly`): a named service whose
-    /// stored mode never runs on the server (`manual`, `disabled`,
-    /// `localonly`, `buildtime`) refuses locally with the local-run
-    /// hint, before any POST, and so does a package with no
-    /// server-runnable service at all — the server answers those with a
-    /// bare 404. A mixed package triggers the server-side services and
-    /// reports the rest in [`ServiceTrigger::skipped`]; the dry-run
-    /// plan names them too. A package with no `_service` file is
-    /// likewise [`ErrorKind::NotFound`]: the server has nothing to run
-    /// — unless the package is git-backed (scmsync-managed): the
-    /// backend routes runservice to the scmsync re-sync for such a
-    /// package, so the trigger queues the re-sync instead. That is the
-    /// sync mechanism for the git flow: native scmsync never re-syncs
-    /// on its own (no polling, webhook-driven only), so the trigger is
-    /// how an agent forces the sync after a merge. The re-sync records
-    /// no service state: `service_state` stays empty for such a
-    /// package, so the outcome is the obsinfo `commit:` line, not
-    /// `service_state`. A missing package is [`ErrorKind::NotFound`];
-    /// any other server refusal is the transport's error, never
-    /// success. The `_service` check runs before the dry-run guard, so
-    /// a dry-run trigger for a package with no `_service` file, or with
-    /// a mistyped service, fails instead of reporting a clean plan; the
-    /// check reads the stored file through the authenticated endpoints.
-    /// A read error fails the plan, dry-run and live alike — the read
-    /// cannot tell a hidden package from a missing one, and a plan must
-    /// not promise a trigger the live path refuses. A stored `_service`
-    /// that cannot be parsed fails the plan, dry-run and live alike,
-    /// with [`ErrorKind::ServerError`] before any POST.
+    /// There is no per-service server run. `service`, when given, must be
+    /// defined in the stored `_service` (else fail-closed
+    /// [`ErrorKind::NotFound`] before any POST) but does not narrow the run.
+    /// Only server-runnable modes run (default, `trylocal`, `serveronly`): a
+    /// named never-server mode (`manual`, `disabled`, `localonly`, `buildtime`)
+    /// refuses locally with the local-run hint, as does a package with no
+    /// server-runnable service (the server's bare 404). A mixed package
+    /// triggers the server-side ones and reports the rest in
+    /// [`ServiceTrigger::skipped`], dry-run plan included. No `_service` file
+    /// is `NotFound` — unless git-backed: runservice routes to the scmsync
+    /// re-sync, the agent's way to force sync after a merge (native scmsync
+    /// never polls). It records no service state; obsinfo `commit:` is the
+    /// outcome. A missing package is `NotFound`; other refusals are the
+    /// transport's error.
     ///
-    /// The `_project` package is rejected: the server's `runservice`
-    /// behaviour on a project's own services is untested.
-    ///
-    /// An agent triggers the services of the package it just changed
-    /// so the server re-runs them without waiting for a commit.
+    /// The `_service` check runs before the dry-run guard, reading stored files
+    /// authenticated: no file, mistyped service, read error, or unparsable
+    /// stored file ([`ErrorKind::ServerError`]) fails dry-run and live alike
+    /// before any POST — a plan must not promise a refused trigger. The
+    /// `_project` package is rejected: server behaviour there is untested.
     pub fn trigger_service(
         &self,
         project: &str,

@@ -1,89 +1,44 @@
-//! Project configuration (`_config`, prjconf): read, validate, clean.
+//! Project configuration (`_config`, prjconf): read, validate, clean. The
+//! scheduler file deciding what a build installs (`Preinstall`, `Support`),
+//! prefers (`Prefer`), replaces (`Substitute`) and ignores (`Ignore`): plain
+//! text with RPM macros and `%if`, inherited along the repository path — the
+//! effective config concatenates every config on the path, deepest dependency
+//! first, own project last.
 //!
-//! A project's prjconf is the file the scheduler reads to decide what a
-//! build installs (`Preinstall`, `Support`), prefers (`Prefer`), replaces
-//! (`Substitute`) and ignores (`Ignore`). It is plain text with RPM macro
-//! expansion and `%if` conditionals, inherited along the repository path:
-//! the effective config for a repository is the concatenation of every
-//! config on its path, deepest dependency first, own project last.
+//! The parser models the scheduler's view, pinned against OBS server sources:
+//! grammar is `Build::read_config` (obs-build `Build.pm` master `0f76cc9`) —
+//! list directives accumulate (`!*` clears, `!X` removes), `Substitute:`
+//! last-wins per key, `%if`/macros evaluated by `Build::Rpm::parse`
+//! (`%if`/`%ifarch`/`%ifnarch`/`%ifos`/`%ifnos`,
+//! `%elif`/`%elifarch`/`%elifos`), `Macros:` verbatim blobs, unknown keyword
+//! warns, `FromScratch:` not first is a parse error. A trailing `#...` comment
+//! is skipped by checks (tokenized by `read_config` but not a target: not
+//! resolution-checked, not a duplicate, preserved by cleanup). Standard macros
+//! plus `_target_cpu` (repository arch) and `_target_os` (`linux`) seed before
+//! parsing. Inheritance is `BSSched::ProjPacks::getconfig` (`ProjPacks.pm`
+//! master `e963bb5`): reverse path concatenation with `%define
+//! _project`/`_repository`/`_is_this_project`/`_is_in_project` headers,
+//! `FromScratch:` reset, `Macros:` stripped from the scheduler view. The
+//! buildconfig endpoint returns the server concatenation with `### from
+//! <project>` markers, still containing `%if`/macros, evaluated here. Raw
+//! endpoints: `GET /source/<project>/_config` (absent is empty) and `PUT` (raw
+//! body, empty deletes, scmsync projects refuse).
 //!
-//! The parser here models the scheduler's view of that concatenation,
-//! pinned against the OBS server sources:
-//!
-//! * The grammar is `Build::read_config`
-//!   (obs-build `Build.pm`, `read_config`, master `0f76cc9`): list
-//!   directives accumulate across lines (`!*` clears, `!X` removes X);
-//!   `Substitute:` is last-wins per key; `%if`/`%define`/macros are
-//!   evaluated by RPM macro expansion (`Build::Rpm::parse`, same
-//!   commit: `%if` / `%ifarch` / `%ifnarch` / `%ifos` / `%ifnos` and
-//!   `%elif` / `%elifarch` / `%elifos`); `Macros:` sections are
-//!   verbatim blobs; an unknown keyword warns; a `FromScratch:` that
-//!   is not the first content line is a parse error. A trailing
-//!   `#...` comment on a directive line is skipped by the checks:
-//!   `read_config` tokenizes it (the solver never sees a package
-//!   there), but a comment word is not a target, so it is neither
-//!   resolution-checked nor counted as a duplicate, and a cleanup
-//!   preserves it verbatim. The standard
-//!   macros (`$std_macros`: `ix86`, `x86_64`, `arm`, `mips`, `sparc`,
-//!   `alpha`, `power64`, `riscv`, `loongarch64`, `nil`) plus
-//!   `_target_cpu` (the repository architecture) and `_target_os`
-//!   (`linux`) are seeded before parsing, as `read_config` does.
-//! * Inheritance is `BSSched::ProjPacks::getconfig` (OBS server
-//!   `ProjPacks.pm`, master `e963bb5`): the effective config is the
-//!   concatenation along the repo path in reverse, with `%define
-//!   _project` / `_repository` / `_is_this_project` / `_is_in_project`
-//!   headers, a `FromScratch:` reset, and `Macros:` sections stripped
-//!   from the scheduler's view.
-//! * The buildconfig endpoint (`GET /build/<project>/<repository>
-//!   /_buildconfig`) returns the server-concatenated effective config
-//!   with `### from <project>` provenance markers; it still contains
-//!   `%if`/macros, so this module evaluates them itself.
-//! * The raw config endpoints are `GET /source/<project>/_config`
-//!   (an absent config returns an empty string) and `PUT
-//!   /source/<project>/_config` (a raw file body; an empty upload
-//!   deletes the config; scmsync-controlled projects refuse it).
-//!
-//! A `Prefer` split across lines takes effect: list directives
-//! accumulate, so a multi-line `Prefer` is one list, not a dead form.
-//! What the parser actually makes dead is flagged instead: a `!X`
-//! removal of a token that was never added, a `!*` clear of an empty
-//! list, an overridden `Substitute` line, a duplicate token, and a
-//! `%if` branch that is false in a repository and architecture
-//! evaluation (cleanup removes it only when it is false in every
-//! evaluation).
-//!
-//! Cleanup removes only lines proven dead in every repository and
-//! architecture evaluation — and, by default, only proofs that do
-//! not depend on the repository path or architecture at all: a
-//! prjconf is inherited, so a line dead in this project's
-//! evaluations can be live in a downstream project that inherits
-//! this config (different repository paths, architectures and
-//! `_repository` / `_project` values). The default cleanup removes
-//! same-line duplicate tokens and unconditionally overridden
-//! `Substitute` lines; `--include-path-dependent` also removes
-//! lines proven dead in every evaluation of this project. Anything
-//! that cannot be evaluated (a condition or macro reference the
-//! evaluator cannot resolve) poisons only the lists it could touch;
-//! those lines stay. A parse error refuses the cleanup outright.
-//!
-//! Evaluation is bounded: macro expansion has a depth cap, a
-//! length cap, a per-evaluation step budget (an empty expansion
-//! fans out without growing anything, so the length cap alone does
-//! not bound it) and a per-evaluation expanded-byte budget (a
-//! short line fanning one large value out thousands of times
-//! stores a fresh copy per reference, so the length cap alone
-//! does not bound that either), and `%if` expressions have a
-//! nesting and token cap — past any cap the input is
-//! unevaluatable, never guessed.
-//! A trailing `\` joins a line with the next before parsing, the
-//! way obs-build joins `%define` values and multi-line conditions.
-//!
-//! The literal grammar — line kinds, conditional recognition,
-//! macro definitions, bounded macro expansion and `%if`
-//! condition evaluation — is `opensuse_spec_model::prjconf` (re-exported by the validator crate),
-//! shared with buildcrab. What stays here is OBS policy:
-//! findings, solver state, dead-branch proofs, clean/set/inject
-//! and owner lookup.
+//! A multi-line `Prefer` accumulates into one list. Flagged dead forms: `!X`
+//! removing a never-added token, `!*` clearing an empty list, overridden
+//! `Substitute`, duplicate token, a `%if` branch false in an evaluation
+//! (cleanup removes only when false in every evaluation). Cleanup removes only
+//! lines proven dead in every evaluation — by default only
+//! path/architecture-independent proofs, since downstream inheritors differ:
+//! same-line duplicates and unconditionally overridden `Substitute` lines;
+//! `--include-path-dependent` adds lines dead in every evaluation of this
+//! project. Unevaluatable constructs poison only lists they could touch; those
+//! lines stay. A parse error refuses cleanup. Evaluation is bounded (expansion
+//! depth/length/step/byte caps, `%if` nesting/token caps); past any cap,
+//! unevaluatable, never guessed. A trailing `\` joins lines before parsing. The
+//! literal grammar is `opensuse_spec_model::prjconf`, shared with buildcrab;
+//! OBS policy (findings, solver state, dead proofs, clean/set/inject, owner
+//! lookup) stays here.
 
 use super::DryRun;
 use super::ObsClient;
@@ -2697,47 +2652,33 @@ const INHERITED_ENV_MACROS: &[&str] = &[
     "_obs_feature_exclude_cpu_constraints",
 ];
 
-/// The candidate constructs the local gate refuses unsupported
-/// instead of modelling: macro semantics it cannot prove from
-/// the candidate alone.
+/// Candidate constructs the local gate refuses unsupported instead of
+/// modelling: macro semantics it cannot prove from the candidate alone. The
+/// gate judges branch activation and content position; a construct refuses when
+/// it can move either:
+/// - a branch (`%if` family, including `%ifos`'s implicit `_target_os`) keyed
+///   on a macro conditionally defined, redefined, `%undef`d or parameterised —
+///   directly or through another value — or defined only after the branch, when
+///   the branch value is the predefined/inherited one the candidate table
+///   lacks;
+/// - an affixed header reference: a header macro (`HEADER_MACROS`), or a macro
+///   valued exactly one, embedded in a larger string/token in a branch or a
+///   branch-keyed value, instead of standing whole; in a branch-keyed
+///   `Target:`/`Changetarget:` value it counts affixed (a target string, not
+///   the cpu);
+/// - a branch keyed on an inherited-environment macro (`INHERITED_ENV_MACROS`),
+///   directly or through a value;
+/// - a non-plain reference (conditional, default, parameterised) in a branch or
+///   branch-keyed value: definedness the gate cannot resolve deterministically;
+/// - macro-expanded content: a bare macro-reference line, or a reference in
+///   keyword position, whose expansion decides the line's content; and a
+///   spelled server provenance marker (`### from ...`), read as a section
+///   boundary.
 ///
-/// The gate judges branch activation and content position. A
-/// construct refuses when it can move either judgement:
-///
-/// * a branch (`%if` family, including the implicit
-///   `_target_os` of `%ifos`) keyed on a macro that is
-///   conditionally defined, redefined, `%undef`d or
-///   parameterised — directly or through another definition's
-///   value — or defined only after the branch, when the value
-///   at the branch is the predefined or inherited one the
-///   candidate table does not carry;
-/// * an affixed header reference: a header macro
-///   (`HEADER_MACROS`), or a macro whose value is exactly one,
-///   embedded in a larger string/token in a branch or in the
-///   value of a macro a branch keys on, instead of standing as
-///   the whole operand/token or the whole value; a header
-///   reference in a `Target:` / `Changetarget:` value a branch
-///   keys on counts as affixed, as the value is a target
-///   string, not the cpu itself;
-/// * a branch keyed on an inherited-environment macro
-///   (`INHERITED_ENV_MACROS`), directly or through a value;
-/// * a non-plain macro reference (conditional, default,
-///   parameterised) in a branch or in the value of a macro a
-///   branch keys on: it resolves definedness the gate cannot
-///   see into one deterministic branch;
-/// * macro-expanded content: a bare macro-reference line, or a
-///   macro reference in keyword position, whose expansion
-///   decides what content the line is; and a server provenance
-///   marker (`### from ...`) spelled in the candidate, which
-///   the evaluator would read as a section boundary.
-///
-/// A construct that cannot move the judgement stays supported:
-/// a conditionally defined macro used only as a directive
-/// token, a conditional expansion in a token, and every
-/// unconditional single definition a branch keys on (its value
-/// names the combinations `candidate_environments` judges).
-/// `Target:` / `Changetarget:` count as definitions of
-/// `_target_cpu`, as the evaluator applies them.
+/// What cannot move the judgement stays supported: a conditionally defined
+/// macro used only as a directive token, a conditional expansion in a token,
+/// unconditional single definitions a branch keys on. `Target:`/`Changetarget:`
+/// count as `_target_cpu` definitions, as the evaluator applies them.
 fn candidate_unsupported_findings(project: &str, config: &str) -> Vec<PrjconfFinding> {
     let lines = candidate_lines(config);
     let mut definitions: Vec<CandidateDefinition> = Vec::new();

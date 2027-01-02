@@ -1,39 +1,29 @@
-//! The forward check: whether a devel package's current sources are already on
-//! their way to openSUSE:Factory, and who may forward them when not. The skill
-//! scripts' decision procedure (`forward-check.py`, `autoforward-gate.sh`) as
-//! typed reads over existing leaves — request search, meta, listings, package
-//! log, link target, Gitea raw files. A forward is filed only on `DUE`, or
-//! `MINE-DECLINED` once the decline is fixed.
+//! The forward check: whether a devel package's sources are already heading to
+//! openSUSE:Factory, and who may forward them when not. The skill scripts'
+//! procedure as typed reads over existing leaves. A forward files only on
+//! `DUE`, or `MINE-DECLINED` once fixed.
 //!
-//! Verdicts, in decision order:
-//! - `NOT-LANDED` (own devel request open) / `DEVEL-DECLINED` (declined).
-//! - `WRONG-DEVEL`: Factory develops it elsewhere, or under another spelling.
-//! - `GONE`: no longer in the devel project.
-//! - `MINE-OPEN`/`FORWARDED`: an open forward for the hop, yours or another's,
-//!   current or stale.
-//! - `IN-FACTORY`: Factory already holds the devel files.
-//! - `FORWARDED` (accepted): an accepted forward since the last devel change
-//!   carries current sources.
-//! - `MINE-DECLINED`/`DECLINED`: a declined forward of current sources.
-//! - Role step: an explicit reviewer anywhere gates (`MAINTAINERS`); a package
-//!   maintainer, or project maintainer when the package has none, may forward;
-//!   anyone else `MAINTAINERS`. Role allowing and Factory never held it:
-//!   `NEW-IN-FACTORY`, unless your accepted request created the devel package,
-//!   then `DUE`. Factory holds/held it: `FOREIGN-DECLINED` for an older foreign
-//!   declined forward, else `DUE`.
-//! - `UNKNOWN`: a lookup failed, never read as done; a verdict with reason, not
-//!   an error, so batches stay useful.
+//! Verdicts, in decision order: `NOT-LANDED`/`DEVEL-DECLINED` (own devel
+//! request open/declined); `WRONG-DEVEL` (Factory develops elsewhere or another
+//! spelling); `GONE`; `MINE-OPEN`/`FORWARDED` (open forward for the hop);
+//! `IN-FACTORY` (Factory holds the devel files); accepted `FORWARDED` (carries
+//! current sources); `MINE-DECLINED`/`DECLINED` (declined forward of current
+//! sources); role step — an explicit reviewer anywhere gates (`MAINTAINERS`), a
+//! package/project maintainer may forward, anyone else `MAINTAINERS`; role
+//! allowing and Factory never held it gives `NEW-IN-FACTORY` (or `DUE` if your
+//! accepted request created the devel package), Factory holding/having held it
+//! gives `FOREIGN-DECLINED` or `DUE`; `UNKNOWN` on lookup failure, a verdict
+//! with reason, never read as done.
 //!
-//! Two script undecidables the library decides: whether Factory ever held the
+//! The library decides two script undecidables: whether Factory ever held the
 //! package (include-deleted listing), and a listing 404 is "gone" only when
-//! meta agrees — a meta-named package is hidden, failing closed. Sources are
-//! equal when files are (a linked devel srcmd5 covers the link too). A forward
-//! holds current sources when its source revision equals the devel srcmd5, or
-//! its files at that revision equal current files. Listings never expand links:
-//! a `_link` listing resolves by hand, five deep; a link with its own
-//! `_service` is the exception, its results in neither listing. Missing link
-//! attributes read as the linking package's own, hop by hop; a `<branch/>` link
-//! merges three ways against `baserev`, unreadable base is UNKNOWN.
+//! meta agrees (meta-named is hidden, fail-closed). Sources are equal when
+//! files are (linked srcmd5 covers the link). A forward holds current sources
+//! when its revision equals the devel srcmd5 or its files then equal current
+//! files. `_link` listings resolve by hand, five deep; a link with its own
+//! `_service` is the exception. Missing link attributes read as the linking
+//! package's own; `<branch/>` merges three ways against `baserev`, unreadable
+//! base UNKNOWN.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
