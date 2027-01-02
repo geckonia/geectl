@@ -56,10 +56,12 @@ name = "hot_paths"
 harness = false
 
 [dependencies]
-# The buildcrab engine geectl links, rpm and deb backends:
-# the conversion API and the self-exec dispatch, with none
-# of the other backends' parser trees linked.
-buildcrab-backends = { version = "0.1.2", default-features = false, features = ["rpm", "deb"] }
+# The buildcrab engine geectl links, every backend: the
+# conversion API and the self-exec dispatch. Pinned to the
+# exact buildcrab rev that drops the alpm parser tree (and
+# its MPL-2.0 transitive) until that change releases on
+# crates.io; the pin then becomes the crates.io version.
+buildcrab-backends = { git = "https://github.com/geckonia/buildcrab", rev = "a6d56104d68472fed259924893e58bfa18f8ffb2", default-features = false, features = ["rpm", "deb", "arch", "apk", "flatpak", "docker", "kiwi", "productcompose", "preinstallimage"] }
 # The validator crate, versioned in lockstep; the path is the
 # workspace form, stripped from the published manifest.
 opensuse-source-validator = { version = "0.6.3", path = "crates/opensuse-source-validator" }
@@ -94,9 +96,6 @@ clap_mangen = { version = "0.3", optional = true }
 cookie_store = { version = "0.22", default-features = false, features = ["preserve_order", "serde_json"] }
 encoding_rs = "0.8"
 flate2 = "1"
-# Extracting the acquired pinned buildcrab binary from its
-# release tarball (see `ensure_acquired_binary`).
-tar = "0.4"
 fs2 = "0.4"
 gix-url = "0.41.0"
 # Renders `_service` comments as plain text: the stored file's

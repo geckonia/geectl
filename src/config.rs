@@ -115,11 +115,11 @@ pub struct Config {
     /// a configured value replaces that default wholesale.
     pub build_repo_oss_fallback_url: Option<String>,
     /// The supplied buildcrab binary a local build delivers
-    /// into the container where self-exec cannot run (macOS,
-    /// cross-arch), built from the pinned commit (see
-    /// `buildcrab::BUILDCRAB_PINNED_SHA`). `None` self-executes
+    /// into the container where self-exec cannot run (macOS),
+    /// of the linked engine version. `None` self-executes
     /// the linked engine on Linux matching-arch hosts and
-    /// acquires the pinned release binary elsewhere.
+    /// builds the same-version helper from crates.io
+    /// elsewhere.
     pub build_buildcrab_binary: Option<String>,
     /// The canonical distro id a local build
     /// names in its request (e.g. `openSUSE:Factory`). Without
@@ -1403,7 +1403,7 @@ gitea_url = "https://src.opensuse.org"
 # cache_cap_gib = 20
 # repo_oss_fallback_url = "https://cdn.opensuse.org/tumbleweed/repo/oss/"
 # Buildcrab is the only local-build engine; these name the
-# pinned binary to deliver into the container and the canonical
+# supplied binary to deliver into the container and the canonical
 # distro target its request carries:
 # buildcrab_binary = "/usr/local/bin/buildcrab"
 # buildcrab_distro = "openSUSE:Factory"

@@ -319,9 +319,8 @@ dependencies = [
 
 [[package]]
 name = "buildcrab-backends"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dc88de755a261bd75d03cb4a22280b3ef72e6b05c379de7683bba75f17eae8b"
+version = "0.1.3"
+source = "git+https://github.com/geckonia/buildcrab?rev=a6d56104d68472fed259924893e58bfa18f8ffb2#a6d56104d68472fed259924893e58bfa18f8ffb2"
 dependencies = [
  "buildcrab-core",
  "clap",
@@ -333,19 +332,21 @@ dependencies = [
  "opensuse-source-validator 0.6.2",
  "opensuse-spec-model 0.6.2",
  "regex",
+ "roxmltree",
  "rpm-spec",
  "rustix",
  "serde",
  "serde_json",
+ "tree-sitter",
+ "tree-sitter-bash",
  "url",
  "yaml_serde",
 ]
 
 [[package]]
 name = "buildcrab-core"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62f63149868ee27e08b046bfb7609458a9e2f0766259b013207506dd08d04e11"
+version = "0.1.3"
+source = "git+https://github.com/geckonia/buildcrab?rev=a6d56104d68472fed259924893e58bfa18f8ffb2#a6d56104d68472fed259924893e58bfa18f8ffb2"
 dependencies = [
  "bzip2",
  "flate2",
@@ -1334,7 +1335,6 @@ dependencies = [
  "sha2 0.11.3",
  "signal-hook",
  "syn 3.0.12",
- "tar",
  "tempfile",
  "time",
  "toml",
@@ -2676,6 +2676,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rpm"
 version = "0.30.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3133,6 +3142,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b2231b7c3057d5e4ad0156fb3dc807d900806020c5ffa3ee6ff2c8c76fb8520"
+
+[[package]]
 name = "string_cache"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3393,6 +3408,34 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "tree-sitter"
+version = "0.27.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8221f172d73e6d0f86fda99359d832340b3d96fa9e7a16893dd3dba485621efc"
+dependencies = [
+ "cc",
+ "regex",
+ "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-bash"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e5ec769279cc91b561d3df0d8a5deb26b0ad40d183127f409494d6d8fc53062"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-language"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
 
 [[package]]
 name = "twofish"

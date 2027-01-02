@@ -475,14 +475,15 @@ The accepted foreign `home:` projects are recorded in the build record
 without evaluating trust.
 
 `local-build build` runs buildcrab, the only local-build engine,
-linked into geectl: on Linux matching-arch hosts geectl delivers
-its own executable into the build container and self-executes
-the engine; elsewhere the pinned release binary is acquired
-into the build cache, its checksum verified against the pin
-geectl carries (a supplied copy named by
-`build.buildcrab_binary` or `--buildcrab-binary` wins), and
-probed against the pin. Either
-copy runs with a typed JSON
+linked into geectl with every backend: on Linux matching-arch
+hosts geectl delivers its own executable into the build
+container and self-executes the engine; elsewhere a helper
+binary of the same version is built inside the container from
+the pinned crates.io release and cached in the build cache (a
+supplied copy named by `build.buildcrab_binary` or
+`--buildcrab-binary` wins), and probed against the linked
+version and backend set. Local builds are unsigned, by design:
+OBS signs packages server-side. Either copy runs with a typed JSON
 request naming the distro target (`build.buildcrab_distro`, or
 `--buildcrab-distro`, plus the optional release; an
 `openSUSE:Factory` or `openSUSE:Leap:<release>` project derives

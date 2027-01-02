@@ -71,23 +71,25 @@ dropping them silently would build the wrong thing.
 Buildcrab is the default and only engine. `--engine` accepts only
 `buildcrab`; any other value, `stock` included, refuses by name.
 The engine is linked as a normal crate dependency
-(`buildcrab-backends`, rpm and deb features). On a Linux host of
-the target arch, geectl delivers its own executable into the
-build container at `/usr/local/bin/buildcrab` and self-executes
-the linked engine through its hidden token, probed with `info`
-against the linked version. A host that cannot self-execute
-(macOS, cross-arch) delivers the pinned release binary
-instead: geectl acquires the pinned release tarball for the
-target arch into the build cache, verifies the tarball and
-extracted binary checksums against the pin `src/buildcrab.rs`
-carries (`BUILDCRAB_PINNED_SHA`, its version, the contract
-version, and the asset checksums), and reuses the cached
-copy only while its checksum still matches. A supplied copy
-(`--buildcrab-binary` or config `build.buildcrab_binary`)
-wins over acquisition. A checksum mismatch, an unrunnable
-copy, or a version skew refuses before the build; an arch
-with no pinned release asset refuses naming the
-supplied-binary path.
+(`buildcrab-backends`, every backend feature: rpm, deb, arch,
+apk, flatpak, docker, kiwi, productcompose, preinstallimage).
+On a Linux host of the target arch, geectl delivers its own
+executable into the build container at `/usr/local/bin/buildcrab`
+and self-executes the linked engine through its hidden token,
+probed with `info` against the linked version and backend set.
+A host that cannot self-execute (macOS) delivers a helper
+binary of the same version: geectl builds it inside the build
+container from the pinned crates.io release (`cargo install
+buildcrab --version =<linked> --locked`), probes it the same
+way, and caches it in the build cache for the next build; a
+cached copy the probe refuses is rebuilt once. A supplied copy
+(`--buildcrab-binary` or config `build.buildcrab_binary`) of
+the same version wins over the helper. An unrunnable copy or a
+version or backend-set skew refuses before the build.
+
+Local builds are unsigned, by design: OBS signs packages
+server-side, and a local build produces the same unsigned
+artifacts a server build signs after collection.
 
 The distro target resolves flag over config over the project
 name's own proof: `openSUSE:Factory` is the Factory distro with no
@@ -124,8 +126,8 @@ verdict, and info documents land in the host root
 (`.buildcrab-request.json`, `.buildcrab-verdict.json`,
 `.buildcrab-info.json`); the build record carries `engine` and the
 typed `buildcrab_verdict`, which is the surface other consumers
-read. The verdict identity is bound to the pin and the request
-(exact pinned engine version, backend `rpm` on success; a stable
+read. The verdict identity is bound to the version pin and the
+request (exact linked engine version, backend `rpm` on success; a stable
 refusal that precedes backend dispatch may name no backend, and no
 other backend is accepted), and the readers refuse
 contract-invalid shapes instead of relaying them. A missing or
@@ -194,7 +196,7 @@ build container installs nothing.
 
 ## Image
 
-**Default: `registry.opensuse.org/opensuse/tumbleweed:latest`.** The default target is Factory/Tumbleweed; the image is the plain Tumbleweed base and the pinned buildcrab binary is delivered into the container at the start of the operation.
+**Default: `registry.opensuse.org/opensuse/tumbleweed:latest`.** The default target is Factory/Tumbleweed; the image is the plain Tumbleweed base and the buildcrab binary is delivered into the container at the start of the operation.
 The image digest actually used is resolved at the start of every build and recorded in the build record, so a build is reproducible from the record. The image is pulled when missing from the local store; `--refresh-image` forces a pull; otherwise a local image older than 7 days is refreshed.
 One image, one target. A Leap pool build stays OBS-ONLY.
 

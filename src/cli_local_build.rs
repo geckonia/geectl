@@ -1220,10 +1220,10 @@ fn render_build(record: &BuildRecord) -> String {
                 if let Some(buildcrab) = &plan.buildcrab {
                     lines.push(format!("engine: {}", plan.engine.name()));
                     lines.push(format!(
-                        "buildcrab: {} ({:?}, pin {}, contract {})",
+                        "buildcrab: {} ({:?}, version {}, contract {})",
                         buildcrab.binary.display(),
                         buildcrab.delivery,
-                        buildcrab.pin.sha,
+                        buildcrab.pin.version,
                         buildcrab.pin.contract_version
                     ));
                     match &buildcrab.distro_release {
