@@ -455,13 +455,13 @@ or a not-installed flag). Text output renders each dependency as
 - `geectl local-build service-run <DIRECTORY>` — Run the `_service` file's services in the container, filtered by the run mode; key flags: --mode <MODE>, --service <SERVICE>, --project <PROJECT>, --timeout-secs <TIMEOUT_SECS>
 - `geectl local-build precommit <DIRECTORY>` — The precommit gate: the `precommit`-mode service run, then `pre_checkin.sh` when the source directory carries one, run twice so a second run that changes anything fails the gate; it refuses a source directory carrying both a source `.obscpio` archive (one with a matching `.obsinfo`, one a `recompress` service names in its `file` parameter, or one a `tar` service names in its `obsinfo` parameter) and a tarball — a `node_modules` or other non-source archive beside the upstream tarball passes — reading the on-disk state at gate time (so a tarball a service generates during the gate's own service run is refused too, but a dry run only sees the files already present); key flags: --project <PROJECT>, --timeout-secs <TIMEOUT_SECS>; the gate also runs the source-vs-base validators, including the URL Source: check: a differing or unreachable URL refuses the gate (exit 2), and the URL check downloads in-process when podman is absent.
 - `geectl local-build spec-cleaner <DIRECTORY> <SPEC> [-- <ARGS>...]` — Run `spec-cleaner` on a spec in the container; key flags: --timeout-secs <TIMEOUT_SECS>
-- `geectl local-build build --project <PROJECT> --repository <REPOSITORY> <DIRECTORY>` — Build the package in the container: the run-mode service run, the precommit gate, then the engine build; the gate's validators judge the tree being built, not a submission, so a checkout identical to the server builds and no `.changes` entry is required before building (the submission-delta rules report skipped); key flags: --arch <ARCH>, --flavor <FLAVOR>, --clean, --trust-all-projects, --alternative-project <ALTERNATIVE_PROJECT>, --root <ROOT>, --timeout-secs <TIMEOUT_SECS> A foreign arch builds on the server instead: `geectl build rebuild-package`, `wait-for-results`, `build-log`, `build-status`, `results`, `download-binary`, `list-binaries`, `build-history`; the submit proceeds without the build result — the result is visible on the submission and checked at the accepting step.
+- `geectl local-build build --project <PROJECT> --repository <REPOSITORY> <DIRECTORY>` — Build the package in the container: the run-mode service run, the precommit gate, then the engine build; the gate runs no submission validators (it records them skipped), so a pristine checkout the server already accepted builds and no `.changes` entry is required before building; the standalone `precommit` leaf and the filing check enforce the submission validators; key flags: --arch <ARCH>, --flavor <FLAVOR>, --clean, --trust-all-projects, --alternative-project <ALTERNATIVE_PROJECT>, --root <ROOT>, --timeout-secs <TIMEOUT_SECS> A foreign arch builds on the server instead: `geectl build rebuild-package`, `wait-for-results`, `build-log`, `build-status`, `results`, `download-binary`, `list-binaries`, `build-history`; the submit proceeds without the build result — the result is visible on the submission and checked at the accepting step.
 - `geectl local-build wipe [REPO] [ARCH] [SPEC]` — Wipe a build root: delete its contents (the lock file stays); key flags: --project <PROJECT>, --flavor <FLAVOR>, --root <ROOT>
 - `geectl local-build prune` — Print the eviction plan (what would be evicted, in order, with bytes); delete only with `--apply` or `--live`; key flags: --apply
 - `geectl local-build periodic-install` — Install the daily periodic cleanup for this platform: write the scheduler entry and enable it.
 - `geectl local-build periodic-uninstall` — Remove the daily periodic cleanup for this platform: disable the scheduler entry, then remove its files.
 - `geectl local-build periodic-status` — Show whether the daily periodic cleanup is installed and enabled on this platform.
-- `geectl local-build chroot --project <PROJECT> --repository <REPOSITORY> <DIRECTORY>` — Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with `&&` into one shell command; key flags: --arch <ARCH>, --flavor <FLAVOR>, --timeout-secs <TIMEOUT_SECS>
+- `geectl local-build chroot --project <PROJECT> --repository <REPOSITORY> <DIRECTORY>` — Refuses by name: the buildcrab contract has no shell mode; key flags: --arch <ARCH>, --flavor <FLAVOR>, --timeout-secs <TIMEOUT_SECS>
 - `geectl local-build log <SPEC> --project <PROJECT>` — Read the log of the last local build: the `<root>/.build.log` the build's coordinates name, or the newest log across the package's build roots when no coordinates are given; key flags: --repository <REPOSITORY>, --arch <ARCH>, --flavor <FLAVOR>, --tail <TAIL>, --full
 
 `local-build build --trust-all-projects` allows build dependencies from
@@ -474,19 +474,32 @@ The accepted foreign `home:` projects are recorded in the build record
 (`trusted_foreign_projects`). A dry run records the flag in the plan
 without evaluating trust.
 
-`local-build build` runs the stock `build` engine by default. The
-hidden `--engine buildcrab` selects the buildcrab engine instead: the
-pinned buildcrab binary (`build.buildcrab_binary` in the config, or
-`--buildcrab-binary`) is delivered into the build container, probed
-against the pin geectl carries, and run with a typed JSON request
-naming the distro target (`build.buildcrab_distro`, or
-`--buildcrab-distro`, plus the optional release). The typed verdict
-rides in the build record (`record.engine`, `record.buildcrab_verdict`).
-Buildcrab claims no target yet, so selecting it surfaces the engine's
-refusal; a missing or skewed binary refuses before the build and never
-falls back to the stock engine. `--no-init`, `--preinstall-image`,
-`--privileged`, and a multibuild flavor refuse with the buildcrab
-engine.
+`local-build build` runs buildcrab, the only local-build engine,
+linked into geectl with every backend: on Linux matching-arch
+hosts geectl delivers its own executable into the build
+container and self-executes the engine; elsewhere a helper
+binary of the same version is built inside the container from
+the pinned crates.io release and cached in the build cache (a
+supplied copy named by `build.buildcrab_binary` or
+`--buildcrab-binary` wins), and probed against the linked
+version and backend set. Local builds are unsigned, by design:
+OBS signs packages server-side. Either copy runs with a typed JSON
+request naming the distro target (`build.buildcrab_distro`, or
+`--buildcrab-distro`, plus the optional release; an
+`openSUSE:Factory` or `openSUSE:Leap:<release>` project derives
+it). The request carries the converted buildconfig settings, the
+converted `.changes` changelog and `SOURCE_DATE_EPOCH`, the
+multibuild flavor as variant, and any `--define`, `--with`,
+`--without`, `--checks`/`--no-checks`, and `--jobs`. The typed
+verdict rides in the build record (`record.engine`,
+`record.buildcrab_verdict`). The engine's claimed entries record
+dual-run parity per tuple and never gate execution: a target
+with no claimed entry still builds, semantics the engine does
+not model refuse by name in the verdict, and a missing or
+skewed binary refuses before the build.
+`--engine` accepts only `buildcrab`. `--no-init`,
+`--preinstall-image`, and `--privileged` refuse by name, as does
+`local-build chroot`: the contract has no shell mode.
 
 ## `maintenance` — maintained instances, branching, incident creation + submission
 

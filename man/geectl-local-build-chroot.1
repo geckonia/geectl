@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-local-build-chroot 1  "geectl-local-build-chroot 0.6.3" 
 .SH NAME
-geectl\-local\-build\-chroot \- Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with `&&` into one shell command. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` runs the commands in the root. A terminal on stdin is refused instead of blocking on a read that never arrives. A failing repro still exits 0: the exit code is data, in `exit:` and in `record.result.exit_code`
+geectl\-local\-build\-chroot \- Enter the preserved build root of the last build. Refuses by name: the buildcrab contract has no shell mode
 .SH SYNOPSIS
 \fBgeectl local\-build chroot\fR [\fB\-\-arch\fR] [\fB\-\-flavor\fR] [\fB\-\-timeout\-secs\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-repository\fR> <\fIDIRECTORY\fR> 
 .SH DESCRIPTION
-Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with `&&` into one shell command. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` runs the commands in the root. A terminal on stdin is refused instead of blocking on a read that never arrives. A failing repro still exits 0: the exit code is data, in `exit:` and in `record.result.exit_code`
+Enter the preserved build root of the last build. Refuses by name: the buildcrab contract has no shell mode
 .SH OPTIONS
 .TP
 \fB\-\-project\fR \fI<PROJECT>\fR

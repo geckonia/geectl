@@ -84,6 +84,20 @@ manifest_version() {
   sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -1
 }
 
+# The workspace package's version in Cargo.lock: its entry carries
+# no source, unlike a registry copy of the same name a dependency
+# may pull in at an older version.
+locked_version() { # package-name
+  awk -v want="$1" '
+    /^\[\[package\]\]/ { name = ""; version = ""; source = "" }
+    /^name = "/ { name = $0; sub(/^name = "/, "", name); sub(/"$/, "", name) }
+    /^version = "/ { version = $0; sub(/^version = "/, "", version); sub(/"$/, "", version) }
+    /^source = "/ { source = $0 }
+    /^$/ { if (name == want && source == "") print version }
+    END { if (name == want && source == "") print version }
+  ' Cargo.lock | head -1
+}
+
 old=$(manifest_version Cargo.toml)
 if ! [[ "$old" =~ $semver ]]; then
   echo "no X.Y.Z [package] version found in Cargo.toml (got '$old')" >&2
@@ -136,6 +150,7 @@ subst() { # sed-script file
 }
 
 old_re=${old//./\\.}
+new_re=${new//./\\.}
 
 subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\".*/\1\"$new\"/" Cargo.toml
 subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\".*/\1\"$new\"/" crates/opensuse-source-validator/Cargo.toml
@@ -144,21 +159,28 @@ subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"
 subst "s/^\(opensuse-spec-model[[:space:]]*=[[:space:]]*{[[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\"/\1\"$new\"/" crates/opensuse-source-validator/Cargo.toml
 
 # -p for all three workspace packages re-resolves only their lock
-# entries; dependencies stay put. Anything more (a newer cargo
-# rewriting the lock format, say) does not belong in a version bump.
-cargo update -p geectl -p opensuse-source-validator -p opensuse-spec-model --quiet
+# entries; dependencies stay put. The old version pins each name
+# to the workspace package's lock entry: a dependency on an older
+# published copy of a workspace crate puts a second, registry
+# entry of the same name in the lock, and a bare name is then
+# ambiguous. Anything more (a newer cargo rewriting the lock
+# format, say) does not belong in a version bump.
+cargo update -p "geectl@$old" -p "opensuse-source-validator@$old" -p "opensuse-spec-model@$old" --quiet
 # Compare against HEAD, not the worktree: a staged pre-existing edit
 # would otherwise evade the check. The root manifest moves exactly
 # two lines (its [package] version and the validator dependency
 # requirement), the validator manifest two (its [package] version
-# and the spec-model dependency requirement), the spec-model
-# manifest one, and the lockfile three (one entry per package);
-# anything more does not belong in a version bump.
+# and the spec-model dependency requirement), and the spec-model
+# manifest one. In the lockfile only the three workspace entries'
+# version lines move, plus the version-qualified dependency
+# references to a workspace crate whose name a registry copy also
+# carries; anything more does not belong in a version bump.
 toml_diff=$(git diff HEAD --numstat -- Cargo.toml | cut -f1-2)
 validator_toml_diff=$(git diff HEAD --numstat -- crates/opensuse-source-validator/Cargo.toml | cut -f1-2)
 spec_model_toml_diff=$(git diff HEAD --numstat -- crates/opensuse-spec-model/Cargo.toml | cut -f1-2)
 lock_diff=$(git diff HEAD --numstat -- Cargo.lock | cut -f1-2)
-if [ "$toml_diff" != "$(printf '2\t2')" ] || [ "$validator_toml_diff" != "$(printf '2\t2')" ] || [ "$spec_model_toml_diff" != "$(printf '1\t1')" ] || [ "$lock_diff" != "$(printf '3\t3')" ]; then
+lock_stray=$(git diff HEAD -U0 -- Cargo.lock | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' | grep -vE "^[+-](version = \"($old_re|$new_re)\"| \"opensuse-(source-validator|spec-model) ($old_re|$new_re)\",)$" || true)
+if [ "$toml_diff" != "$(printf '2\t2')" ] || [ "$validator_toml_diff" != "$(printf '2\t2')" ] || [ "$spec_model_toml_diff" != "$(printf '1\t1')" ] || [ -n "$lock_stray" ]; then
   echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/opensuse-source-validator/Cargo.toml=$validator_toml_diff crates/opensuse-spec-model/Cargo.toml=$spec_model_toml_diff Cargo.lock=$lock_diff):" >&2
   git diff HEAD -- Cargo.toml crates/opensuse-source-validator/Cargo.toml crates/opensuse-spec-model/Cargo.toml Cargo.lock >&2
   exit 1
@@ -218,11 +240,11 @@ done
 manifest=$(manifest_version Cargo.toml)
 validator_manifest=$(manifest_version crates/opensuse-source-validator/Cargo.toml)
 requirement=$(sed -n 's/^opensuse-source-validator[[:space:]]*=[[:space:]]*{[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"geectl"/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.lock | head -1)
-validator_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"opensuse-source-validator"/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.lock | head -1)
+locked=$(locked_version geectl)
+validator_locked=$(locked_version opensuse-source-validator)
 spec_model_manifest=$(manifest_version crates/opensuse-spec-model/Cargo.toml)
 spec_model_requirement=$(sed -n 's/^opensuse-spec-model[[:space:]]*=[[:space:]]*{[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' crates/opensuse-source-validator/Cargo.toml | head -1)
-spec_model_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"opensuse-spec-model"/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.lock | head -1)
+spec_model_locked=$(locked_version opensuse-spec-model)
 if [ "$manifest" != "$new" ] || [ "$validator_manifest" != "$new" ] || [ "$requirement" != "$new" ] || [ "$locked" != "$new" ] || [ "$validator_locked" != "$new" ] || [ "$spec_model_manifest" != "$new" ] || [ "$spec_model_requirement" != "$new" ] || [ "$spec_model_locked" != "$new" ]; then
   echo "version mismatch after bump: Cargo.toml=$manifest validator Cargo.toml=$validator_manifest requirement=$requirement Cargo.lock geectl=$locked validator=$validator_locked spec-model Cargo.toml=$spec_model_manifest spec-model requirement=$spec_model_requirement Cargo.lock spec-model=$spec_model_locked (expected $new)" >&2
   exit 1

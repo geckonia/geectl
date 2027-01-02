@@ -4,11 +4,11 @@
 .SH NAME
 geectl\-local\-build\-build \- Build the package in the container: the run\-mode service run, the precommit gate, then the engine build
 .SH SYNOPSIS
-\fBgeectl local\-build build\fR [\fB\-\-arch\fR] [\fB\-\-flavor\fR] [\fB\-\-clean\fR] [\fB\-\-release\fR] [\fB\-\-trust\-all\-projects\fR] [\fB\-\-refresh\-image\fR] [\fB\-\-alternative\-project\fR] [\fB\-\-root\fR] [\fB\-\-no\-init\fR] [\fB\-\-preinstall\-image\fR] [\fB\-\-privileged\fR] [\fB\-k\fR|\fB\-\-keep\-rpms\fR] [\fB\-p\fR|\fB\-\-prefer\-packages\fR] [\fB\-\-timeout\-secs\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-repository\fR> <\fIDIRECTORY\fR> 
+\fBgeectl local\-build build\fR [\fB\-\-arch\fR] [\fB\-\-flavor\fR] [\fB\-\-clean\fR] [\fB\-\-release\fR] [\fB\-\-trust\-all\-projects\fR] [\fB\-\-refresh\-image\fR] [\fB\-\-alternative\-project\fR] [\fB\-\-root\fR] [\fB\-\-no\-init\fR] [\fB\-\-preinstall\-image\fR] [\fB\-\-privileged\fR] [\fB\-k\fR|\fB\-\-keep\-rpms\fR] [\fB\-p\fR|\fB\-\-prefer\-packages\fR] [\fB\-\-define\fR] [\fB\-\-with\fR] [\fB\-\-without\fR] [\fB\-\-checks\fR] [\fB\-\-no\-checks\fR] [\fB\-\-jobs\fR] [\fB\-\-timeout\-secs\fR] [\fB\-\-engine\fR] [\fB\-\-buildcrab\-binary\fR] [\fB\-\-buildcrab\-distro\fR] [\fB\-\-buildcrab\-distro\-release\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-repository\fR> <\fIDIRECTORY\fR> 
 .SH DESCRIPTION
 Build the package in the container: the run\-mode service run, the precommit gate, then the engine build.
 .PP
-A failing pre\-step fails the command before the build runs. The build flow\*(Aqs gate is script\-only: it runs `pre_checkin.sh` against the run\-mode outputs and never runs manual or disabled services \- the server build runs neither, so a local build must not either. Use the standalone `precommit` leaf to prepare a tree that needs them. The gate\*(Aqs validators judge the tree being built, not a submission: a checkout identical to the server builds, and no `.changes` entry is required before building.
+A failing pre\-step fails the command before the build runs. The build flow\*(Aqs gate is script\-only: it runs `pre_checkin.sh` against the run\-mode outputs and never runs manual or disabled services \- the server build runs neither, so a local build must not either. Use the standalone `precommit` leaf to prepare a tree that needs them. The gate runs no submission validators: a build submits nothing, so a pristine checkout the server already accepted builds even when the standalone `precommit` leaf would refuse it, and no `.changes` entry is required before building. The leaf and the filing check enforce the submission validators.
 .SH OPTIONS
 .TP
 \fB\-\-project\fR \fI<PROJECT>\fR
@@ -42,13 +42,13 @@ Build against another project instead of `project`: buildinfo, buildconfig, the 
 Build in this directory instead of the derived cache\-dir root
 .TP
 \fB\-\-no\-init\fR
-Skip the root initialization: start the build immediately in the existing root. Needs an initialized root (a previous build wrote the rpmlist and buildconfig there)
+Skip the root initialization. Refuses by name: the buildcrab request carries no reused\-root form yet
 .TP
 \fB\-\-preinstall\-image\fR
-Use the preinstall image when the buildinfo offers one. Off by default: extracting the image needs root. The engine always runs as container root, so the image is always selectable
+Use the preinstall image when the buildinfo offers one. Refuses by name: the contract field is not wired to the offered image yet
 .TP
 \fB\-\-privileged\fR
-Run the build container privileged. The default is rootless podman, but still container root with `SYS_ADMIN` and `MKNOD` added, the cache and source directories bind\-mounted read\-write at their host paths, and the network open; only the build root sits inside the disposable container. See `docs/local\-build\-design.md` for the container shape
+Run the build container privileged. Refuses by name: the build container runs rootless
 .TP
 \fB\-k\fR, \fB\-\-keep\-rpms\fR \fI<KEEP_RPMS>\fR
 Save the built RPMs into this directory (created when missing) on a green build
@@ -56,8 +56,38 @@ Save the built RPMs into this directory (created when missing) on a green build
 \fB\-p\fR, \fB\-\-prefer\-packages\fR \fI<PREFER_PACKAGES>\fR
 Prefer RPMs from this directory when installing the build root: a dep whose file is there is used instead of the cached or downloaded copy
 .TP
+\fB\-\-define\fR \fI<DEFINES>\fR
+Caller macro define, `name value`, repeatable
+.TP
+\fB\-\-with\fR \fI<WITH_FEATURES>\fR
+Build\-condition feature to enable, repeatable
+.TP
+\fB\-\-without\fR \fI<WITHOUT_FEATURES>\fR
+Build\-condition feature to disable, repeatable
+.TP
+\fB\-\-checks\fR
+Run `%check` (the backend default when neither `\-\-checks` nor `\-\-no\-checks` is given)
+.TP
+\fB\-\-no\-checks\fR
+Skip `%check`
+.TP
+\fB\-\-jobs\fR \fI<JOBS>\fR
+Parallel job count for the engine; absent leaves the backend default
+.TP
 \fB\-\-timeout\-secs\fR \fI<TIMEOUT_SECS>\fR [default: 3600]
 Timeout in seconds for the whole run (1 to 604800)
+.TP
+\fB\-\-engine\fR \fI<ENGINE>\fR [default: buildcrab]
+The build engine: `buildcrab`, the default and only local\-build engine (linked; self\-executed on Linux matching\-arch hosts, a supplied pinned binary elsewhere). Any other value refuses
+.TP
+\fB\-\-buildcrab\-binary\fR \fI<BUILDCRAB_BINARY>\fR
+The pinned buildcrab binary to deliver into the container, for hosts that cannot self\-execute the linked engine (macOS, cross\-arch). Defaults to `build.buildcrab_binary` in the config; absent on such a host refuses
+.TP
+\fB\-\-buildcrab\-distro\fR \fI<BUILDCRAB_DISTRO>\fR
+The distro the buildcrab request names (e.g. `openSUSE:Factory`). Defaults to `build.buildcrab_distro` in the config
+.TP
+\fB\-\-buildcrab\-distro\-release\fR \fI<BUILDCRAB_DISTRO_RELEASE>\fR
+The distro release the buildcrab request names. Defaults to `build.buildcrab_distro_release` in the config
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)

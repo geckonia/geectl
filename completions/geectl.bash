@@ -9775,7 +9775,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__local__subcmd__build__subcmd__build)
-            opts="-k -p -h --project --repository --arch --flavor --clean --release --trust-all-projects --refresh-image --alternative-project --root --no-init --preinstall-image --privileged --keep-rpms --prefer-packages --timeout-secs --engine --buildcrab-binary --buildcrab-distro --buildcrab-distro-release --format --debug --debug-body --live --instance --help"
+            opts="-k -p -h --project --repository --arch --flavor --clean --release --trust-all-projects --refresh-image --alternative-project --root --no-init --preinstall-image --privileged --keep-rpms --prefer-packages --define --with --without --checks --no-checks --jobs --timeout-secs --engine --buildcrab-binary --buildcrab-distro --buildcrab-distro-release --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9825,12 +9825,28 @@ _geectl() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --define)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --with)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --without)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --jobs)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --timeout-secs)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 --engine)
-                    COMPREPLY=($(compgen -W "stock buildcrab" -- "${cur}"))
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 --buildcrab-binary)

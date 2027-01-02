@@ -58,31 +58,33 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-/// The engine selection flags on `local-build build`, hidden
-/// while buildcrab claims no target: selecting it surfaces the
-/// engine's refusal, it does not build.
+/// The engine flags on `local-build build`. Buildcrab is the
+/// default and only engine; naming another engine refuses.
 #[derive(Debug, Args)]
 pub struct EngineFlags {
-    /// The build engine: `stock` (the `build` package in the
-    /// container, the default) or `buildcrab` (the pinned
-    /// buildcrab binary delivered into the container).
-    #[arg(long, default_value = "stock", value_parser = ["stock", "buildcrab"], hide = true)]
+    /// The build engine: `buildcrab`, the default and only
+    /// local-build engine (linked; self-executed on Linux
+    /// matching-arch hosts, the pinned release binary
+    /// elsewhere). Any other value refuses.
+    #[arg(long, default_value = "buildcrab")]
     engine: String,
     /// The pinned buildcrab binary to deliver into the
-    /// container. Defaults to `build.buildcrab_binary` in
-    /// the config; a missing binary refuses, never falls
-    /// back to the stock engine.
-    #[arg(long, hide = true)]
+    /// container, for hosts that cannot self-execute the
+    /// linked engine (macOS, cross-arch). Defaults to
+    /// `build.buildcrab_binary` in the config; absent on
+    /// such a host, the pinned release binary is acquired
+    /// into the build cache, checksum-verified.
+    #[arg(long)]
     buildcrab_binary: Option<PathBuf>,
     /// The distro the buildcrab request names (e.g.
     /// `openSUSE:Factory`). Defaults to
     /// `build.buildcrab_distro` in the config.
-    #[arg(long, hide = true)]
+    #[arg(long)]
     buildcrab_distro: Option<String>,
     /// The distro release the buildcrab request names.
     /// Defaults to `build.buildcrab_distro_release` in the
     /// config.
-    #[arg(long, hide = true)]
+    #[arg(long)]
     buildcrab_distro_release: Option<String>,
 }
 
@@ -170,10 +172,12 @@ pub enum LocalBuildCommand {
     /// runs manual or disabled services - the server build runs
     /// neither, so a local build must not either. Use the
     /// standalone `precommit` leaf to prepare a tree that needs
-    /// them. The gate's validators judge the tree being built,
-    /// not a submission: a checkout identical to the server
-    /// builds, and no `.changes` entry is required before
-    /// building.
+    /// them. The gate runs no submission validators: a build
+    /// submits nothing, so a pristine checkout the server
+    /// already accepted builds even when the standalone
+    /// `precommit` leaf would refuse it, and no `.changes`
+    /// entry is required before building. The leaf and the
+    /// filing check enforce the submission validators.
     Build {
         /// The source directory (spec + sources).
         directory: PathBuf,
@@ -214,25 +218,17 @@ pub enum LocalBuildCommand {
         /// cache-dir root.
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Skip the root initialization: start the build
-        /// immediately in the existing root. Needs an initialized
-        /// root (a previous build wrote the rpmlist and
-        /// buildconfig there).
+        /// Skip the root initialization. Refuses by name: the
+        /// buildcrab request carries no reused-root form yet.
         #[arg(long = "no-init", alias = "noinit")]
         noinit: bool,
-        /// Use the preinstall image when the buildinfo offers one.
-        /// Off by default: extracting the image needs root. The
-        /// engine always runs as container root, so the image is
-        /// always selectable.
+        /// Use the preinstall image when the buildinfo offers
+        /// one. Refuses by name: the contract field is not wired
+        /// to the offered image yet.
         #[arg(long)]
         preinstall_image: bool,
-        /// Run the build container privileged. The default is
-        /// rootless podman, but still container root with
-        /// `SYS_ADMIN` and `MKNOD` added, the cache and source
-        /// directories bind-mounted read-write at their host
-        /// paths, and the network open; only the build root sits
-        /// inside the disposable container. See
-        /// `docs/local-build-design.md` for the container shape.
+        /// Run the build container privileged. Refuses by name:
+        /// the build container runs rootless.
         #[arg(long)]
         privileged: bool,
         /// Save the built RPMs into this directory (created when
@@ -244,11 +240,30 @@ pub enum LocalBuildCommand {
         /// the cached or downloaded copy.
         #[arg(long, short = 'p')]
         prefer_packages: Option<PathBuf>,
+        /// Caller macro define, `name value`, repeatable.
+        #[arg(long = "define")]
+        defines: Vec<String>,
+        /// Build-condition feature to enable, repeatable.
+        #[arg(long = "with")]
+        with_features: Vec<String>,
+        /// Build-condition feature to disable, repeatable.
+        #[arg(long = "without")]
+        without_features: Vec<String>,
+        /// Run `%check` (the backend default when neither
+        /// `--checks` nor `--no-checks` is given).
+        #[arg(long, conflicts_with = "no_checks")]
+        checks: bool,
+        /// Skip `%check`.
+        #[arg(long = "no-checks")]
+        no_checks: bool,
+        /// Parallel job count for the engine; absent leaves
+        /// the backend default.
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroU32>,
         /// Timeout in seconds for the whole run (1 to 604800).
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
-        /// The engine selection (hidden flags; see
-        /// `EngineFlags`).
+        /// The engine selection (see `EngineFlags`).
         #[command(flatten)]
         engine_flags: Box<EngineFlags>,
     },
@@ -307,15 +322,9 @@ pub enum LocalBuildCommand {
     /// Show whether the daily periodic cleanup is installed and
     /// enabled on this platform. Read-only.
     PeriodicStatus,
-    /// Enter the preserved build root of the last build for the
-    /// package and run repro commands there, read from stdin, one
-    /// per line, joined with `&&` into one shell command. A
-    /// mutation: dry-run is the default (only the plan is printed);
-    /// `--live` runs the commands in the root. A terminal on stdin
-    /// is refused instead of blocking on a read that never arrives.
-    /// A failing repro still
-    /// exits 0: the exit code is data, in `exit:` and in
-    /// `record.result.exit_code`.
+    /// Enter the preserved build root of the last build.
+    /// Refuses by name: the buildcrab contract has no shell
+    /// mode.
     Chroot {
         /// The source directory (spec + sources); the package
         /// comes from the spec file in it, like the build.
@@ -389,6 +398,50 @@ fn service_run_precommit_warning(mode: ServiceRunMode) -> Option<&'static str> {
     }
 }
 
+/// Resolve the buildcrab distro target as one pair. The
+/// distro resolves flag over config over the project name's
+/// own proof (Factory, Leap:<release>); a release only ever
+/// travels with the distro it was named for: a flag distro
+/// takes the flag release, a config distro takes the flag
+/// release over the config release, and the derived release
+/// fills in only when the resolved distro is the derived id.
+/// A project that proves nothing leaves the distro empty and
+/// the validator refuses naming the flag and config keys.
+fn resolve_buildcrab_target(
+    flag_distro: Option<&str>,
+    flag_release: Option<&str>,
+    config: &config::Config,
+    derived: Option<(String, Option<String>)>,
+) -> (Option<String>, Option<String>) {
+    let derived_release_for = |distro: &str| match &derived {
+        Some((id, release)) if id == distro => release.clone(),
+        _ => None,
+    };
+    if let Some(distro) = flag_distro {
+        let release = flag_release
+            .map(str::to_string)
+            .or_else(|| derived_release_for(distro));
+        return (Some(distro.to_string()), release);
+    }
+    if let Some(distro) = &config.build_buildcrab_distro {
+        let release = flag_release
+            .map(str::to_string)
+            .or_else(|| config.build_buildcrab_distro_release.clone())
+            .or_else(|| derived_release_for(distro));
+        return (Some(distro.clone()), release);
+    }
+    match derived {
+        Some((distro, derived_release)) => {
+            // An orphan config release (no config distro) was
+            // named for no distro here and does not attach to
+            // the derived one; an explicit flag release does.
+            let release = flag_release.map(str::to_string).or(derived_release);
+            (Some(distro), release)
+        }
+        None => (None, None),
+    }
+}
+
 /// The `Build` request from the arm's fields, validated after
 /// the client resolves: a bad coordinate (project, repo, arch,
 /// timeout) fails as `InvalidInput` once credentials resolve, and
@@ -412,6 +465,11 @@ fn validated_build_request(
     keep_rpms: Option<&PathBuf>,
     prefer_packages: Option<&PathBuf>,
     timeout_secs: u64,
+    defines: &[String],
+    with_features: &[String],
+    without_features: &[String],
+    checks: Option<bool>,
+    jobs: Option<std::num::NonZeroU32>,
     engine: &str,
     buildcrab_binary: Option<&PathBuf>,
     buildcrab_distro: Option<&str>,
@@ -434,31 +492,31 @@ fn validated_build_request(
     req.prefer_packages = prefer_packages.cloned();
     crate::cli::validate_timeout_secs("--timeout-secs", timeout_secs, false)?;
     req.timeout_secs = timeout_secs;
+    req.defines = defines.to_vec();
+    req.with_features = with_features.to_vec();
+    req.without_features = without_features.to_vec();
+    req.checks = checks;
+    req.jobs = jobs;
     req.dry_run = !live;
     req.engine = BuildEngine::from_name(engine)?;
-    // The buildcrab options resolve flag over config. They are
-    // set when the engine is buildcrab, or when any buildcrab
-    // flag is named beside the stock engine — the validator
-    // refuses that combination instead of ignoring the flags.
+    // The buildcrab options resolve flag over config, always:
+    // buildcrab is the only engine, so a missing binary or
+    // distro refuses in the validator naming the config keys.
     let binary = buildcrab_binary
         .cloned()
         .or_else(|| config.build_buildcrab_binary.as_ref().map(PathBuf::from));
-    let distro = buildcrab_distro
-        .map(str::to_string)
-        .or_else(|| config.build_buildcrab_distro.clone());
-    let distro_release = buildcrab_distro_release
-        .map(str::to_string)
-        .or_else(|| config.build_buildcrab_distro_release.clone());
-    let flags_named = buildcrab_binary.is_some()
-        || buildcrab_distro.is_some()
-        || buildcrab_distro_release.is_some();
-    if req.engine == BuildEngine::Buildcrab || flags_named {
-        req.buildcrab = Some(BuildcrabOptions {
-            binary: binary.unwrap_or_default(),
-            distro: distro.unwrap_or_default(),
-            distro_release,
-        });
-    }
+    // The distro resolves flag over config over the project
+    // name's own proof (Factory, Leap:<release>); a project
+    // that proves nothing leaves it empty and the validator
+    // refuses naming the flag and config keys.
+    let derived = crate::buildcrab::derive_distro(req.fetch_project());
+    let (distro, distro_release) =
+        resolve_buildcrab_target(buildcrab_distro, buildcrab_distro_release, config, derived);
+    req.buildcrab = Some(BuildcrabOptions {
+        binary,
+        distro: distro.unwrap_or_default(),
+        distro_release,
+    });
     validate_build_request(&req)?;
     Ok(req)
 }
@@ -481,13 +539,15 @@ pub fn run_local_build(
     // a half-configured, conflicting, or malformed set fails fast
     // here, in dry-run too, and a missing credential fails closed
     // before any backend is contacted. A live build uses them for
-    // its own reads (it fetches buildinfo/buildconfig then). The
-    // precommit gate reads the base in either mode, but only for
-    // a recognized checkout whose source carries a spec — and
-    // only once the services have run, since a service can
-    // generate the first spec: the gate's client is resolved
-    // here, before the precommit runs, so a standalone precommit
-    // with no checkout or no spec still resolves credentials.
+    // its own reads (it fetches buildinfo/buildconfig then; its
+    // gate runs no submission validators and reads no base).
+    // The standalone precommit leaf reads the base in either
+    // mode, but only for a recognized checkout whose source
+    // carries a spec — and only once the services have run,
+    // since a service can generate the first spec: the leaf's
+    // client is resolved here, before the precommit runs, so a
+    // standalone precommit with no checkout or no spec still
+    // resolves credentials.
     // The service leaves make no server calls, so they never
     // build a client. With `--instance` the credentials resolve
     // strictly from the alias's own variables.
@@ -552,6 +612,12 @@ pub fn run_local_build(
         privileged,
         keep_rpms,
         prefer_packages,
+        defines,
+        with_features,
+        without_features,
+        checks,
+        no_checks,
+        jobs,
         timeout_secs,
         engine_flags,
     } = &command
@@ -574,6 +640,17 @@ pub fn run_local_build(
             keep_rpms.as_ref(),
             prefer_packages.as_ref(),
             *timeout_secs,
+            defines,
+            with_features,
+            without_features,
+            if *checks {
+                Some(true)
+            } else if *no_checks {
+                Some(false)
+            } else {
+                None
+            },
+            *jobs,
             &engine_flags.engine,
             engine_flags.buildcrab_binary.as_ref(),
             engine_flags.buildcrab_distro.as_deref(),
@@ -585,7 +662,8 @@ pub fn run_local_build(
         None
     };
     // The source-vs-base validator registry: the built-ins run
-    // on every local-build precommit gate.
+    // in the standalone precommit leaf; the build flow's gate
+    // records them skipped and builds.
     let validators = ValidatorRegistry::new();
     let vertical = LocalBuild::from_config(client.as_ref(), &effective.config)?
         .with_debug(debug.clone())
@@ -709,6 +787,9 @@ pub fn run_local_build(
             // leaf, which runs the full precommit selection first.
             // A script that needs a manual or disabled service's
             // output runs that service by hand before building.
+            // The gate also runs no submission validators: it
+            // records them skipped, so a pristine checkout
+            // builds; the standalone leaf enforces them.
             // The request is built and validated first: a bad
             // coordinate (project, repo, arch, timeout) fails
             // before any service runs or script executes — the
@@ -1139,9 +1220,10 @@ fn render_build(record: &BuildRecord) -> String {
                 if let Some(buildcrab) = &plan.buildcrab {
                     lines.push(format!("engine: {}", plan.engine.name()));
                     lines.push(format!(
-                        "buildcrab: {} (pin {}, contract {})",
+                        "buildcrab: {} ({:?}, version {}, contract {})",
                         buildcrab.binary.display(),
-                        buildcrab.pin.sha,
+                        buildcrab.delivery,
+                        buildcrab.pin.version,
                         buildcrab.pin.contract_version
                     ));
                     match &buildcrab.distro_release {
@@ -1192,9 +1274,7 @@ fn render_build(record: &BuildRecord) -> String {
             "engine: {}",
             record.engine_version.as_deref().unwrap_or("<unknown>")
         ));
-        if record.engine == BuildEngine::Buildcrab {
-            lines.push(format!("engine-kind: {}", record.engine.name()));
-        }
+        lines.push(format!("engine-kind: {}", record.engine.name()));
         if let Some(verdict) = &record.buildcrab_verdict {
             if verdict.is_success() {
                 lines.push(format!(
@@ -1577,7 +1657,12 @@ mod tests {
             None,
             None,
             u64::MAX,
-            "stock",
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            "buildcrab",
             None,
             None,
             None,
@@ -1591,6 +1676,103 @@ mod tests {
             "error names the timeout: {}",
             err.context
         );
+    }
+
+    #[test]
+    fn distro_release_resolves_atomically_with_its_distro() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = std::env::current_exe().unwrap();
+        let resolve = |project: &str,
+                       flag_distro: Option<&str>,
+                       flag_release: Option<&str>,
+                       config: &config::Config| {
+            validated_build_request(
+                dir.path(),
+                project,
+                "standard",
+                std::env::consts::ARCH,
+                None,
+                false,
+                None,
+                false,
+                false,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                3600,
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                "buildcrab",
+                Some(&binary),
+                flag_distro,
+                flag_release,
+                config,
+                false,
+            )
+            .unwrap()
+            .buildcrab
+            .unwrap()
+        };
+        // Derived pair travels together.
+        let derived = resolve("openSUSE:Leap:16.0", None, None, &config::Config::default());
+        assert_eq!(derived.distro, "openSUSE:Leap");
+        assert_eq!(derived.distro_release.as_deref(), Some("16.0"));
+        // A flag distro naming another target never inherits
+        // the project's derived release.
+        let flagged = resolve(
+            "openSUSE:Leap:16.0",
+            Some("openSUSE:Factory"),
+            None,
+            &config::Config::default(),
+        );
+        assert_eq!(flagged.distro, "openSUSE:Factory");
+        assert_eq!(flagged.distro_release, None);
+        // Neither does a config distro.
+        let config = config::Config {
+            build_buildcrab_distro: Some("openSUSE:Factory".to_string()),
+            ..Default::default()
+        };
+        let configured = resolve("openSUSE:Leap:16.0", None, None, &config);
+        assert_eq!(configured.distro, "openSUSE:Factory");
+        assert_eq!(configured.distro_release, None);
+        // An orphan config release (no config distro) was named
+        // for no distro here: it never attaches to the derived
+        // one, Leap or Factory.
+        let orphan = config::Config {
+            build_buildcrab_distro_release: Some("15.6".to_string()),
+            ..Default::default()
+        };
+        let leap_orphan = resolve("openSUSE:Leap:16.0", None, None, &orphan);
+        assert_eq!(leap_orphan.distro, "openSUSE:Leap");
+        assert_eq!(leap_orphan.distro_release.as_deref(), Some("16.0"));
+        let factory_orphan = resolve("openSUSE:Factory", None, None, &orphan);
+        assert_eq!(factory_orphan.distro, "openSUSE:Factory");
+        assert_eq!(factory_orphan.distro_release, None);
+        // An explicit flag release does attach to the derived
+        // distro, overriding the derived release.
+        let leap_flagged = resolve(
+            "openSUSE:Leap:16.0",
+            None,
+            Some("15.6"),
+            &config::Config::default(),
+        );
+        assert_eq!(leap_flagged.distro, "openSUSE:Leap");
+        assert_eq!(leap_flagged.distro_release.as_deref(), Some("15.6"));
+        let factory_flagged = resolve(
+            "openSUSE:Factory",
+            None,
+            Some("15.6"),
+            &config::Config::default(),
+        );
+        assert_eq!(factory_flagged.distro, "openSUSE:Factory");
+        assert_eq!(factory_flagged.distro_release.as_deref(), Some("15.6"));
     }
 
     #[test]
@@ -1784,8 +1966,8 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
-        // The hidden engine flags parse; the stock engine is the
-        // default when they are absent.
+        // The engine flags parse; buildcrab is the default when
+        // they are absent.
         match parse(&[
             "geectl",
             "local-build",
@@ -2722,7 +2904,7 @@ mod tests {
                 total: 12,
             }),
             image_digest: Some("sha256:abc".to_string()),
-            engine_version: Some("20261016".to_string()),
+            engine_version: Some("0.1.1".to_string()),
             root_path: PathBuf::from("/tmp/root"),
             root_reused: true,
             clean_forced: false,
@@ -2740,7 +2922,7 @@ mod tests {
             trusted_foreign_projects: Vec::new(),
             dry_run: false,
             plan: None,
-            engine: BuildEngine::Stock,
+            engine: BuildEngine::Buildcrab,
             buildcrab_verdict: None,
         }
     }
@@ -2756,7 +2938,7 @@ mod tests {
             rpmlint: RpmlintSummary::default(),
             checks: None,
             image_digest: None,
-            engine_version: Some("20261016".to_string()),
+            engine_version: Some("0.1.1".to_string()),
             root_path: PathBuf::from("/tmp/root"),
             root_reused: false,
             clean_forced: false,
@@ -2780,14 +2962,15 @@ mod tests {
                 keep_rpms: None,
                 prefer_packages: None,
                 argv: vec![
-                    "build".to_string(),
-                    "--root=/tmp/root".to_string(),
-                    "foo.spec".to_string(),
+                    "/usr/local/bin/buildcrab".to_string(),
+                    "run".to_string(),
+                    "/tmp/root/.buildcrab-request.json".to_string(),
+                    "/tmp/root/.buildcrab-verdict.json".to_string(),
                 ],
-                engine: BuildEngine::Stock,
+                engine: BuildEngine::Buildcrab,
                 buildcrab: None,
             }),
-            engine: BuildEngine::Stock,
+            engine: BuildEngine::Buildcrab,
             buildcrab_verdict: None,
         }
     }
@@ -2815,7 +2998,7 @@ mod tests {
     #[test]
     fn build_renders_plan_and_record() {
         let text = render_build(&dry_run_build_record());
-        assert!(text.contains("plan: build --root=/tmp/root foo.spec"));
+        assert!(text.contains("plan: /usr/local/bin/buildcrab run /tmp/root/.buildcrab-request.json /tmp/root/.buildcrab-verdict.json"));
         assert!(text.contains("image: registry.opensuse.org/opensuse/tumbleweed"));
         assert!(text.contains("root: /tmp/root"));
         assert!(text.contains("repo: standard"));
@@ -2861,7 +3044,7 @@ mod tests {
         assert!(text.contains("rpmlint: 0 errors, 1 warnings (badness 10)"));
         assert!(text.contains("check: 12 passed, 0 failed of 12"));
         assert!(text.contains("image: sha256:abc"));
-        assert!(text.contains("engine: 20261016"));
+        assert!(text.contains("engine: 0.1.1"));
         assert!(text.contains("root: /tmp/root (reused)"));
         assert!(text.contains("preinstall-image: preinstallimage.x86_64.rpm"));
         assert!(!text.contains("eviction:"));

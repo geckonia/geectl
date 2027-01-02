@@ -348,6 +348,22 @@ fn unsupported_encoding(
     }
 }
 
+/// A reader that copies every byte it yields into
+/// `kept`, so a bytes fetch keeps exactly what the md5
+/// judged.
+struct TeeReader<'a, R> {
+    inner: R,
+    kept: &'a mut Vec<u8>,
+}
+
+impl<R: std::io::Read> std::io::Read for TeeReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.kept.extend_from_slice(&buf[..read]);
+        Ok(read)
+    }
+}
+
 /// Fetch `url` once under `options`, judging the result
 /// as a [`BoundedGetOutcome`]. Redirects follow by hand
 /// so every hop passes the same scheme and egress
@@ -361,6 +377,44 @@ fn unsupported_encoding(
 /// hide — is unreachable. The mechanism itself never
 /// errors: every failure is an outcome.
 pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
+    fetch(url, options, false).0
+}
+
+/// Why a bytes fetch did not download: the byte cap, or
+/// the typed failure the md5 form reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedGetBytesError {
+    /// The body passed the byte cap.
+    TooLarge,
+    /// The fetch failed; see [`BoundedGetFailure`].
+    Failure(BoundedGetFailure),
+}
+
+/// Fetch `url` once under `options`, keeping the decoded
+/// bytes: the same bound, redirect and egress judgement
+/// as [`fetch_md5`], for a caller that verifies and uses
+/// the bytes itself.
+pub fn fetch_bytes(
+    url: &str,
+    options: &BoundedGetOptions,
+) -> Result<Vec<u8>, BoundedGetBytesError> {
+    match fetch(url, options, true) {
+        (BoundedGetOutcome::Downloaded { .. }, Some(bytes)) => Ok(bytes),
+        (BoundedGetOutcome::TooLarge { .. }, _) => Err(BoundedGetBytesError::TooLarge),
+        (BoundedGetOutcome::Unreachable { failure, .. }, _) => {
+            Err(BoundedGetBytesError::Failure(failure))
+        }
+        (BoundedGetOutcome::Downloaded { .. }, None) => {
+            Err(BoundedGetBytesError::Failure(BoundedGetFailure::Transport))
+        }
+    }
+}
+
+fn fetch(
+    url: &str,
+    options: &BoundedGetOptions,
+    keep_bytes: bool,
+) -> (BoundedGetOutcome, Option<Vec<u8>>) {
     let proxy = match options.egress {
         BoundedGetEgress::PublicOnly => None,
         BoundedGetEgress::Unrestricted { proxy_from_env } => {
@@ -375,14 +429,14 @@ pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
     let mut redirects = 0u32;
     loop {
         if let Some(failure) = judge_hop(&current, options.egress) {
-            return unreachable(failure);
+            return (unreachable(failure), None);
         }
         // The agent is rebuilt per hop from the one
         // deadline: a redirect chain cannot reset the
         // time bound hop by hop.
         let remaining = options.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return unreachable(BoundedGetFailure::DeadlineExceeded);
+            return (unreachable(BoundedGetFailure::DeadlineExceeded), None);
         }
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(remaining))
@@ -442,7 +496,7 @@ pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
         }
         let response = match request.call() {
             Ok(response) => response,
-            Err(err) => return unreachable(classify_call_error(&err)),
+            Err(err) => return (unreachable(classify_call_error(&err)), None),
         };
         let status = response.status();
         if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
@@ -451,7 +505,7 @@ pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
                 .get(ureq::http::header::LOCATION)
                 .and_then(|value| value.to_str().ok())
             else {
-                return unreachable(BoundedGetFailure::InvalidRedirect);
+                return (unreachable(BoundedGetFailure::InvalidRedirect), None);
             };
             match redirect_target(&current, location, redirects, options) {
                 Ok(next) => {
@@ -459,19 +513,25 @@ pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
                     current = next;
                     continue;
                 }
-                Err(failure) => return unreachable(failure),
+                Err(failure) => return (unreachable(failure), None),
             }
         }
         if status.is_redirection() {
-            return unreachable(BoundedGetFailure::InvalidRedirect);
+            return (unreachable(BoundedGetFailure::InvalidRedirect), None);
         }
         if status == ureq::http::StatusCode::TOO_MANY_REQUESTS {
-            return unreachable(BoundedGetFailure::RateLimited {
-                retry_after: crate::http::parse_retry_after(response.headers()),
-            });
+            return (
+                unreachable(BoundedGetFailure::RateLimited {
+                    retry_after: crate::http::parse_retry_after(response.headers()),
+                }),
+                None,
+            );
         }
         if status != ureq::http::StatusCode::OK {
-            return unreachable(BoundedGetFailure::HttpStatus(status.as_u16()));
+            return (
+                unreachable(BoundedGetFailure::HttpStatus(status.as_u16())),
+                None,
+            );
         }
         // Judge the declared coding from the wire
         // recording when it landed: ureq strips every
@@ -484,14 +544,14 @@ pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
         // stripped them.
         let recorded = crate::http_recording::lock_coding_slot(&recorded_coding).clone();
         if unsupported_encoding(recorded.as_ref(), response.headers()) {
-            return unreachable(BoundedGetFailure::UnsupportedEncoding);
+            return (unreachable(BoundedGetFailure::UnsupportedEncoding), None);
         }
         let body = response.into_body();
         if body
             .content_length()
             .is_some_and(|len| len > options.max_bytes)
         {
-            return BoundedGetOutcome::TooLarge { bytes_read: 0 };
+            return (BoundedGetOutcome::TooLarge { bytes_read: 0 }, None);
         }
         // A counting reader: bytes read before a mid-body
         // error still count toward the caller's aggregate.
@@ -511,19 +571,38 @@ pub fn fetch_md5(url: &str, options: &BoundedGetOptions) -> BoundedGetOutcome {
             count: 0,
         };
         let mut digest = md5::Context::new();
-        return match std::io::copy(&mut reader, &mut digest) {
-            Ok(size) if size > options.max_bytes => BoundedGetOutcome::TooLarge {
-                bytes_read: reader.count,
-            },
-            Ok(size) => BoundedGetOutcome::Downloaded {
-                md5: format!("{:x}", digest.finalize()),
-                size,
-                bytes_read: reader.count,
-            },
-            Err(_) => BoundedGetOutcome::Unreachable {
-                bytes_read: reader.count,
-                failure: BoundedGetFailure::Transport,
-            },
+        let mut kept: Vec<u8> = Vec::new();
+        let copied = if keep_bytes {
+            let mut tee = TeeReader {
+                inner: &mut reader,
+                kept: &mut kept,
+            };
+            std::io::copy(&mut tee, &mut digest)
+        } else {
+            std::io::copy(&mut reader, &mut digest)
+        };
+        return match copied {
+            Ok(size) if size > options.max_bytes => (
+                BoundedGetOutcome::TooLarge {
+                    bytes_read: reader.count,
+                },
+                None,
+            ),
+            Ok(size) => (
+                BoundedGetOutcome::Downloaded {
+                    md5: format!("{:x}", digest.finalize()),
+                    size,
+                    bytes_read: reader.count,
+                },
+                keep_bytes.then_some(kept),
+            ),
+            Err(_) => (
+                BoundedGetOutcome::Unreachable {
+                    bytes_read: reader.count,
+                    failure: BoundedGetFailure::Transport,
+                },
+                None,
+            ),
         };
     }
 }

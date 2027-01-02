@@ -56,6 +56,12 @@ name = "hot_paths"
 harness = false
 
 [dependencies]
+# The buildcrab engine geectl links, every backend: the
+# conversion API and the self-exec dispatch. Pinned to the
+# exact buildcrab rev that drops the alpm parser tree (and
+# its MPL-2.0 transitive) until that change releases on
+# crates.io; the pin then becomes the crates.io version.
+buildcrab-backends = { git = "https://github.com/geckonia/buildcrab", rev = "a6d56104d68472fed259924893e58bfa18f8ffb2", default-features = false, features = ["rpm", "deb", "arch", "apk", "flatpak", "docker", "kiwi", "productcompose", "preinstallimage"] }
 # The validator crate, versioned in lockstep; the path is the
 # workspace form, stripped from the published manifest.
 opensuse-source-validator = { version = "0.6.3", path = "crates/opensuse-source-validator" }

@@ -10,15 +10,9 @@
 # (Mondays 06:00 UTC,
 # the same slot as the live job), and on demand.
 #
-# Both container shapes (rootless, the default, and privileged, the
-# `--privileged` opt-in) run in one job on Ubuntu against one
-# provisioned instance: the shapes differ only in the build
-# container, so a second runner re-provisioning the same instance,
-# fixture, and download-on-demand payload bought nothing but a
-# second copy of the setup. Each shape still builds the same
-# fixture package with a fresh build cache, and the privileged
-# shape runs even when the rootless shape fails, so a shape
-# regression shows per shape.
+# The rootless shape runs in one job on Ubuntu against one
+# provisioned instance; `--privileged` refuses with the
+# buildcrab engine.
 #
 # The build runs against a local OBS instance, not api.opensuse.org:
 # the job provisions the same temporary instance the live job uses
@@ -75,7 +69,7 @@ jobs:
     # reporting the required check name, and ready_for_review
     # runs it again; the name override keeps the skipped job
     # distinct.
-    name: ${{ github.event.pull_request.draft && 'local-build-e2e shapes (rootless + privileged) (draft)' || 'local-build-e2e shapes (rootless + privileged)' }}
+    name: ${{ github.event.pull_request.draft && 'local-build-e2e rootless (draft)' || 'local-build-e2e rootless' }}
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -198,17 +192,38 @@ jobs:
         env:
           GEECTL_LIVE_URL: http://127.0.0.1:3000
         run: bash tests/local_build_e2e/provision-fixture.sh
-      # One step per shape, same instance and fixture: the second
-      # shape reuses the provisioned instance, the resolved
-      # fixture, the download-on-demand payload, and the pulled
-      # build image, and still builds with a fresh build cache
-      # (the test's cache is a per-run temp dir). The privileged
-      # step runs even when the rootless step fails, matching the
-      # old matrix's fail-fast: false — both shapes always report.
-      # It does not run when provisioning failed and the rootless
-      # step never started (its outcome is then skipped, not
-      # success or failure): the instance it would build against
-      # is not there.
+      - name: Fetch the pinned buildcrab binary
+        # Buildcrab is the only local-build engine: the test
+        # delivers this binary into the build container and
+        # geectl probes it against its pin. The version is
+        # read from BUILDCRAB_PINNED_VERSION in
+        # src/buildcrab.rs, the one pin source, and the
+        # release signature verifies against the org key
+        # before the checksum is trusted.
+        env:
+          GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/.*BUILDCRAB_PINNED_VERSION: &str = "\([^"]*\)".*/\1/p' src/buildcrab.rs)
+          test -n "$version"
+          asset="buildcrab-v${version}-x86_64-unknown-linux-gnu.tar.gz"
+          base="https://github.com/geckonia/buildcrab/releases/download/v${version}"
+          curl -fsSLO "${base}/${asset}"
+          curl -fsSLO "${base}/${asset}.asc"
+          curl -fsSLO "${base}/${asset}.sha256"
+          test -n "$GPG_PUBLIC_KEY"
+          printf '%s' "$GPG_PUBLIC_KEY" | gpg --batch --import
+          gpg --batch --verify "${asset}.asc" "${asset}"
+          sha256sum -c "${asset}.sha256"
+          mkdir -p "${RUNNER_TEMP:-/tmp}/buildcrab"
+          tar -xzf "${asset}" -C "${RUNNER_TEMP:-/tmp}/buildcrab"
+          binary=$(find "${RUNNER_TEMP:-/tmp}/buildcrab" -name buildcrab -type f | head -n 1)
+          test -n "$binary"
+          chmod +x "$binary"
+          echo "GEECTL_BUILDCRAB_BINARY=$binary" >> "$GITHUB_ENV"
+      # One rootless step against the provisioned instance,
+      # building with a fresh build cache (the test's cache
+      # is a per-run temp dir).
       - name: Run the local-build end-to-end test (rootless)
         id: rootless-e2e
         env:
@@ -225,14 +240,8 @@ jobs:
           # a missing URL with the marker set fails the test instead
           # of silently skipping, so a broken fixture is visible.
           GEECTL_LIVE_URL: http://127.0.0.1:3000
-        run: cargo test --locked --test local_build_e2e
-      - name: Run the local-build end-to-end test (privileged)
-        if: ${{ !cancelled() && (steps.rootless-e2e.outcome == 'success' || steps.rootless-e2e.outcome == 'failure') }}
-        env:
-          GEECTL_LOCAL_BUILD_E2E: "1"
-          GEECTL_LOCAL_BUILD_E2E_REQUIRED: "true"
-          GEECTL_LOCAL_BUILD_E2E_SHAPE: privileged
-          GEECTL_LIVE_URL: http://127.0.0.1:3000
+          # The fixture project proves no distro target.
+          GEECTL_BUILDCRAB_DISTRO: openSUSE:Factory
         run: cargo test --locked --test local_build_e2e
       # Report the download-on-demand cache: hit or miss, and the
       # payload the run fetched or reused. This is the measurement
