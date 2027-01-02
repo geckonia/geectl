@@ -81,7 +81,7 @@ Timeout in seconds for the whole run (1 to 604800)
 The build engine: `buildcrab`, the default and only local\-build engine (linked; self\-executed on Linux matching\-arch hosts, a supplied pinned binary elsewhere). Any other value refuses
 .TP
 \fB\-\-buildcrab\-binary\fR \fI<BUILDCRAB_BINARY>\fR
-The pinned buildcrab binary to deliver into the container, for hosts that cannot self\-execute the linked engine (macOS, cross\-arch). Defaults to `build.buildcrab_binary` in the config; absent on such a host refuses, with no fallback engine
+The pinned buildcrab binary to deliver into the container, for hosts that cannot self\-execute the linked engine (macOS, cross\-arch). Defaults to `build.buildcrab_binary` in the config; absent on such a host refuses
 .TP
 \fB\-\-buildcrab\-distro\fR \fI<BUILDCRAB_DISTRO>\fR
 The distro the buildcrab request names (e.g. `openSUSE:Factory`). Defaults to `build.buildcrab_distro` in the config

@@ -3389,7 +3389,7 @@ _arguments "${_arguments_options[@]}" : \
 '--jobs=[Parallel job count for the engine; absent leaves the backend default]:JOBS:_default' \
 '--timeout-secs=[Timeout in seconds for the whole run (1 to 604800)]:TIMEOUT_SECS:_default' \
 '--engine=[The build engine\: \`buildcrab\`, the default and only local-build engine (linked; self-executed on Linux matching-arch hosts, a supplied pinned binary elsewhere). Any other value refuses]:ENGINE:_default' \
-'--buildcrab-binary=[The pinned buildcrab binary to deliver into the container, for hosts that cannot self-execute the linked engine (macOS, cross-arch). Defaults to \`build.buildcrab_binary\` in the config; absent on such a host refuses, with no fallback engine]:BUILDCRAB_BINARY:_files' \
+'--buildcrab-binary=[The pinned buildcrab binary to deliver into the container, for hosts that cannot self-execute the linked engine (macOS, cross-arch). Defaults to \`build.buildcrab_binary\` in the config; absent on such a host refuses]:BUILDCRAB_BINARY:_files' \
 '--buildcrab-distro=[The distro the buildcrab request names (e.g. \`openSUSE\:Factory\`). Defaults to \`build.buildcrab_distro\` in the config]:BUILDCRAB_DISTRO:_default' \
 '--buildcrab-distro-release=[The distro release the buildcrab request names. Defaults to \`build.buildcrab_distro_release\` in the config]:BUILDCRAB_DISTRO_RELEASE:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -8291,7 +8291,7 @@ _geectl__subcmd__help__subcmd__local-build_commands() {
 'periodic-install:Install the daily periodic cleanup for this platform\: write the scheduler entry and enable it. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the install' \
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
-'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode, and geectl does not fall back to another engine to enter the root' \
+'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode' \
 'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
     )
     _describe -t commands 'geectl help local-build commands' commands "$@"
@@ -9357,7 +9357,7 @@ _geectl__subcmd__local-build_commands() {
 'periodic-install:Install the daily periodic cleanup for this platform\: write the scheduler entry and enable it. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the install' \
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
-'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode, and geectl does not fall back to another engine to enter the root' \
+'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode' \
 'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -9385,7 +9385,7 @@ _geectl__subcmd__local-build__subcmd__help_commands() {
 'periodic-install:Install the daily periodic cleanup for this platform\: write the scheduler entry and enable it. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the install' \
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
-'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode, and geectl does not fall back to another engine to enter the root' \
+'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode' \
 'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
 'help:Print this message or the help of the given subcommand(s)' \
     )

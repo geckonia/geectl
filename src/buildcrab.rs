@@ -14,16 +14,8 @@
 //! archive path). Either copy is probed with `info` and
 //! refused when the reported engine version or contract range
 //! does not match the expected version for its delivery kind.
-//! There is no fallback engine. For an
-//! unclaimed target, the caller receives the engine's refusal
-//! verdict; the claim scope is tracked in #1466.
-//!
-//! The pinned version is a buildcrab release version and
-//! [`BUILDCRAB_PINNED_SHA`] is that release's commit. The
-//! dependency version, [`BUILDCRAB_PINNED_VERSION`], and
-//! [`BUILDCRAB_PINNED_SHA`] move together in one change; the
-//! local-build end-to-end job exercises the supplied-binary
-//! delivery against the pin.
+//! For an unclaimed target, the caller receives the engine's
+//! refusal verdict; the claim scope is tracked in #1466.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -84,7 +76,7 @@ impl BuildEngine {
     }
 
     /// The engine a name selects, or the refusal naming the only
-    /// engine. `stock` refuses by name: there is no fallback.
+    /// engine.
     pub fn from_name(name: &str) -> Result<Self, GeectlError> {
         match name {
             "buildcrab" => Ok(BuildEngine::Buildcrab),
@@ -176,7 +168,7 @@ fn validate_canonical(field: &str, value: &str, colon: bool) -> Result<(), Geect
 /// Validate the buildcrab options: canonical distro names and,
 /// when a binary is supplied, a regular executable file. A
 /// supplied binary that cannot run fails closed here, before
-/// any fetch or container work, never a silent fallback build.
+/// any fetch or container work.
 pub fn validate_buildcrab_options(options: &BuildcrabOptions) -> Result<(), GeectlError> {
     validate_canonical("distro", &options.distro, true)?;
     if let Some(release) = &options.distro_release {
@@ -280,7 +272,7 @@ impl EngineDelivery {
 /// supplied binary is the archive path and wins on any host
 /// of the target arch. Without one, only a Linux host of the
 /// target arch can self-execute; every other shape refuses
-/// by name with no fallback.
+/// by name.
 pub fn select_engine_delivery(
     host_os: &str,
     host_arch: &str,
@@ -292,7 +284,7 @@ pub fn select_engine_delivery(
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "buildcrab delivery for {target_arch} on a {host_arch} host cannot run in the build container; build on a {target_arch} host, with no fallback"
+                "buildcrab delivery for {target_arch} on a {host_arch} host cannot run in the build container; build on a {target_arch} host"
             ),
         ));
     }
@@ -303,7 +295,7 @@ pub fn select_engine_delivery(
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "buildcrab self-exec needs a Linux host, this host is {host_os}: supply the pinned archive binary with --buildcrab-binary or build.buildcrab_binary, with no fallback"
+                "buildcrab self-exec needs a Linux host, this host is {host_os}: supply the pinned archive binary with --buildcrab-binary or build.buildcrab_binary"
             ),
         ));
     }
@@ -311,7 +303,7 @@ pub fn select_engine_delivery(
         Some(exe) => Ok(EngineDelivery::SelfExec { exe }),
         None => Err(GeectlError::new(
             ErrorKind::ConfigError,
-            "buildcrab self-exec cannot name the current executable; supply the pinned archive binary with --buildcrab-binary or build.buildcrab_binary, with no fallback",
+            "buildcrab self-exec cannot name the current executable; supply the pinned archive binary with --buildcrab-binary or build.buildcrab_binary",
         )),
     }
 }
@@ -1320,7 +1312,7 @@ mod tests {
     #[test]
     fn engine_names_round_trip_and_refuse_unknown() {
         // Buildcrab is the default and only local-build engine:
-        // the stock engine is refused by name, never a fallback.
+        // A non-buildcrab engine name refuses by name.
         assert_eq!(BuildEngine::default(), BuildEngine::Buildcrab);
         assert_eq!(
             BuildEngine::from_name("buildcrab").unwrap(),
@@ -1380,7 +1372,7 @@ mod tests {
         // A macOS geectl binary is Mach-O: it cannot run in the
         // Linux build container, so self-exec is not an option
         // and no archive is fetched implicitly. The refusal
-        // names the supplied-binary path; there is no fallback.
+        // names the supplied-binary path.
         let err = select_engine_delivery(
             "macos",
             "aarch64",
@@ -1396,7 +1388,6 @@ mod tests {
             "{}",
             err.context
         );
-        assert!(err.context.contains("no fallback"), "{}", err.context);
     }
 
     #[test]
@@ -1425,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn delivery_arch_mismatch_refuses_named_without_fallback() {
+    fn delivery_arch_mismatch_refuses_named() {
         // Cross-arch with no supplied binary: the current
         // executable cannot run as the target-arch engine.
         let err = select_engine_delivery(
@@ -1438,7 +1429,6 @@ mod tests {
         .unwrap_err();
         assert!(err.context.contains("x86_64"), "{}", err.context);
         assert!(err.context.contains("aarch64"), "{}", err.context);
-        assert!(err.context.contains("no fallback"), "{}", err.context);
         // A supplied binary does not rescue an arch mismatch
         // either: the container arch is the target arch.
         let err = select_engine_delivery(
@@ -1460,7 +1450,6 @@ mod tests {
             "{}",
             err.context
         );
-        assert!(err.context.contains("no fallback"), "{}", err.context);
     }
 
     #[test]

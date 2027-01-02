@@ -491,8 +491,8 @@ multibuild flavor as variant, and any `--define`, `--with`,
 verdict rides in the build record (`record.engine`,
 `record.buildcrab_verdict`). Buildcrab claims Factory and Leap
 16.0; an unclaimed target surfaces the engine's refusal, and a
-missing or skewed binary refuses before the build with no
-fallback. `--engine` accepts only `buildcrab`. `--no-init`,
+missing or skewed binary refuses before the build.
+`--engine` accepts only `buildcrab`. `--no-init`,
 `--preinstall-image`, and `--privileged` refuse by name, as does
 `local-build chroot`: the contract has no shell mode.
 

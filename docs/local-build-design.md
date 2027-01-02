@@ -6,8 +6,8 @@ Geectl has **exactly one building vertical: podman, for quick debug**.
 The engine is buildcrab, the only local-build engine, run inside the
 build container. Geectl prepares the inputs and reads the verdict;
 container mechanics, dependency installation, and RPM creation stay
-with the engine. There is no fallback engine: a missing or skewed
-buildcrab binary refuses before anything runs.
+with the engine. A missing or skewed buildcrab binary refuses
+before anything runs.
 
 One operation, `build`, taking a local source directory plus an explicit
 repo and arch — plus small root-management operations
@@ -44,7 +44,7 @@ packages); a plain Tumbleweed image lacks them.
 | Operation | What it does | New server calls |
 |---|---|---|
 | `build` | Build the package in `<dir>` for `<repo>` / `<arch>` in a podman container, on the host arch. Returns a typed result (verdict, exit code, log path, RPMs, rpmlint summary). | `buildinfo` (GET `/_buildinfo`, the resolved dep list — a prerequisite pure-API op from the `build` group) |
-| `build-shell` / `chroot` | Refuses by name: the buildcrab contract has no shell mode, and geectl does not fall back to another engine to enter the root. | None |
+| `build-shell` / `chroot` | Refuses by name: the buildcrab contract has no shell mode. | None |
 | `build-wipe` | Delete a build root. Refuses when a build holds the root's lock, and refuses when the directory is not a geectl root (marker file). | None |
 | `build-log` | Read the last build's log (`<root>/.build.log`) — tail, or the whole log up to the 4 MiB read cap by default, uncapped on request — plus the recorded verdict. | None |
 | `build-prune` | Print the eviction plan (what would be evicted, in order, with bytes); delete only with `--apply`. Same policy and safeguards as automatic eviction. | None |
@@ -82,10 +82,7 @@ the archive path), probed against the pin `src/buildcrab.rs`
 carries (`BUILDCRAB_PINNED_SHA`, its version, and the
 contract version). A missing supplied binary,
 an unrunnable copy, or a version skew refuses before the
-build, with no fallback. The pinned version is a buildcrab
-release version and the pinned SHA is that release's commit;
-the dependency version, the pinned version, and the pinned
-SHA move together in one change. Binary acquisition for
+build. Binary acquisition for
 the archive path is the caller's: geectl does not download
 the engine.
 

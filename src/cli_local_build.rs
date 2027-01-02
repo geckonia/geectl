@@ -72,7 +72,7 @@ pub struct EngineFlags {
     /// container, for hosts that cannot self-execute the
     /// linked engine (macOS, cross-arch). Defaults to
     /// `build.buildcrab_binary` in the config; absent on
-    /// such a host refuses, with no fallback engine.
+    /// such a host refuses.
     #[arg(long)]
     buildcrab_binary: Option<PathBuf>,
     /// The distro the buildcrab request names (e.g.
@@ -323,8 +323,7 @@ pub enum LocalBuildCommand {
     PeriodicStatus,
     /// Enter the preserved build root of the last build.
     /// Refuses by name: the buildcrab contract has no shell
-    /// mode, and geectl does not fall back to another engine
-    /// to enter the root.
+    /// mode.
     Chroot {
         /// The source directory (spec + sources); the package
         /// comes from the spec file in it, like the build.
@@ -501,8 +500,7 @@ fn validated_build_request(
     req.engine = BuildEngine::from_name(engine)?;
     // The buildcrab options resolve flag over config, always:
     // buildcrab is the only engine, so a missing binary or
-    // distro refuses in the validator naming the config keys,
-    // never a fallback build.
+    // distro refuses in the validator naming the config keys.
     let binary = buildcrab_binary
         .cloned()
         .or_else(|| config.build_buildcrab_binary.as_ref().map(PathBuf::from));

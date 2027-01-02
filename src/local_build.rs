@@ -7,9 +7,8 @@
 //! buildconfig converted to distro settings, the `.changes`
 //! converted to a changelog stamp, the resolved dep list) and
 //! reads the verdict, it does not reimplement container mechanics,
-//! dependency installation, or RPM creation. There is no fallback
-//! engine; a missing supplied binary or a skewed engine copy
-//! refuses.
+//! dependency installation, or RPM creation. A missing supplied
+//! binary or a skewed engine copy refuses.
 //!
 //! The vertical owns service runs, tarball fetching, and spec-cleaner
 //! runs: all three happen inside the one podman container, before
@@ -2124,8 +2123,7 @@ fn buildcrab_request(
 /// own OBS surface applies, so a local build stamps what the
 /// engine stamps. A conversion refusal (an unmodelled
 /// buildconfig directive, a malformed `.changes`) fails the
-/// build before the engine runs, naming the construct; there
-/// is no fallback that builds the wrong package quietly.
+/// build before the engine runs, naming the construct.
 struct ConvertedInputs {
     settings: BTreeMap<String, Vec<String>>,
     changelog: Option<buildcrab_backends::rpm::obs_conversion::ChangelogStamp>,
@@ -10478,9 +10476,8 @@ impl<'a> LocalBuild<'a> {
     }
 
     /// Open a shell in the preserved build root. Refuses by
-    /// name: the buildcrab contract has no shell mode, and
-    /// geectl does not fall back to another engine to enter
-    /// the root. The signature stays so callers surface the
+    /// name: the buildcrab contract has no shell mode. The
+    /// signature stays so callers surface the
     /// refusal as data, not a missing leaf.
     #[allow(clippy::too_many_arguments)]
     pub fn build_shell(
@@ -10506,7 +10503,7 @@ impl<'a> LocalBuild<'a> {
         );
         Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "build-shell is not supported with the buildcrab engine: the contract has no shell mode, and geectl does not fall back to another engine to enter the root; refusing instead of dropping it",
+            "build-shell is not supported with the buildcrab engine: the contract has no shell mode; refusing instead of dropping it",
         ))
     }
 
@@ -10537,7 +10534,7 @@ impl<'a> LocalBuild<'a> {
         );
         Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "chroot is not supported with the buildcrab engine: the contract has no shell mode, and geectl does not fall back to another engine to enter the root; refusing instead of dropping it",
+            "chroot is not supported with the buildcrab engine: the contract has no shell mode; refusing instead of dropping it",
         ))
     }
 
