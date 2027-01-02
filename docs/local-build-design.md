@@ -44,7 +44,7 @@ packages); a plain Tumbleweed image lacks them.
 | Operation | What it does | New server calls |
 |---|---|---|
 | `build` | Build the package in `<dir>` for `<repo>` / `<arch>` in a podman container, on the host arch. Returns a typed result (verdict, exit code, log path, RPMs, rpmlint summary). | `buildinfo` (GET `/_buildinfo`, the resolved dep list — a prerequisite pure-API op from the `build` group) |
-| `build-shell` / `chroot` | Refuses by name: the buildcrab contract has no shell mode. | None |
+| `build-shell` / `chroot` | Copy the preserved `.mount` tree into a fresh in-container root and run stdin repro fragments through its `/bin/sh` via the contract shell mode. | None |
 | `build-wipe` | Delete a build root. Refuses when a build holds the root's lock, and refuses when the directory is not a geectl root (marker file). | None |
 | `build-log` | Read the last build's log (`<root>/.build.log`) — tail, or the whole log up to the 4 MiB read cap by default, uncapped on request — plus the recorded verdict. | None |
 | `build-prune` | Print the eviction plan (what would be evicted, in order, with bytes); delete only with `--apply`. Same policy and safeguards as automatic eviction. | None |
@@ -151,9 +151,13 @@ stream out, excluding the live mounts `proc`/`sys`/`dev` and the
 `.build.packages` symlink, swapped into place as the host root's
 `.mount`). Preserved roots are ordinary root contents: they count
 toward the root's size for eviction and are evicted as whole roots
-by the existing policy. There is no shell into the preserved root:
-the contract has no shell mode, and `build-shell`/`chroot` refuse
-by name instead of entering it with another engine.
+by the existing policy. `build-shell`/`chroot` enter a copy of
+the preserved tree, never the tree itself: the copy lands in a
+fresh in-container root, the delivered engine's shell mode
+mounts proc/sys/dev, chroots, drops to the build user, and runs
+the fragments through the root's `/bin/sh`. The shell request
+and result ride beside the build audit files; the build's own
+request, verdict, and log stay untouched.
 
 A comma in the source path mounts through a stable symlink on macOS/Linux only: on Windows a comma path is refused, because every Windows path carries a drive colon and neither mount form carries both `,` and `:`. Both the build and the service container mount through `bind_mount_args`, so a source path carrying both `,` and `:` is refused with `InvalidInput`.
 

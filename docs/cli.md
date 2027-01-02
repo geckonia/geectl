@@ -461,7 +461,7 @@ or a not-installed flag). Text output renders each dependency as
 - `geectl local-build periodic-install` — Install the daily periodic cleanup for this platform: write the scheduler entry and enable it.
 - `geectl local-build periodic-uninstall` — Remove the daily periodic cleanup for this platform: disable the scheduler entry, then remove its files.
 - `geectl local-build periodic-status` — Show whether the daily periodic cleanup is installed and enabled on this platform.
-- `geectl local-build chroot --project <PROJECT> --repository <REPOSITORY> <DIRECTORY>` — Refuses by name: the buildcrab contract has no shell mode; key flags: --arch <ARCH>, --flavor <FLAVOR>, --timeout-secs <TIMEOUT_SECS>
+- `geectl local-build chroot --project <PROJECT> --repository <REPOSITORY> <DIRECTORY>` — Enter the preserved build root of the last build and run the repro commands read from stdin in it; key flags: --arch <ARCH>, --flavor <FLAVOR>, --timeout-secs <TIMEOUT_SECS>, --engine <ENGINE>, --buildcrab-binary <BUILDBCRAB_BINARY>
 - `geectl local-build log <SPEC> --project <PROJECT>` — Read the log of the last local build: the `<root>/.build.log` the build's coordinates name, or the newest log across the package's build roots when no coordinates are given; key flags: --repository <REPOSITORY>, --arch <ARCH>, --flavor <FLAVOR>, --tail <TAIL>, --full
 
 `local-build build --trust-all-projects` allows build dependencies from
@@ -493,8 +493,13 @@ verdict rides in the build record (`record.engine`,
 16.0; an unclaimed target surfaces the engine's refusal, and a
 missing or skewed binary refuses before the build.
 `--engine` accepts only `buildcrab`. `--no-init`,
-`--preinstall-image`, and `--privileged` refuse by name, as does
-`local-build chroot`: the contract has no shell mode.
+`--preinstall-image`, and `--privileged` refuse by name.
+`local-build chroot` enters a copy of the preserved root
+through the contract shell mode: repro fragments read from
+stdin run through the root's `/bin/sh` as the build user,
+joined with `&&`, with stdout, stderr, and the exit code
+returned as data. The preserved tree is never mutated, and
+there is no interactive shell.
 
 ## `maintenance` — maintained instances, branching, incident creation + submission
 

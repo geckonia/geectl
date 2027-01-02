@@ -3479,6 +3479,8 @@ _arguments "${_arguments_options[@]}" : \
 '--arch=[The architecture the root was built for; defaults to the host arch]:ARCH:_default' \
 '--flavor=[The multibuild flavor; required when the source carries a \`_multibuild\` file]:FLAVOR:_default' \
 '--timeout-secs=[Timeout in seconds for the whole run (1 to 604800)]:TIMEOUT_SECS:_default' \
+'--engine=[The build engine\: \`buildcrab\`, the default and only local-build engine. Any other value refuses]:ENGINE:_default' \
+'--buildcrab-binary=[The pinned buildcrab binary to deliver into the container, for hosts that cannot self-execute the linked engine (macOS, cross-arch). Defaults to \`build.buildcrab_binary\` in the config; absent on such a host refuses]:BUILDCRAB_BINARY:_files' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`, SSH Signature, preferred — for api.opensuse.org register the public key in SUSE ID at id.suse.com, not on the OBS profile; or \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` as a Basic fallback only, never beside the SSH key; the \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` Bearer form only on instances supporting it — api.opensuse.org rejects Bearer); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
@@ -8291,7 +8293,7 @@ _geectl__subcmd__help__subcmd__local-build_commands() {
 'periodic-install:Install the daily periodic cleanup for this platform\: write the scheduler entry and enable it. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the install' \
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
-'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode' \
+'chroot:Enter the preserved build root of the last build and run the repro commands read from stdin in it' \
 'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
     )
     _describe -t commands 'geectl help local-build commands' commands "$@"
@@ -9357,7 +9359,7 @@ _geectl__subcmd__local-build_commands() {
 'periodic-install:Install the daily periodic cleanup for this platform\: write the scheduler entry and enable it. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the install' \
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
-'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode' \
+'chroot:Enter the preserved build root of the last build and run the repro commands read from stdin in it' \
 'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -9385,7 +9387,7 @@ _geectl__subcmd__local-build__subcmd__help_commands() {
 'periodic-install:Install the daily periodic cleanup for this platform\: write the scheduler entry and enable it. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the install' \
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
-'chroot:Enter the preserved build root of the last build. Refuses by name\: the buildcrab contract has no shell mode' \
+'chroot:Enter the preserved build root of the last build and run the repro commands read from stdin in it' \
 'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
 'help:Print this message or the help of the given subcommand(s)' \
     )

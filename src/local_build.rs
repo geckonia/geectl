@@ -90,9 +90,10 @@ use crate::buildcrab::{
     BUILDCRAB_CONTAINER_BINARY, BUILDCRAB_CONTRACT_VERSION, BUILDCRAB_PINNED_SHA,
     BUILDCRAB_REQUIRED_CAPABILITIES, BuildEngine, BuildcrabDependency, BuildcrabDistro,
     BuildcrabInfo, BuildcrabMetadata, BuildcrabOptions, BuildcrabPin, BuildcrabRequest,
-    BuildcrabRootLayout, BuildcrabVerdict, EngineDelivery, EngineDeliveryKind,
-    check_info_against_expected, parse_info, parse_verdict_expected, select_engine_delivery,
-    synthesized_failure_verdict_expected, validate_buildcrab_options, verify_manifest,
+    BuildcrabRootLayout, BuildcrabShellRequest, BuildcrabVerdict, EngineDelivery,
+    EngineDeliveryKind, check_info_against_expected, parse_info, parse_shell_result_expected,
+    parse_verdict_expected, select_engine_delivery, synthesized_failure_verdict_expected,
+    validate_buildcrab_binary, validate_buildcrab_options, verify_manifest,
 };
 use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
@@ -204,6 +205,10 @@ const BUILDCRAB_REQUEST: &str = ".buildcrab-request.json";
 const BUILDCRAB_VERDICT: &str = ".buildcrab-verdict.json";
 /// The buildcrab info file inside a build root.
 const BUILDCRAB_INFO: &str = ".buildcrab-info.json";
+/// The buildcrab shell request file inside a build root.
+const BUILDCRAB_SHELL_REQUEST: &str = ".buildcrab-shell-request.json";
+/// The buildcrab shell result file inside a build root.
+const BUILDCRAB_SHELL_RESULT: &str = ".buildcrab-shell-result.json";
 /// The image sidecar in the cache dir (last refresh per image).
 const IMAGE_SIDECAR: &str = "image.json";
 /// The global eviction lock in the cache dir.
@@ -698,6 +703,10 @@ pub struct BuildRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShellResult {
     pub exit_code: i32,
+    /// The signal that ended the shell, when one did: the exit
+    /// code then carries the conventional `128 + signal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -1308,6 +1317,11 @@ pub struct LocalBuild<'a> {
     /// point it at a temp file so the enforcing-host behaviour
     /// is pinnable without an SELinux host.
     selinux_enforce_path: PathBuf,
+    /// The supplied pinned buildcrab binary for the shell, from
+    /// config `build.buildcrab_binary` or the chroot flag:
+    /// `None` self-executes the linked engine where the host
+    /// allows it and refuses by name elsewhere.
+    buildcrab_binary: Option<PathBuf>,
 }
 
 impl<'a> LocalBuild<'a> {
@@ -1332,6 +1346,7 @@ impl<'a> LocalBuild<'a> {
             pkg_lock_probes: AtomicU32::new(0),
             memory_controller_available: None,
             selinux_enforce_path: PathBuf::from(SELINUX_ENFORCE_PATH),
+            buildcrab_binary: None,
         }
     }
 
@@ -1372,6 +1387,7 @@ impl<'a> LocalBuild<'a> {
                 .saturating_mul(1024);
         }
         vertical.resolve_selinux_relabel(config.build_selinux_relabel);
+        vertical.buildcrab_binary = config.build_buildcrab_binary.as_ref().map(PathBuf::from);
         if let Some(url) = &config.build_repo_oss_fallback_url {
             // Revalidated here too: a hand-built Config must not
             // smuggle an unvalidated repository URL into the
@@ -1403,6 +1419,14 @@ impl<'a> LocalBuild<'a> {
     /// stub script.
     pub fn with_podman(mut self, podman: PathBuf) -> Self {
         self.podman = podman;
+        self
+    }
+
+    /// The supplied pinned buildcrab binary the shell delivers
+    /// (default: the config value, else self-exec where the
+    /// host allows it).
+    pub fn with_buildcrab_binary(mut self, binary: Option<PathBuf>) -> Self {
+        self.buildcrab_binary = binary;
         self
     }
 
@@ -2036,6 +2060,29 @@ fn clear_buildcrab_audit_files(root: &Path) -> Result<(), GeectlError> {
                     ErrorKind::InternalError,
                     format!(
                         "cannot clear stale buildcrab file {}: {e}",
+                        root.join(file).display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove a previous shell run's audit files from the host
+/// root. The build's request, info, and verdict stay: a shell
+/// run debugs the build that left them and must not erase its
+/// audit trail.
+fn clear_buildcrab_shell_audit_files(root: &Path) -> Result<(), GeectlError> {
+    for file in [BUILDCRAB_SHELL_REQUEST, BUILDCRAB_SHELL_RESULT] {
+        match fs::remove_file(root.join(file)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "cannot clear stale buildcrab shell file {}: {e}",
                         root.join(file).display()
                     ),
                 ));
@@ -6853,6 +6900,20 @@ impl BuildContainer {
         engine_root: &Path,
         deadline: std::time::Instant,
     ) -> Result<BuildcrabInfo, GeectlError> {
+        self.deliver_buildcrab_clearing(delivery, root, engine_root, deadline, true)
+    }
+
+    /// [`Self::deliver_buildcrab`] with the audit clearing
+    /// named: a build clears its own stale audit files; a
+    /// shell run keeps the build's and clears only its own.
+    fn deliver_buildcrab_clearing(
+        &self,
+        delivery: &EngineDelivery,
+        root: &Path,
+        engine_root: &Path,
+        deadline: std::time::Instant,
+        clear_build_audit: bool,
+    ) -> Result<BuildcrabInfo, GeectlError> {
         let refuse = |detail: String| {
             GeectlError::new(
                 ErrorKind::ImageUnavailable,
@@ -6862,7 +6923,11 @@ impl BuildContainer {
                 ),
             )
         };
-        clear_buildcrab_audit_files(root)?;
+        if clear_build_audit {
+            clear_buildcrab_audit_files(root)?;
+        } else {
+            clear_buildcrab_shell_audit_files(root)?;
+        }
         let output = self.exec(
             &[
                 "mkdir".to_string(),
@@ -8312,6 +8377,50 @@ fn validate_dep(dep: &BuildDep) -> Result<(), GeectlError> {
         if let Some(value) = value.as_deref().filter(|v| !v.is_empty()) {
             validate_path_component(label, value)?;
         }
+    }
+    Ok(())
+}
+
+/// The shell fragment bounds, shared by `build_shell` and
+/// `build_chroot` and mirroring the contract's: a non-empty
+/// list (never an interactive shell), at most 1024 fragments
+/// and 64 KiB total, no blank or NUL fragment, and a timeout
+/// of 1 to 604800 seconds.
+fn validate_shell_commands(commands: &[String], timeout_secs: u64) -> Result<(), GeectlError> {
+    let invalid = |message: String| GeectlError::new(ErrorKind::InvalidInput, message);
+    if commands.is_empty() {
+        return Err(invalid(
+            "shell needs at least one command fragment; an empty list is not an interactive shell"
+                .to_string(),
+        ));
+    }
+    if commands.len() > 1024 {
+        return Err(invalid(format!(
+            "shell takes at most 1024 command fragments, got {}",
+            commands.len()
+        )));
+    }
+    let mut total = 0usize;
+    for command in commands {
+        if command.trim().is_empty() {
+            return Err(invalid("shell command fragment is blank".to_string()));
+        }
+        if command.contains('\0') {
+            return Err(invalid(
+                "shell command fragment carries a NUL byte".to_string(),
+            ));
+        }
+        total = total.saturating_add(command.len());
+    }
+    if total > 64 * 1024 {
+        return Err(invalid(format!(
+            "shell command fragments total {total} bytes, over the 64 KiB bound"
+        )));
+    }
+    if timeout_secs == 0 || timeout_secs > 604_800 {
+        return Err(invalid(format!(
+            "shell timeout {timeout_secs}s is outside 1 to 604800 seconds"
+        )));
     }
     Ok(())
 }
@@ -10475,10 +10584,14 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
-    /// Open a shell in the preserved build root. Refuses by
-    /// name: the buildcrab contract has no shell mode. The
-    /// signature stays so callers surface the
-    /// refusal as data, not a missing leaf.
+    /// Open a shell in the preserved build root: the preserved
+    /// `.mount` tree is copied into a fresh in-container root
+    /// and the buildcrab shell contract enters the copy, so
+    /// the preserved tree is never mutated. Fragments run
+    /// through the root's `/bin/sh` as the build user, joined
+    /// with `&&`; stdout, stderr, and the exit code come back
+    /// as data. No interactive shell: an empty fragment list
+    /// refuses.
     #[allow(clippy::too_many_arguments)]
     pub fn build_shell(
         &self,
@@ -10491,25 +10604,240 @@ impl<'a> LocalBuild<'a> {
         commands: &[String],
         timeout_secs: u64,
     ) -> Result<ShellResult, GeectlError> {
-        let _ = (
+        validate_shell_commands(commands, timeout_secs)?;
+        validate_cache_components(project, repo, arch, flavor)?;
+        validate_path_component("package", package)?;
+        if !spec.is_file() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("spec file {} does not exist", spec.display()),
+            ));
+        }
+        let source_dir = spec.parent().map(Path::to_path_buf).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("spec file {} has no source directory", spec.display()),
+            )
+        })?;
+        let source_dir = std::path::absolute(&source_dir).unwrap_or(source_dir);
+        let root = self.root_path(project, package, repo, arch, flavor);
+        let expected = ExpectedMarker {
             project,
             package,
             repo,
             arch,
             flavor,
-            spec,
-            commands,
-            timeout_secs,
-        );
-        Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "build-shell is not supported with the buildcrab engine: the contract has no shell mode; refusing instead of dropping it",
-        ))
+        };
+        let check_root = |root: &Path| -> Result<PathBuf, GeectlError> {
+            check_derived_identity(
+                &self.cache_dir.join("build-roots"),
+                root,
+                "build root",
+                ErrorKind::NotAGeectlBuildRoot,
+            )?;
+            if !Self::check_marker(root, Some(&expected))? {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "no preserved build root for {package} at {}: build the package first, then enter its root",
+                        root.display()
+                    ),
+                ));
+            }
+            match verified_mount(root) {
+                Ok(Some(mount)) => Ok(mount),
+                Ok(None) => Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "build root {} carries no preserved root tree (.mount): build the package first, then enter its root",
+                        root.display()
+                    ),
+                )),
+                Err(()) => Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        ".mount is not the build root's own directory at {}; refusing to enter it through a planted link — rebuild with --clean",
+                        root.display()
+                    ),
+                )),
+            }
+        };
+        let mount = check_root(&root)?;
+        if fs::symlink_metadata(mount.join("bin/sh")).is_err() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "preserved root {} carries no /bin/sh; refusing to enter it with another shell",
+                    mount.display()
+                ),
+            ));
+        }
+        if let Some(binary) = &self.buildcrab_binary {
+            validate_buildcrab_binary(binary)?;
+        }
+        let delivery = select_engine_delivery(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            arch,
+            self.buildcrab_binary.clone(),
+            std::env::current_exe().ok(),
+        )?;
+        let _lock = self.acquire_root_lock(&root, package)?;
+        // Re-judge under the lock: the root the lock guards is
+        // the root that gets copied, never a swapped tree.
+        let mount = check_root(&root)?;
+        // The engine bounds the fragments by timeout_secs; the
+        // container deadline also covers delivery and the copy
+        // of the preserved tree, so a timed-out shell still
+        // returns its result instead of a killed container.
+        let deadline =
+            std::time::Instant::now() + Duration::from_secs(timeout_secs.saturating_add(600));
+        let container = BuildContainer::start(self, &source_dir, &root, false, deadline)?;
+        let engine_root = BuildContainer::engine_root(false, &root);
+        container.deliver_buildcrab_clearing(&delivery, &root, &engine_root, deadline, false)?;
+        container.copy_into(&mount, &engine_root.join(".mount"), deadline)?;
+        // A preserved `.build.packages` link names the build's
+        // topdir inside the old root; in the copy it would
+        // point at a tree the layout does not own. Drop the
+        // link and let the engine create the layout dirs; a
+        // real directory (the synced RPMs) stays.
+        if fs::symlink_metadata(mount.join(".build.packages"))
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            let argv = vec![
+                "rm".to_string(),
+                "-rf".to_string(),
+                engine_root
+                    .join(".mount/.build.packages")
+                    .display()
+                    .to_string(),
+            ];
+            let output = container.exec(&argv, deadline)?;
+            if !output.status.success() {
+                return Err(GeectlError::new(
+                    ErrorKind::ImageUnavailable,
+                    format!(
+                        "cannot prepare the copied root for the shell: {}",
+                        last_lines(&String::from_utf8_lossy(&output.stderr), 5).join("\n")
+                    ),
+                ));
+            }
+        }
+        let workdir = if fs::symlink_metadata(mount.join("home/abuild/rpmbuild/BUILD"))
+            .is_ok_and(|meta| meta.file_type().is_dir())
+        {
+            Some("/home/abuild/rpmbuild/BUILD".to_string())
+        } else {
+            None
+        };
+        let request = BuildcrabShellRequest {
+            contract_version: BUILDCRAB_CONTRACT_VERSION,
+            root_layout: BuildcrabRootLayout::under(engine_root.join(".mount")),
+            commands: commands.to_vec(),
+            timeout_secs: std::num::NonZeroU64::new(timeout_secs).expect("validated non-zero"),
+            workdir,
+        };
+        // The request file carries the fragments: it is the
+        // audit record beside the build's own, and no debug
+        // line ever echoes it.
+        let host_request = root.join(BUILDCRAB_SHELL_REQUEST);
+        let text = serde_json::to_string_pretty(&request).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot serialize the shell request: {e}"),
+            )
+        })?;
+        write_atomic(&host_request, text.as_bytes()).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot write {}: {e}", host_request.display()),
+            )
+        })?;
+        container.copy_into(
+            &host_request,
+            &engine_root.join(BUILDCRAB_SHELL_REQUEST),
+            deadline,
+        )?;
+        let mut argv = delivery.container_argv_prefix();
+        argv.extend([
+            "shell".to_string(),
+            engine_root
+                .join(BUILDCRAB_SHELL_REQUEST)
+                .display()
+                .to_string(),
+            engine_root
+                .join(BUILDCRAB_SHELL_RESULT)
+                .display()
+                .to_string(),
+        ]);
+        self.debug.emit(&format!(
+            "local-build shell: {} fragment(s) in the preserved root of {package}",
+            commands.len()
+        ));
+        let (outcome, _stdout, stderr) = run_engine_in_container(&container, &argv, deadline)?;
+        if outcome.timed_out {
+            return Err(GeectlError::new(
+                ErrorKind::BuildTimeout,
+                format!("shell in the preserved root of {package} timed out"),
+            ));
+        }
+        let host_result = root.join(BUILDCRAB_SHELL_RESULT);
+        container
+            .copy_out(
+                &engine_root.join(BUILDCRAB_SHELL_RESULT),
+                &host_result,
+                deadline,
+            )
+            .map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::ImageUnavailable,
+                    format!(
+                        "the buildcrab engine wrote no readable shell result (exit {}): {e}; {}",
+                        outcome.exit_code,
+                        last_lines(&String::from_utf8_lossy(&stderr), 5).join("\n")
+                    ),
+                )
+            })?;
+        let text = fs::read_to_string(&host_result).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot read {}: {e}", host_result.display()),
+            )
+        })?;
+        let result =
+            parse_shell_result_expected(&text, delivery.expected_version()).map_err(|detail| {
+                GeectlError::new(
+                    ErrorKind::ImageUnavailable,
+                    format!("the buildcrab shell result is invalid: {detail}"),
+                )
+            })?;
+        if !result.ran() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                result.refusal_summary(),
+            ));
+        }
+        if result.timed_out {
+            return Err(GeectlError::new(
+                ErrorKind::BuildTimeout,
+                format!("shell in the preserved root of {package} timed out after {timeout_secs}s"),
+            ));
+        }
+        Ok(ShellResult {
+            exit_code: result
+                .exit_code
+                .or_else(|| result.signal.map(|signal| 128 + signal))
+                .unwrap_or(-1),
+            signal: result.signal,
+            stdout: result.stdout,
+            stderr: result.stderr,
+        })
     }
 
-    /// Enter the preserved build root of the last build.
-    /// Refuses by name, dry-run included: the buildcrab
-    /// contract has no shell mode.
+    /// Enter the preserved build root of the last build and
+    /// run the repro commands in it. A dry run resolves the
+    /// root and the commands and touches nothing, whether or
+    /// not the root exists yet.
     #[allow(clippy::too_many_arguments)]
     pub fn build_chroot(
         &self,
@@ -10522,20 +10850,37 @@ impl<'a> LocalBuild<'a> {
         timeout_secs: u64,
         dry_run: bool,
     ) -> Result<ChrootRecord, GeectlError> {
-        let _ = (
-            source_dir,
+        validate_shell_commands(commands, timeout_secs)?;
+        validate_cache_components(project, repo, arch, flavor)?;
+        let package = package_for_source(source_dir, flavor)?;
+        let root = self.root_path(project, &package, repo, arch, flavor);
+        if dry_run {
+            return Ok(ChrootRecord {
+                root,
+                commands: commands.to_vec(),
+                dry_run: true,
+                result: None,
+            });
+        }
+        let source_dir =
+            std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+        let spec = find_spec(&source_dir)?;
+        let result = self.build_shell(
             project,
+            &package,
             repo,
             arch,
             flavor,
+            &spec,
             commands,
             timeout_secs,
-            dry_run,
-        );
-        Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "chroot is not supported with the buildcrab engine: the contract has no shell mode; refusing instead of dropping it",
-        ))
+        )?;
+        Ok(ChrootRecord {
+            root,
+            commands: commands.to_vec(),
+            dry_run: false,
+            result: Some(result),
+        })
     }
 
     /// Wipe a build root: the marker must be present and the root
@@ -16494,6 +16839,10 @@ mod tests {
             /// verdict that is not JSON), or `missing` (no
             /// verdict file at all).
             buildcrab_mode: &'static str,
+            /// The shell scenario the stub engine plays:
+            /// `success`, `refused`, `invalid`, `missing`,
+            /// `signal`, or `timed-out`.
+            shell_mode: &'static str,
             /// The version the stub `info` document reports; the
             /// pinned version unless a test skews it.
             buildcrab_version: &'static str,
@@ -16514,6 +16863,7 @@ mod tests {
                     tar_fails: false,
                     engine_log: None,
                     buildcrab_mode: "success",
+                    shell_mode: "success",
                     buildcrab_version: crate::buildcrab::BUILDCRAB_PINNED_VERSION,
                 }
             }
@@ -16703,15 +17053,43 @@ fi
   fi
   if [ "$1" = "/usr/local/bin/buildcrab" ]; then
     echo "$@" >> "{argv_log}"
+    if [ "$2" = "__buildcrab-engine" ]; then set -- "$1" "$3" "$4" "$5"; fi
+    if [ "$2" = "shell" ]; then
+      case "{shell_mode}" in
+        refused)
+          printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","outcome":"refused","error_kind":"unsupported","diagnostic":"shell refused by stub"}}' > "$4"
+          exit 1
+          ;;
+        invalid)
+          printf 'not json' > "$4"
+          exit 1
+          ;;
+        missing)
+          exit 1
+          ;;
+        signal)
+          printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","outcome":"ran","signal":9,"stdout":"shell output\n","stderr":""}}' > "$4"
+          exit 0
+          ;;
+        timed-out)
+          printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","outcome":"ran","timed_out":true,"stdout":"","stderr":""}}' > "$4"
+          exit 0
+          ;;
+        *)
+          python3 -c 'import json,sys; req=json.load(open(sys.argv[1])); joined=" && ".join(req["commands"]); json.dump({{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":sys.argv[3],"outcome":"ran","exit_code":int(sys.argv[4]),"stdout":"shell output: "+joined+"\n","stderr":"shell error: "+joined+"\n"}}, open(sys.argv[2],"w"))' "$3" "$4" "{bc_version}" "{shell_exit}"
+          exit 0
+          ;;
+      esac
+    fi
     if [ "$2" = "info" ]; then
-      printf '%s' '{{"engine_version":"{bc_version}","contract_range":{{"min":1,"max":1}},"backends":[{{"id":"rpm","capabilities":[],"execution_modes":["engine-root"],"claimed":[]}}]}}' > "$3"
+      printf '%s' '{{"engine_version":"{bc_version}","contract_range":{{"min":1,"max":1}},"backends":[{{"id":"rpm","capabilities":[],"execution_modes":["engine-root"],"claimed":[]}},{{"id":"deb","capabilities":[],"execution_modes":["engine-root"],"claimed":[]}}]}}' > "$3"
       exit 0
     fi
     if [ "$2" = "run" ]; then
       {sleep_line}
       rootdir=$(dirname "$4")
-      mkdir -p "$rootdir/.mount/installed-pkg" "$rootdir/.mount/.build"
-      touch "$rootdir/.mount/.buildenv"
+      mkdir -p "$rootdir/.mount/installed-pkg" "$rootdir/.mount/.build" "$rootdir/.mount/bin"
+      touch "$rootdir/.mount/.buildenv" "$rootdir/.mount/bin/sh"
       printf 'buildcrab log\n' > "$rootdir/.build.log"
       case "{bc_mode}" in
         engine-fail)
@@ -16744,6 +17122,8 @@ fi
     exit 0
   fi
   if [ "$1" = "mkdir" ]; then shift 1; mkdir "$@"; exit $?; fi
+  if [ "$1" = "rm" ]; then shift 1; rm "$@"; exit $?; fi
+  if [ "$1" = "chmod" ]; then exit 0; fi
   if [ "$1" = "find" ]; then shift 1; find "$@"; exit $?; fi
   exit 0
 fi
@@ -16771,6 +17151,7 @@ exit 0
                         opts.buildcrab_mode
                     },
                     bc_version = opts.buildcrab_version,
+                    shell_mode = opts.shell_mode,
                 ),
             );
             (script, call_log, argv_log)
@@ -16971,7 +17352,9 @@ exit 0
         }
 
         fn vertical<'a>(client: &'a ObsClient<'a>, dir: &Path, podman: PathBuf) -> LocalBuild<'a> {
-            LocalBuild::new(Some(client), dir.join("cache")).with_podman(podman)
+            LocalBuild::new(Some(client), dir.join("cache"))
+                .with_podman(podman)
+                .with_buildcrab_binary(Some(std::env::current_exe().unwrap()))
         }
 
         /// Apply a one-item eviction plan, retrying while the item's
@@ -21304,11 +21687,11 @@ exit 0
             let (podman, _, _) = stub_podman(dir.path(), true);
             let setup = Setup::new();
             let client = setup.client();
-            let vertical = vertical(&client, dir.path(), podman);
+            let vertical2 = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
             let req = build_req(source.clone(), "testproject", "standard", host_arch());
-            vertical.build(&req).unwrap();
-            let shell = vertical
+            vertical2.build(&req).unwrap();
+            let shell = vertical2
                 .build_shell(
                     "testproject",
                     "foo",
@@ -21357,6 +21740,194 @@ exit 0
             let result = chroot.result.unwrap();
             assert_eq!(result.exit_code, 0);
             assert!(result.stdout.contains("shell output: echo hi"));
+        }
+
+        #[test]
+        fn shell_enters_the_preserved_root_through_the_contract() {
+            // The shell copies the preserved tree into the
+            // container and speaks the contract: fragments ride
+            // in the request file, never in argv; stdout,
+            // stderr, and a nonzero exit come back as data; the
+            // build audit files stay beside the shell audit.
+            let dir = TempDir::new();
+            let (podman, _, argv_log) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    shell_exit: 7,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            let shell = vertical
+                .build_shell(
+                    "testproject",
+                    "foo",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &source.join("foo.spec"),
+                    &["echo hi".to_string(), "exit 7".to_string()],
+                    60,
+                )
+                .unwrap();
+            assert_eq!(shell.exit_code, 7);
+            assert_eq!(shell.signal, None);
+            assert!(shell.stdout.contains("shell output: echo hi && exit 7"));
+            assert!(shell.stderr.contains("shell error: echo hi && exit 7"));
+            let root = &record.root_path;
+            let request = fs::read_to_string(root.join(BUILDCRAB_SHELL_REQUEST)).unwrap();
+            assert!(request.contains("echo hi"), "request: {request}");
+            assert!(root.join(BUILDCRAB_SHELL_RESULT).is_file());
+            assert!(root.join(BUILDCRAB_VERDICT).is_file());
+            assert!(root.join(BUILD_LOG).is_file());
+            let argv = fs::read_to_string(&argv_log).unwrap();
+            assert!(argv.contains(" shell "), "argv: {argv}");
+            assert!(
+                !argv.contains("echo hi"),
+                "fragments leaked into argv: {argv}"
+            );
+        }
+
+        #[test]
+        fn shell_refusal_signal_and_timeout_are_named() {
+            for (mode, needle) in [
+                ("refused", "shell refused by stub"),
+                ("invalid", "shell result is invalid"),
+                ("missing", "no readable shell result"),
+            ] {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman_opts(
+                    dir.path(),
+                    PodmanStubOpts {
+                        shell_mode: mode,
+                        ..PodmanStubOpts::new(true)
+                    },
+                );
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let source = write_source(dir.path(), "foo.spec");
+                let req = build_req(source.clone(), "testproject", "standard", host_arch());
+                vertical.build(&req).unwrap();
+                let err = vertical
+                    .build_shell(
+                        "testproject",
+                        "foo",
+                        "standard",
+                        host_arch(),
+                        &None,
+                        &source.join("foo.spec"),
+                        &["echo hi".to_string()],
+                        60,
+                    )
+                    .unwrap_err();
+                assert!(err.to_string().contains(needle), "{mode}: {err}");
+            }
+            // A signal ending keeps the signal beside the
+            // conventional 128 + signal exit code.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    shell_mode: "signal",
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical_sig = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
+            vertical_sig.build(&req).unwrap();
+            let shell = vertical_sig
+                .build_shell(
+                    "testproject",
+                    "foo",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &source.join("foo.spec"),
+                    &["echo hi".to_string()],
+                    60,
+                )
+                .unwrap();
+            assert_eq!(shell.signal, Some(9));
+            assert_eq!(shell.exit_code, 137);
+            // A timed-out shell is a timeout error, never a
+            // result with a made-up exit code.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    shell_mode: "timed-out",
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical3 = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
+            vertical3.build(&req).unwrap();
+            let err = vertical3
+                .build_shell(
+                    "testproject",
+                    "foo",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &source.join("foo.spec"),
+                    &["echo hi".to_string()],
+                    60,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildTimeout);
+        }
+
+        #[test]
+        fn chroot_dry_run_resolves_without_touching_the_root() {
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let record = vertical
+                .build_chroot(
+                    &source,
+                    "testproject",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &["echo hi".to_string()],
+                    60,
+                    true,
+                )
+                .unwrap();
+            assert!(record.dry_run);
+            assert!(record.result.is_none());
+            assert!(!record.root.exists(), "dry run created the root");
+            // Live over a root that never built refuses by name.
+            let err = vertical
+                .build_chroot(
+                    &source,
+                    "testproject",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &["echo hi".to_string()],
+                    60,
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("no preserved build root"), "{err}");
         }
 
         #[test]
@@ -21417,7 +21988,7 @@ exit 0
             let root =
                 vertical.root_path("testproject", "foo", "standard", host_arch(), &no_flavor);
             assert!(root.join(".mount").join(".buildenv").is_file());
-            let err = vertical
+            let chroot = vertical
                 .build_chroot(
                     &source,
                     "testproject",
@@ -21428,8 +21999,10 @@ exit 0
                     60,
                     false,
                 )
-                .unwrap_err();
-            assert!(err.to_string().contains("no shell mode"), "got: {err}");
+                .unwrap();
+            let result = chroot.result.unwrap();
+            assert_eq!(result.exit_code, 0);
+            assert!(result.stdout.contains("shell output: echo CHROOT-OK"));
         }
 
         #[test]
@@ -34035,8 +34608,8 @@ exit 0
                 0,
                 "nothing synced through the .mount link"
             );
-            // The shell refuses outright: the buildcrab
-            // contract has no shell mode.
+            // The shell refuses outright: the preserved tree
+            // is a planted link, never entered through it.
             let err = vertical
                 .build_shell(
                     "testproject",
@@ -34049,7 +34622,11 @@ exit 0
                     60,
                 )
                 .unwrap_err();
-            assert!(err.to_string().contains("no shell mode"), "got: {err}");
+            assert!(
+                err.to_string()
+                    .contains(".mount is not the build root's own directory"),
+                "got: {err}"
+            );
             // A privileged build refuses before the container
             // starts: the engine would build in the link target.
             // On macOS the privileged shape itself is refused in
@@ -34949,7 +35526,7 @@ exit 0
                         60,
                     )
                     .unwrap_err();
-                assert!(err.to_string().contains("no shell mode"), "got: {err}");
+                assert!(err.to_string().contains("different"), "got: {err}");
                 assert!(
                     !sibling.join(ROOT_LOCK).exists(),
                     "shell lock landed in the sibling root"

@@ -18,7 +18,7 @@
 //! refusal verdict; the claim scope is tracked in #1466.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -177,6 +177,13 @@ pub fn validate_buildcrab_options(options: &BuildcrabOptions) -> Result<(), Geec
     let Some(binary) = &options.binary else {
         return Ok(());
     };
+    validate_buildcrab_binary(binary)
+}
+
+/// Validate a supplied buildcrab binary on its own: a regular
+/// executable file. The shell needs no distro target, so it
+/// validates the binary without the build options around it.
+pub fn validate_buildcrab_binary(binary: &PathBuf) -> Result<(), GeectlError> {
     let metadata = std::fs::metadata(binary).map_err(|e| {
         GeectlError::new(
             ErrorKind::ConfigError,
@@ -487,6 +494,143 @@ fn init_preparation() -> String {
 
 fn is_init_preparation(value: &str) -> bool {
     value == "init"
+}
+
+/// The contract shell request: command fragments run through
+/// the preserved root's `/bin/sh` as the build user. Fragments
+/// join with `&&` engine-side and travel on the shell's stdin,
+/// never in argv. There is no interactive shell: the fragment
+/// list is never empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildcrabShellRequest {
+    pub contract_version: u32,
+    pub root_layout: BuildcrabRootLayout,
+    pub commands: Vec<String>,
+    pub timeout_secs: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+}
+
+/// The engine shell result. Exactly one shape holds: `ran`
+/// carries one of exit code, signal, or `timed_out` with the
+/// captured output and no diagnostic; `refused` carries the
+/// error kind and diagnostic and no exit or output. A shell
+/// exit code is data under `ran`, never an engine failure.
+/// Unknown fields are ignored; anything schema-invalid is
+/// refused by the reader, trusting no field from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildcrabShellResult {
+    pub contract_version: u32,
+    pub supported_contract_versions: ContractRange,
+    pub engine_version: String,
+    /// `ran` or `refused`, verbatim.
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stdout: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stderr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+impl BuildcrabShellResult {
+    /// Whether the shell ran: the exact outcome `ran`.
+    pub fn ran(&self) -> bool {
+        self.outcome == "ran"
+    }
+
+    /// One line naming the refusal, for the error the caller
+    /// reads.
+    pub fn refusal_summary(&self) -> String {
+        let kind = self.error_kind.as_deref().unwrap_or("engine");
+        let diagnostic = self
+            .diagnostic
+            .as_deref()
+            .unwrap_or("the engine reported no diagnostic");
+        format!("buildcrab shell refused ({kind}): {diagnostic}")
+    }
+}
+
+/// Parse and validate a shell result against the delivery's
+/// expected engine version.
+pub fn parse_shell_result_expected(
+    text: &str,
+    expected_version: &str,
+) -> Result<BuildcrabShellResult, String> {
+    let result: BuildcrabShellResult =
+        serde_json::from_str(text).map_err(|e| format!("shell result is not valid JSON: {e}"))?;
+    if result.contract_version != BUILDCRAB_CONTRACT_VERSION {
+        return Err(format!(
+            "shell result contract_version {} is not the {BUILDCRAB_CONTRACT_VERSION} geectl speaks",
+            result.contract_version
+        ));
+    }
+    result.supported_contract_versions.validate()?;
+    if !result
+        .supported_contract_versions
+        .contains(result.contract_version)
+    {
+        return Err("shell result supported range does not contain its contract_version".into());
+    }
+    validate_token("engine_version", &result.engine_version)?;
+    if result.engine_version != expected_version {
+        return Err(format!(
+            "shell result engine_version {} is not the expected {expected_version}",
+            result.engine_version
+        ));
+    }
+    if let Some(kind) = &result.error_kind {
+        validate_token("error_kind", kind)?;
+    }
+    if let Some(diagnostic) = &result.diagnostic {
+        validate_multiline("diagnostic", diagnostic)?;
+    }
+    match result.outcome.as_str() {
+        "ran" => {
+            if result.error_kind.is_some() || result.diagnostic.is_some() {
+                return Err("a ran shell result carries a refusal diagnostic".into());
+            }
+            let endings = usize::from(result.exit_code.is_some())
+                + usize::from(result.signal.is_some())
+                + usize::from(result.timed_out);
+            if endings != 1 {
+                return Err(
+                    "a ran shell result carries not exactly one of exit_code, signal, timed_out"
+                        .into(),
+                );
+            }
+            if result.signal.is_some_and(|signal| signal <= 0) {
+                return Err("shell result signal must be positive".into());
+            }
+        }
+        "refused" => {
+            if result.error_kind.is_none() || result.diagnostic.is_none() {
+                return Err("a refused shell result names no error kind or diagnostic".into());
+            }
+            if result.exit_code.is_some()
+                || result.signal.is_some()
+                || result.timed_out
+                || !result.stdout.is_empty()
+                || !result.stderr.is_empty()
+            {
+                return Err("a refused shell result carries an exit or output".into());
+            }
+        }
+        other => {
+            return Err(format!(
+                "shell result outcome {other:?} is not ran or refused"
+            ));
+        }
+    }
+    Ok(result)
 }
 
 /// The inclusive contract-version range an engine speaks.

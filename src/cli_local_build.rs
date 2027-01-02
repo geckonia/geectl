@@ -321,9 +321,8 @@ pub enum LocalBuildCommand {
     /// Show whether the daily periodic cleanup is installed and
     /// enabled on this platform. Read-only.
     PeriodicStatus,
-    /// Enter the preserved build root of the last build.
-    /// Refuses by name: the buildcrab contract has no shell
-    /// mode.
+    /// Enter the preserved build root of the last build and
+    /// run the repro commands read from stdin in it.
     Chroot {
         /// The source directory (spec + sources); the package
         /// comes from the spec file in it, like the build.
@@ -344,6 +343,17 @@ pub enum LocalBuildCommand {
         /// Timeout in seconds for the whole run (1 to 604800).
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
+        /// The build engine: `buildcrab`, the default and only
+        /// local-build engine. Any other value refuses.
+        #[arg(long, default_value = "buildcrab")]
+        engine: String,
+        /// The pinned buildcrab binary to deliver into the
+        /// container, for hosts that cannot self-execute the
+        /// linked engine (macOS, cross-arch). Defaults to
+        /// `build.buildcrab_binary` in the config; absent on
+        /// such a host refuses.
+        #[arg(long)]
+        buildcrab_binary: Option<PathBuf>,
     },
     /// Read the log of the last local build: the `<root>/.build.log`
     /// the build's coordinates name, or — with no coordinates —
@@ -664,9 +674,16 @@ pub fn run_local_build(
     // in the standalone precommit leaf; the build flow's gate
     // records them skipped and builds.
     let validators = ValidatorRegistry::new();
-    let vertical = LocalBuild::from_config(client.as_ref(), &effective.config)?
+    let mut vertical = LocalBuild::from_config(client.as_ref(), &effective.config)?
         .with_debug(debug.clone())
         .with_validators(Some(&validators));
+    if let LocalBuildCommand::Chroot {
+        buildcrab_binary: Some(binary),
+        ..
+    } = &command
+    {
+        vertical = vertical.with_buildcrab_binary(Some(binary.clone()));
+    }
     match command {
         LocalBuildCommand::ServiceRun {
             directory,
@@ -1004,7 +1021,10 @@ pub fn run_local_build(
             arch,
             flavor,
             timeout_secs,
+            engine,
+            buildcrab_binary: _,
         } => {
+            BuildEngine::from_name(&engine)?;
             let commands = read_stdin_commands()?;
             let record = vertical.build_chroot(
                 &directory,
@@ -1550,6 +1570,9 @@ fn render_chroot(record: &ChrootRecord) -> String {
         && let Some(result) = &record.result
     {
         lines.push(format!("exit: {}", result.exit_code));
+        if let Some(signal) = result.signal {
+            lines.push(format!("signal: {signal}"));
+        }
         if !result.stdout.is_empty() {
             lines.push(result.stdout.clone());
         }
@@ -1800,6 +1823,7 @@ mod tests {
                 service,
                 project,
                 timeout_secs,
+                ..
             } => {
                 assert_eq!(directory, PathBuf::from("/tmp/pkg"));
                 assert_eq!(mode, "manualrun");
@@ -2236,6 +2260,7 @@ mod tests {
                 arch,
                 flavor,
                 timeout_secs,
+                ..
             } => {
                 assert_eq!(directory, PathBuf::from("/tmp/pkg"));
                 assert_eq!(project, "home:foo");
@@ -2335,6 +2360,7 @@ mod tests {
             dry_run: false,
             result: Some(ShellResult {
                 exit_code: 0,
+                signal: None,
                 stdout: "shell output: echo hi\n".to_string(),
                 stderr: String::new(),
             }),

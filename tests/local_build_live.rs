@@ -932,9 +932,7 @@ fn live_preserved_root_after_rootless_build() {
             record.preserved_root_bytes.is_some(),
             "a rootless build preserves its root"
         );
-        // The contract has no shell mode: chroot refuses by
-        // name even over a real preserved root.
-        let err = vertical
+        let chroot = vertical
             .build_chroot(
                 fixture.src(),
                 "openSUSE:Leap:16.0",
@@ -945,8 +943,14 @@ fn live_preserved_root_after_rootless_build() {
                 600,
                 false,
             )
-            .unwrap_err();
-        assert!(err.to_string().contains("no shell mode"), "{err}");
+            .expect("chroot enters the preserved root");
+        let result = chroot.result.expect("live chroot carries a result");
+        assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+        assert!(
+            result.stdout.contains("CHROOT-OK"),
+            "stdout: {}",
+            result.stdout
+        );
     });
 }
 
@@ -980,7 +984,7 @@ fn live_preserved_root_after_failed_build() {
         req.buildcrab = Some(buildcrab_options("openSUSE:Leap:15.6"));
         let err = vertical.build(&req).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::BuildFailed, "{err}");
-        let err = vertical
+        let chroot = vertical
             .build_chroot(
                 fixture.src(),
                 "openSUSE:Leap:15.6",
@@ -991,7 +995,13 @@ fn live_preserved_root_after_failed_build() {
                 600,
                 false,
             )
-            .unwrap_err();
-        assert!(err.to_string().contains("no shell mode"), "{err}");
+            .expect("chroot enters the failed build's root");
+        let result = chroot.result.expect("live chroot carries a result");
+        assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+        assert!(
+            result.stdout.contains("CHROOT-OK"),
+            "stdout: {}",
+            result.stdout
+        );
     });
 }

@@ -17654,10 +17654,9 @@ fn local_build_live_invalid_project_fails_fast_without_credentials() {
 }
 
 #[test]
-fn local_build_chroot_refuses_by_name() {
-    // The buildcrab contract has no shell mode: chroot refuses
-    // by name, dry-run included, instead of entering the root
-    // with another engine.
+fn local_build_chroot_dry_run_resolves_the_root() {
+    // Without --live, chroot resolves the preserved root and
+    // the stdin commands and touches nothing.
     use std::io::Write;
     let dir = TempDir::new();
     let source = dir.0.join("source");
@@ -17685,12 +17684,12 @@ fn local_build_chroot_refuses_by_name() {
     drop(stdin);
     let out = child.wait_with_output().unwrap();
     assert!(
-        !out.status.success(),
-        "stdout: {}",
-        String::from_utf8_lossy(&out.stdout)
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    let text = String::from_utf8_lossy(&out.stderr);
-    assert!(text.contains("no shell mode"), "stderr: {text}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("run: echo hi"), "stdout: {text}");
 }
 
 #[test]

@@ -9877,7 +9877,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__local__subcmd__build__subcmd__chroot)
-            opts="-h --project --repository --arch --flavor --timeout-secs --format --debug --debug-body --live --instance --help"
+            opts="-h --project --repository --arch --flavor --timeout-secs --engine --buildcrab-binary --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9900,6 +9900,14 @@ _geectl() {
                     return 0
                     ;;
                 --timeout-secs)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --engine)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --buildcrab-binary)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

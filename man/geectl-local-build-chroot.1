@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-local-build-chroot 1  "geectl-local-build-chroot 0.6.3" 
 .SH NAME
-geectl\-local\-build\-chroot \- Enter the preserved build root of the last build. Refuses by name: the buildcrab contract has no shell mode
+geectl\-local\-build\-chroot \- Enter the preserved build root of the last build and run the repro commands read from stdin in it
 .SH SYNOPSIS
-\fBgeectl local\-build chroot\fR [\fB\-\-arch\fR] [\fB\-\-flavor\fR] [\fB\-\-timeout\-secs\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-repository\fR> <\fIDIRECTORY\fR> 
+\fBgeectl local\-build chroot\fR [\fB\-\-arch\fR] [\fB\-\-flavor\fR] [\fB\-\-timeout\-secs\fR] [\fB\-\-engine\fR] [\fB\-\-buildcrab\-binary\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-repository\fR> <\fIDIRECTORY\fR> 
 .SH DESCRIPTION
-Enter the preserved build root of the last build. Refuses by name: the buildcrab contract has no shell mode
+Enter the preserved build root of the last build and run the repro commands read from stdin in it
 .SH OPTIONS
 .TP
 \fB\-\-project\fR \fI<PROJECT>\fR
@@ -23,6 +23,12 @@ The multibuild flavor; required when the source carries a `_multibuild` file
 .TP
 \fB\-\-timeout\-secs\fR \fI<TIMEOUT_SECS>\fR [default: 3600]
 Timeout in seconds for the whole run (1 to 604800)
+.TP
+\fB\-\-engine\fR \fI<ENGINE>\fR [default: buildcrab]
+The build engine: `buildcrab`, the default and only local\-build engine. Any other value refuses
+.TP
+\fB\-\-buildcrab\-binary\fR \fI<BUILDCRAB_BINARY>\fR
+The pinned buildcrab binary to deliver into the container, for hosts that cannot self\-execute the linked engine (macOS, cross\-arch). Defaults to `build.buildcrab_binary` in the config; absent on such a host refuses
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
