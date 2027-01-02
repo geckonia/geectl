@@ -123,8 +123,10 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   one finding. A deliberate rewrite — a typo fix, an added bug
   reference, a header the source validator itself rejects, a pruned
   tail — passes only as a recorded decision:
-  `changelog validate --allow-history-rewrite`, or
-  `history_rewrite_allowed` in the validator options, skips the
+  `--allow-history-rewrite` on any leaf that judges a submission
+  (`changelog validate`, `local-build precommit`, `request file` /
+  `refile` / `file-multi-action` — one flag, one recorded override),
+  or `history_rewrite_allowed` in the validator options, skips the
   finding with a reason instead of refusing. A local build allows
   it the same way, like a downgrade: it files nothing. The lint also checks shape and
   content, not just format: a version update's detail bullets nest as

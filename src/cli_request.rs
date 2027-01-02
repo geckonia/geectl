@@ -94,7 +94,7 @@ use crate::pull_request::{
     OpenPrReader, OpenSubmission, OpenSubmissions, PullRequestClient, PullRequestEndpoint,
 };
 use crate::table::render_table;
-use crate::validators::{Finding, ValidatorRegistry};
+use crate::validators::{Finding, ValidationOverrides, ValidatorRegistry};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use std::sync::{
@@ -1136,6 +1136,7 @@ pub fn run_request(
     live: bool,
     instance: Option<&str>,
     reviewer_group: Vec<String>,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     // The exit code is the forward-check outcome's; every other
     // leaf exits 0. The forward-check arm assigns it from inside
@@ -1750,10 +1751,24 @@ pub fn run_request(
         RequestCommand::File {
             file,
             explicit_target_form,
-        } => file_request(debug, live, instance, &file, None, &explicit_target_form),
-        RequestCommand::Refile { file, supersede } => {
-            file_request(debug, live, instance, &file, Some(&supersede), "geectl")
-        }
+        } => file_request(
+            debug,
+            live,
+            instance,
+            &file,
+            None,
+            &explicit_target_form,
+            allow_history_rewrite,
+        ),
+        RequestCommand::Refile { file, supersede } => file_request(
+            debug,
+            live,
+            instance,
+            &file,
+            Some(&supersede),
+            "geectl",
+            allow_history_rewrite,
+        ),
         RequestCommand::FileSetBugowner {
             target_project,
             target_package,
@@ -1818,6 +1833,7 @@ pub fn run_request(
             &allow_missing_factory_dep,
             force,
             entries.get(),
+            allow_history_rewrite,
         ),
         RequestCommand::FileMaintenanceIncident { incident } => {
             file_maintenance_incident(debug, live, instance, &incident, None)
@@ -2375,6 +2391,7 @@ fn file_request(
     file: &FileArgs,
     supersede: Option<&str>,
     explicit_target_form: &str,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(
@@ -2502,7 +2519,8 @@ fn file_request(
             }
             // The source-vs-base validator registry: the built-ins
             // run on every filing, live and dry-run alike.
-            let validators = filing_validators(file.force, file.entries.get());
+            let validators =
+                filing_validators(file.force, file.entries.get(), allow_history_rewrite);
             let filing = SrFiling::new(client, &dry_run, validators)
                 .with_debug(debug.clone())
                 .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
@@ -3096,11 +3114,20 @@ fn file_request_text(
 }
 
 /// The filing validator registry: one construction site for
-/// file/refile and file-multi-action, so force and entries
-/// cannot be wired on one path and dropped on the other.
-fn filing_validators(force: bool, entries: usize) -> ValidatorRegistry {
+/// file/refile and file-multi-action, so the recorded
+/// overrides and entries cannot be wired on one path and
+/// dropped on the other.
+fn filing_validators(
+    force: bool,
+    entries: usize,
+    allow_history_rewrite: bool,
+) -> ValidatorRegistry {
     ValidatorRegistry::new()
-        .with_force(force)
+        .with_overrides(ValidationOverrides {
+            force,
+            history_rewrite_allowed: allow_history_rewrite,
+            ..ValidationOverrides::default()
+        })
         .with_entries(entries)
 }
 
@@ -3121,6 +3148,7 @@ fn file_multi_action(
     allow_missing_factory_dep: &[String],
     force: bool,
     entries: usize,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(debug, instance, |client| {
@@ -3145,12 +3173,16 @@ fn file_multi_action(
             }
         };
         let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
-        let filing = SrFiling::new(client, &dry_run, filing_validators(force, entries))
-            .with_debug(debug.clone())
-            .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
-            .with_gitea_client(gitea.as_ref().map(|gitea| gitea as &dyn OpenPrReader))
-            .with_gitea_client_error(gitea_error)
-            .with_allowed_missing_factory_deps(allow_missing_factory_dep);
+        let filing = SrFiling::new(
+            client,
+            &dry_run,
+            filing_validators(force, entries, allow_history_rewrite),
+        )
+        .with_debug(debug.clone())
+        .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
+        .with_gitea_client(gitea.as_ref().map(|gitea| gitea as &dyn OpenPrReader))
+        .with_gitea_client_error(gitea_error)
+        .with_allowed_missing_factory_deps(allow_missing_factory_dep);
         let outcome = filing.file_create_request(&payload)?;
         Ok(create_request_output(
             &dry_run,
@@ -7803,11 +7835,13 @@ mod tests {
 
     #[test]
     fn filing_validators_forward_force_and_entries() {
-        let registry = filing_validators(true, 2);
+        let registry = filing_validators(true, 2, true);
         assert!(registry.force());
+        assert!(registry.overrides().history_rewrite_allowed);
         assert_eq!(registry.entries(), Some(2));
-        let registry = filing_validators(false, 1);
+        let registry = filing_validators(false, 1, false);
         assert!(!registry.force());
+        assert!(!registry.overrides().history_rewrite_allowed);
         assert_eq!(registry.entries(), Some(1));
     }
 
@@ -10559,8 +10593,15 @@ mod tests {
         let _env = crate::obs::test_support::pin_effective_env_unset();
         let cli =
             TestCli::try_parse_from(["geectl", "search", "--limit", "0"]).expect("search parses");
-        let err = run_request(cli.command, &Debug::disabled(), true, None, Vec::new())
-            .expect_err("a zero limit must fail at the gate without credentials");
+        let err = run_request(
+            cli.command,
+            &Debug::disabled(),
+            true,
+            None,
+            Vec::new(),
+            false,
+        )
+        .expect_err("a zero limit must fail at the gate without credentials");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 

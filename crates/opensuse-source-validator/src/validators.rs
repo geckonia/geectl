@@ -483,6 +483,64 @@ pub trait SourceValidator: Send + Sync {
     ) -> Vec<String> {
         self.skipped(new_files, base_files, ctx)
     }
+
+    /// Validate under a named run purpose and the caller's
+    /// recorded [`ValidationOverrides`]: the entry point the
+    /// registry calls, carrying its whole configuration beside
+    /// the context. The default judges exactly as
+    /// [`Self::validate_with_purpose`] does — a validator no
+    /// override names needs no override and keeps compiling
+    /// unchanged.
+    fn validate_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+        _overrides: ValidationOverrides,
+    ) -> Vec<Finding> {
+        self.validate_with_purpose(new_files, base_files, ctx, purpose)
+    }
+
+    /// The skipped rules under a named run purpose and the
+    /// caller's recorded overrides: the counterpart of
+    /// [`Self::validate_with_config`].
+    fn skipped_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+        _overrides: ValidationOverrides,
+    ) -> Vec<String> {
+        self.skipped_with_purpose(new_files, base_files, ctx, purpose)
+    }
+}
+
+/// The caller's recorded overrides for one validator run: the
+/// one mechanism every deliberate bypass rides, whichever leaf
+/// or call site records it — `changelog validate`, the
+/// precommit gate, and SR filing all set the same fields, and
+/// a bypass is never silent: the rule it names reports skipped
+/// with the reason, or (for `force`) its findings downgrade to
+/// warnings and stay reported. Every field defaults to false:
+/// a caller that records nothing gets every rule enforced.
+/// The overrides are registry configuration beside
+/// [`ValidationPurpose`], never a [`ValidationCtx`] field, so
+/// the context literal a consumer constructs keeps its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ValidationOverrides {
+    /// Bypass validator refusals: error findings downgrade to
+    /// warnings, still reported (`--force` on a filing leaf).
+    pub force: bool,
+    /// A deliberate changelog-history rewrite is allowed
+    /// (`--allow-history-rewrite`): the history-preservation
+    /// finding reports skipped with a reason instead.
+    pub history_rewrite_allowed: bool,
+    /// A deliberate version downgrade is allowed: the
+    /// upstream-releases OLDER finding reports skipped with a
+    /// reason instead.
+    pub downgrade_allowed: bool,
 }
 
 /// The validators the precommit gate and the SR filing check run:
@@ -492,7 +550,7 @@ pub trait SourceValidator: Send + Sync {
 #[derive(Clone)]
 pub struct ValidatorRegistry {
     validators: Vec<&'static dyn SourceValidator>,
-    force: bool,
+    overrides: ValidationOverrides,
     entries: Option<usize>,
     purpose: ValidationPurpose,
 }
@@ -501,7 +559,7 @@ impl ValidatorRegistry {
     /// The registry with the built-in validators.
     pub fn new() -> Self {
         ValidatorRegistry {
-            force: false,
+            overrides: ValidationOverrides::default(),
             entries: None,
             purpose: ValidationPurpose::Submission,
             validators: vec![
@@ -526,13 +584,26 @@ impl ValidatorRegistry {
     /// Bypass validator refusals: error findings downgrade to
     /// warnings, still reported (`--force` on a filing leaf).
     pub fn with_force(mut self, force: bool) -> Self {
-        self.force = force;
+        self.overrides.force = force;
         self
     }
 
     /// Whether validator refusals are bypassed.
     pub fn force(&self) -> bool {
-        self.force
+        self.overrides.force
+    }
+
+    /// Record the caller's overrides for the run: the one
+    /// bypass mechanism every leaf shares, replacing any
+    /// overrides recorded so far.
+    pub fn with_overrides(mut self, overrides: ValidationOverrides) -> Self {
+        self.overrides = overrides;
+        self
+    }
+
+    /// The recorded overrides.
+    pub fn overrides(&self) -> ValidationOverrides {
+        self.overrides
     }
 
     /// Newest N `.changes` entries the changelog validator lints
@@ -583,10 +654,16 @@ impl ValidatorRegistry {
         self.validators
             .iter()
             .flat_map(|validator| {
-                validator.validate_with_purpose(new_files, base_files, ctx, self.purpose)
+                validator.validate_with_config(
+                    new_files,
+                    base_files,
+                    ctx,
+                    self.purpose,
+                    self.overrides,
+                )
             })
             .map(|mut finding| {
-                if self.force {
+                if self.overrides.force {
                     finding.severity = Severity::Warning;
                 }
                 finding
@@ -611,7 +688,13 @@ impl ValidatorRegistry {
         self.validators
             .iter()
             .flat_map(|validator| {
-                validator.skipped_with_purpose(new_files, base_files, ctx, self.purpose)
+                validator.skipped_with_config(
+                    new_files,
+                    base_files,
+                    ctx,
+                    self.purpose,
+                    self.overrides,
+                )
             })
             .collect()
     }
@@ -958,7 +1041,24 @@ impl SourceValidator for ChangelogValidator {
         ctx: ValidationCtx<'_>,
         purpose: ValidationPurpose,
     ) -> Vec<Finding> {
-        Self::run_changelog(new_files, base_files, ctx, purpose)
+        self.validate_with_config(
+            new_files,
+            base_files,
+            ctx,
+            purpose,
+            ValidationOverrides::default(),
+        )
+    }
+
+    fn validate_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+        overrides: ValidationOverrides,
+    ) -> Vec<Finding> {
+        Self::run_changelog(new_files, base_files, ctx, purpose, overrides)
             .findings
             .into_iter()
             .filter(|finding| {
@@ -990,7 +1090,24 @@ impl SourceValidator for ChangelogValidator {
         ctx: ValidationCtx<'_>,
         purpose: ValidationPurpose,
     ) -> Vec<String> {
-        Self::run_changelog(new_files, base_files, ctx, purpose)
+        self.skipped_with_config(
+            new_files,
+            base_files,
+            ctx,
+            purpose,
+            ValidationOverrides::default(),
+        )
+    }
+
+    fn skipped_with_config(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+        purpose: ValidationPurpose,
+        overrides: ValidationOverrides,
+    ) -> Vec<String> {
+        Self::run_changelog(new_files, base_files, ctx, purpose, overrides)
             .skipped
             .into_iter()
             .map(|skipped| format!("skipped: {}: {}", skipped.rule.id(), skipped.reason))
@@ -1043,7 +1160,13 @@ impl ChangelogValidator {
         ctx: ValidationCtx<'_>,
         purpose: ValidationPurpose,
     ) -> ValidationReport {
-        Self::run_changelog(new_files, base_files, ctx, purpose)
+        Self::run_changelog(
+            new_files,
+            base_files,
+            ctx,
+            purpose,
+            ValidationOverrides::default(),
+        )
     }
 
     /// The scoped changelog report for the file sets: the whole
@@ -1068,6 +1191,7 @@ impl ChangelogValidator {
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
         purpose: ValidationPurpose,
+        overrides: ValidationOverrides,
     ) -> ValidationReport {
         let local = PackageSnapshot::from_pairs(new_files.files());
         let target = base_files.map(|base| PackageSnapshot::from_pairs(base.files()));
@@ -1085,13 +1209,15 @@ impl ChangelogValidator {
         // to a refusal nothing makes. The allowance is checked
         // before the deferral, so it decides the reason.
         let downgrade_deferred = base_files.is_some();
-        let downgrade_allowed = purpose == ValidationPurpose::LocalBuild;
+        let downgrade_allowed =
+            purpose == ValidationPurpose::LocalBuild || overrides.downgrade_allowed;
         // History preservation judges the delta over the base,
         // like the downgrade: a local build files nothing, so a
         // rewritten history is allowed there and reports skipped
         // with a reason; a submission refuses it unless the
         // caller recorded the rewrite as deliberate.
-        let history_rewrite_allowed = purpose == ValidationPurpose::LocalBuild;
+        let history_rewrite_allowed =
+            purpose == ValidationPurpose::LocalBuild || overrides.history_rewrite_allowed;
         let default_expected = ExpectedRefs::default();
         let (options, expected) = match ctx.changelog {
             Some(inputs) => {
@@ -13763,6 +13889,55 @@ mod tests {
         assert_eq!(
             findings[0].render(),
             "error: submission-carries-entry: foo.changes:0: no .changes file differs from the target — every submit request carries an entry"
+        );
+    }
+
+    #[test]
+    fn registry_history_rewrite_refuses_by_default_and_skips_when_recorded() {
+        // The one recorded override every submission-judging
+        // leaf shares: without it a rewritten older entry
+        // refuses; with it the finding reports skipped with a
+        // reason, never passed silently.
+        let (new, base) = changelog_pair();
+        let rewritten = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
+            (
+                "foo.changes".to_string(),
+                new.files()
+                    .iter()
+                    .find(|(name, _)| name == "foo.changes")
+                    .unwrap()
+                    .1
+                    .replace("Initial package", "Initial packages"),
+            ),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let ctx = ValidationCtx::default();
+        let findings = ValidatorRegistry::new().run(&rewritten, Some(&base), ctx);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == "changes-file-format"
+                    && finding.severity == Severity::Error),
+            "default refuses the rewrite: {findings:?}"
+        );
+        let registry = ValidatorRegistry::new().with_overrides(ValidationOverrides {
+            history_rewrite_allowed: true,
+            ..ValidationOverrides::default()
+        });
+        let findings = registry.run(&rewritten, Some(&base), ctx);
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.rule == "changes-file-format"),
+            "recorded override does not refuse: {findings:?}"
+        );
+        let skipped = registry.skipped(&rewritten, Some(&base), ctx);
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line.contains("history rewrite is allowed")),
+            "skip carries its reason: {skipped:?}"
         );
     }
 

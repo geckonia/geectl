@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-local\-build\-precommit \- The precommit gate: the `precommit`\-mode service run, then `pre_checkin.sh` when the source directory carries one
 .SH SYNOPSIS
-\fBgeectl local\-build precommit\fR [\fB\-\-project\fR] [\fB\-\-timeout\-secs\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIDIRECTORY\fR> 
+\fBgeectl local\-build precommit\fR [\fB\-\-project\fR] [\fB\-\-timeout\-secs\fR] [\fB\-\-allow\-history\-rewrite\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIDIRECTORY\fR> 
 .SH DESCRIPTION
 The precommit gate: the `precommit`\-mode service run, then `pre_checkin.sh` when the source directory carries one.
 .PP
@@ -18,6 +18,9 @@ The OBS project the services validate against: in a git checkout it names the pa
 .TP
 \fB\-\-timeout\-secs\fR \fI<TIMEOUT_SECS>\fR [default: 3600]
 Timeout in seconds for the whole gate (1 to 604800)
+.TP
+\fB\-\-allow\-history\-rewrite\fR
+Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte\-identical up to the whole\-file normalization, closing blank line included, and a difference is a changes\-file\-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)

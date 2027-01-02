@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-request\-file \- File a submit request: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user. Repeat `\-\-also\-submit\-json` to file several submit actions as ONE multi\-action request under the one `\-\-description`, so lockstep packages land in one staging project instead of splitting across separate requests; every pair runs the same checks a single submit runs, and an omitted target resolves like the primary pair\*(Aqs
 .SH SYNOPSIS
-\fBgeectl request file\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-source\-rev\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-\-also\-submit\-json\fR] [\fB\-\-force\fR] [\fB\-\-entries\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-description\fR> <\fB\-\-changes\-entry\fR> 
+\fBgeectl request file\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-source\-rev\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-\-also\-submit\-json\fR] [\fB\-\-force\fR] [\fB\-\-entries\fR] [\fB\-\-allow\-history\-rewrite\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-description\fR> <\fB\-\-changes\-entry\fR> 
 .SH DESCRIPTION
 File a submit request: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user. Repeat `\-\-also\-submit\-json` to file several submit actions as ONE multi\-action request under the one `\-\-description`, so lockstep packages land in one staging project instead of splitting across separate requests; every pair runs the same checks a single submit runs, and an omitted target resolves like the primary pair\*(Aqs
 .SH OPTIONS
@@ -47,6 +47,9 @@ Bypass source\-vs\-base validator refusals: findings are reported as warnings an
 .TP
 \fB\-\-entries\fR \fI<ENTRIES>\fR [default: 1]
 Newest N `.changes` entries to lint, and the number of new entries the submission may carry vs the target (default 1: one entry per SR)
+.TP
+\fB\-\-allow\-history\-rewrite\fR
+Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte\-identical up to the whole\-file normalization, closing blank line included, and a difference is a changes\-file\-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

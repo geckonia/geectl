@@ -53,7 +53,7 @@ use crate::obs::{DryRun, ObsClient};
 use crate::output::CommandOutput;
 use crate::periodic::{self, PeriodicOs, PeriodicOutcome, PeriodicStatus};
 use crate::table::with_header;
-use crate::validators::ValidatorRegistry;
+use crate::validators::{ValidationOverrides, ValidatorRegistry};
 use clap::{Args, Subcommand};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -465,11 +465,23 @@ fn validated_build_request(
 
 /// Run a `local-build` command, returning the JSON payload and its
 /// text rendering.
+/// The precommit gate's validator registry: the built-ins with
+/// the leaf's recorded `--allow-history-rewrite` override, the
+/// same recorded decision the filing leaves carry. Without the
+/// flag every rule is enforced.
+fn precommit_validators(allow_history_rewrite: bool) -> ValidatorRegistry {
+    ValidatorRegistry::new().with_overrides(ValidationOverrides {
+        history_rewrite_allowed: allow_history_rewrite,
+        ..ValidationOverrides::default()
+    })
+}
+
 pub fn run_local_build(
     command: LocalBuildCommand,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
+    allow_history_rewrite: bool,
 ) -> Result<CommandOutput, GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
@@ -585,8 +597,9 @@ pub fn run_local_build(
         None
     };
     // The source-vs-base validator registry: the built-ins run
-    // on every local-build precommit gate.
-    let validators = ValidatorRegistry::new();
+    // on every local-build precommit gate, carrying the leaf's
+    // recorded override when it names one.
+    let validators = precommit_validators(allow_history_rewrite);
     let vertical = LocalBuild::from_config(client.as_ref(), &effective.config)?
         .with_debug(debug.clone())
         .with_validators(Some(&validators));
@@ -1643,6 +1656,20 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn precommit_validators_carry_the_recorded_override() {
+        assert!(
+            precommit_validators(true)
+                .overrides()
+                .history_rewrite_allowed
+        );
+        assert!(
+            !precommit_validators(false)
+                .overrides()
+                .history_rewrite_allowed
+        );
     }
 
     #[test]

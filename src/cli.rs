@@ -452,8 +452,12 @@ pub enum ConfigCommand {
 /// The clap `Command` for the shipped binary, shared with the `geectl-gen`
 /// generator: the derive tree plus leaf-scoped flags parsed apart from the
 /// variants, so the variants keep their exact shape: `--reviewer-group`
-/// on `request search`, and `--expect-cve` / `--expect-bug` /
-/// `--allow-history-rewrite` on `changelog validate`. Each rides the
+/// on `request search`, `--expect-cve` / `--expect-bug` on
+/// `changelog validate`, and `--allow-history-rewrite` on every leaf
+/// that judges a submission against its target (`changelog validate`,
+/// `local-build precommit`, `request file` / `refile` /
+/// `file-multi-action`): one flag definition, one recorded override,
+/// whichever leaf carries it. Each rides the
 /// parse layer instead: [`try_parse_cli`] reads
 /// them back out of the matches for dispatch. The expect flags are leaf-scoped
 /// (not group globals) so the generator's leaf man page for `changelog
@@ -496,16 +500,39 @@ pub fn cli_command() -> clap::Command {
                         .action(ArgAction::Append)
                         .value_name("EXPECT_BUG"),
                 )
-                .arg(
-                    Arg::new("allow-history-rewrite")
-                        .long("allow-history-rewrite")
-                        .help("Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte-identical up to the whole-file normalization, closing blank line included, and a difference is a changes-file-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail")
-                        .action(ArgAction::SetTrue),
-                )
+                .arg(allow_history_rewrite_arg())
         });
         restore_subcommand_order(changelog, &changelog_order)
     });
+    // The same recorded override on the other leaves that judge
+    // a submission: the precommit gate and the SR filing leaves.
+    let cmd = cmd.mut_subcommand("local-build", |local_build| {
+        let order = subcommand_names(&local_build);
+        let local_build = local_build.mut_subcommand("precommit", |precommit| {
+            precommit.arg(allow_history_rewrite_arg())
+        });
+        restore_subcommand_order(local_build, &order)
+    });
+    let cmd = cmd.mut_subcommand("request", |request| {
+        let order = subcommand_names(&request);
+        let mut request = request;
+        for leaf in ["file", "refile", "file-multi-action"] {
+            request = request.mut_subcommand(leaf, |leaf| leaf.arg(allow_history_rewrite_arg()));
+        }
+        restore_subcommand_order(request, &order)
+    });
     restore_subcommand_order(cmd, &top_order)
+}
+
+/// The one `--allow-history-rewrite` flag definition every
+/// submission-judging leaf carries: a recorded deliberate
+/// rewrite of changelog history, skipped with a reason by the
+/// history-preservation check instead of refusing.
+fn allow_history_rewrite_arg() -> Arg {
+    Arg::new("allow-history-rewrite")
+        .long("allow-history-rewrite")
+        .help("Allow a deliberate rewrite of changelog history vs the target: previous entries normally survive byte-identical up to the whole-file normalization, closing blank line included, and a difference is a changes-file-format finding. With this flag the finding is skipped with a reason instead — for a typo fix, an added bug reference, a header the source validator itself rejects, or a pruned tail")
+        .action(ArgAction::SetTrue)
 }
 
 /// The subcommand names of `cmd`, in declaration order.
@@ -541,8 +568,8 @@ pub struct ParsedFlags {
     pub expect_cve: Vec<String>,
     /// Bug references the new entries must mention, for `changelog validate`.
     pub expect_bug: Vec<String>,
-    /// A deliberate changelog-history rewrite is allowed, for
-    /// `changelog validate`.
+    /// A deliberate changelog-history rewrite is allowed, from
+    /// whichever submission-judging leaf carried the flag.
     pub allow_history_rewrite: bool,
 }
 
@@ -575,7 +602,7 @@ where
         .and_then(|search| search.get_many::<String>("reviewer-group"))
         .map(|groups| groups.cloned().collect())
         .unwrap_or_default();
-    let (expect_cve, expect_bug, allow_history_rewrite) = matches
+    let (expect_cve, expect_bug) = matches
         .subcommand_matches("changelog")
         .and_then(|changelog| changelog.subcommand_matches("validate"))
         .map(|validate| {
@@ -588,10 +615,31 @@ where
                     .get_many::<String>("expect-bug")
                     .map(|ids| ids.cloned().collect())
                     .unwrap_or_default(),
-                validate.get_flag("allow-history-rewrite"),
             )
         })
         .unwrap_or_default();
+    // One recorded override, read from whichever leaf carried
+    // it: every submission-judging leaf defines the same flag.
+    let allow_history_rewrite = [
+        matches
+            .subcommand_matches("changelog")
+            .and_then(|changelog| changelog.subcommand_matches("validate")),
+        matches
+            .subcommand_matches("local-build")
+            .and_then(|local_build| local_build.subcommand_matches("precommit")),
+        matches
+            .subcommand_matches("request")
+            .and_then(|request| request.subcommand_matches("file")),
+        matches
+            .subcommand_matches("request")
+            .and_then(|request| request.subcommand_matches("refile")),
+        matches
+            .subcommand_matches("request")
+            .and_then(|request| request.subcommand_matches("file-multi-action")),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|leaf| leaf.get_flag("allow-history-rewrite"));
     Ok((
         cli,
         ParsedFlags {

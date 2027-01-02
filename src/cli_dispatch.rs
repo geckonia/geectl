@@ -59,18 +59,27 @@ fn run(
             let text = format!("geectl {}", env!("CARGO_PKG_VERSION"));
             CommandOutput::new(payload, text)
         }
-        Some(Command::Request { command }) => {
-            crate::cli_request::run_request(*command, debug, cli.live, instance, reviewer_group)?
-        }
+        Some(Command::Request { command }) => crate::cli_request::run_request(
+            *command,
+            debug,
+            cli.live,
+            instance,
+            reviewer_group,
+            allow_history_rewrite,
+        )?,
         Some(Command::Build { command }) => {
             crate::cli_build::run_build(command, debug, cli.live, instance)?
         }
         Some(Command::Check { command }) => {
             crate::cli_check::run_check(command, debug, cli.live, instance)?
         }
-        Some(Command::LocalBuild { command }) => {
-            crate::cli_local_build::run_local_build(command, debug, cli.live, instance)?
-        }
+        Some(Command::LocalBuild { command }) => crate::cli_local_build::run_local_build(
+            command,
+            debug,
+            cli.live,
+            instance,
+            allow_history_rewrite,
+        )?,
         Some(Command::Config { command }) => match command {
             ConfigCommand::Show { resolve_identity } => {
                 let payload =
@@ -1846,6 +1855,70 @@ mod tests {
                 "--allow-history-rewrite",
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn allow_history_rewrite_parses_on_every_submission_leaf() {
+        // One flag definition, one recorded override: the
+        // precommit gate and the SR filing leaves carry the
+        // same flag the validate leaf does, and it stays a
+        // parse error on leaves that judge no submission.
+        for args in [
+            vec![
+                "geectl",
+                "local-build",
+                "precommit",
+                ".",
+                "--allow-history-rewrite",
+            ],
+            vec![
+                "geectl",
+                "request",
+                "file",
+                "--source-project",
+                "home:alice:branches:devel:tools",
+                "--source-package",
+                "foo",
+                "--description",
+                "x",
+                "--changes-entry",
+                "- x",
+                "--allow-history-rewrite",
+            ],
+            vec![
+                "geectl",
+                "request",
+                "refile",
+                "--source-project",
+                "home:alice:branches:devel:tools",
+                "--source-package",
+                "foo",
+                "--description",
+                "x",
+                "--changes-entry",
+                "- x",
+                "--supersede",
+                "123",
+                "--allow-history-rewrite",
+            ],
+            vec![
+                "geectl",
+                "request",
+                "file-multi-action",
+                "--description",
+                "x",
+                "--action-json",
+                "{}",
+                "--allow-history-rewrite",
+            ],
+        ] {
+            let (_cli, flags) =
+                crate::cli::try_parse_cli(args.clone()).expect("the override flag parses");
+            assert!(flags.allow_history_rewrite, "{args:?}");
+        }
+        assert!(
+            crate::cli::try_parse_cli(["geectl", "version", "--allow-history-rewrite"]).is_err()
         );
     }
 
